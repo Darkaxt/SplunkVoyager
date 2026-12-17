@@ -147,12 +147,15 @@ def ctime(pid):
 def launch_state(pid, jid=None, started=None):
     """Whether pid is a runner of the job: "ours", "gone" (no such process, or proven another one), or "unknown": a
     process exists under that number but cannot be identified (its command line refused). A denied or failed
-    inspection never counts as gone. `started`: the runner's start time as recorded at its launch, which identifies
-    it when its command line cannot be read."""
+    inspection never counts as gone. `started`: the runner's start time as recorded at its launch.
+
+    The process is inspected once (its start time read once, its command line tried once) and every rule below uses
+    those values: a recorded start time that differs from the process's is another process ("gone"), whatever its
+    command line says (job ids repeat across cases); else a readable command line decides (this job's runner:
+    "ours", anything else: "gone"); a refused one is "ours" when the recorded start time matches, "unknown" when
+    none is recorded. No such process: "gone"."""
     if not pid:
         return "gone"
-    if job_process(pid, jid):
-        return "ours"
     try:
         import psutil
     except ImportError:
@@ -164,20 +167,22 @@ def launch_state(pid, jid=None, started=None):
     except Exception:
         return "unknown" if pid_alive(pid) else "gone"
     try:
-        p.cmdline()
-        return "gone"                  # read, and not this job's runner: the number belongs to another process
+        ct = p.create_time()
     except psutil.NoSuchProcess:
         return "gone"
     except Exception:
-        pass
-    if started is not None:
-        try:
-            return "ours" if abs(p.create_time() - float(started)) < 0.01 else "gone"
-        except psutil.NoSuchProcess:
-            return "gone"
-        except Exception:
-            pass
-    return "unknown"
+        ct = None
+    try:
+        cmd = " ".join(p.cmdline())
+    except psutil.NoSuchProcess:
+        return "gone"
+    except Exception:
+        cmd = None
+    if started is not None and ct is not None and abs(ct - float(started)) >= 0.01:
+        return "gone"
+    if cmd is not None:
+        return "ours" if "jobrun" in cmd and (not jid or jid in cmd) else "gone"
+    return "ours" if started is not None and ct is not None else "unknown"
 
 
 QUEUED_GRACE_S = 120

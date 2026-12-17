@@ -763,6 +763,68 @@ def test_a_user_stop_of_the_archives_compaction_survives_a_restart(root):
     assert flag(a)["compaction"] == "stopped"
 
 
+def test_a_runner_of_another_case_with_the_same_job_id_and_another_start_is_never_ended(root):
+    """#126 (2d): job ids are per case and per second; the stale record's start time decides first."""
+    import psutil
+    a = make_case(root, "case-a")
+    jid = "entities-20260101-000000"
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", "jobrun", jid])   # case-b's
+    try:
+        stale = psutil.Process(proc.pid).create_time() - 10
+        assert jobrun.launch_state(proc.pid, jid, stale) == "gone"
+        add_job(a, jid, "running", pid=proc.pid, pid_ctime=stale)
+        wb.stop_job("case-a", jid)
+        time.sleep(0.5)
+        assert proc.poll() is None                         # never terminated
+    finally:
+        proc.kill()
+
+
+def test_a_refused_read_then_a_readable_match_is_ours_never_gone(root):
+    """#126 (2d): one inspection: a command line refused once is not read again as someone else's."""
+    import psutil
+    jid = "entities-20260101-000000"
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", "jobrun", jid])
+    try:
+        started = psutil.Process(proc.pid).create_time()
+        real = psutil.Process.cmdline
+        for recorded, want in ((started, "ours"), (None, "unknown")):
+            calls = []
+
+            def once(self):
+                calls.append(1)
+                if len(calls) == 1:
+                    raise psutil.AccessDenied(self.pid)
+                return real(self)
+            with mock.patch.object(psutil.Process, "cmdline", once):
+                assert jobrun.launch_state(proc.pid, jid, recorded) == want
+    finally:
+        proc.kill()
+
+
+def test_a_stop_just_before_the_resumes_dispatch_is_seen(root):
+    """#131 (2d): a Stop landing between the resume's checks and its launch: no launch, the job stays stopped."""
+    from app.services.workbench import compaction
+    a = make_case(root, "case-a")
+    wb.archive_investigation("case-a", wait=True)
+    cj = a / "jobs" / flag(a)["job"]
+    jobrun.write(cj / "job.json", {**jobrun.read(cj / "job.json"), "status": "running", "pid": None})
+    real = wb.jobs.job_status
+    injected = []
+
+    def status(d, jid, *args, **kw):
+        if jid == cj.name and not injected:
+            injected.append(1)
+            wb.stop_job("case-a", cj.name)                 # the owner's Stop arrives right here
+        return real(d, jid, *args, **kw)
+    with mock.patch.object(wb.jobs, "job_status", status):
+        wb.resume_archives(wait=True)
+    assert injected
+    assert wb.jobs._spawn.call_count == 1
+    assert jobrun.read(cj / "yield.json")["reason"] == compaction.USER_STOP_REASON
+    assert flag(a)["compaction"] == "stopped"
+
+
 def test_the_archive_confirmation_names_the_compaction(root):
     make_case(root, "case-a")
     text = " ".join(wb.investigations.impact("case-a", "archive")["lines"]).lower()

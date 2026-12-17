@@ -612,18 +612,24 @@ def _resume_archive(slug, d, token, targets, owner, poll=1.0):
             break
         time.sleep(poll)                    # a process of the stops lives on (no proof of exit): no launch yet
     from . import compaction as _compaction
-    if (_read(d / "jobs" / owner / "yield.json", {}) or {}).get("reason") == _compaction.USER_STOP_REASON:
-        try:
-            archive.amend(d, token, compaction="stopped")
-        except (OSError, ValueError):
-            pass
-        return
     try:
-        st = _jobs.job_status(d, owner, tail=0)["status"]
-        if st == "queued":
-            _jobs._spawn(d / "jobs" / owner)
-        elif st == "interrupted":
-            _jobs.start_job(slug, owner)
+        # the last check and the launch under the case's admission, which a Stop takes too: a Stop either lands
+        # before the check (its marker is seen) or after the launch (it stops the new one)
+        with rebuild.admission(d):
+            rec = _in_force(d, token)
+            if rec is None or rec.get("job") != owner or rec.get("compaction"):
+                return
+            st = _jobs.job_status(d, owner, tail=0)["status"]
+            if (_read(d / "jobs" / owner / "yield.json", {}) or {}).get("reason") == _compaction.USER_STOP_REASON:
+                try:
+                    archive.amend(d, token, compaction="stopped")
+                except (OSError, ValueError):
+                    pass
+                return
+            if st == "queued":
+                _jobs._spawn(d / "jobs" / owner)
+            elif st == "interrupted":
+                _jobs.start_job(slug, owner)
     except (RuntimeError, ValueError, OSError) as e:
         logger.warning("archive of %s: compaction not resumed: %s", slug, e)
         try:
