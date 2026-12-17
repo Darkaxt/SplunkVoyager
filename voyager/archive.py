@@ -10,6 +10,7 @@ runner's claim at dequeue, case writers), and the background schedulers skip the
 flag refuses there. `archived()` is the runner's check before each step: only a flag positively read stops a job that
 is already running."""
 import json
+from contextlib import contextmanager
 from pathlib import Path
 
 from voyager import common
@@ -65,6 +66,26 @@ def archived(inv, owner=None):
     if rec is None or (owner and owner == rec.get("job")):
         return None
     return rec
+
+
+@contextmanager
+def held(inv, owner=None):
+    """The flag's lock for a writer's last step: yields what frozen() would return, read under the lock the archive
+    writes its flag under, and keeps it held until the block ends. A write done inside only when it yields None
+    lands before any archive; an archive written first is seen. Keep the block short: no waits inside."""
+    from voyager import jobrun
+    p = _path(inv)
+    if not p.is_file():
+        yield None
+        return
+    with jobrun.locked(p):
+        try:
+            rec = _record(json.loads(p.read_text(encoding="utf-8")))
+        except FileNotFoundError:
+            rec = None
+        except (OSError, ValueError):
+            rec = {"at": None, "unreadable": True}
+        yield None if rec is None or (owner and owner == rec.get("job")) else rec
 
 
 def check(inv, owner=None):

@@ -196,10 +196,20 @@ def _frozen(d):
     return archive.frozen(d) is not None
 
 
+def _write_unfrozen(d, writes):
+    """Write [(path, obj), ...] in order under the flag's lock, only while the case is not archived (A1): an archive
+    lands before (nothing is written) or after all of them. True when written."""
+    from voyager import archive
+    with archive.held(d) as rec:
+        if rec is not None:
+            return False
+        for path, obj in writes:
+            common.write_json_atomic(path, obj)
+        return True
+
+
 def save_rebuilds(d, rec):
-    if _frozen(d):
-        return
-    common.write_json_atomic(Path(d) / "entities" / REBUILDS, rec)
+    _write_unfrozen(d, [(Path(d) / "entities" / REBUILDS, rec)])
 
 
 # A store mapped before it recorded the version that mapped it was mapped by version 90's code or earlier
@@ -247,9 +257,15 @@ def flag_rebuild(d, current, table):
         if stored is None:
             return
         due = _due(d, stored, current, table)        # a read that fails is not recorded as checked (A2): the
-        if due is not None and str(due) not in rebuilds(d):     # next ordinary pass reads it again
-            record_rebuild(d, due, None, "needed")
-        common.write_json_atomic(mark_path, key)
+        writes = []                                     # next ordinary pass reads it again
+        if due is not None:
+            rec = rebuilds(d)
+            if str(due) not in rec:
+                rec[str(due)] = {"version": due, "job": None, "state": "needed"}
+                writes.append((Path(d) / "entities" / REBUILDS, rec))
+        # the scans ran outside the flag's lock; the need, then its mark, are written together under it, or neither
+        # (an archive meanwhile): a mark is never left for a need that was skipped (#111)
+        _write_unfrozen(d, writes + [(mark_path, key)])
     except (OSError, ValueError, TypeError, sqlite3.Error):
         pass
 
@@ -296,8 +312,8 @@ def skips(d, stored, current, table):
         if got["families"] & scope["families"] or (got["unread"] and scope["unread"]) \
                 or (got["network"] and scope["network"]):
             return False
-        if not _frozen(d):                          # an archived case is read as usual, never marked
-            common.write_json_atomic(mark_path, {"checked": current, "from": stored, "state": fp})
+        # an archived case is read as usual, never marked
+        _write_unfrozen(d, [(mark_path, {"checked": current, "from": stored, "state": fp})])
         return True
     except (OSError, ValueError, TypeError):
         return False
