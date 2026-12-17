@@ -699,7 +699,7 @@ class ExplicitTargetCommandTest(unittest.TestCase):
 NO_MATCH = "no matching launch in the pulled data"
 REBUILD = "incomplete process launch history"
 NO_COVERAGE = "no process-launch coverage for this host and time in the collected data"
-INCOMPLETE = "the collected data for this time could not all be read"
+INCOMPLETE = "launch coverage unavailable; the local records could not be verified"
 ENDED = "the process with this ID had ended before this event and no later launch is in the pulled data"
 QUALIFIED = "process launch; not confirmed: "
 
@@ -859,13 +859,49 @@ class LaunchProjectionTest(unittest.TestCase):
         self.sql(ed, "UPDATE an_win SET ver = ver + 1 WHERE analyzer = 'actions'")
         self.assertEqual(analyze_kerberos(ed)["explicit_targets"][0]["command_gaps"], [{"reason": REBUILD, "count": 1}])
 
+    def test_launch_proof_is_scoped_to_its_pull_even_when_times_overlap(self):
+        from voyager import mapper_store
+        from voyager.analyzers import base
+        from voyager.analyzers.incident import pdf_report
+        E = ExplicitTargetCommandTest
+        ed, t0 = self.pull([E.explicit(30), E.launch(10, "runas /user:bob cross.exe", pid="6900",
+                                                    host="other.example.com")])
+        self.sql(ed, base.GAP_TABLE, "INSERT INTO an_gap SELECT 'actions', run, 'changed', NULL FROM pull_window")
+        folder = ed / "groups/g1/raw/other"
+        folder.mkdir(parents=True)
+        sink = mapper_store.RawSink(ed, folder, {"index": "main", "sourcetype": "corp:win"})
+        try:
+            w = {"n": 1, "earliest": int(t0 - 60), "latest": int(t0 + 600)}
+            sink.begin(w)
+            events = [E.launch(10, "runas /user:bob example.exe", host="other.example.com"),
+                      E.explicit(30, host="other.example.com"), E.explicit(40, pid="6800", host="other.example.com"),
+                      E.explicit(45, pid="6900", host="other.example.com")]
+            sink.rows([{"_time": t0 + t, "host": host, "sourcetype": "corp:win", "index": "main", "_raw": raw}
+                       for _, t, host, raw, _ in events])
+            sink.commit(w, len(events))
+        finally:
+            sink.close()
+        ka = analyze_kerberos(ed)
+        row = ka["explicit_targets"][0]
+        commands = {c["pid"]: c for c in row["commands"]}
+        self.assertEqual(commands["6700"]["how"], "process launch")
+        self.assertEqual(commands["6700"]["event_t"], t0 + 30)
+        self.assertIn("not confirmed: the evidence update", commands["6900"]["how"])
+        self.assertEqual({g["host"]: g["reason"] for g in row["command_gaps"]},
+                         {E.HOST: "the evidence update could not replace this pull; previous records kept",
+                          "other.example.com": NO_MATCH})
+        html, _ = pdf_report._sec_kerberos_auth({"kerberos_analysis": ka}, lambda s: str(s or ""))
+        self.assertIn("PID 6700", html)
+        self.assertIn("Unmatched", html)
+        self.assertIn("PID 6800", html)
+
     def test_a_pull_the_store_failed_in_is_incomplete_not_a_rebuild(self):
         E = ExplicitTargetCommandTest
         ed, t0 = self.pull([E.explicit(30)])
         self.sql(ed, "DELETE FROM an_win WHERE analyzer = 'actions'",
                  "INSERT INTO an_cov SELECT 'actions', run, '', '', 'failed', 1 FROM pull_window")
         self.assertEqual(analyze_kerberos(ed)["explicit_targets"][0]["command_gaps"],
-                         [{"reason": INCOMPLETE, "host": E.HOST, "t0": t0 + 30, "t1": t0 + 30, "count": 1}])
+                         [{"reason": "the process analyzer failed while reading this pull", "host": E.HOST, "t0": t0 + 30, "t1": t0 + 30, "count": 1}])
 
     def test_a_gap_a_top_up_left_makes_it_incomplete(self):
         """#149, R4: a pull a top-up could not update (an_gap, per pull) is incomplete, never a clean negative, read
@@ -880,14 +916,14 @@ class LaunchProjectionTest(unittest.TestCase):
                          "again', NULL FROM pull_window",
                          *(["UPDATE an_win SET ver = 1 WHERE analyzer = 'actions'"] if stale else []))
                 self.assertEqual(analyze_kerberos(ed)["explicit_targets"][0]["command_gaps"],
-                                 [{"reason": INCOMPLETE, "host": E.HOST, "t0": t0 + 30, "t1": t0 + 30, "count": 1}])
+                                 [{"reason": "the evidence update could not replace this pull; previous records kept", "host": E.HOST, "t0": t0 + 30, "t1": t0 + 30, "count": 1}])
 
     def test_a_launch_record_too_large_to_read_makes_it_incomplete(self):
         E = ExplicitTargetCommandTest
         ed, t0 = self.pull([E.explicit(30)])
         self.sql(ed, "INSERT INTO an_cov SELECT 'actions', run, '', '', 'oversized', 1 FROM pull_window")
         self.assertEqual(analyze_kerberos(ed)["explicit_targets"][0]["command_gaps"],
-                         [{"reason": INCOMPLETE, "host": E.HOST, "t0": t0 + 30, "t1": t0 + 30, "count": 1}])
+                         [{"reason": "this pull contains records too large to decode", "host": E.HOST, "t0": t0 + 30, "t1": t0 + 30, "count": 1}])
 
     def test_wire_copies_of_one_launch_are_one_launch(self):
         """#107: the same launch stored plain, URL-encoded and Base64-wrapped is one launch, not three."""
@@ -973,8 +1009,7 @@ class LaunchProjectionTest(unittest.TestCase):
         with mock.patch("sqlite3.connect", first_fails):
             r = analyze_kerberos(ed)["explicit_targets"][0]
         self.assertEqual([(c["command"], c["how"]) for c in r["commands"]],
-                         [("runas /user:bob a.exe", QUALIFIED + "the data between the launch and this event could "
-                                                    "not all be read")])
+                         [("runas /user:bob a.exe", QUALIFIED + INCOMPLETE)])
 
         class Failing:
             def __init__(self, con, bad):

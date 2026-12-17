@@ -218,10 +218,24 @@
       if (exps.some(r => !r.commands?.length && !r.command_gaps?.length)) {
         wrap.appendChild(el("p", { text: "This saved analysis lacks command results for some targets. Check the report refresh on the investigation page." }));
       }
-      const cmdCell = (r) => el("td", { class: "mono", style: { fontSize: "11px", whiteSpace: "pre-wrap" },
-        text: [...(r.commands || []).map((c) => c.command + "\n  " + [c.how, c.host, c.source, utc(c.t, true), "record " + c.ref].filter(Boolean).join(" · ")),
+      const cmdCell = (r) => {
+        const cell = el("td", { class: "mono", style: { fontSize: "11px", whiteSpace: "pre-wrap" },
+        text: [...(r.commands || []).map((c) => c.command + "\n  " + [c.how, c.host, c.pid && `PID ${c.pid}`, c.source, utc(c.t, true),
+            c.event_t != null && c.how !== "same event" && `same host and PID at 4648 ${utc(c.event_t, true)}`, "record " + c.ref].filter(Boolean).join(" · ")),
           ...(r.command_gaps || []).map((g) => "no command: " + g.reason
             + (g.host ? " for " + g.host + " in " + utcSpan(g.t0, g.t1, true).replace(/\n/g, " ") : "") + (g.count > 1 ? " (" + fmtNum(g.count) + ")" : ""))].join("\n") || "Not evaluated in this snapshot" });
+        if (r.unmatched?.length) {
+          const detail = el("details", null, el("summary", { text: "Unmatched — not linked (" + r.unmatched.length + ")" }));
+          detail.addEventListener("toggle", () => {
+            if (!detail.open || detail.childElementCount > 1) return;
+            for (const u of r.unmatched) detail.appendChild(el("div", { text: [u.host, `PID ${u.pid}`,
+              `4648 ${utc(u.event_t, true)}`, u.launch_t != null && `launch ${utc(u.launch_t, true)}`,
+              u.command, u.reason, u.count > 1 && `${u.count} events (first shown)`].filter(Boolean).join(" · ") }));
+          });
+          cell.appendChild(detail);
+        }
+        return cell;
+      };
       const xtbl = el("table", { class: "dk-table" },
         el("thead", null, el("tr", null,
           el("th", { text: "Target Server / SPN" }), el("th", { text: "Process" }),

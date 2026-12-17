@@ -82,6 +82,59 @@ def _no_rate_limit_sleep(_seconds):
     raise github.PostError("rate limited")
 
 
+def _reason(text):
+    # Never relay search text, paths, exception details, or even a substring of the stored reason.
+    for match, word in (("fewer records", "short"), ("not found again", "missing"), ("unread inputs", "unread"),
+                        ("not known", "count"), ("windows", "windows"), ("manifest", "manifest"),
+                        ("search changed", "changed"), ("did not reach", "unreached"), ("unfinished", "unfinished"),
+                        ("could not be opened", "open"), ("failed while reading", "read"), ("Splunk app", "app"),
+                        ("instance", "instance"), ("endpoint", "endpoint"), ("cannot be known", "scope"),
+                        ("group search", "export"), ("nothing to read", "current"), ("changed", "changed")):
+        if match in str(text):
+            return word
+    return "other" if text else "none"
+
+
+def _topup_lines(case):
+    """Last attempt per typed module. Counts are pulls, not windows or jobs; fetched can also be gapped."""
+    from voyager import topup
+    from . import topups
+    try:
+        attempts = topups._attempts(case)
+        if not attempts:
+            return []
+        rev = topup.revision(case / "entities")
+        lines = []
+        for name in sorted(topups._typed()):  # names exclusively from installed report scopes
+            rec = next((r for _, r in reversed(attempts) if name in r.get("names", [])), None)
+            if rec is None:
+                continue
+            outcome = rec.get("outcome")
+            if outcome not in ("ok", "partial", "refused", "failed", "stopped", "archived"):
+                outcome = "unknown"  # no terminal record does not imply a live job
+            planned = fetched = gapped = "unknown"
+            reasons = set()
+            modules, pulls = rec.get("modules"), rec.get("pulls")
+            if isinstance(modules, dict) and isinstance(pulls, dict) and isinstance(rec.get("plan"), dict):
+                runs = [run for run, names in modules.items() if name in names]
+                planned = len(runs)
+                fetched = gapped = 0
+                for run in runs:
+                    p = pulls.get(run, {})
+                    fetched += p.get("exported") is True
+                    unit = p.get("units", {}).get(name, "")
+                    if unit.startswith("not updated"):
+                        gapped += 1
+                        reasons.add(_reason(unit))
+            if outcome in ("refused", "failed") or not reasons:
+                reasons.add(_reason(rec.get("reason")))
+            lines.append(f"- Top-up {name}: {outcome}; planned {planned}; fetched {fetched}; gapped {gapped}; "
+                         f"reason {','.join(sorted(reasons))}; topup_rev {rev if type(rev) is int else 'unknown'}")
+        return lines
+    except (OSError, ValueError, TypeError, AttributeError):
+        return ["- Top-up: unknown"]
+
+
 class StatusBridge:
     def __init__(self):
         self._lock = threading.Lock()
@@ -148,7 +201,7 @@ class StatusBridge:
                          (rec.get("token") and not rec.get("job") and not rec.get("compaction")) else "archived")
             else:
                 state = "waiting" if active and not any(a[1] == "running" for a in active) else "active"
-            cases[case.name] = (state, sorted(active), latest, failure, undated)
+            cases[case.name] = (state, sorted(active), latest, failure, undated, case)
         self._records = records
         return cases
 
@@ -157,13 +210,14 @@ class StatusBridge:
         marker = store.pseudonym("status", "installation")
         lines = [f"<!-- splunktego:{marker} -->", f"# {TITLE}", update_line, self._storage]
         named = sorted((store.pseudonym("investigation", slug), fields) for slug, fields in cases.items())
-        for ps, (state, active, last, failure, undated) in named:
+        for ps, (state, active, last, failure, undated, case) in named:
             lines.append(f"\n## {ps}: {state}")
             for kind, status, start, progress in active:
                 lines.append(f"- {kind}: {status}; start {start}{progress}")
             if last:
                 end = last[0].isoformat().replace("+00:00", "Z")
                 lines.append(f"- Last job: {last[2]}; end {end}")
+            lines.extend(_topup_lines(case))
             if total := sum(undated.values()):
                 lines.append(f"- Ended at unknown time: {total} (interrupted {undated['interrupted']}, "
                              f"stopped {undated['stopped']})")
@@ -241,7 +295,7 @@ class StatusBridge:
             cases = self._cases()
             # Progress is sampled on a state change or the hourly tick, not on every counter increment.
             event = (update_line, {slug: (state, tuple(a[:3] for a in active), last, failure, undated)
-                                   for slug, (state, active, last, failure, undated) in cases.items()})
+                                   for slug, (state, active, last, failure, undated, _) in cases.items()})
             if event == self._event and now < self._refresh_at:
                 return None
             if gh is None:

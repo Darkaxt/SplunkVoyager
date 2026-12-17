@@ -181,7 +181,7 @@ def _connect(cdir):
     return ms.connect(cdir)
 
 
-def events(cdir, *, observe=None, intern=True):
+def events(cdir, *, observe=None, intern=True, with_run=False):
     """Every authentication event kept, in time order (events without a readable time last; equal times in the
     order they were kept). Blocks are sorted within; they are merged as the sweep reaches each one's first time,
     so only the blocks that overlap in time are open at once. Keys and short repeated values (sourcetype, kind,
@@ -193,7 +193,8 @@ def events(cdir, *, observe=None, intern=True):
     memo = {}
 
     def lines(bid, rank):
-        data = con.execute("SELECT data FROM auth_block WHERE id = ?", (bid,)).fetchone()[0]
+        columns = "data, run" if with_run else "data, NULL"
+        data, run = con.execute(f"SELECT {columns} FROM auth_block WHERE id = ?", (bid,)).fetchone()
         for seq, line in enumerate(zlib.decompress(data).split(b"\n")):
             x = json.loads(line)
             if observe is not None:
@@ -204,6 +205,8 @@ def events(cdir, *, observe=None, intern=True):
             if intern:
                 e = {memo.setdefault(k, k): memo.setdefault(v, v) if type(v) is str and len(v) <= 64 else v
                      for k, v in e.items()}
+            if with_run:
+                e["_run"] = run
             yield t, bid, seq, e
 
     try:

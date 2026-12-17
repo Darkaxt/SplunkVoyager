@@ -34,7 +34,7 @@ MARKER = "report_check.json"
 REBUILDS = "rebuild_check.json"
 # entities/: the rebuild need was checked at this version against this evidence (no table read until it changes)
 REBUILD_MARK = "rebuild_mark.json"
-_FACTS = {"families", "network", "unread", "legacy", "explicit"}
+_FACTS = {"families", "network", "unread", "legacy", "explicit", "launch_proof"}
 _KEYS = _FACTS | {"rebuild", "module", "analyzer", "evidence"}
 
 
@@ -46,12 +46,12 @@ def valid(scope):
     return isinstance(scope, dict) and set(scope) <= _KEYS and bool(set(scope) & _FACTS) \
         and isinstance(scope.get("families", set()), (set, frozenset, list, tuple)) \
         and all(isinstance(f, str) and families.get(f) for f in scope.get("families", ())) \
-        and all(isinstance(scope.get(k, False), bool) for k in ("network", "unread", "legacy", "explicit",
+        and all(isinstance(scope.get(k, False), bool) for k in ("network", "unread", "legacy", "explicit", "launch_proof",
                                                                 "rebuild")) \
         and isinstance(scope.get("module", ""), str) and isinstance(scope.get("analyzer", ""), str) \
         and _evidence_ok(scope.get("evidence", {})) \
         and bool(scope.get("families") or scope.get("network") or scope.get("unread") or scope.get("legacy")
-                 or scope.get("explicit"))
+                 or scope.get("explicit") or scope.get("launch_proof"))
 
 
 def _evidence_ok(ev):
@@ -113,6 +113,8 @@ def span(stored, current, table):
         out["unread"] |= scope.get("unread", False)
         out["legacy"] |= scope.get("legacy", False)
         out["explicit"] |= scope.get("explicit", False)
+        if scope.get("launch_proof"):
+            out["launch_proof"] = True
     return out
 
 
@@ -182,7 +184,7 @@ def _applies(got, scope):
                 or (got["network"] and scope.get("network")) or (got.get("legacy") and scope.get("legacy")))
 
 
-def _explicit(d):
+def _explicit(d, *, launch_proof=False):
     """Whether the case retains an explicit-credential (4648) record naming its target in its authentication samples
     (auth_sample: kept before any family reads it, so a record no family tagged as Windows) while a committed window
     lacks the actions module's current measurement: the Kerberos command coverage of such a case reads differently
@@ -197,6 +199,9 @@ def _explicit(d):
         con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=1.0)
         try:
             have = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            if launch_proof:
+                from voyager.topup import retained_target
+                return retained_target(con)
             if "auth_sample" not in have or "window_parsers" not in have:
                 return False
             measured = (f"EXISTS (SELECT 1 FROM an_win a WHERE a.analyzer = 'actions' AND a.run = w.run AND a.n = w.n "
@@ -416,6 +421,8 @@ def skips(d, stored, current, table):
             return False
         if got["families"] & scope["families"] or (got["unread"] and scope["unread"]) \
                 or (got["network"] and scope["network"]) or (got.get("legacy") and scope.get("legacy")):
+            return False
+        if scope.get("launch_proof") and _explicit(d, launch_proof=True) is not False:
             return False
         if scope.get("explicit") and _explicit(d) is not False:
             return False

@@ -347,3 +347,24 @@ def test_cache_does_not_retain_completed_job_arguments(offline):
                 steps=[{"argv": ["private-large-argument" * 512]}])
     bridge.tick(gh=gh, now=100)
     assert "private-large-argument" not in repr(bridge._records)
+
+
+def test_bridge_topup_attempt_counts_are_module_specific_and_fixed_words(offline):
+    from voyager import topup
+    bridge, _, _, _, root = offline
+    case = root / "example"
+    rec = topup.Record(case / "entities/topup/attempt/topup.json")
+    rec.save(names=["actions", "private-alice"], queued=10, outcome="partial", reason="example.com",
+             modules={"private-a": ["actions"], "private-b": ["actions"], "private-c": ["private-alice"]},
+             plan={"private-a": 2, "private-b": 1, "private-c": 1},
+             pulls={"private-a": {"exported": True, "units": {"actions": "committed"}},
+                    "private-b": {"units": {"actions": "not updated: the pull's windows changed example.com"}},
+                    "private-c": {"exported": True}})
+    (case / "investigation.json").write_text("{}")
+    gh = Issues()
+    bridge.tick(gh=gh, now=1797501600)
+    assert "Top-up actions: partial; planned 2; fetched 1; gapped 1; reason windows; topup_rev 0" in gh.body
+    assert "private-" not in gh.body and "example.com" not in gh.body
+    rec.save(outcome="refused", reason="its searches used another Splunk app", modules=None, plan=None, pulls={})
+    bridge.tick(gh=gh, now=1797505200)
+    assert "Top-up actions: refused; planned unknown; fetched unknown; gapped unknown; reason app" in gh.body

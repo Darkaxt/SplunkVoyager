@@ -324,8 +324,6 @@ def preview(d, argv, runs):
 
 def _missing_launch_input(ed, a, *, require_target):
     """An unstamped raw window and positive case evidence, never a saved report warning."""
-    from voyager import report_scope
-    from voyager.analyzers.incident import kerberos
     con = _open(ed)
     if con is None:
         return False
@@ -335,15 +333,22 @@ def _missing_launch_input(ed, a, *, require_target):
             return False
         if not require_target:
             return True
-        for (fields,) in con.execute("SELECT fields FROM kind_fam WHERE fam = 'windows' AND action = '4648'"):
-            target = report_scope._fields(fields).get("target_server")
-            if isinstance(target, str) and target.strip() not in ("", "-"):
-                return True
-        if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='auth_sample'").fetchone():
-            return False
-        return any(kerberos.explicit_target(raw) for (raw,) in con.execute("SELECT raw FROM auth_sample"))
+        return retained_target(con)
     finally:
         con.close()
+
+
+def retained_target(con):
+    """Actual target fields or a retained raw sample, regardless of launch measurement version."""
+    from voyager import report_scope
+    from voyager.analyzers.incident import kerberos
+    for (fields,) in con.execute("SELECT fields FROM kind_fam WHERE fam = 'windows' AND action = '4648'"):
+        target = report_scope._fields(fields).get("target_server")
+        if isinstance(target, str) and target.strip() not in ("", "-"):
+            return True
+    if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='auth_sample'").fetchone():
+        return False
+    return any(kerberos.explicit_target(raw) for (raw,) in con.execute("SELECT raw FROM auth_sample"))
 
 
 def applicability(d, name):

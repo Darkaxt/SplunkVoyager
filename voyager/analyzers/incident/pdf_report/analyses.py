@@ -133,6 +133,25 @@ def _sec_windows_powershell(snap, scrub):
     return "\n".join(out), len(groups) + len(chains) + len(al_rows)
 
 
+def _link_proof(c):
+    if not c.get("pid"):
+        return ""
+    pid = f' · PID {_e(c["pid"])}'
+    if c.get("how") != "same event":
+        pid += f' · same host and PID at 4648 {_e(_utc(c.get("event_t"), True))}'
+    return pid
+
+
+def _unmatched(u, scrub):
+    parts = [scrub(u["host"]), f'PID {u["pid"]}', f'4648 {_utc(u["event_t"], True)}']
+    if u.get("launch_t") is not None:
+        parts.extend([f'launch {_utc(u["launch_t"], True)}', scrub(u["command"])])
+    parts.append(u["reason"])
+    if u["count"] > 1:
+        parts.append(f'{u["count"]} events (first shown)')
+    return '<span class="small">Unmatched — not linked: ' + " · ".join(_e(p) for p in parts if p) + '</span>'
+
+
 def _sec_kerberos_auth(snap, scrub):
     ka = snap.get("kerberos_analysis") or {}
     st = ka.get("stats") or {}
@@ -245,13 +264,15 @@ def _sec_kerberos_auth(snap, scrub):
             who = _e(scrub(r.get("subject_account") or "—")) + " → " + _e(scrub(r.get("target_account") or "—"))
             lines = [f'{_e(scrub(c.get("command") or ""))}<br><span class="small">{_e(c.get("how") or "")} · '
                      f'{_e(scrub(c.get("host") or ""))} · '
-                     f'{_e(scrub(c.get("source") or ""))} · {_e(_utc(c.get("t"), True))} · record '
+                     f'{_e(scrub(c.get("source") or ""))} · {_e(_utc(c.get("t"), True))}{_link_proof(c)} · record '
                      f'{_e(c.get("ref") or "")}</span>' for c in r.get("commands") or []]
             lines += [f'<span class="small">no command: {_e(g.get("reason") or "")}'
                       + (f' for {_e(scrub(g["host"]))} in {_e(_utc_span(g.get("t0"), g.get("t1"), sec=True))}'
                          if g.get("host") else '')
                       + (f' ({int(g.get("count") or 0):,})' if int(g.get("count") or 0) > 1 else '') + '</span>'
                       for g in r.get("command_gaps") or []]
+            if r.get("command_gaps"):
+                lines.extend(_unmatched(u, scrub) for u in r.get("unmatched") or [])
             cmd = f'<td class="mono small">{"<br>".join(lines) or "Not evaluated in this snapshot"}</td>'
             out.append(
                 f'<tr><td class="mono">{_e(scrub(r.get("target_server") or "—"))}</td>'

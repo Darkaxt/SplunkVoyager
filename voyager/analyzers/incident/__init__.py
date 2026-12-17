@@ -73,7 +73,7 @@ __all__ = ["actions", "_AFTER_MASK", "_AKID", "_amount", "ANALYZER", "_asset", "
 
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 97                       # the top-up: legacy pulls and retained explicit-credential samples
+REPORT_VERSION = 98                       # per-pull launch coverage and PID/time evidence
 # What each bump applies to (voyager/report_scope.py): only investigations holding records it reads are written
 # again. EVERY bump adds its own entry here: "families" (the families whose records its change reads, an analyzer
 # built on them included), "network": True when it changes the network-run analysis, "unread": True when a family
@@ -106,6 +106,7 @@ REPORT_SCOPE = {
     # a window lacks the current launch measurement ("explicit"). A pull a top-up could not update (an_gap) exists
     # only from this version on, and its top-up writes the report itself
     97: {"legacy": True, "explicit": True},
+    98: {"launch_proof": True},
 }
 
 

@@ -215,8 +215,14 @@ class ScopedRegeneration(unittest.TestCase):
         self.assertFalse(report_scope._explicit(d))
         self.assertNotIn("rebuild", SCOPE[97])
 
+    def test_launch_proof_scope_refreshes_measured_targets_not_family_alone(self):
+        make_case(self.root, "case-other", ["windows"], stored=97)
+        self.sampled(make_case(self.root, "case-target", ["windows"], stored=97), self.EXPLICIT, ver=2)
+        self.version(98, {98: SCOPE[98]})
+        self.assertEqual(self.background(), ["case-target"])
+
     def test_the_legacy_and_explicit_facts_and_their_span(self):
-        self.assertEqual(VERSION, 97)
+        self.assertEqual(VERSION, 98)
         self.assertEqual(report_scope.span(96, 97, SCOPE),
                          {"families": set(), "network": False, "unread": False, "legacy": True, "explicit": True})
         self.assertTrue(report_scope.valid({"legacy": True}))
