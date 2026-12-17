@@ -110,7 +110,9 @@ Jobs run detached in `voyager.jobrun`; this package creates, queues, launches, s
   version bump while archived.
 - The scoped refresh writes nothing on an archived case: no rebuild need or check mark (`report_scope.flag_rebuild`,
   `save_rebuilds`, the scope's `report_check.json`), and a report run reaching the publish refuses before its
-  generation folder and again before the pointer moves (`published.begin` / `commit`).
+  generation folder and again before the pointer moves (`published.begin` / `commit`). The flag is written before
+  the Stops, so a step can meet it in between: a step that exits non-zero on an archived case ends `stopped`, never
+  `failed`.
 - Unarchive removes the flag and starts nothing; the next open or action follows the usual rules. The flag is a
   file, so it holds across restarts and updates.
 - Every writer of `investigation.json` (create, edit, the backfill's start time, the archive) and every archive read

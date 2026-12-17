@@ -375,6 +375,37 @@ def test_a_reloading_step_of_an_archived_case_is_not_restarted(root):
     assert jobrun.read(jd / "job.json")["status"] == "stopped"
 
 
+def test_a_step_refused_by_an_archive_written_meanwhile_ends_stopped(root):
+    """The flag is written before the Stops: a report step reaching its publish in between is refused
+    (published.begin/commit) and exits non-zero. The archive caused it: the job ends stopped, never failed."""
+    a = make_case(root, "case-a")
+    jd = add_job(a, "entities-20260101-000000", "queued",
+                 steps=[{"name": "Incident report", "argv": ["x"]}, {"name": "Next", "argv": ["y"]}])
+    child = mock.Mock()
+
+    def archive_meanwhile():
+        with mock.patch.object(wb.investigations, "_after_archive"):
+            wb.archive_investigation("case-a")
+        return 1                                           # the publish refused (archive.REFUSED)
+    child.wait.side_effect = archive_meanwhile
+    runner = jobrun.Job(jd)
+    with closing(runner.log), mock.patch.object(jobrun.signal, "signal"), \
+            mock.patch.object(jobrun.subprocess, "Popen", return_value=child) as launch:
+        runner.run()
+    assert launch.call_count == 1
+    job = jobrun.read(jd / "job.json")
+    assert (job["status"], job.get("error")) == ("stopped", None)
+    other = make_case(root, "case-b")                       # without an archive a failing step still fails
+    jd = add_job(other, "entities-20260101-000001", "queued")
+    child = mock.Mock()
+    child.wait.return_value = 1
+    runner = jobrun.Job(jd)
+    with closing(runner.log), mock.patch.object(jobrun.signal, "signal"), \
+            mock.patch.object(jobrun.subprocess, "Popen", return_value=child):
+        runner.run()
+    assert jobrun.read(jd / "job.json")["status"] == "failed"
+
+
 def test_the_direct_conversion_discard_refuses_an_archived_case(root):
     a = make_case(root, "case-a")
     (a / "network" / "network-20260101-000000").mkdir(parents=True)

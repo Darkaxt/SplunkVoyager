@@ -439,6 +439,12 @@ class Job:
                     self.say("Stopped at a safe point.")
                     self.update(status="stopped", rc=0, ended=now(), pid=None)
                     return 0
+                if rc != 0 and archive.archived(inv, self.dir.name) is not None:
+                    # archived while it ran: the flag is written before the Stops, so a step reaching a write
+                    # in between is refused there (a report's publish); the archive caused it, not a failure
+                    self.say(f"Step '{st['name']}' ended (exit {rc}): the investigation is archived.")
+                    self.update(status="stopped", ended=now(), pid=None)
+                    return 0
                 if rc != 0:
                     self.say(f"Step '{st['name']}' failed (exit {rc}).")
                     self.update(status="failed", rc=rc, ended=now(), pid=None,
