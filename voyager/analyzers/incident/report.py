@@ -135,6 +135,9 @@ def _forest(res, model, ep):
         B.append(("p", NO_EPISODE))
     elif ep["groups"]:
         B.append(("ol", [_line(e, ctx_note=ep_ctx.get(e["n"], "")) for e in ep["groups"][0]]))
+    elif not ep.get("keys"):                    # #122: an investigation without key entities keeps its words
+        B.append(("p", "No two episodes share an entity: no scenario links them. Every episode is listed below and "
+                       "in the episode table, by time."))
     else:                                       # R2: what the key entities' own evidence shows, nothing else
         own = [e for e in ep["all"] if e.get("keyed") and e["state"] == "unlinked"]
         B.append(("p", "Initial access not established from the pulled logs: no linked episodes involve the key "
@@ -150,8 +153,7 @@ def _forest(res, model, ep):
                          for g in ep["groups"][1:]]))
     if ep.get("unrelated"):                     # R2, R5: linked activity no key entity takes part in, once
         B += [("h", 3, "Unrelated activity", None),
-              ("p", "Episodes linked to each other, but no key entity takes part in them: not how the key entities "
-                    "were compromised."),
+              ("p", "Episodes linked to each other, but no key entity takes part in them."),
               ("ul", [_unrelated_line(g) for g in ep["unrelated"]])]
     B += [("h", 3, "Answers", None), ("ul", [[("b", k), f": {v}"] for k, v in summary(res, model)])]
     rest = [e for e in ep["unlinked"] if e not in own]

@@ -327,11 +327,20 @@ def _explanation_rows(all_exps: list[dict], unlocked_post_lockout: list[dict]) -
     return exp_rows
 
 
-def lead_and_unrelated(chain_objs: list[dict], keyed_eps: set | None) -> tuple[dict | None, list[dict]]:
-    """The lead chain: the strongest one not shown independent of the key entities (one of its episodes is theirs, or
-    it rests on no episode: its effects are the key entities' own records); every other chain is unrelated.
-    keyed_eps None (no episode model): the strongest chain."""
-    lead = next((c for c in chain_objs if keyed_eps is None or not c["eps"] or set(c["eps"]) & keyed_eps), None)
+def lead_and_unrelated(chain_objs: list[dict], keyed_eps: set | None, keys=()) -> tuple[dict | None, list[dict]]:
+    """The lead chain: the strongest one a key entity takes part in, either through one of its episodes or, for a
+    chain resting on no episode, directly (a key entity among its own accounts, hosts or addresses; #121); every
+    other chain is unrelated. keyed_eps None (no episode model) or no key entities: the strongest chain."""
+    from voyager.analyzers.incident.episodes import KeyEntities
+    km = KeyEntities(keys)
+
+    def direct(c):
+        return (any(km.account(a) for a in (*c.get("accts_disp", ()), *c.get("accts_canon", ())))
+                or any(km.name(h) for h in (*c.get("hosts_disp", ()), *c.get("hosts_canon", ())))
+                or any(km.address(ip) for ip in c.get("ips_canon", ())))
+
+    lead = next((c for c in chain_objs if keyed_eps is None or set(c["eps"]) & keyed_eps
+                 or (not c["eps"] and (not km or direct(c)))), None)
     return lead, [c for c in chain_objs if c is not lead]
 
 
@@ -339,10 +348,10 @@ def explain(*, chain_objs: list[dict], beh_fact_records: list[dict], unlocked_po
             attempt_only_obs: list[dict], standalone_post_reset: list[dict], maintenance_post_reset: list[dict],
             periodic_entities: set, hypotheses: dict, downstream_of: dict, benign_effects: int, benign_sources: set,
             benign_notes: list[str], steps: list[dict], top_sev: str, cov_word: str, cov_reason: str,
-            cov_incomplete: bool, critical_gap: str = "", keyed_eps: set | None = None) -> dict:
+            cov_incomplete: bool, critical_gap: str = "", keyed_eps: set | None = None, keys=()) -> dict:
     """Compromise against benign (contradictions and missing prerequisites scoped to the lead chain), the other chains
     as unrelated, post-reset recovery kept when not eliminated, the lead and status lines and the explanation rows."""
-    lead_chain, unrelated_chains = lead_and_unrelated(chain_objs, keyed_eps)
+    lead_chain, unrelated_chains = lead_and_unrelated(chain_objs, keyed_eps, keys)
 
     comp_obs_cnt = lead_chain["observed_effects"] if lead_chain else 0
     comp_src_cnt = lead_chain["independent_sources"] if lead_chain else 0

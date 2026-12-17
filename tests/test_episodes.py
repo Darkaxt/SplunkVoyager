@@ -445,6 +445,49 @@ def unrelated_case(linked=False):
     return res, snap
 
 
+def keyed_case(keys, raw=None, **kw):
+    """One high detection on web-01 (bob's, from 203.0.113.9), with one event when raw is given: whether
+    episodes.build says a key entity takes part in it, and which keys."""
+    from voyager.analyzers import incident
+    from voyager.analyzers.incident import episodes
+    t = P0 + 10 * H
+    hits = [{"t": t, "host": "web-01", "raw": raw, "run": "r1", "idx": "x", "st": "y"}] if raw else []
+    f = _finding("w1", "web.sqli", WEB1, t, t + 60, sev="high", hits=[0] if raw else [],
+                 **{"accounts": ["bob"], "addresses": ["203.0.113.9"], "hosts": ["web-01"], **kw})
+    res = {"period": [P0, P1], "hits": hits, "kinds": {}, "findings": [f], "keys": list(keys), "windows": {}}
+    model = incident.build(res, set(keys))
+    model["cred_seeds"] = []
+    e = ep_of({"episodes": episodes.build(res, model, set(keys))}, "w1")
+    return e["keyed"], e.get("keyed_by")
+
+
+class KeyMatchTest(unittest.TestCase):
+    """#119: a key entity takes part in an episode by its typed identity (an account's user, and its domain when both
+    name one; an address; a host), in its fields or in the tokens of its events after the shared decoder; never by a
+    substring."""
+
+    def test_substrings_and_other_domains_are_not_the_key(self):
+        for keys, raw, kw in ((["alice"], "GET /x?user=malice2 HTTP/1.1", {}),
+                              (["192.0.2.1"], "src=192.0.2.10 GET /", {}),
+                              (["alice@example.net"], "user=malice%40example.net", {}),
+                              (["alice@example.net"], None, {"accounts": ["alice@example.com"]}),
+                              (["CORP\\alice"], None, {"accounts": ["OTHER\\alice"]})):
+            with self.subTest(keys=keys, raw=raw, kw=kw):
+                self.assertEqual(keyed_case(keys, raw, **kw), (False, []))
+
+    def test_the_key_in_a_decoded_form_or_named_with_or_without_its_domain_is_the_key(self):
+        import base64
+        b64 = "base64:" + base64.b64encode(b"GET /login?user=alice&x=1 HTTP/1.1").decode("ascii")
+        for keys, raw, kw in ((["alice"], "GET /x?user=%61lice HTTP/1.1", {}),
+                              (["alice"], b64, {}),
+                              (["192.0.2.1"], "src=192.0.2.1:443 GET /", {}),
+                              (["alice"], None, {"accounts": ["alice@example.net"]}),
+                              (["alice@example.net"], None, {"accounts": ["Alice"]}),
+                              (["CORP\\alice"], None, {"accounts": ["corp\\ALICE"]})):
+            with self.subTest(keys=keys, raw=raw, kw=kw):
+                self.assertEqual(keyed_case(keys, raw, **kw), (True, keys))
+
+
 class ScenarioCalibrationTest(unittest.TestCase):
     """Stage F: the most likely scenario answers how the KEY ENTITY was compromised. A chain independent of every key
     entity is never the scenario; repeats of one sourcetype are not confirmation."""
@@ -503,6 +546,41 @@ class ScenarioCalibrationTest(unittest.TestCase):
         self.assertEqual(ep["start"]["obj"]["f"]["id"], "w1")
         self.assertEqual(ep["unrelated"], [])
 
+    def test_a_chain_a_key_entity_takes_part_in_is_told_so_by_that_key(self):     # #120
+        from voyager.analyzers import incident
+        from voyager.analyzers.incident import episodes
+        from voyager.analyzers.incident.workspace.narrative import what_happened_narrative
+        for keys, who in (({KEY}, KEY), ({KEY, "bob"}, "bob")):
+            with self.subTest(who=who):
+                res, snap = unrelated_case()
+                res["findings"][0]["accounts"] = [who]
+                model = incident.build(res, keys)
+                model["cred_seeds"] = []
+                model["episodes"] = episodes.build(res, model, keys)
+                story = what_happened_narrative(res, model, snap, model["episodes"])
+                self.assertIn(f"in which {who} takes part", story)
+                self.assertNotIn("appears independent", story)
+
+    def test_no_presumed_compromise_and_absence_said_of_the_key_entities_only(self):  # #122
+        wh = EpisodeReportTest.section(self.md, "## What happened")
+        self.assertNotIn("were compromised", wh)
+        self.assertNotIn("- **Not seen**: commands", wh)
+        self.assertIn("whether any commands ran", self.story)       # commands ran only in the unrelated chain
+
+    def test_an_investigation_without_key_entities_keeps_its_generic_words(self):  # #122
+        from voyager.analyzers import incident
+        from voyager.analyzers.incident import episodes
+        t = P0 + 10 * H
+        res = {"period": [P0, P1], "hits": [], "kinds": {}, "keys": [], "windows": {},
+               "findings": [_finding("w1", "web.sqli", WEB1, t, t + 60, sev="high", value="", hosts=["web-01"])]}
+        model = incident.build(res, set())
+        model["cred_seeds"] = []
+        model["episodes"] = episodes.build(res, model, set())
+        md = incident.markdown("Case", res, model)
+        for claim in ("involve the key entities", "Their own episodes", "takes part in them"):
+            self.assertNotIn(claim, md)
+        self.assertIn("no scenario links them", md)
+
     def test_the_headline_counts_sourcetypes_and_leads_only_with_a_key_linked_chain(self):  # R1, R4
         from voyager.analyzers.incident.behaviour import verdict
         from voyager.analyzers.incident.behaviour.origins import _independent_source_id
@@ -512,6 +590,12 @@ class ScenarioCalibrationTest(unittest.TestCase):
         self.assertEqual(verdict.lead_and_unrelated([web, key], {"E4"}), (key, [web]))
         self.assertEqual(verdict.lead_and_unrelated([web], {"E4"}), (None, [web]))
         self.assertEqual(verdict.lead_and_unrelated([web, key], None), (web, [key]))
+        # #121: a chain resting on no episode leads only when a key entity is directly in it
+        bob = {"eps": [], "accts_disp": ["bob"], "hosts_disp": ["other.example.net"], "ips_canon": set()}
+        alice = {"eps": [], "accts_disp": ["EXAMPLE\\alice"], "hosts_disp": [], "ips_canon": set()}
+        self.assertEqual(verdict.lead_and_unrelated([bob], {"E4"}, ["alice"]), (None, [bob]))
+        self.assertEqual(verdict.lead_and_unrelated([bob, alice], {"E4"}, ["alice"]), (alice, [bob]))
+        self.assertEqual(verdict.lead_and_unrelated([bob], None, []), (bob, []))
 
 
 if __name__ == "__main__":

@@ -29,6 +29,8 @@ no chain, and initial access is not established.
 Generic: no wording of a particular source or attack. Reads only the report's model (build) and the windows'
 contents (window.contents)."""
 import bisect
+import ipaddress
+import re
 
 from voyager.analyzers.incident import story
 
@@ -299,44 +301,131 @@ def _feed(e):
     return str(f.get("st") or e["source"] or "").strip().lower()
 
 
-def _principal(v):
-    """An account named with or without its domain (DOMAIN\\user, user@domain, user): its bare name."""
-    return str(v or "").strip().lower().rsplit("\\", 1)[-1].split("@", 1)[0]
+_TOKEN = re.compile(r"[\w.\-@\\$:]+")
 
 
-def _keyed(e, keys, hits):
-    """Whether a key entity takes part in an episode: a change is drift of the key entities; a detection names one
-    in its accounts (with or without the domain), addresses, entities or hosts, or in the text of its events
-    (as given or URL-encoded, any case). Without key entities nothing can be independent of them: every episode
-    counts."""
-    if e["kind"] == "change" or not keys:
-        return True
-    from urllib.parse import quote
-    forms = {f for k in keys for f in (k, quote(k, safe="").lower()) if f}
-    bare = {_principal(k) for k in keys} - {""}
+def _account(v):
+    """(user, domain) of an account named DOMAIN\\user, user@domain or user, case-folded; domain "" when it names
+    none."""
+    s = str(v or "").strip().strip(".").casefold()
+    if "\\" in s:
+        dom, _, user = s.rpartition("\\")
+        return user, dom.strip("\\")
+    user, _, dom = s.partition("@")
+    return user, dom
+
+
+def _ip(v):
+    try:
+        return ipaddress.ip_address(str(v or "").strip().strip("[]"))
+    except ValueError:
+        return None
+
+
+def _name(v):
+    return str(v or "").strip().strip(".").casefold()
+
+
+class KeyEntities:
+    """The key entities as typed identities (#119), the one place that decides whether a value names one: an account
+    by its user (exact, case-folded) and its domain when both sides name one (a side without a domain matches any);
+    an address by address equality; a host or any other entity by its normalised name. Text counts only through its
+    tokens, read after the shared bounded decoder (encoded.views: URL escapes, Base64, at most twelve views); never a
+    substring. Each match gives the key entities as the case names them."""
+
+    def __init__(self, keys):
+        self.keys = list(dict.fromkeys(str(k).strip() for k in keys or () if str(k or "").strip()))
+        self._ips, self._accts, self._names = {}, [], {}
+        for k in self.keys:
+            ip = _ip(k)
+            if ip is not None:
+                self._ips.setdefault(ip, set()).add(k)
+                continue
+            self._accts.append((_account(k), k))
+            self._names.setdefault(_name(k), set()).add(k)
+
+    def __bool__(self):
+        return bool(self.keys)
+
+    def account(self, v):
+        user, dom = _account(v)
+        return {k for (ku, kd), k in self._accts if user and ku == user and (not kd or not dom or kd == dom)}
+
+    def address(self, v):
+        ip = _ip(v)
+        return set(self._ips.get(ip, ())) if ip is not None else set()
+
+    def name(self, v):
+        return set(self._names.get(_name(v), ()))
+
+    def value(self, typ, v):
+        """A typed entity: (typ, value)."""
+        typ = str(typ or "").lower()
+        if typ in ("ip", "address"):
+            return self.address(v)
+        if typ in ("account", "user"):
+            return self.account(v)
+        return self.name(v)
+
+    def token(self, tok):
+        """An untyped token of text: an address, else (split at ":", as in user:alice or host:port) an account or a
+        name."""
+        out = set()
+        for part in ([tok] if _ip(tok) is not None else tok.split(":")):
+            part = part.strip(".")
+            if part:
+                out |= self.address(part) if _ip(part) is not None else self.account(part) | self.name(part)
+        return out
+
+    def text(self, raw, want=None):
+        """The key entities named in an event's text, in any decoded view; stops once `want` (a count) are found."""
+        from voyager.analyzers.anomalies import encoded
+        out = set()
+        for view in encoded.views(str(raw or "")):
+            for tok in _TOKEN.findall(view):
+                out |= self.token(tok)
+                if want is not None and len(out) >= want:
+                    return out
+        return out
+
+
+def _keyed(e, km, hits):
+    """The key entities that take part in an episode (KeyEntities): a detection's accounts, addresses, entities and
+    hosts, then the text of its events; a change's own value (a change is drift of the key entities: it is theirs
+    whatever it names)."""
+    if e["kind"] == "change":
+        return set().union(*(km.token(v) for v in _split_vals(e["obj"]["f"].get("value")))) if km else set()
+    out, every = set(), len(km.keys)
     for s in steps_of(e):
         f = s["f"]
-        accts = [*(f.get("accounts") or ()), *(v for t, v in s.get("ents") or () if t == "account")]
-        vals = [*accts, *(f.get("addresses") or ()), *(v for _, v in s.get("ents") or ()),
-                *(s.get("hosts") or ())]
-        if any(str(v).strip().lower() in keys for v in vals) or any(_principal(a) in bare for a in accts):
-            return True
+        for a in f.get("accounts") or ():
+            out |= km.account(a)
+        for a in f.get("addresses") or ():
+            out |= km.address(a)
+        for t, v in s.get("ents") or ():
+            out |= km.value(t, v)
+        for h in s.get("hosts") or ():
+            out |= km.name(h)
+    for s in steps_of(e):
         for i in s.get("hits") or ():
-            raw = str(hits[i].get("raw") or "").lower() if 0 <= i < len(hits) else ""
-            if any(k in raw for k in forms):
-                return True
-    return False
+            if len(out) >= every:
+                return out
+            if 0 <= i < len(hits):
+                out |= km.text(hits[i].get("raw"), every)
+    return out
 
 
 def build(res, model, keys=None):
-    """{"all", "chain", "unlinked", "baseline", "start", "threads", "first", "groups", "unrelated"}. Each episode:
+    """{"all", "chain", "unlinked", "baseline", "start", "threads", "first", "groups", "unrelated", "keys"}. Each episode:
     {"n", "t", "t1",
     "source", "kind" ("change" | "detection"), "obj" (its change or detection), "inside" (the detections in it),
     "what", "ents" {(typ, lower): shown}, "notes", "drivers", "kinds", "sev", "creds", "link" {"to", "via"} or
     None, "led" (the later episodes linked to it), "also" (an earlier episode
-    alone but for it, {"to", "via"}), "corr" [(episode, entity key)], "keyed" (a key entity takes part in it), "state"
+    alone but for it, {"to", "via"}), "corr" [(episode, entity key)], "keyed" (a key entity takes part in it, or there
+    are none), "keyed_by" (the key entities that take part in it, as the case names them), "state"
     ("chain" | "unrelated" | "unlinked" | "base"), "cats" (the episode table's filters)}. Sets each finding's "n" to its episode's id."""
-    keys = {str(k).lower() for k in (model.get("keys") or () if keys is None else keys)}
+    given = list(model.get("keys") or () if keys is None else keys)
+    keys = {str(k).lower() for k in given}
     cont, kinds = res.get("windows") or {}, res.get("kinds") or {}
     eps = []
     for w in model["context"]:
@@ -592,8 +681,11 @@ def build(res, model, keys=None):
         )
 
     # R1 (stage F): only a group a key entity takes part in answers how the key entity was compromised
+    km = KeyEntities(given)
     for e in eps:
-        e["keyed"] = _keyed(e, keys, hits)
+        by = _keyed(e, km, hits)
+        e["keyed_by"] = sorted(by)
+        e["keyed"] = bool(by) or e["kind"] == "change" or not km
     chains, unrelated = [], []
     for g in sorted(groups.values(), key=_group_rank):
         (chains if any(e["keyed"] for e in g) else unrelated).append(g)
@@ -625,4 +717,4 @@ def build(res, model, keys=None):
             "start": chains[0][0] if chains else None, "threads": [g[0] for g in chains[1:]], "first": first,
             # the linked groups a key entity takes part in, the most likely first: the scenario, then the other linked
             # episodes; the linked groups no key entity takes part in, apart
-            "groups": chains, "unrelated": unrelated}
+            "groups": chains, "unrelated": unrelated, "keys": km.keys}

@@ -48,7 +48,7 @@ class WhatHappenedWordingTest(unittest.TestCase):
     def test_a_key_entity_taking_part_is_not_called_independent(self):
         txt = narrative()
         self.assertNotIn("independent of", txt)
-        self.assertIn(f"{KEY} itself takes part", txt)
+        self.assertIn(f"in which {KEY} takes part", txt)
 
     def test_a_key_entity_absent_from_the_activity_may_be_independent(self):
         eps = [change("E10", T, "timeline.new", "bob.example"),

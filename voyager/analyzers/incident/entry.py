@@ -201,7 +201,8 @@ def how_it_started(ep):
         rest = [e for e in timed if e.get("keyed", True) and e["state"] not in ("base", "unrelated")] or \
             [e for e in timed if e.get("keyed", True)]
         if not rest:
-            return "initial access not established: no episode of the key entities has a time."
+            return ("initial access not established: no episode " + ("of the key entities " if ep.get("keys") else "")
+                    + "has a time.")
         why = ("no linked episodes involve the key entities" if ep.get("unrelated")
                else "no episode shares an entity with another")
         return f"initial access not established from the pulled logs: {why}; the earliest is {_ep_short(rest[0])}."

@@ -133,9 +133,14 @@ def what_happened_narrative(res, model, snap, ep=None):
         established = scen_has_entry or (
             beh.get("verdict") == "lead" and lead_b.get("kind") == "compromise"
             and bool({str(x) for x in (lead_b.get("supporting_eps") or ())} & {str(e.get("n")) for e in scen}))
-        takes_part = any(_matches_anchor(k_e) for e in scen for (_, k_e) in _iter_ep_ents(e)) or any(
-            _matches_anchor(v) for e in scen if e.get("kind") == "change"
-            for v in ep_mod._split_vals((((e.get("obj") or {}).get("f") or {}).get("value"))))
+        # #120: the key entities that take part come from the episode model (keyed_by), the one place that decides it;
+        # episodes from before it fall back to matching the anchor
+        if any("keyed_by" in e for e in scen):
+            takes = list(dict.fromkeys(k for e in scen for k in (e.get("keyed_by") or ())))
+        else:
+            takes = [anchor] if any(_matches_anchor(k_e) for e in scen for (_, k_e) in _iter_ep_ents(e)) or any(
+                _matches_anchor(v) for e in scen if e.get("kind") == "change"
+                for v in ep_mod._split_vals((((e.get("obj") or {}).get("f") or {}).get("value")))) else []
         link_clause = ""
         if anchor:
             linked_paths = [
@@ -149,8 +154,8 @@ def what_happened_narrative(res, model, snap, ep=None):
             if linked_paths:
                 best_p = max(linked_paths, key=lambda p: int(p.get("pct") or 0))
                 link_clause = f", linked forward in time from {anchor} ({best_p.get('likelihood_label') or 'linked'})"
-            elif takes_part:
-                link_clause = f", in which {anchor} itself takes part"
+            elif takes:
+                link_clause = f", in which {', '.join(takes)} take{'s' if len(takes) == 1 else ''} part"
             elif indep_paths:
                 anchor_unlinked = True
                 link_clause = f", which appears independent of {anchor} (no time-consistent link from {anchor} to those targets)"
@@ -244,7 +249,9 @@ def what_happened_narrative(res, model, snap, ep=None):
         gaps.append("initial access")
     elif anchor and anchor_unlinked:
         gaps.append(f"how {anchor} was initially accessed")
-    steps = (model or {}).get("steps") or []
+    # #122: absence is said of the key entities' activity only, not of a chain no key entity takes part in
+    from voyager.analyzers.incident.answers import scenario_steps
+    steps = scenario_steps((model or {}).get("steps") or [], ep)
     ids_steps = [x for x in steps if (x.get("f") or {}).get("rule") == "ids.alert"]
     found = [x for x in steps if x not in ids_steps]
     if not any(x.get("phase") == "exfil" for x in found):

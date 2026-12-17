@@ -86,6 +86,7 @@ def build_behaviour_and_hypotheses(
         # R1 (stage F): the lead is a chain a key entity takes part in; episodes from before the flag lead as before
         keyed_eps=({str(e.get("id")) for e in episodes_list if e.get("keyed")}
                    if any("keyed" in e for e in episodes_list) else None),
+        keys=list((model or {}).get("keys") or ()),
     )
     return {
         "verdict": out["verdict"],

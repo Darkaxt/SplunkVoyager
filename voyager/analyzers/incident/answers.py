@@ -332,13 +332,15 @@ def summary(res, model):
     out += _post_reset(res)
     unseen = [label for label, xs in (("commands", cmds), ("credentials in clear", creds),
                                       ("data taken out", exfil), ("IDS alerts", ids)) if not xs]
+    # #122: with activity no key entity takes part in left out, absence is said of the key entities' own
+    of_keys = " in the key entities' activity" if (ep or {}).get("unrelated") else ""
     if (unseen and steps) or _coverage_incomplete(res):
         lims = _limits(res, model)
         if lims:
-            prefix = (", ".join(unseen) + " — ") if (unseen and steps) else ""
+            prefix = (", ".join(unseen) + of_keys + " — ") if (unseen and steps) else ""
             out.append(("Not fully checked", prefix + "coverage incomplete: " + "; ".join(lims) + "."))
         elif unseen and steps:
-            out.append(("Not seen", ", ".join(unseen) + "."))
+            out.append(("Not seen" + of_keys, ", ".join(unseen) + "."))
     return out
 
 
@@ -377,7 +379,8 @@ def scope(res, model):
                                        "same source that shares an entity with it is part of that change's episode; "
                                        "a detection that matched the same events as an earlier one is part of its episode."))
     out.append(("Criterion: Links", episodes.CRITERION_LINK + "; " + episodes.CRITERION_HOST + "."))
-    out.append(("Criterion: Scenario", episodes.CRITERION_KEY + "."))
+    if model.get("keys"):
+        out.append(("Criterion: Scenario", episodes.CRITERION_KEY + "."))
     out.append(("Criterion: Confirmed", episodes.CRITERION_CORR + "."))
     out.append(("Criterion: Not linked and baseline", episodes.CRITERION_REST
                 + f"; a detection is background when it recurs over at least half the period"
