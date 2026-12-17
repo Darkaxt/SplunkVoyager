@@ -1660,27 +1660,31 @@ def _scan_compact_comma_token(raw, start):
         if eq and _USER_CRED_FLAG.fullmatch(name):
             eq_pos = raw.find("=", pos)
             occ = (start + pos, start + n)
-            parsed = _parse_user_arg(raw[eq_pos + 1:], start + eq_pos + 1)
-            if parsed is not None:
-                a, b, user, sec_val = parsed
-                return (a, b, user, sec_val, name.lower()), occ, None
-            return None, occ, None
+            classified = _classify_user_arg(raw[eq_pos + 1:], start + eq_pos + 1)
+            if classified is not None:
+                a, b, user, sec_val, is_exempt = classified
+                if is_exempt:
+                    return None, (a, b), occ, None
+                return (a, b, user, sec_val, name.lower()), None, occ, None
+            return None, None, occ, None
         if seg_clean.lower() in ("-u", "--user"):
             if comma == -1:
-                return None, None, None
+                return None, None, None, None
             rest = raw[comma + 1:]
             if not rest:
-                return None, None, seg_clean.lower()
+                return None, None, None, seg_clean.lower()
             occ = (start + pos, start + n)
-            parsed = _parse_user_arg(rest, start + comma + 1)
-            if parsed is not None:
-                a, b, user, sec_val = parsed
-                return (a, b, user, sec_val, seg_clean.lower()), occ, None
-            return None, occ, None
+            classified = _classify_user_arg(rest, start + comma + 1)
+            if classified is not None:
+                a, b, user, sec_val, is_exempt = classified
+                if is_exempt:
+                    return None, (a, b), occ, None
+                return (a, b, user, sec_val, seg_clean.lower()), None, occ, None
+            return None, None, occ, None
         if comma == -1:
             break
         pos = comma + 1
-    return None, None, None
+    return None, None, None, None
 
 
 def _shlex_tokens(text):
@@ -1730,10 +1734,10 @@ def _shlex_tokens(text):
     return out
 
 
-def _parse_user_arg(raw_arg, arg_start, *, strip_trailing_comma=False):
-    """Parse one -u/--user option argument (user:secret) into (sec_start, sec_end, user, secret_val), or None.
-    The secret is the whole rest of the argument after the first colon (including quotes, commas, and backslashes).
-    Numeric uid:gid and full-value placeholders (**** / REDACTED) stay unmasked."""
+def _classify_user_arg(raw_arg, arg_start, *, strip_trailing_comma=False):
+    """Parse one -u/--user option argument (user:secret) into (sec_start, sec_end, user, secret_val, is_exempt),
+    or None when the argument is not a user:secret pair. Numeric uid:gid and full-value placeholders (**** / REDACTED)
+    return is_exempt=True with (sec_start, sec_end) narrowed to the exempted value itself."""
     if strip_trailing_comma and raw_arg.endswith(","):
         raw_arg = raw_arg[:-1]
     while raw_arg.endswith(")") and raw_arg.count(")") > raw_arg.count("("):
@@ -1754,16 +1758,27 @@ def _parse_user_arg(raw_arg, arg_start, *, strip_trailing_comma=False):
     raw_secret = inner[colon + 1:]
     if not user or not raw_secret:
         return None
-    sec_val = (raw_secret[1:-1]
-               if (len(raw_secret) >= 2 and raw_secret[0] in ("'", '"') and raw_secret[-1] == raw_secret[0])
-               else raw_secret)
+    quoted_sec = len(raw_secret) >= 2 and raw_secret[0] in ("'", '"') and raw_secret[-1] == raw_secret[0]
+    sec_val = raw_secret[1:-1] if quoted_sec else raw_secret
     if not sec_val:
         return None
-    if _UID_GID.fullmatch(f"{user}:{sec_val}"):
+    sec_start = inner_start + colon + 1
+    sec_end = inner_start + len(inner)
+    if _UID_GID.fullmatch(f"{user}:{sec_val}") or _PLACEHOLDER.fullmatch(sec_val):
+        ex_a = sec_start + (1 if quoted_sec else 0)
+        ex_b = sec_end - (1 if quoted_sec else 0)
+        return ex_a, ex_b, user, sec_val, True
+    return sec_start, sec_end, user, sec_val, False
+
+
+def _parse_user_arg(raw_arg, arg_start, *, strip_trailing_comma=False):
+    """Parse one -u/--user option argument (user:secret) into (sec_start, sec_end, user, secret_val), or None.
+    The secret is the whole rest of the argument after the first colon (including quotes, commas, and backslashes).
+    Numeric uid:gid and full-value placeholders (**** / REDACTED) stay unmasked."""
+    classified = _classify_user_arg(raw_arg, arg_start, strip_trailing_comma=strip_trailing_comma)
+    if classified is None or classified[4]:
         return None
-    if _PLACEHOLDER.fullmatch(sec_val):
-        return None
-    return inner_start + colon + 1, inner_start + len(inner), user, sec_val
+    return classified[:4]
 
 
 def _decode_dquote_slice(text, start, end):
@@ -1785,31 +1800,35 @@ def _decode_dquote_slice(text, start, end):
 
 
 def _recurse_user_slice(text, start, end, quote_ch, depth):
-    """Recursively scan a quoted or field-value slice text[start:end] and map (spans, occs) back to text offsets."""
+    """Recursively scan a quoted or field-value slice text[start:end] and map (spans, occs, exempts) back to text offsets."""
     if depth >= _MAX_USEROPT_DEPTH or end <= start:
-        return [], []
+        return [], [], []
     sub_raw = text[start:end]
     low = sub_raw.lower()
     if "-u" not in low and "--user" not in low:
-        return [], []
+        return [], [], []
     if quote_ch == '"':
         decoded, pos_map = _decode_dquote_slice(text, start, end)
-        spans, occs = _scan_user_options_recursive(decoded, depth + 1)
+        spans, occs, exempts = _scan_user_options_recursive(decoded, depth + 1)
         return ([(pos_map[a], pos_map[b], u, s, fl) for a, b, u, s, fl in spans],
-                [(pos_map[oa], pos_map[ob]) for oa, ob in occs])
-    spans, occs = _scan_user_options_recursive(sub_raw, depth + 1)
+                [(pos_map[oa], pos_map[ob]) for oa, ob in occs],
+                [(pos_map[ea], pos_map[eb]) for ea, eb in exempts])
+    spans, occs, exempts = _scan_user_options_recursive(sub_raw, depth + 1)
     return ([(start + a, start + b, u, s, fl) for a, b, u, s, fl in spans],
-            [(start + oa, start + ob) for oa, ob in occs])
+            [(start + oa, start + ob) for oa, ob in occs],
+            [(start + ea, start + eb) for ea, eb in exempts])
 
 
 def _scan_user_options_recursive(text, depth=0):
-    """Extract (spans, recognized_occs) from text using _shlex_tokens, recursing up to _MAX_USEROPT_DEPTH into any
-    balanced quoted slices inside tokens (including surrounded by punctuation such as ')' or ',') and into field
-    values, plus compact comma-delimited option tokens ('example,-u,alice:secret'). recognized_occs records every
-    user-option occurrence recognised by the tokeniser (masked OR exempted) so legacy never widens or overrides it."""
+    """Extract (spans, recognized_occs, exempt_spans) from text using _shlex_tokens, recursing up to
+    _MAX_USEROPT_DEPTH into any balanced quoted slices inside tokens (including surrounded by punctuation such as
+    ')' or ',') and into field values, plus compact comma-delimited option tokens ('example,-u,alice:secret').
+    recognized_occs records every user-option occurrence recognised by the tokeniser (masked OR exempted) so legacy
+    never widens or overrides it; exempt_spans records ONLY the exact numeric/placeholder value spans."""
     tokens = _shlex_tokens(text)
     out = []
     occs = []
+    exempts = []
     i = 0
     n = len(tokens)
     while i < n:
@@ -1822,10 +1841,13 @@ def _scan_user_options_recursive(text, depth=0):
         name_clean = name.lstrip("(") if name.startswith("(") else name
         if eq and _USER_CRED_FLAG.fullmatch(name_clean):
             occs.append((start, end))
-            parsed = _parse_user_arg(arg, inner_start + len(name) + 1)
-            if parsed is not None:
-                a, b, user, sec_val = parsed
-                out.append((a, b, user, sec_val, name_clean.lower()))
+            classified = _classify_user_arg(arg, inner_start + len(name) + 1)
+            if classified is not None:
+                a, b, user, sec_val, is_exempt = classified
+                if is_exempt:
+                    exempts.append((a, b))
+                else:
+                    out.append((a, b, user, sec_val, name_clean.lower()))
             i += 1
             continue
         comma_sep = raw.endswith(",")
@@ -1835,16 +1857,21 @@ def _scan_user_options_recursive(text, depth=0):
             val_raw = text[v_start:v_end]
             if ":" in val_raw:
                 occs.append((start, v_end))
-                parsed = _parse_user_arg(val_raw, v_start, strip_trailing_comma=comma_sep)
-                if parsed is not None:
-                    a, b, user, sec_val = parsed
-                    out.append((a, b, user, sec_val, flag_clean))
+                classified = _classify_user_arg(val_raw, v_start, strip_trailing_comma=comma_sep)
+                if classified is not None:
+                    a, b, user, sec_val, is_exempt = classified
+                    if is_exempt:
+                        exempts.append((a, b))
+                    else:
+                        out.append((a, b, user, sec_val, flag_clean))
                 i += 2
                 continue
         if "," in raw:
-            compact, comp_occ, next_flag = _scan_compact_comma_token(raw, start)
+            compact, comp_ex, comp_occ, next_flag = _scan_compact_comma_token(raw, start)
             if comp_occ is not None:
                 occs.append(comp_occ)
+            if comp_ex is not None:
+                exempts.append(comp_ex)
             if compact is not None:
                 out.append(compact)
                 i += 1
@@ -1857,24 +1884,29 @@ def _scan_user_options_recursive(text, depth=0):
                 val_raw = text[v_start:v_end]
                 if ":" in val_raw:
                     occs.append((start, v_end))
-                    parsed = _parse_user_arg(val_raw, v_start, strip_trailing_comma=True)
-                    if parsed is not None:
-                        a, b, user, sec_val = parsed
-                        out.append((a, b, user, sec_val, next_flag))
+                    classified = _classify_user_arg(val_raw, v_start, strip_trailing_comma=True)
+                    if classified is not None:
+                        a, b, user, sec_val, is_exempt = classified
+                        if is_exempt:
+                            exempts.append((a, b))
+                        else:
+                            out.append((a, b, user, sec_val, next_flag))
                     i += 2
                     continue
         if depth < _MAX_USEROPT_DEPTH:
             quoted_hit = False
             for q_ch, q_a, q_b in _inner_quoted_slices(text, start, end):
                 quoted_hit = True
-                sub_s, sub_o = _recurse_user_slice(text, q_a, q_b, q_ch, depth)
+                sub_s, sub_o, sub_e = _recurse_user_slice(text, q_a, q_b, q_ch, depth)
                 out.extend(sub_s)
                 occs.extend(sub_o)
+                exempts.extend(sub_e)
             if not quoted_hit:
                 if len(raw) >= 2 and raw[0] == "(" and raw[-1] == ")":
-                    sub_s, sub_o = _recurse_user_slice(text, start + 1, end - 1, None, depth)
+                    sub_s, sub_o, sub_e = _recurse_user_slice(text, start + 1, end - 1, None, depth)
                     out.extend(sub_s)
                     occs.extend(sub_o)
+                    exempts.extend(sub_e)
                 elif eq and arg:
                     val_start = inner_start + len(name) + 1
                     if arg.lower() in ("-u", "--user") and i + 1 < n:
@@ -1882,18 +1914,22 @@ def _scan_user_options_recursive(text, depth=0):
                         val_raw = text[v_start:v_end]
                         if ":" in val_raw:
                             occs.append((val_start, v_end))
-                            parsed = _parse_user_arg(val_raw, v_start)
-                            if parsed is not None:
-                                a, b, user, sec_val = parsed
-                                out.append((a, b, user, sec_val, arg.lower()))
+                            classified = _classify_user_arg(val_raw, v_start)
+                            if classified is not None:
+                                a, b, user, sec_val, is_exempt = classified
+                                if is_exempt:
+                                    exempts.append((a, b))
+                                else:
+                                    out.append((a, b, user, sec_val, arg.lower()))
                             i += 2
                             continue
                     else:
-                        sub_s, sub_o = _recurse_user_slice(text, val_start, val_start + len(arg), None, depth)
+                        sub_s, sub_o, sub_e = _recurse_user_slice(text, val_start, val_start + len(arg), None, depth)
                         out.extend(sub_s)
                         occs.extend(sub_o)
+                        exempts.extend(sub_e)
         i += 1
-    return out, occs
+    return out, occs, exempts
 
 
 def _decode_json_slice(text, start, end):
@@ -1976,6 +2012,7 @@ def _json_user_option_spans(text):
 
     out = []
     occs = []
+    exempts = []
     m = len(strings)
     idx = 0
     while idx < m:
@@ -1990,10 +2027,13 @@ def _json_user_option_spans(text):
                 ndec, npos = _decode_json_slice(text, nqs + 1, nqe)
                 if ":" in ndec:
                     occs.append((qs, nqe + 1))
-                    parsed = _parse_user_arg(ndec, 0)
-                    if parsed is not None:
-                        da, db, user, sec_val = parsed
-                        out.append((npos[da], npos[db], user, sec_val, low))
+                    classified = _classify_user_arg(ndec, 0)
+                    if classified is not None:
+                        da, db, user, sec_val, is_exempt = classified
+                        if is_exempt:
+                            exempts.append((npos[da], npos[db]))
+                        else:
+                            out.append((npos[da], npos[db], user, sec_val, low))
                     idx += 2
                     continue
         # Single JSON array element with inline =: "--user=alice:secret"
@@ -2001,21 +2041,26 @@ def _json_user_option_spans(text):
             name, eq, arg = decoded.partition("=")
             if eq and _USER_CRED_FLAG.fullmatch(name):
                 occs.append((qs, qe + 1))
-                parsed = _parse_user_arg(arg, len(name) + 1)
-                if parsed is not None:
-                    da, db, user, sec_val = parsed
-                    out.append((pos_map[da], pos_map[db], user, sec_val, name.lower()))
+                classified = _classify_user_arg(arg, len(name) + 1)
+                if classified is not None:
+                    da, db, user, sec_val, is_exempt = classified
+                    if is_exempt:
+                        exempts.append((pos_map[da], pos_map[db]))
+                    else:
+                        out.append((pos_map[da], pos_map[db], user, sec_val, name.lower()))
                 idx += 1
                 continue
         # JSON string field value (or quoted array command string) containing a command line with -u/--user
         if (prev_colon_q or prev_ch in ("[", ",")) and ("-u" in low or "--user" in low):
-            sub_s, sub_o = _scan_user_options_recursive(decoded, depth=1)
+            sub_s, sub_o, sub_e = _scan_user_options_recursive(decoded, depth=1)
             for da, db, user, sec_val, flag in sub_s:
                 out.append((pos_map[da], pos_map[db], user, sec_val, flag))
             for oa, ob in sub_o:
                 occs.append((pos_map[oa], pos_map[ob]))
+            for ea, eb in sub_e:
+                exempts.append((pos_map[ea], pos_map[eb]))
         idx += 1
-    return out, occs
+    return out, occs, exempts
 
 
 def _merge_user_option_spans(json_spans, token_spans, legacy_spans=(), recognized_occs=(), json_occs=()):
@@ -2128,29 +2173,30 @@ def user_option_analysis(text):
     """Single shared extractor returning (spans, exempt_spans) for every -u/--user user:secret option in text.
     `spans` is [(start, end, user, secret_val, flag), ...] to mask (recursive shlex/JSON tokeniser primary, verbatim
     3a47dbe _LEGACY_USEROPT fallback only for unrecognised occurrences); `exempt_spans` is coalesced sorted
-    [(start, end), ...] of tokeniser-recognised occurrences that were exempted (e.g. --user=1000:1000,
-    --user=alice:REDACTED) so downstream user-field passes honour those exemptions too (#96)."""
+    [(start, end), ...] covering ONLY the exact exempted numeric/placeholder value spans (e.g. `1000` in
+    `--user=1000:1000`, `REDACTED` in `--user=alice:REDACTED`) for the generic user-field detector (#96)."""
     text = str(text or "")
     low = text.lower()
     if "-u" not in low and "--user" not in low:
         return [], []
-    json_spans, json_occs = _json_user_option_spans(text) if '"' in text else ([], [])
-    token_spans, token_occs = _scan_user_options_recursive(text, depth=0)
+    json_spans, json_occs, json_exempt = _json_user_option_spans(text) if '"' in text else ([], [], [])
+    token_spans, token_occs, token_exempt = _scan_user_options_recursive(text, depth=0)
     legacy_spans = _legacy_user_option_spans(text)
     all_occs = json_occs + token_occs
     spans = _merge_user_option_spans(json_spans, token_spans, legacy_spans, all_occs, json_occs)
+    raw_exempt = json_exempt + token_exempt
     exempt = []
-    if all_occs:
+    if raw_exempt:
         j, ns = 0, len(spans)
-        for oa, ob in sorted(all_occs, key=lambda x: (x[0], x[1])):
-            while j < ns and spans[j][1] <= oa:
+        for ea, eb in sorted(raw_exempt, key=lambda x: (x[0], x[1])):
+            while j < ns and spans[j][1] <= ea:
                 j += 1
-            if j < ns and spans[j][0] < ob:
+            if j < ns and spans[j][0] < eb:
                 continue
-            if not exempt or oa > exempt[-1][1]:
-                exempt.append([oa, ob])
-            elif ob > exempt[-1][1]:
-                exempt[-1][1] = ob
+            if not exempt or ea > exempt[-1][1]:
+                exempt.append([ea, eb])
+            elif eb > exempt[-1][1]:
+                exempt[-1][1] = eb
     return spans, [(a, b) for a, b in exempt]
 
 

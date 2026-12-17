@@ -67,7 +67,7 @@ def mask(text):
             while i < len(exempt) and exempt[i][1] <= s2:
                 i += 1
             pos_ex[0] = i
-            if i < len(exempt) and exempt[i][0] < e2:
+            if i < len(exempt) and exempt[i][0] <= s2 and e2 <= exempt[i][1]:
                 return m.group(0)
             return m.group(1) + "****"
 

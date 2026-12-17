@@ -609,6 +609,45 @@ class CloudExecuteCommandCredsTest(unittest.TestCase):
             ("carol", "FieldSecret9", "user field"),
         ])
 
+    def test_no_colon_user_option_never_blocks_adjacent_password_field(self):
+        """#96 round 2 (A1): no-colon --user=alice,password=ExampleMarker must not exempt the token or block
+        later detectors in plain, URL, or Base64 forms; whitespace, ';' and '&' controls stay passing;
+        exemption spans stay narrowed to the numeric/placeholder value itself."""
+        import base64
+        from urllib.parse import quote
+        from voyager import pivot_graph
+        from voyager.analyzers import incident
+        from voyager.analyzers.incident import creds
+
+        def wire(raw, form):
+            if form == "base64":
+                return "base64:" + base64.b64encode(raw.encode("utf-8")).decode("ascii")
+            return quote(raw, safe="") if form == "url" else raw
+
+        # Exemption spans cover ONLY the exact numeric/placeholder value after ':', never no-colon options
+        s_uid = "example --user=1000:1000"
+        self.assertEqual([s_uid[a:b] for a, b in pivot_graph.user_option_exempt_spans(s_uid)], ["1000"])
+        s_red = "example --user=alice:REDACTED"
+        self.assertEqual([s_red[a:b] for a, b in pivot_graph.user_option_exempt_spans(s_red)], ["REDACTED"])
+        self.assertEqual(pivot_graph.user_option_exempt_spans("example --user=alice,password=ExampleMarker"), [])
+
+        # Comma-joined regression across plain, URL, and Base64 forms
+        comma_line = "example --user=alice,password=ExampleMarker"
+        self.assertEqual(incident.mask(comma_line), "example --user=alice,password=****")
+        for form in ("plain", "url", "base64"):
+            with self.subTest(comma=form):
+                got = [(c["account"], c["value"], c["field"])
+                       for c in creds.collect_event(wire(comma_line, form), decoded=True)]
+                self.assertIn(("alice", "ExampleMarker", "password field"), got)
+
+        # Whitespace, ';' and '&' controls
+        for sep_name, sep in (("space", " "), ("semicolon", ";"), ("ampersand", "&")):
+            line = f"example --user=alice{sep}password=ExampleMarker"
+            with self.subTest(control=sep_name):
+                self.assertEqual(incident.mask(line), f"example --user=alice{sep}password=****")
+                got = [(c["account"], c["value"], c["field"]) for c in creds.collect(line)]
+                self.assertIn(("alice", "ExampleMarker", "password field"), got)
+
 
 class SudoWorkingDirectoryTest(unittest.TestCase):
     """#95: sudo's working-directory column (PWD=/home/alice) is a path, not a password; a command's own credential

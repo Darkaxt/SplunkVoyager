@@ -452,8 +452,6 @@ def collect(text):
     opt_spans, opt_exempt = pivot_graph.user_option_analysis(text)
     for a, b, user, secret, flag in opt_spans:
         add(a, b, secret, user, flag + " option")
-    for a, b in opt_exempt:
-        taken.append((a, b))
     for m in pivot_graph.RE_USERINFO.finditer(text):
         user, _, pw = m.group(2).partition(":")
         if pw:
@@ -462,6 +460,8 @@ def collect(text):
     for m in _inc._AUTHZ.finditer(text):
         add(m.start(2), m.end(2), m.group(2), "", "Authorization header")
     for m in _inc._USER_SECRET.finditer(text):
+        if any(x <= m.start(2) and m.end(2) <= y for x, y in opt_exempt):
+            continue
         head = m.group(1)
         raw_acct = re.sub(r"""(?i)^\b(?:user(?:_?name)?|login|account)["']?\s*[=:]\s*["']?""", "", head)[:-1]
         val = _clean_value(m.group(2), text[m.end(2):m.end(2) + 1])
