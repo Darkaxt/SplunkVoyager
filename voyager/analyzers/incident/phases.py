@@ -110,6 +110,9 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
 ENTRY = ("valid", "access", "execution")
 
 
+_CLOUD_ENTRY_RULES = frozenset({"cloud.console_signin", "cloud.delegation"})
+
+
 _UNVERIFIED_BURST_RULES = frozenset({
     "kerb.kerberoast", "kerb.asrep_roast", "kerb.preauth_burst",
     "kerb.rc4_downgrade", "kerb.ntlmv1_downgrade", "kerb.ticketless",
@@ -157,6 +160,8 @@ def phase_of(f):
         if len(classes) == 1:
             return classes[0][0]
         return "linux_persist"
+    if f["rule"] in _CLOUD_ENTRY_RULES:
+        return "valid" if str(f.get("outcome") or "").strip().lower() == "success" else "follow"
     return RULE_PHASE.get(f["rule"], "follow")
 
 

@@ -3,7 +3,7 @@ follow-on evidence shows it succeeded."""
 from voyager.analyzers.incident.evidence import mask
 from voyager.analyzers.incident.fmt import _plural, when
 from voyager.analyzers.incident.lines import _ep_short
-from voyager.analyzers.incident.phases import ENTRY, _UNVERIFIED_BURST_RULES, phase_of
+from voyager.analyzers.incident.phases import ENTRY, _CLOUD_ENTRY_RULES, _UNVERIFIED_BURST_RULES, phase_of
 
 
 _NEGATIVE_OUTCOMES = frozenset({"fail", "failure", "failed", "denied", "blocked", "error", "locked"})
@@ -140,6 +140,19 @@ def _is_positive_follow_on(step, mech_src, mech_ents, mech_t=None, fallback_t=No
     return False
 
 
+def _is_entry_mechanism(step):
+    """True when `step` may act as an opening entry mechanism; cloud sign-in/delegation require outcome == success."""
+    f = (step or {}).get("f") or {}
+    if not f:
+        return False
+    rule = str(f.get("rule") or "")
+    if rule in _UNVERIFIED_BURST_RULES:
+        return False
+    if rule in _CLOUD_ENTRY_RULES:
+        return str(f.get("outcome") or "").strip().lower() == "success"
+    return phase_of(f) in ENTRY
+
+
 def entry_assessment(ep):
     """Separate first observation, suspected entry mechanism, and direct positive follow-on proof.
     Probing, persistence, unverified bursts, failed attempts, bare cross-source drift, transitive-only
@@ -154,10 +167,7 @@ def entry_assessment(ep):
     open_steps = ([s["obj"]] if s.get("kind") == "detection" and s.get("obj") else []) + list(s.get("inside") or ())
     open_steps.sort(key=lambda st: (_step_time(st) is None, _step_time(st) or 0))
     open_rules = {str((x.get("f") or {}).get("rule") or "") for x in open_steps}
-    mechanism = next((x for x in open_steps
-                      if x.get("f") and phase_of(x["f"]) in ENTRY
-                      and str(x["f"].get("rule") or "") not in _UNVERIFIED_BURST_RULES),
-                     None)
+    mechanism = next((x for x in open_steps if _is_entry_mechanism(x)), None)
     mech_f = (mechanism or {}).get("f") or {}
     mech_t = _step_time(mechanism) if mechanism is not None else None
     if mech_t is None:
