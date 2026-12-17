@@ -575,5 +575,32 @@ class CloudExecuteCommandCredsTest(unittest.TestCase):
                 self.assertTrue(pivot_graph.valid_entity("host", good_host))
 
 
+class SudoWorkingDirectoryTest(unittest.TestCase):
+    """#95: sudo's working-directory column (PWD=/home/alice) is a path, not a password; a command's own credential
+    and a PWD field outside a sudo record are still found."""
+
+    def values(self, line):
+        from voyager.analyzers.incident import creds as cr
+        return ([c["value"] for c in cr.collect(line)],
+                [c["value"] for c in cr.collect_event(line, decoded=True)])
+
+    def test_sudo_working_directory_is_no_credential(self):
+        for line in ("sudo[4242]: alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/usr/bin/id",
+                     "Oct 20 08:00:00 web-01 sudo: alice : TTY=pts/1 ; PWD=/srv/app data ; USER=root ; "
+                     "GROUP=wheel ; COMMAND=/usr/bin/id",
+                     "alice : TTY=unknown ; PWD=/home/alice ; USER=root ; COMMAND=/usr/bin/id"):
+            with self.subTest(line=line):
+                for found in self.values(line):
+                    self.assertEqual(found, [])
+
+    def test_a_command_credential_and_a_pwd_field_elsewhere_are_kept(self):
+        line = ("sudo[4242]: alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; "
+                "COMMAND=/usr/bin/mysql -u root --password=Hunter2x9")
+        for found in self.values(line):
+            self.assertEqual(found, ["Hunter2x9"])
+        for found in self.values("dbsync: user=bob PWD=Hunter2x9 host=db01.example"):
+            self.assertEqual(found, ["Hunter2x9"])
+
+
 if __name__ == "__main__":
     unittest.main()

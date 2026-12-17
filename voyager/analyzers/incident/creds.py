@@ -293,6 +293,12 @@ def _clean_value(raw, next_ch=""):
     return v.strip()
 
 
+# sudo's working-directory column (#95): "[sudo[pid]: ]<invoker> : TTY=.. ; PWD=<dir> ; USER=.. ; COMMAND=..", the
+# grammar families/unix.py reads; its PWD is a path, never a password (a PWD field elsewhere still is one)
+_SUDO_PWD = re.compile(r"(?:\A\s*|\bsudo(?:\[\d+\])?:\s+)[^\s:;()]+\s*:(?:[^;\n]*;)*?\s*PWD=([^;\n]*?)\s*;"
+                       r"(?=(?:[^;\n]*;)*\s*(?:USER|GROUP|TSID|COMMAND)=)")
+
+
 def _account_near(text):
     """The account a record's user field names, unless that field holds no readable account (a hash, code call, or noise)."""
     for m in _USER_FIELD.finditer(text):
@@ -346,6 +352,8 @@ def collect(text):
     read over the original text; where two overlap, the first (the most specific) wins."""
     text = str(text)
     out, taken = [], []
+    for m in _SUDO_PWD.finditer(text):
+        taken.append(m.span(1))
 
     def add(a, b, value, account, field, clean=True):
         if clean:
