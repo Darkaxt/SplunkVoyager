@@ -153,6 +153,8 @@ def _rebuild_status(d):
     topup = bool((job.get("meta") or {}).get("topup")) and not partial
     analyzer = (incident.REPORT_SCOPE.get(version) or {}).get("analyzer") if topup else None
     error = st.get("error")
+    if topup and st.get("status") == "interrupted" and int(r.get("resumes") or 0) >= TOPUP_RESUMES:
+        error = f"it stopped {int(r['resumes']) + 1} times without finishing"
     out = {"version": version, "module": report_scope.module(incident.REPORT_SCOPE, version), "job": r.get("job"),
            "state": st.get("status"), "error": error, "topup": topup,
            "short": _short_windows(d, analyzer) if analyzer else 0}
@@ -233,7 +235,9 @@ def _topup_transport(d):
     return args + (["--app", inst["app"]] if inst.get("app") else [])
 
 
+TOPUP_RESUMES = 3                       # automatic resumes of an interrupted top-up making no progress (#153)
 _ACTIVE = ("queued", "running", "waiting")
+_TOPUP_ADMISSION = threading.Lock()     # one start or resume decision at a time, across every case (#153)
 
 
 def _wanted(d, r):
@@ -262,9 +266,11 @@ def queue_topup(d):
     no confirm, one case at a time, low priority (every runner is), never on a case the rebuild guard refuses (an
     archived case, a rebuild, a discard), only on current positive facts and the case's own instance. Each record
     is settled and decided on its own: a finished job settles here too; a stopped, failed or "partial" one stays
-    paused (Jobs resumes it, or the owner's rebuild) and holds back no other need. An interrupted top-up is resumed.
-    A version that is not a typed module's keeps the owner's Rebuild. Returns the job id it queued."""
-    return _queue_topup(Path(d))
+    paused (Jobs resumes it, or the owner's rebuild) and holds back no other need. An interrupted top-up is resumed,
+    at most TOPUP_RESUMES times without progress. A version that is not a typed module's keeps the owner's Rebuild.
+    Returns the job id it queued or resumed."""
+    with _TOPUP_ADMISSION:
+        return _queue_topup(Path(d))
 
 
 def _queue_topup(d):
@@ -281,11 +287,21 @@ def _queue_topup(d):
         job = _read(d / "jobs" / jid / "job.json", {}) or {}
         if not (job.get("meta") or {}).get("topup") or st.get("status") != "interrupted":
             continue                                    # stopped, failed, cancelled: paused for the owner
+        progress = st.get("progress")
+        tries = int(rs[0].get("resumes") or 0) if rs[0].get("progress") == progress else 0
+        if tries >= TOPUP_RESUMES:
+            continue                                    # it keeps stopping: Jobs shows it, the owner resumes it
+        if _topup_elsewhere():
+            return None
+        for r in rs:
+            r.update(resumes=tries + 1, progress=progress)
+        report_scope.save_rebuilds(d, rec)
         try:
             _jobs.start_job(d.name, jid)
         except (RuntimeError, ValueError, OSError) as e:
             logger.info("top-up of %s not resumed: %s", d.name, e)
-        return None
+            return None
+        return jid
     want = [r for r, _ in open_ if not r.get("job") and _wanted(d, r)]
     if not want or _topup_elsewhere():
         return None

@@ -280,3 +280,50 @@ def test_a_failed_top_up_stays_paused_and_blocks_no_other_need(root):
     assert second and second != first and not start.called
     assert report_scope.rebuilds(d)[str(V)]["job"] == first
 
+
+# ---------------------------------------------------------------- A6 (#153): bounded, one case at a time
+def _interrupt(d, jid):
+    jd = d / "jobs" / jid
+    jobrun.write(jd / "job.json", {**jobrun.read(jd / "job.json"), "status": "running", "pid": None})
+
+
+def test_an_interrupted_top_up_is_resumed_a_bounded_number_of_times(root):
+    d = case(root, "case-a")
+    jid = reports.queue_topup(d)
+    _interrupt(d, jid)
+    with mock.patch.object(wb.jobs, "start_job") as start:
+        got = [reports.queue_topup(d) for _ in range(reports.TOPUP_RESUMES + 2)]
+    assert start.call_count == reports.TOPUP_RESUMES
+    assert got == [jid] * reports.TOPUP_RESUMES + [None, None]       # a resume says which job it resumed
+    assert "stopped" in reports._rebuild_status(d)["error"]
+
+
+def test_a_resume_waits_for_another_cases_top_up(root):
+    a, b = case(root, "case-a"), case(root, "case-b")
+    jid = reports.queue_topup(a)
+    _interrupt(a, jid)
+    assert reports.queue_topup(b)                                    # a's is not active: b's starts
+    with mock.patch.object(wb.jobs, "start_job") as start:
+        assert reports.queue_topup(a) is None
+    assert not start.called
+
+
+def test_two_refreshes_at_once_start_one_top_up(root, monkeypatch):
+    import threading
+    a, b = case(root, "case-a"), case(root, "case-b")
+    gate = threading.Barrier(2, timeout=0.5)
+
+    def transport(d):
+        try:
+            gate.wait()                                              # both past the global check, unless serialized
+        except threading.BrokenBarrierError:
+            pass
+        return ["--base", "https://splunk.example:8089"]
+    monkeypatch.setattr(reports, "_topup_transport", transport)
+    got = []
+    ts = [threading.Thread(target=lambda d=d: got.append(reports.queue_topup(d))) for d in (a, b)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(5)
+    assert sorted(map(bool, got)) == [False, True] and wb.jobs._spawn.call_count == 1
