@@ -373,6 +373,125 @@ class WebAppTest(unittest.TestCase):
             finally:
                 wb.core.INV_ROOT = orig
 
+    def test_investigation_header_groups_results_maintenance_and_case(self):
+        from html.parser import HTMLParser
+        from app.services import workbench as wb
+
+        class _Tree(HTMLParser):
+            VOID = frozenset({"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source"})
+
+            def __init__(self):
+                super().__init__()
+                self.stack = []
+                self.nodes = []
+
+            def handle_starttag(self, tag, attrs):
+                ad = dict(attrs)
+                node = {
+                    "tag": tag, "attrs": ad, "id": ad.get("id"),
+                    "classes": set((ad.get("class") or "").split()),
+                    "ancestors": [n["id"] for n in self.stack if n["id"]],
+                    "ancestor_classes": {c for n in self.stack for c in n["classes"]},
+                    "idx": len(self.nodes),
+                }
+                self.nodes.append(node)
+                if tag not in self.VOID:
+                    self.stack.append(node)
+
+            def handle_endtag(self, tag):
+                for i in range(len(self.stack) - 1, -1, -1):
+                    if self.stack[i]["tag"] == tag:
+                        del self.stack[i:]
+                        break
+
+        self.c.post("/api/settings", json={"instances": [{"base": "https://splunk.example.com"}]})
+        with tempfile.TemporaryDirectory() as d:
+            orig = wb.core.INV_ROOT
+            wb.core.INV_ROOT = Path(d)
+            try:
+                inv = wb.create_investigation("Toolbar layout", "-1d", "now")
+                slug = inv["slug"]
+                r = self.c.get(f"/investigations/{slug}")
+                self.assertEqual(r.status_code, 200)
+                html = r.get_data(as_text=True)
+
+                tree = _Tree()
+                tree.feed(html)
+                by_id = {}
+                counts = {}
+                for n in tree.nodes:
+                    nid = n["id"]
+                    if nid:
+                        counts[nid] = counts.get(nid, 0) + 1
+                        by_id[nid] = n
+
+                maint_ids = (
+                    "inv-storage", "inv-storage-details", "inv-storage-extra",
+                    "inv-compact", "inv-convert", "inv-rebuild",
+                )
+                case_ids = ("inv-archive", "inv-delete")
+                result_ids = ("inv-report", "inv-workbook")
+                all_ids = ("inv-results", "inv-maint-menu", "inv-case-menu",
+                           "inv-archived", "edit-range") + maint_ids + case_ids + result_ids
+
+                for eid in all_ids:
+                    self.assertEqual(counts.get(eid, 0), 1, f"expected #{eid} exactly once, got {counts.get(eid, 0)}")
+
+                # Results links sit in #inv-results, separate from Maintenance and Case menus
+                ws_links = [n for n in tree.nodes if n["tag"] == "a"
+                            and n["attrs"].get("href") == f"/investigations/{slug}/workspace"]
+                self.assertEqual(len(ws_links), 1)
+                self.assertIn("inv-results", ws_links[0]["ancestors"])
+                for rid in result_ids:
+                    self.assertIn("inv-results", by_id[rid]["ancestors"], rid)
+                    self.assertNotIn("inv-maint-menu", by_id[rid]["ancestors"], rid)
+                    self.assertNotIn("inv-case-menu", by_id[rid]["ancestors"], rid)
+
+                # Maintenance controls live inside #inv-maint-menu, never in #inv-results or #inv-case-menu
+                for mid in maint_ids:
+                    self.assertIn("inv-maint-menu", by_id[mid]["ancestors"], mid)
+                    self.assertNotIn("inv-results", by_id[mid]["ancestors"], mid)
+                    self.assertNotIn("inv-case-menu", by_id[mid]["ancestors"], mid)
+                self.assertIn("danger", by_id["inv-rebuild"]["classes"])
+
+                # Case lifecycle controls live inside #inv-case-menu, Delete last after a separator and danger-styled
+                for cid in case_ids:
+                    self.assertIn("inv-case-menu", by_id[cid]["ancestors"], cid)
+                    self.assertNotIn("inv-results", by_id[cid]["ancestors"], cid)
+                    self.assertNotIn("inv-maint-menu", by_id[cid]["ancestors"], cid)
+                self.assertIn("danger", by_id["inv-delete"]["classes"])
+                self.assertLess(by_id["inv-archive"]["idx"], by_id["inv-delete"]["idx"])
+                case_seps = [n for n in tree.nodes if n["tag"] == "hr" and "inv-case-menu" in n["ancestors"]]
+                self.assertTrue(
+                    any(by_id["inv-archive"]["idx"] < s["idx"] < by_id["inv-delete"]["idx"] for s in case_seps),
+                    "expected separator between Archive and Delete inside Case menu",
+                )
+                # Case menu sits after Maintenance menu (at the right end of the header)
+                self.assertLess(by_id["inv-maint-menu"]["idx"], by_id["inv-case-menu"]["idx"])
+
+                # Analysis actions remain in their own sections, not in the header menus or results bar
+                for aid in ("na-run", "em-run", "em-extend", "em-extend-now", "em-analyzers", "em-clear", "em-structure"):
+                    self.assertEqual(counts.get(aid, 0), 1, aid)
+                    for hdr in ("inv-results", "inv-maint-menu", "inv-case-menu"):
+                        self.assertNotIn(hdr, by_id[aid]["ancestors"], f"#{aid} should not be inside #{hdr}")
+
+                # Archived investigation hides Rebuild and range edit
+                meta_path = Path(d) / slug / "investigation.json"
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                meta["archived"] = {"at": "2026-03-05T07:04:00Z", "report_version": 90}
+                meta_path.write_text(json.dumps(meta), encoding="utf-8")
+                r_arch = self.c.get(f"/investigations/{slug}")
+                self.assertEqual(r_arch.status_code, 200)
+                t_arch = _Tree()
+                t_arch.feed(r_arch.get_data(as_text=True))
+                by_id_a = {n["id"]: n for n in t_arch.nodes if n["id"]}
+                self.assertNotIn("hidden", by_id_a["inv-archived"]["attrs"])
+                self.assertEqual(by_id_a["inv-archive"]["attrs"].get("data-on"), "1")
+                self.assertIn("hidden", by_id_a["inv-rebuild"]["attrs"])
+                self.assertIn("hidden", by_id_a["edit-range"]["attrs"])
+            finally:
+                wb.core.INV_ROOT = orig
+
 
 if __name__ == "__main__":
     unittest.main()

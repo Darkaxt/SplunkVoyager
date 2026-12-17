@@ -3,28 +3,48 @@
 {% block extra_css %}<link rel="stylesheet" href="{{ url_for('static', filename='css/workbench.css', v=(voyager_version.sha if voyager_version and voyager_version.sha else '1')) }}">{% endblock %}
 {% block content %}
 <div class="wb" id="wb" data-slug="{{ inv.slug }}">
-  <div class="toolbar">
-    <div>
+  <div class="toolbar inv-header">
+    <div class="inv-meta">
       <div class="sub"><a href="{{ url_for('workbench.investigations_page') }}">Investigations</a> /</div>
       <h1 id="inv-name">{{ inv.name }}</h1>
       <div class="sub">
-        {% if inv.instance %}Splunk <b>{{ inv.instance }}</b> · {% endif %}Time range <span class="mono" id="inv-range">{{ inv.earliest }} → {{ inv.latest }}</span>
-        · <a href="#" id="edit-range">change</a>
+        {% if inv.instance %}Splunk <b>{{ inv.instance }}</b> · {% endif %}Time range <span class="mono" id="inv-range">{{ inv.earliest }} → {{ inv.latest }}</span><span id="edit-range-wrap" {% if inv.archived %}hidden{% endif %}> · <a href="#" id="edit-range" {% if inv.archived %}hidden{% endif %}>change</a></span>
         {% if inv.notes %} · {{ inv.notes }}{% endif %}
         <span class="badge" id="inv-archived" {% if not inv.archived %}hidden{% endif %} title="Archived: kept for review; nothing runs on it until Unarchive">Archived {{ (inv.archived.at or '')|replace('T', ' ') if inv.archived else '' }}{% if inv.archived and inv.archived.report_version %} · report v{{ inv.archived.report_version }}{% endif %}</span>
-        <span id="inv-storage" role="status"> · Storage: measuring files…</span>
-        <button id="inv-storage-details" hidden>Check reclaimable space and parser freshness</button>
-        <span id="inv-storage-extra" role="status"></span>
+        <span class="badge running" id="inv-running" hidden></span>
       </div>
     </div>
-    <div><a class="b primary" href="{{ url_for('workbench.workspace_page', slug=inv.slug) }}" title="The investigation workspace: the signal canvas, the live report and the timeline, in sync; add or drop key entities, mark episodes as baseline, export the report">Workspace</a>
-    <a class="b" id="inv-report" target="_blank" href="/inv/{{ inv.slug }}/files/{{ inv.report or 'entities/incident_report.html' }}" {% if not inv.report %}hidden{% endif %} title="One report of the investigation: what happened, summary, timeline, steps with their evidence, credentials found, anomalous activity, logons, indicators. Every job that changes it writes it again">Report</a>
-    <a class="b" id="inv-workbook" href="/inv/{{ inv.slug }}/files/{{ inv.workbook or 'entities/incident_events.xlsx' }}" {% if not inv.workbook %}hidden{% endif %} title="Every row behind the report in one Excel file: findings, events, anomalous windows, logon events, every entity of the mapped values, every network run's findings">Workbook</a>
-    <button id="inv-compact" hidden title="Return space: drop duplicate examples and raw files proven covered, keeping every event and the report unchanged. Never converts old network runs">Compact storage</button>
-    <button id="inv-convert" hidden title="Convert old (export-era) network runs to the window-by-window store. Uses extra disk while it runs; the export is removed only when the converted results are proven">Convert old network runs…</button>
-    <button id="inv-archive" data-on="{{ '1' if inv.archived else '' }}" title="Archive: keep the report, workspace, workbook and exports open to read, and stop every job, search, refresh and report rewrite of this investigation until Unarchive">{{ 'Unarchive' if inv.archived else 'Archive…' }}</button>
-    <button class="danger" id="inv-rebuild">Rebuild investigation…</button>
-    <button class="danger" id="inv-delete" title="Stops its jobs and removes all its data">Delete investigation</button></div>
+    <div class="inv-actions">
+      <div class="inv-results" id="inv-results">
+        <a class="b primary" href="{{ url_for('workbench.workspace_page', slug=inv.slug) }}" title="The investigation workspace: the signal canvas, the live report and the timeline, in sync; add or drop key entities, mark episodes as baseline, export the report">Workspace</a>
+        <a class="b" id="inv-report" target="_blank" href="/inv/{{ inv.slug }}/files/{{ inv.report or 'entities/incident_report.html' }}" {% if not inv.report %}hidden{% endif %} title="One report of the investigation: what happened, summary, timeline, steps with their evidence, credentials found, anomalous activity, logons, indicators. Every job that changes it writes it again">Report</a>
+        <a class="b" id="inv-workbook" href="/inv/{{ inv.slug }}/files/{{ inv.workbook or 'entities/incident_events.xlsx' }}" {% if not inv.workbook %}hidden{% endif %} title="Every row behind the report in one Excel file: findings, events, anomalous windows, logon events, every entity of the mapped values, every network run's findings">Workbook</a>
+      </div>
+      <div class="inv-menus">
+        <details class="wb-menu" id="inv-maint-menu">
+          <summary class="b">Maintenance</summary>
+          <div class="wb-menu-pop" role="menu">
+            <div class="wb-menu-info">
+              <span id="inv-storage" role="status">Storage: measuring files…</span>
+              <span id="inv-storage-extra" role="status"></span>
+            </div>
+            <button type="button" id="inv-storage-details" hidden>Check reclaimable space and parser freshness</button>
+            <button type="button" id="inv-compact" hidden title="Return space: drop duplicate examples and raw files proven covered, keeping every event and the report unchanged. Never converts old network runs">Compact storage</button>
+            <button type="button" id="inv-convert" hidden title="Convert old (export-era) network runs to the window-by-window store. Uses extra disk while it runs; the export is removed only when the converted results are proven">Convert old network runs…</button>
+            <hr class="wb-menu-sep" id="inv-maint-sep" {% if inv.archived %}hidden{% endif %}>
+            <button type="button" class="danger" id="inv-rebuild" {% if inv.archived %}hidden{% endif %}>Rebuild investigation…</button>
+          </div>
+        </details>
+        <details class="wb-menu" id="inv-case-menu">
+          <summary class="b">Case</summary>
+          <div class="wb-menu-pop" role="menu">
+            <button type="button" id="inv-archive" data-on="{{ '1' if inv.archived else '' }}" title="Archive: keep the report, workspace, workbook and exports open to read, and stop every job, search, refresh and report rewrite of this investigation until Unarchive">{{ 'Unarchive' if inv.archived else 'Archive…' }}</button>
+            <hr class="wb-menu-sep">
+            <button type="button" class="danger" id="inv-delete" title="Stops its jobs and removes all its data">Delete investigation</button>
+          </div>
+        </details>
+      </div>
+    </div>
   </div>
   <div id="inv-report-recovery" class="note warn" hidden style="margin-top:8px"></div>
   <div id="inv-parsers-note" class="note" hidden style="margin-top:8px"></div>

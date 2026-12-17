@@ -318,6 +318,41 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
     let last = null;
     let etag = null;     // the tag of the last answer: the server says 304 while nothing changed (C5)
 
+    // Header menus (Maintenance / Case): mutually exclusive, close on outside click or Escape, arrow-key reachable.
+    const menus = [...document.querySelectorAll('.wb-menu')];
+    const closeMenus = except => {
+      for (const m of menus) if (m !== except && m.open) m.open = false;
+    };
+    for (const m of menus) {
+      m.addEventListener('toggle', () => { if (m.open) closeMenus(m); });
+      m.addEventListener('click', ev => {
+        const btn = ev.target.closest('.wb-menu-pop > button');
+        if (btn && btn.id !== 'inv-storage-details') m.open = false;
+      });
+      m.addEventListener('keydown', ev => {
+        if (!m.open) return;
+        if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+          const items = [...m.querySelectorAll('.wb-menu-pop > button')].filter(b => !b.hidden && !b.disabled);
+          if (!items.length) return;
+          ev.preventDefault();
+          const i = items.indexOf(document.activeElement);
+          const step = ev.key === 'ArrowDown' ? 1 : -1;
+          items[(i + step + items.length) % items.length].focus();
+        }
+      });
+    }
+    document.addEventListener('click', ev => {
+      if (!ev.target.closest('.wb-menu')) closeMenus(null);
+    });
+    document.addEventListener('keydown', ev => {
+      if (ev.key !== 'Escape') return;
+      const open = menus.find(m => m.open);
+      if (!open) return;
+      open.open = false;
+      const sum = open.querySelector('summary');
+      if (sum) sum.focus();
+    });
+
     $('#inv-delete').onclick = async () => {
       $('#inv-delete').disabled = true;
       try { if (await apiC(base, {}, 'DELETE')) location.href = '/investigations'; }
@@ -347,13 +382,15 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       if (!box) return;
       try {
         const s = await api(`${base}/storage?summary=1`);
+        const maintMenu = $('#inv-maint-menu');
+        if (maintMenu) maintMenu.classList.toggle('has-warn', !!(s.recovery_pending || s.interrupted_recovery));
         if (details) details.hidden = false;
         if (s.interrupted_recovery) {
-          box.textContent = ` · Storage: ${fmtBytes(s.total_bytes)} — ` + (s.busy
+          box.textContent = `Storage: ${fmtBytes(s.total_bytes)} — ` + (s.busy
             ? 'Compaction has a round awaiting verification or recovery.'
             : 'An interrupted storage compaction round will be recovered at the next idle turn.');
         } else if (s.recovery_pending) {
-          box.textContent = ` · Storage: ${fmtBytes(s.total_bytes)} — Compaction kept a safety copy: ${s.recovery_reason || 'recovery copy pending owner review'} `;
+          box.textContent = `Storage: ${fmtBytes(s.total_bytes)} — Compaction kept a safety copy: ${s.recovery_reason || 'recovery copy pending owner review'} `;
           const rb = document.createElement('button');
           rb.textContent = 'Resolve…';
           rb.disabled = !!s.busy;
@@ -382,7 +419,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
                 : `returned nothing to the disk: ${last.reason || 'nothing could be removed'}`)
               : last.status === 'skipped' ? `was skipped: ${last.reason || 'the investigation was busy'}`
                 : `did not complete: ${last.reason || 'see its job'}`);
-          box.textContent = ` · Storage: ${fmtBytes(s.total_bytes)}`
+          box.textContent = `Storage: ${fmtBytes(s.total_bytes)}`
             + (parts.length ? ` — ${parts.join(', ')}` : '')
             + ((s.network_runs_not_covered || []).length
               ? `; network runs kept because their raw requests are not proven covered: ${s.network_runs_not_covered.join(', ')}` : '')
@@ -467,7 +504,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
           }
         }
       } catch (e) {
-        box.textContent = ` · Storage status could not be read now (${e.message}).`;
+        box.textContent = `Storage status could not be read now (${e.message}).`;
         if (btn) btn.hidden = true;
         if (cbtn) cbtn.hidden = true;
       }
@@ -1376,7 +1413,13 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
             : arch.waiting ? `Archived; compaction waits: ${arch.waiting}` : 'Archived: kept for review; nothing runs on it until Unarchive';
         }
       }
-      for (const id of ['#inv-rebuild', '#edit-range']) { const el = $(id); if (el) el.hidden = !!arch; }
+      for (const id of ['#inv-rebuild', '#inv-maint-sep', '#edit-range', '#edit-range-wrap']) { const el = $(id); if (el) el.hidden = !!arch; }
+      const runBadge = $('#inv-running');
+      if (runBadge) {
+        const nRun = (inv.jobs || []).filter(j => ACTIVE.has(j.status)).length;
+        runBadge.hidden = !nRun;
+        if (nRun) runBadge.textContent = `${nRun} job${nRun === 1 ? '' : 's'} running`;
+      }
       renderSuggested(inv, force);
       setHtml($('#em-state'), entityHtml(inv));
       const sel = new Set([...document.querySelectorAll('#nf .sel:checked')].map(c => c.value));
