@@ -92,7 +92,7 @@ REPORT_SCOPE = {
     # Cross-application transaction tracing analyzer reads http and app
     94: {"families": {"http", "app"}},
     95: "all",                            # an unrelated group's one line, in any case: commas for overlapping windows
-    96: {"families": {"windows"}, "unread": True},  # command coverage for explicit credentials, including wrapped events
+    96: {"display_only": True},             # command coverage is already in the saved v95 target rows
 }
 
 

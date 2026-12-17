@@ -131,7 +131,8 @@ def _investigation_results(slug, d, inv, jobs):
     stats_in = repr((json.dumps(seeds, sort_keys=True, default=str), _summaries._file_sig(ed / "mapper.db"),
                      _summaries._file_sig(ed / "mapper.db-wal")))
     stats, stats_loading = _summaries._summary("event counts", d, stats_in, lambda: _summaries._seed_stats(ed, seeds), {})
-    suggested, sug_loading = _summaries._summary("suggested entities", d, repr(_summaries._suggested_sig(d, bl)),
+    sig = _summaries._suggested_sig(d, bl)
+    suggested, sug_loading = _summaries._summary("suggested entities", d, repr(sig),
                                       lambda: _summaries.suggested_entities(d, bl), [])
     inv["summaries_loading"] = stats_loading or sug_loading
     searching = _summaries._entity_search_running(d, jobs)
@@ -139,6 +140,7 @@ def _investigation_results(slug, d, inv, jobs):
                        "recreate": _entities.recreate_info(ed, case),
                        "extend": _entities.extend_info(ed, case),
                        "suggested": [dict(x) for x in suggested],
+                       "command_gap_groups": _summaries.command_gap_groups(d, sig),
                        "analyzers": [{k: v for k, v in a.items() if k != "outputs"} for a in _entities._analyzer_list(ed)]}
     return inv
 

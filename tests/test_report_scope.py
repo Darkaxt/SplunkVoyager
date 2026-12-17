@@ -819,6 +819,47 @@ def test_a_wrapped_record_is_stored_under_the_family_it_wraps_unless_bare_base64
     assert mapper_store.kind_family(b64, terms) is None
 
 
+def test_report_finishing_across_a_display_update_is_not_queued_again(tmp_path):
+    from app.services import workbench as wb
+    from voyager import jobrun
+
+    d = make_case(tmp_path, "case-upgrade", ["windows"], stored=90, unread=True)
+    html = d / "entities" / "incident_report.html"
+    with mock.patch.object(wb.core, "INV_ROOT", tmp_path), mock.patch.object(wb.jobs, "_spawn"), \
+            mock.patch.object(incident, "REPORT_VERSION", 96):
+        jid = wb.entities._report_job(d, meta={"report": 95})
+        job = d / "jobs" / jid / "job.json"
+        active = wb.report_status(d.name)
+        html.write_text(_report(95), encoding="utf-8")
+        jobrun.write(job, dict(jobrun.read(job), status="done"))
+        for _ in range(2):
+            assert wb.refresh_report(d.name, include_creds=False) is None
+            assert wb.report_status(d.name)["current"]
+        assert active["refresh_state"] == "active"
+        assert wb.report_status(d.name)["auto_failed"] == 0
+        html.write_text(_report(95)[:-10], encoding="utf-8")
+        assert wb.refresh_report(d.name, include_creds=False)
+        assert not wb.reports._report_current(make_case(tmp_path, "case-older", ["windows"], stored=94))
+
+
+def test_case_counts_saved_command_gaps_without_a_new_report_header(tmp_path):
+    from app.services import workbench as wb
+
+    d = make_case(tmp_path, "case-saved", ["windows"], stored=95)
+    rows = [{"command_gaps": [{"reason": "command evidence needs a rebuild of this investigation", "count": 17}]},
+            {"commands": [{"how": "process launch; not confirmed: the data between the launch and this event "
+                                  "needs a rebuild of this investigation"}]},
+            {"command_gaps": [{"reason": "no process id", "count": 4}]}]
+    path = d / "entities" / "workspace.json"
+    path.write_text(json.dumps({"kerberos_analysis": {"explicit_targets": rows}}), encoding="utf-8")
+    with mock.patch.object(wb.core, "INV_ROOT", tmp_path):
+        wb.suggested_entities(d)
+        assert wb.get_investigation(d.name)["entities"]["command_gap_groups"] == 2
+        path.write_text("{}", encoding="utf-8")
+        wb.suggested_entities(d)
+        assert not wb.get_investigation(d.name)["entities"]["command_gap_groups"]
+
+
 def test_every_shipped_bump_declares_a_valid_scope():
     """Each later bump adds its own entry; a missing one would silently rewrite every case."""
     assert incident.REPORT_VERSION in incident.REPORT_SCOPE

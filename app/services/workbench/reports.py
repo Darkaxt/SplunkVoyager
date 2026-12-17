@@ -160,13 +160,17 @@ def report_status(slug):
         for jd in sorted(p for p in jobs.iterdir() if p.is_dir()):
             job = _read(jd / "job.json", {}) or {}
             meta = job.get("meta") or {}
-            if meta.get("report") != incident.REPORT_VERSION:
+            # A detached report can outlive an app update. Show it, but never charge a previous
+            # version's failures against this version's retry budget.
+            same = meta.get("report") == incident.REPORT_VERSION
+            if not same and not (meta.get("report") and job.get("status") in ("queued", "running", "waiting")
+                                 and job.get("kind") == "entities" and job.get("title") == "Incident report"):
                 continue
             st_info = _jobs.job_status(d, jd.name, tail=0)
             st = st_info.get("status")
             if st in ("queued", "running", "waiting"):
                 active = True
-            elif st in ("failed", "stopped", "cancelled") or (st == "done" and not current):
+            elif same and (st in ("failed", "stopped", "cancelled") or (st == "done" and not current)):
                 if not meta.get("manual_retry"):
                     auto_failed += 1
                 if st_info.get("error"):

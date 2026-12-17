@@ -40,7 +40,9 @@ _KEYS = _FACTS | {"rebuild", "module", "analyzer"}
 
 def valid(scope):
     """A scope entry the rule can read: known families, flags and a module name only, and at least one of the
-    facts it applies to. Anything else counts as "all"."""
+    facts it applies to. Only an explicit display-only change needs no facts. Anything else counts as "all"."""
+    if isinstance(scope, dict) and len(scope) == 1 and scope.get("display_only") is True:
+        return True
     return isinstance(scope, dict) and set(scope) <= _KEYS and bool(set(scope) & _FACTS) \
         and isinstance(scope.get("families", set()), (set, frozenset, list, tuple)) \
         and all(isinstance(f, str) and families.get(f) for f in scope.get("families", ())) \
@@ -274,8 +276,13 @@ def marked(d, stored, current, table):
     """True when a valid mark already says the report written at `stored` stays current at `current`: file stats
     only, no table read, nothing written. The status path uses this alone; only skips() evaluates."""
     try:
-        if not isinstance(stored, int) or stored >= current or span(stored, current, table) is None:
+        if not isinstance(stored, int) or stored >= current:
             return False
+        scope = span(stored, current, table)
+        if scope is None:
+            return False
+        if not any(scope.values()):  # display-only: no evidence check or mark needed
+            return True
         fp = state(d)
         try:
             mark = common.read_json(Path(d) / "entities" / MARKER, None)
@@ -291,11 +298,13 @@ def skips(d, stored, current, table):
     the records this case holds. Records the check (or trusts the mark of an unchanged case). Never raises: an
     error means False, which regenerates as before."""
     try:
-        if stored is None or not isinstance(stored, int) or stored >= current:
+        if not isinstance(stored, int) or stored >= current:
             return False
         scope = span(stored, current, table)
         if scope is None:
             return False
+        if not any(scope.values()):
+            return True
         fp = state(d)
         if fp is None:
             return False

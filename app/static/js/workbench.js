@@ -398,8 +398,8 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
     let reportInfo = null;
     function renderReportState() {
       const box = $('#inv-report-state');
-      if (!box || !reportInfo) return;
-      const rs = reportInfo.report_status || {};
+      if (!box) return;
+      const rs = reportInfo?.report_status || {};
       const archived = last ? !!last.archived : !!$('#inv-rebuild')?.hidden;
       const jobs = (last?.jobs || []).filter(j => ACTIVE.has(j.status));
       const parts = [];
@@ -416,9 +416,16 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
         if (rs.report_version && rs.report_version < 91)
           parts.push('This saved report predates Kerberos command matching.');
       }
-      if (rs.command_history_gap && !rs.rebuild && !reportInfo.rebuilding) {
-        parts.push('Kerberos command lines: some searches predate process launch tracking. A local refresh cannot restore discarded events.');
-        if (!archived && rs.current && !rs.active) parts.push('Maintenance → Rebuild investigation can repeat the searches, but replaces local results.');
+      const groups = last?.entities?.command_gap_groups;
+      const gap = groups > 0 || (groups == null && !!rs.command_history_gap);
+      box.classList.toggle('warn', gap);
+      if (gap) {
+        const affected = groups ? ` for ${groups.toLocaleString()} destination group${groups === 1 ? '' : 's'}` : '';
+        parts.push(`Kerberos commands: incomplete process launch history${affected}. Earlier searches did not keep all launch evidence. A local report refresh cannot recover it.`);
+        parts.push('Automatic top-up to request missing records is pending release.');
+      } else if (groups == null && rs.report_version === 95 && !reportInfo.rebuilding) {
+        parts.push(last?.summaries_loading ? 'Checking saved Kerberos command coverage…'
+          : 'Kerberos command coverage unavailable here. See Kerberos & Auth in the workspace.');
       }
       box.textContent = parts.join(' ');
       box.hidden = !parts.length;

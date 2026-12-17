@@ -210,6 +210,10 @@
     ]));
     if (exps.length) {
       wrap.appendChild(el("h5", { class: "dk-subhead", style: { marginTop: "12px" }, text: "Explicit Credential Destinations (Event 4648 · " + exps.length + ")" }));
+      const gaps = exps.filter(r => r.launch_history_gap).length;
+      if (gaps) {
+        wrap.appendChild(el("p", { class: "dk-ans sev-warn", text: `Incomplete process launch history: ${gaps} of ${exps.length} destination groups affected. Earlier searches did not keep all launch evidence. Refreshing this report cannot recover it.` }));
+      }
       // A saved snapshot from before command matching is not a negative result.
       if (exps.some(r => !r.commands?.length && !r.command_gaps?.length)) {
         wrap.appendChild(el("p", { text: "This saved analysis lacks command results for some targets. Check the report refresh on the investigation page." }));

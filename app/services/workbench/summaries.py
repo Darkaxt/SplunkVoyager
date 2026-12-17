@@ -12,7 +12,7 @@ from . import core as _core, jobs as _jobs
 
 _legacy_s1_cache = {}
 _seed_stats_cache = {}          # str(ed) -> (sig, seed_sig, ts_monotonic, dict)
-_suggested_cache = {}           # str(d)  -> (fingerprint, list)
+_suggested_cache = {}           # str(d)  -> (fingerprint, list, destination groups with incomplete launch history)
 _DB_CACHE_LOCK = threading.Lock()
 _SUMMARIES = {}                 # (kind, investigation dir) -> {"thread": pass running or None, "last": value,
                                 #  "inputs": what "last" was computed from (None: not computed or failed), "want": asked}
@@ -320,6 +320,34 @@ def _suggested_sig(d, bl):
     )
 
 
+def command_history(snap):
+    """Present saved command results without changing the store. Before v96 only the reason identified a
+    history gap. Match the old analyzer labels, never command text; count each destination group once."""
+    old_gap = "command evidence needs a rebuild of this investigation"
+    old_link = "the data between the launch and this event needs a rebuild of this investigation"
+    count = 0
+    for row in (snap.get("kerberos_analysis") or {}).get("explicit_targets") or ():
+        for gap in row.get("command_gaps") or ():
+            if gap.get("reason") == old_gap:
+                gap["reason"] = "incomplete process launch history"
+                row["launch_history_gap"] = True
+        for command in row.get("commands") or ():
+            how = command.get("how") or ""
+            if how.endswith("; not confirmed: " + old_link):
+                command["how"] = how.removesuffix(old_link) + "incomplete launch history between the two events"
+                row["launch_history_gap"] = True
+        if row.get("launch_history_gap"):
+            count += 1
+    return count
+
+
+def command_gap_groups(d, sig):
+    """Reuse the background snapshot read, never reopen the store or reuse a previous publication's count."""
+    with _DB_CACHE_LOCK:
+        hit = _suggested_cache.get(str(d))
+        return hit[2] if hit and hit[0] == sig else None
+
+
 def suggested_entities(d, bl=None):
     """Detected candidate entities (clear-text passwords and high-signal malicious IPs) awaiting explicit user
     confirmation before being searched in Splunk. Excludes already-mapped seeds, discarded values, and blocklisted IPs.
@@ -513,10 +541,11 @@ def suggested_entities(d, bl=None):
         })
     result = out + ip_rows
     if not locked:
+        groups = command_history(ws) if isinstance(ws, dict) and ws else None
         with _DB_CACHE_LOCK:
             if len(_suggested_cache) > 128:
                 _suggested_cache.clear()
-            _suggested_cache[ck] = (sig, [dict(item) for item in result])
+            _suggested_cache[ck] = (sig, [dict(item) for item in result], groups)
     return result
 
 

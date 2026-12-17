@@ -877,6 +877,7 @@ def api_workspace(slug):
     if snap is None:
         return jsonify({"status": "error", "message": "no analysis of this investigation yet",
                         "jobs_running": wb.jobs_running(slug)}), 404
+    wb.summaries.command_history(snap)
     snap["jobs_running"] = wb.jobs_running(slug)        # the workspace polls while jobs expand it
     snap["keepalive"] = wb._keepalive(d)
     snap["keepalive_url"] = wb._keepalive_url(d)
@@ -922,6 +923,7 @@ def api_workspace_export(slug):
     if bundle is None or bundle["report"] is None:
         return _err("no analysis of this investigation yet", 404)
     body, snap, creds = bundle["report"], bundle["snap"], bundle["creds"]
+    wb.summaries.command_history(snap)
     name = (wb.get_investigation_meta(slug) or {}).get("name") or slug
     marked = [e["id"] for e in snap["episodes"] if e.get("marked")]
     if what == "pdf-file":
