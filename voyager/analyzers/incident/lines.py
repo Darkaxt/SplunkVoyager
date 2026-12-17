@@ -126,6 +126,15 @@ def _confirms(e):
     return [ok for i, ok in dict((id(o), (o, k)) for o, k in e["corr"]).items() if i not in linked]
 
 
+def _corroboration(o, k):
+    """Another source's episode holding one of e's entities in time: a detection there confirms e; any other episode
+    only shares the entity (an address and a time are not the same event)."""
+    shown = mask(o["ents"][k])
+    if o["kind"] == "detection":
+        return ["confirmed by ", _ref(o["n"]), f" in {o['source']} via {shown}"]
+    return [f"shares {shown} with ", _ref(o["n"]), f" in {o['source']}"]
+
+
 def _ref(n, cred=False):
     return ("a", f"#cred-{n}" if cred else f"#{n}", n)
 
@@ -169,7 +178,7 @@ def _line(e, inside=True, tail="", ctx_note=""):
             out += ["; overlapping windows with "] + _id_links([(o["n"], f", linked by {mask(e['ents'][_via(o, e)])}")
                                                                 for o in over])
     for o, k in _confirms(e):
-        out += ["; confirmed by ", _ref(o["n"]), f" in {o['source']} via {mask(o['ents'][k])}"]
+        out += ["; "] + _corroboration(o, k)
     if ctx_note:
         out.append(f"; {ctx_note}")
     return (out + [tail + "."], [], {"data-ep": e["n"]})

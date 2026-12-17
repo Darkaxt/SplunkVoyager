@@ -8,7 +8,9 @@ def _told(e, mask, steps_of):
                                 if t))
     if e.get("kind") == "change":
         what = mask(e.get("what") or "a change")
-        told = f"{what} in {e['source']}" if e.get("source") else what
+        src = e.get("source")                   # the source named once: "in this source" becomes its name
+        told = (what.replace("in this source", f"in {src}") if "in this source" in what else f"{what} in {src}") \
+            if src else what
         return told + (f", with {' and '.join(titles)} inside its window" if titles else "")
     return ", ".join(titles) or mask(e.get("what") or "")
 

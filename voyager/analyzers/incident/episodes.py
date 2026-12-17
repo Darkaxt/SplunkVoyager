@@ -3,13 +3,15 @@ silence, a busy window, a spike) and every detection is an episode, numbered E1.
 K1..Kn. A detection inside a change's window in the same source is part of that change's episode; a detection that
 matched the same events as an earlier one is that activity seen twice, part of the earlier episode.
 
-One linker: an episode follows an earlier one when both hold an entity other than the key entities (the most specific
-shared entity, held by the fewest episodes, decides); time alone links nothing, and two episodes of one rule in one
-source (a recurring pattern) never link to each other. The report answers how the key entities were compromised: the
+One linker: an episode is linked to an earlier one when both hold an entity other than the key entities (the most
+specific shared entity, held by the fewest episodes, decides); sharing is the link, and whether one follows the other
+is their windows' time relation alone (sequence: one ends before the other starts, or they overlap); time alone links
+nothing, and two episodes of one rule in one source (a recurring pattern) never link to each other. The report answers how the key entities were compromised: the
 scenario is a linked group holding a key entity (a change of its behaviour, or a detection whose events or entities
 name it or one of its expansions); it starts at its first linked episode. A linked group no key entity takes part in is
 unrelated activity, told apart, never the scenario. An episode another sourcetype's episode holds an entity of, within
-CORR_GAP of it, is confirmed by it; the same sourcetype stored in another index is the same source repeating itself.
+CORR_GAP of it, shares that entity with it in time (told as confirming it only when it is a detection); the same
+sourcetype stored in another index is the same source repeating itself.
 
 A host is the machine that wrote the events: two episodes of one source on one host are that source's own events,
 not a link; a host links episodes of different sources (a logon on it, then a command run on it).
@@ -34,17 +36,20 @@ import re
 
 from voyager.analyzers.incident import story
 
-CORR_GAP = 3600         # two episodes of different sources holding one entity within an hour confirm each other
+CORR_GAP = 3600         # two episodes of different sources holding one entity within an hour share it in time
 SEV = {"high": 0, "medium": 1, "low": 2}
-CRITERION_LINK = ("an episode follows an earlier one when both hold an entity other than the key entities; the most "
-                  "specific shared entity (held by the fewest episodes) decides; a change links only through what "
-                  "sets its window apart (its drivers and the values first seen in it) and through the detections "
-                  "inside it, never through a value steady across its source; an episode no later one follows is "
-                  "linked to the first later one sharing an entity with it; time alone links nothing and two "
+CRITERION_LINK = ("an episode is linked to an earlier one when both hold an entity other than the key entities; the "
+                  "most specific shared entity (held by the fewest episodes) decides; a change links only through "
+                  "what sets its window apart (its drivers and the values first seen in it) and through the "
+                  "detections inside it, never through a value steady across its source; an episode left without a "
+                  "link is linked to the first later one sharing an entity with it; sharing is the link, not an "
+                  "order: one episode follows another only when its window starts after the other's has ended, and "
+                  "overlapping or identical windows are told as overlapping; time alone links nothing and two "
                   "episodes of one rule in one source never link to each other")
-CRITERION_CORR = (f"an episode is confirmed by an episode of another sourcetype holding one of its entities (other "
-                  f"than the key entities) within {CORR_GAP // 60} minutes of it; the same sourcetype in another index "
-                  f"repeats, never confirms")
+CRITERION_CORR = (f"an episode shares one of its entities (other than the key entities) with an episode of another "
+                  f"sourcetype within {CORR_GAP // 60} minutes of it; that is told as shared, and as confirming it "
+                  f"only when the other episode is a detection; the same sourcetype in another index repeats, never "
+                  f"confirms")
 CRITERION_KEY = ("the scenario is a linked group a key entity takes part in: a change of its behaviour, or a detection "
                  "whose events or entities name it (or a value expanded from it); a linked group no key entity takes "
                  "part in is unrelated activity")

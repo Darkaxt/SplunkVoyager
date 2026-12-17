@@ -125,7 +125,14 @@ class OpeningChronologyTest(unittest.TestCase):
         fig = report._key_figures({"keys": [KEY], "period": [T, T + 9000]}, {"steps": [], "context": [], "creds": []},
                                   ep)[1]
         self.assertIn("2 changes", fig)
-        self.assertIn("1 detection inside a change's window", fig)
+        self.assertIn("(2 changes, 0 standalone detections); 1 detection inside a change's window", fig)
+
+    def test_a_change_told_in_its_source_names_the_source_once(self):
+        a = change("E10", T, "timeline.new", KEY)
+        a["what"] = "first events of alice.example in this source"
+        first = self.opening(narrative(eps=[a, change("E50", T + 7200, "timeline.volume", "")]))
+        self.assertIn("first events of alice.example in web · access", first)
+        self.assertNotIn("in this source", first)
 
 
 def linked(eps):
@@ -180,6 +187,29 @@ class SequenceWordingTest(unittest.TestCase):
             self.assertEqual("overlapping windows with E10, linked by 192.0.2.10", cell)
             self.assertIn("overlapping windows with E10", card)
             self.assertNotIn("later", card)
+
+    def test_a_shared_entity_in_time_is_told_as_shared_and_only_a_detection_confirms(self):
+        from voyager.analyzers.incident import cards, episodes, lines
+        a, b = self.pair(T + 7200, T + 9000)
+        other = change("E12", T + 600, "timeline.volume", "", source="proxy · web")
+        linked([other])
+        other["obj"]["f"].update({"count": 1, "criterion": "a change", "cat": "timeline"})
+        other["ents"][("ip", "198.51.100.20")] = a["ents"][("ip", "198.51.100.20")] = "198.51.100.20"
+        a["corr"].append((other, ("ip", "198.51.100.20")))
+        said = text(lines._line(a)[0])
+        self.assertNotIn("confirmed by", said)
+        self.assertIn("shares 198.51.100.20 with E12 in proxy · web", said)
+        a["obj"].update({"hosts": [], "hits": set()})
+        a["obj"]["f"].update({"count": 1, "criterion": "a change", "cat": "timeline"})
+        card = " | ".join(text(x) if isinstance(x, list) else x for x in cards._card({}, a, False)[3][1][1])
+        self.assertNotIn("confirmed by", card)
+        self.assertIn("shares 198.51.100.20 with E12", card)
+        other["kind"] = "detection"                          # a detection in another source does confirm
+        self.assertIn("confirmed by E12 in proxy · web via 198.51.100.20", text(lines._line(a)[0]))
+        # sharing an entity is a link; whether one follows the other is the time relation alone
+        self.assertNotIn("follows an earlier one when", episodes.CRITERION_LINK)
+        self.assertIn("overlap", episodes.CRITERION_LINK)
+        self.assertNotIn("is confirmed by an episode of another sourcetype holding", episodes.CRITERION_CORR)
 
     def test_a_window_after_another_follows_it(self):
         first, second, cell, card = self.told(*self.pair(T + 7200, T + 9000))

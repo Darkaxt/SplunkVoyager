@@ -6,7 +6,8 @@ import re
 from voyager.analyzers.incident.evidence import _hider, mask
 from voyager.analyzers.incident.fmt import (_amount, _clip, _ep_amount, _hosts_of, _natural, _plural, _range,
                                             _sev_word, fresh_counts, gap, when)
-from voyager.analyzers.incident.lines import _by_verdict, _confirms, _kind_counts_text, _linking_ents, _ref, _via
+from voyager.analyzers.incident.lines import (_by_verdict, _confirms, _corroboration, _kind_counts_text,
+                                              _linking_ents, _ref, _via)
 from voyager.analyzers.incident.phases import _phase
 
 
@@ -207,7 +208,7 @@ def _card(res, e, examples):
         it.append(["also shares ", ("code", mask(lk["to"]["ents"][lk["via"][0]])), " with ",
                    ("a", f"#{lk['to']['n']}", lk["to"]["n"]), f" ({mask(lk['to']['what'])})"])
     for o, k in _confirms(e):
-        it.append(["confirmed by ", ("a", f"#{o['n']}", o["n"]), f" in {o['source']} via {mask(o['ents'][k])}"])
+        it.append(_corroboration(o, k))
     if e["creds"]:
         # Criterion-based display (no numeric cap): list small sets inline; summarise larger sets as a
         # range/count pointing to Credentials found so an episode never floods with hundreds of inline tags.
