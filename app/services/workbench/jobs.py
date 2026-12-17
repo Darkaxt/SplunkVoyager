@@ -344,6 +344,12 @@ def _alive(pid, jid=None):
     return jobrun.job_process(pid, jid)
 
 
+def _shown_alive(pid, jid, started=None):
+    """For the shown status: a runner that cannot be identified (its inspection refused) is not shown interrupted;
+    the same rule as the archive's (jobrun.launch_state)."""
+    return _alive(pid, jid) or (bool(pid) and jobrun.launch_state(pid, jid, started) != "gone")
+
+
 def _progress(job):
     """Windows done / total across the exporter manifests of the current step."""
     st = job["steps"][min(job.get("step", 0), len(job["steps"]) - 1)] if job.get("steps") else {}
@@ -390,10 +396,11 @@ def _searches_splunk(argv):
 def job_status(d, jid, tail=40):
     jd = Path(d) / "jobs" / jid
     job = _read(jd / "job.json", {}) or {"id": jid, "kind": "?", "title": jid, "status": "missing", "steps": []}
-    runner = job.get("runner_worker") or job.get("runner")
-    if job.get("status") in ("running", "waiting") and not _alive(job.get("pid"), jid):
+    rk = "runner_worker" if job.get("runner_worker") else "runner"
+    runner = job.get(rk)
+    if job.get("status") in ("running", "waiting") and not _shown_alive(job.get("pid"), jid, job.get("pid_ctime")):
         job["status"] = "interrupted"     # the runner died (reboot, killed): Resume continues at this step
-    elif job.get("status") == "queued" and runner and not _alive(runner, jid):
+    elif job.get("status") == "queued" and runner and not _shown_alive(runner, jid, job.get(rk + "_ctime")):
         job["status"] = "interrupted"     # its runner ended before it started the job
         job["error"] = job.get("error") or "The runner ended before starting the job; see the job log."
     elif job.get("status") == "queued" and not runner and _age_s(job.get("queued_at")

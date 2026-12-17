@@ -164,12 +164,19 @@ class QueuedJobTest(unittest.TestCase):
             self.assertEqual(wb.job_status(d, jid, tail=0)["status"], "queued")       # no runner yet: still queued
             dead = subprocess.Popen([sys.executable, "-c", "0"])
             dead.wait()
-            with unittest.mock.patch.object(wb.subprocess, "Popen", return_value=dead):
+            made, real_thread = [], wb.jobs.threading.Thread
+
+            def thread(*a, **kw):
+                made.append(real_thread(*a, **kw))
+                return made[-1]
+            with unittest.mock.patch.object(wb.subprocess, "Popen", return_value=dead),                     unittest.mock.patch.object(wb.jobs.threading, "Thread", thread):
                 wb._spawn(d / "jobs" / jid)
             self.assertEqual(json.loads((d / "jobs" / jid / "job.json").read_text())["runner"], dead.pid)
             st = wb.job_status(d, jid, tail=0)
             self.assertEqual(st["status"], "interrupted")
-            self.assertIn("runner", st["error"])
+            self.assertIn("unner", st["error"])         # told by the status, or by the runner's watcher
+            for t in made:                               # the watcher holds the job's lock while it records the exit
+                t.join(30)
 
     def _age(self, jd, seconds):
         job = json.loads((jd / "job.json").read_text())

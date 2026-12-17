@@ -825,6 +825,22 @@ def test_a_stop_just_before_the_resumes_dispatch_is_seen(root):
     assert flag(a)["compaction"] == "stopped"
 
 
+def test_jobs_show_a_live_runner_that_cannot_be_identified_as_running(root):
+    """#126 (c): the shown status follows the same rule: a refused inspection is not an interrupted job."""
+    a = make_case(root, "case-a")
+    jid = "entities-20260101-000000"
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", "jobrun", jid])
+    try:
+        add_job(a, jid, "running", pid=proc.pid)
+        with _denied_cmdline(proc.pid):
+            assert wb.job_status(a, jid, tail=0)["status"] == "running"
+        proc.kill()
+        proc.wait(timeout=30)
+        assert wb.job_status(a, jid, tail=0)["status"] == "interrupted"
+    finally:
+        proc.kill()
+
+
 def test_the_archive_confirmation_names_the_compaction(root):
     make_case(root, "case-a")
     text = " ".join(wb.investigations.impact("case-a", "archive")["lines"]).lower()
