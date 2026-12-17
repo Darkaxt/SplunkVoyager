@@ -32,8 +32,10 @@ from voyager import common, families
 
 MARKER = "report_check.json"
 REBUILDS = "rebuild_check.json"
+# entities/: the rebuild need was checked at this version against this evidence (no table read until it changes)
+REBUILD_MARK = "rebuild_mark.json"
 _FACTS = {"families", "network", "unread"}
-_KEYS = _FACTS | {"rebuild", "module"}
+_KEYS = _FACTS | {"rebuild", "module", "analyzer"}
 
 
 def valid(scope):
@@ -43,7 +45,7 @@ def valid(scope):
         and isinstance(scope.get("families", set()), (set, frozenset, list, tuple)) \
         and all(isinstance(f, str) and families.get(f) for f in scope.get("families", ())) \
         and all(isinstance(scope.get(k, False), bool) for k in ("network", "unread", "rebuild")) \
-        and isinstance(scope.get("module", ""), str) \
+        and isinstance(scope.get("module", ""), str) and isinstance(scope.get("analyzer", ""), str) \
         and bool(scope.get("families") or scope.get("network") or scope.get("unread"))
 
 
@@ -123,18 +125,44 @@ def _applies(got, scope):
                 or (got["network"] and scope.get("network")))
 
 
+def _typed(name):
+    """The installed typed analyzer a version's module is (it records the windows it measured, an_win), or None."""
+    if not name:
+        return None
+    from voyager import analyzers
+    a = analyzers.installed().get(name)
+    return a if a is not None and not getattr(a, "broken", False) and getattr(a, "consumes", None) else None
+
+
+def _unmeasured(d, a):
+    """Whether the case holds committed windows `a` did not measure under its current selection; None when its
+    coverage says nothing."""
+    cov = a.coverage(Path(d) / "entities")
+    return None if cov is None else cov.get("skipped", 0) > 0
+
+
 def rebuild_due(d, stored, current, table):
-    """The latest version in (stored, current] whose own scope asks for a rebuild and applies to the records this
-    case holds (unknown facts count as affected); None otherwise. Never raises."""
+    """The latest version up to `current` whose own scope asks for a rebuild and applies to the records this case
+    holds (unknown facts count as affected); None otherwise. A version whose module is an installed typed analyzer
+    asks for it while the store holds windows that analyzer never measured (or measured under an older selection),
+    whatever the store's stamp; any other version while it is after `stored`, the version that mapped the store's
+    oldest records. Never raises."""
     try:
-        if not isinstance(stored, int) or not isinstance(current, int) or stored >= current:
+        if not isinstance(stored, int) or not isinstance(current, int):
             return None
-        wanted = [v for v in range(stored + 1, current + 1) if valid(table.get(v)) and table[v].get("rebuild")]
-        if not wanted:
-            return None
-        got = facts(d)
-        return next((v for v in reversed(wanted) if got is None or _applies(got, table[v])), None)
-    except (OSError, ValueError, TypeError):
+        wanted = sorted((v for v, s in table.items() if isinstance(v, int) and v <= current and valid(s)
+                         and s.get("rebuild")), reverse=True)
+        got = None
+        for v in wanted:
+            a = _typed(table[v].get("analyzer"))
+            need = _unmeasured(d, a) if a is not None else None
+            if not (need if need is not None else v > stored):
+                continue
+            got = facts(d) if got is None else got
+            if got is None or _applies(got, table[v]):
+                return v
+        return None
+    except (OSError, ValueError, TypeError, sqlite3.Error):
         return None
 
 
@@ -187,14 +215,26 @@ def flag_rebuild(d, current, table):
     module needs one, once (state "needed"). Decided from the store, never from the report file, which may be
     missing, cut short or already rewritten (#111). Never raises."""
     try:
-        if not any(isinstance(v, int) and v <= current and valid(s) and s.get("rebuild") for v, s in table.items()):
+        scopes = [s for v, s in table.items() if isinstance(v, int) and v <= current and valid(s) and s.get("rebuild")]
+        if not scopes:
             return
+        # checked once per evidence: an unchanged case is not read again on each open (A3)
+        key = {"checked": current, "state": state(d),
+               "analyzers": {n: getattr(_typed(n), "selection_version", None)
+                             for n in sorted({s["analyzer"] for s in scopes if s.get("analyzer")})}}
+        mark_path = Path(d) / "entities" / REBUILD_MARK
+        try:
+            if common.read_json(mark_path, None) == key:
+                return
+        except ValueError:
+            pass                                    # a damaged mark is no mark
         stored = mapped_by(d)
         if stored is None:
             return
         due = rebuild_due(d, stored, current, table)
         if due is not None and str(due) not in rebuilds(d):
             record_rebuild(d, due, None, "needed")
+        common.write_json_atomic(mark_path, key)
     except (OSError, ValueError, TypeError):
         pass
 

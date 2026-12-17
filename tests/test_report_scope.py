@@ -410,11 +410,103 @@ class MappingRecordsItsReportVersion(unittest.TestCase):
             self.assertEqual(got, [("90",)])
             self.assertEqual(report_scope.mapped_by(ed.parent), 90)
 
+    def test_a_store_from_before_the_record_keeps_its_unmeasured_windows(self):
+        """A3: a pre-stamp store gets one pull by the new code: its earlier windows were still mapped before it."""
+        from voyager import mapper_store
+        with tempfile.TemporaryDirectory() as tmp:
+            ed = Path(tmp) / "entities"
+            ed.mkdir()
+
+            def pull(name):
+                folder = ed / "seeds" / "01_k" / "raw" / name
+                folder.mkdir(parents=True)
+                sink = mapper_store.RawSink(ed, folder, {"index": "main", "sourcetype": "corp:sec"})
+                w = {"n": 1, "earliest": 1_772_690_000, "latest": 1_772_700_000}
+                try:
+                    sink.begin(w)
+                    sink.rows([{"_time": 1_772_694_000.0, "host": "collector01.example", "sourcetype": "corp:sec",
+                                "index": "main", "_raw": "user=alice action=login src=192.0.2.10"}])
+                    sink.commit(w, 1)
+                finally:
+                    sink.close()
+
+            with mock.patch.object(incident, "REPORT_VERSION", 91):
+                pull("one")
+                with closing(sqlite3.connect(ed / "mapper.db")) as con, con:
+                    con.execute("DELETE FROM mapper_meta WHERE key = 'mapped_by_report'")     # mapped before it
+                pull("two")
+            self.assertEqual(report_scope.mapped_by(ed.parent), 90)
+
+
+class RebuildFromAnalyzerEvidence(unittest.TestCase):
+    """A3 (#111): a version whose module is a typed analyzer decides from that analyzer's own window record
+    (an_win, with its selection version) before the store's stamp; an unchanged case is not read again."""
+
+    def setUp(self):
+        from voyager import analyzers
+        from voyager.analyzers import base
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+        class Typed(base.Analyzer):
+            name = "kerb_example"
+            consumes = {"windows": None}
+            calls = 0
+
+            def coverage(self, entities_dir, found=0):
+                type(self).calls += 1
+                return super().coverage(entities_dir, found)
+
+        self.typed = Typed
+        p = mock.patch.object(analyzers, "installed", return_value={"kerb_example": Typed()})
+        p.start()
+        self.addCleanup(p.stop)
+        self.table = dict(KERBEROS)
+        self.table[91] = dict(KERBEROS[91], analyzer="kerb_example")
+
+    def case(self, slug, stamp=None, measured=False):
+        d = make_case(self.root, slug, ["windows"])
+        with closing(sqlite3.connect(d / "entities" / "mapper.db")) as con, con:
+            if stamp is not None:
+                con.execute("CREATE TABLE mapper_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+                con.execute("INSERT INTO mapper_meta VALUES ('mapped_by_report', ?)", (str(stamp),))
+            con.execute("CREATE TABLE an_win (analyzer TEXT, run TEXT, n INTEGER, ver INTEGER)")
+            if measured:
+                con.execute("INSERT INTO an_win VALUES ('kerb_example', 'r1', 1, 1)")
+        return d
+
+    def flagged(self, d):
+        report_scope.flag_rebuild(d, 91, self.table)
+        return sorted(report_scope.rebuilds(d))
+
+    def test_the_scope_may_name_its_analyzer(self):
+        self.assertTrue(report_scope.valid(self.table[91]))
+
+    def test_windows_the_analyzer_never_measured_need_it_whatever_the_stamp(self):
+        self.assertEqual(self.flagged(self.case("case-a", stamp=91)), ["91"])
+
+    def test_windows_it_measured_do_not_need_it_even_in_a_store_from_before_the_stamp(self):
+        self.assertEqual(self.flagged(self.case("case-b", measured=True)), [])
+
+    def test_an_unchanged_case_is_not_read_again_on_each_open(self):
+        d = self.case("case-c", measured=True)
+        self.assertEqual(self.flagged(d), [])
+        self.assertGreater(self.typed.calls, 0)
+        self.typed.calls = 0
+        with mock.patch.object(report_scope, "facts", side_effect=AssertionError("read the facts again")):
+            self.assertEqual(self.flagged(d), [])
+        self.assertEqual(self.typed.calls, 0)
+        add_pull(d, "windows")                     # a new window, never measured: checked again, and due
+        self.assertEqual(self.flagged(d), ["91"])
+        self.assertGreater(self.typed.calls, 0)
+
 
 class RebuildPublishesOneSet(unittest.TestCase):
-    """#109: the rebuilt report is written beside the published one and swapped in as one set once all of it is
-    written; a late failure or a Stop leaves the published set as it was. The real analyzer entry point runs
-    in-process; only the analysis itself is stubbed."""
+    """#109, #113: each report is written whole into a generation folder of its own (entities/report/<gen>) and
+    published by one replace of a small pointer file (entities/report/current.json); readers resolve through it, so
+    the set they read is always one generation. A late failure or a Stop leaves the published set as it was. The real
+    analyzer entry point runs in-process; only the analysis itself is stubbed."""
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -426,9 +518,21 @@ class RebuildPublishesOneSet(unittest.TestCase):
             self.old[name] = f"old {name}"
             (self.ed / name).write_text(self.old[name], encoding="utf-8")
 
+    def folder(self):
+        """Where a reader finds the published set: the pointer's generation, else the flat files of an older case."""
+        ptr = self.ed / "report" / "current.json"
+        if ptr.is_file():
+            return self.ed / "report" / json.loads(ptr.read_text(encoding="utf-8"))["gen"]
+        return self.ed
+
     def published(self):
         from voyager import rebuild
-        return {n: (self.ed / n).read_text(encoding="utf-8") for n in rebuild.PUBLISHED if (self.ed / n).exists()}
+        f = self.folder()
+        return {n: (f / n).read_text(encoding="utf-8") for n in rebuild.PUBLISHED if (f / n).exists()}
+
+    def generations(self):
+        r = self.ed / "report"
+        return sorted(p.name for p in r.iterdir() if p.is_dir()) if r.is_dir() else []
 
     def analysis(self, workbook_fails=False):
         """The analyzer's stages stubbed, its own writing real; run through `python -m voyager.analyzers.run`."""
@@ -488,27 +592,79 @@ class RebuildPublishesOneSet(unittest.TestCase):
         self.assertIn("password of jdoe (K1)", got["incident_report.html"])
         self.assertNotIn("Example-Pass-1", got["incident_report.md"])
         self.assertEqual(sorted(p.name for p in self.ed.iterdir() if p.name.startswith(".")), [])
+        # published through the pointer: the older flat files are gone, one generation is left
+        self.assertNotEqual(self.folder(), self.ed)
+        self.assertFalse([n for n in rebuild.PUBLISHED if (self.ed / n).exists()])
+        self.assertEqual(self.generations(), [self.folder().name])
 
-    def test_a_swap_interrupted_between_files_is_finished_by_the_retry(self):
+    def test_the_switch_is_one_pointer_replace_and_a_failed_one_keeps_the_old_set(self):
+        """A1: the new set fully written, the switch itself failing: the old set is still read whole, never a mix."""
+        from voyager import common, rebuild
+        self.analysis()
+        real = common.write_json_atomic
+
+        def pointer_fails(path, obj, *a, **kw):
+            if Path(path).name == "current.json":
+                raise OSError(28, "no space left on device (example)")
+            return real(path, obj, *a, **kw)
+
+        with mock.patch.object(common, "write_json_atomic", pointer_fails), self.assertRaises(OSError):
+            rebuild.replace_report(self.inv)
+        self.assertEqual(self.published(), self.old)
+        # the retry publishes; the failed attempt's generation is cleared, only the published one is left
+        self.assertEqual(rebuild.replace_report(self.inv), {"e1"})
+        self.assertEqual(sorted(self.published()), sorted(rebuild.PUBLISHED))
+        self.assertEqual(self.generations(), [self.folder().name])
+
+    def test_an_unknown_file_in_an_old_generation_is_kept(self):
+        """A4 (#113): only the report's own files are cleared from a generation that is not published."""
+        orphan = self.ed / "report" / "g20200101000000-0badc0de"
+        orphan.mkdir(parents=True)
+        (orphan / "incident_report.html").write_text("cut short", encoding="utf-8")
+        (orphan / "unknown.txt").write_text("not ours", encoding="utf-8")
         from voyager import rebuild
         self.analysis()
-        names, keys = rebuild.stage_report(self.inv)
-        self.assertEqual(keys, {"e1"})
-        self.assertEqual(self.published(), self.old)                    # staged, nothing published yet
-        real, calls = rebuild._swap, []
+        rebuild.replace_report(self.inv)
+        self.assertFalse((orphan / "incident_report.html").exists())
+        self.assertEqual((orphan / "unknown.txt").read_text(encoding="utf-8"), "not ours")
 
-        def stopped(src, dst):
-            calls.append(dst.name)
-            if len(calls) == 2:
-                raise KeyboardInterrupt
-            real(src, dst)
+    def test_a_folder_not_made_for_this_report_is_refused_before_anything_changes(self):
+        """A4 (#113): a generation name already taken, or a report folder that is not a plain folder, stops the
+        report before it writes or removes anything."""
+        from voyager import rebuild
+        self.analysis()
+        taken = self.ed / "report" / "g20200101000000-0badc0de"
+        taken.mkdir(parents=True)
+        (taken / "incident_report.html").write_text("theirs", encoding="utf-8")
+        (taken / "unknown.txt").write_text("not ours", encoding="utf-8")
+        with mock.patch("voyager.published.new_name", return_value=taken.name), self.assertRaises(FileExistsError):
+            rebuild.replace_report(self.inv)
+        self.assertEqual((taken / "incident_report.html").read_text(encoding="utf-8"), "theirs")
+        self.assertEqual((taken / "unknown.txt").read_text(encoding="utf-8"), "not ours")
+        self.assertEqual(self.published(), self.old)
 
-        with mock.patch.object(rebuild, "_swap", stopped), self.assertRaises(KeyboardInterrupt):
-            rebuild.publish(self.inv, names)
-        rebuild.publish(self.inv, names)
-        got = self.published()
-        self.assertEqual(sorted(got), sorted(rebuild.PUBLISHED))
-        self.assertTrue(all(got[n] != self.old[n] for n in got))
+    def test_a_report_path_that_is_a_file_or_a_link_is_refused(self):
+        from voyager import rebuild
+        self.analysis()
+        (self.ed / "report").write_text("not a folder", encoding="utf-8")
+        with self.assertRaises(RuntimeError):
+            rebuild.replace_report(self.inv)
+        self.assertEqual((self.ed / "report").read_text(encoding="utf-8"), "not a folder")
+        self.assertEqual(self.published(), self.old)
+        (self.ed / "report").unlink()
+        try:
+            import _winapi
+        except ImportError:
+            return
+        elsewhere = self.inv / "elsewhere"
+        elsewhere.mkdir()
+        _winapi.CreateJunction(str(elsewhere), str(self.ed / "report"))
+        with self.assertRaises(RuntimeError):
+            rebuild.replace_report(self.inv)
+        self.assertEqual(list(elsewhere.iterdir()), [])
+        self.assertEqual(self.published(), self.old)
+        os.rmdir(self.ed / "report")
+
 
 
 class PublishedReportWhileRebuilding(unittest.TestCase):
@@ -551,6 +707,23 @@ class PublishedReportWhileRebuilding(unittest.TestCase):
         self.assertEqual((r.status_code, r.get_data(as_text=True)), (200, "published markdown"))
         self.assertEqual(self.client.get("/inv/case-windows/files/entities/incident_events.xlsx").status_code, 409)
         self.assertEqual(self.client.get("/inv/case-windows/files/entities/case.json").status_code, 409)
+
+    def test_the_published_generation_is_served_never_an_older_flat_file(self):
+        gen = self.ed / "report" / "g20261201000000-0000abcd"
+        gen.mkdir(parents=True)
+        (gen / "incident_report.html").write_text(_report(91), encoding="utf-8")
+        (self.ed / "report" / "current.json").write_text(json.dumps({"gen": gen.name}), encoding="utf-8")
+        r = self.client.get("/inv/case-windows/files/entities/incident_report.html")
+        self.assertEqual((r.status_code, r.get_data(as_text=True)), (200, _report(91)))
+        # the generation has no Markdown: the flat one of the set before is not served as this one's
+        self.assertEqual(self.client.get("/inv/case-windows/files/entities/incident_report.md").status_code, 404)
+
+    def test_the_overview_keeps_the_report_link_and_never_the_workbook(self):
+        r = self.client.get("/api/inv/case-windows")
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.json["rebuilding"])
+        self.assertEqual(r.json["report"], "entities/incident_report.html")
+        self.assertFalse(r.json.get("workbook"))
 
     def test_the_status_and_its_badge_are_served_without_the_stores(self):
         from voyager import storage_compact

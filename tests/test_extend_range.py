@@ -2,6 +2,7 @@
 multi-slice consumers, restart-safe pending resume, and the November + December end-to-end example).
 
 All timestamps are explicit UTC integer epochs; all values are invented RFC 5737 IPs / .example accounts."""
+from voyager import published
 import argparse
 import json
 import sqlite3
@@ -287,7 +288,7 @@ class ExtendBackwardsTests(unittest.TestCase):
             self.assertEqual(res["period"][1], T_DEC15 - 1)
             self.assertEqual(res["coverage"]["splunk_export"]["status"], "complete")
             out = incident.Incident().analyze((), ed, {"entities_dir": str(ed), "title": "Dec extended to Nov"})
-            md = (ed / "incident_report.md").read_text(encoding="utf-8")
+            md = published.path(ed, "incident_report.md").read_text(encoding="utf-8")
             self.assertIn("2026-11-01", md)
             self.assertIn("2026-12-14", md)
             self.assertIsNotNone(out)

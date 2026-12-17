@@ -92,7 +92,9 @@ def _case_results(fn):
         except wb.rebuild.ResultsBusy:
             p = kwargs.get("p")
             if fn.__name__ == "inv_file" and wb.archived_report(d, p):     # #128: no store is opened for it
-                return send_from_directory(str(d), p, as_attachment=p.endswith(".md"))
+                from voyager import published
+                f = published.path(d / "entities", p.split("/")[-1])
+                return send_from_directory(str(f.parent), f.name, as_attachment=p.endswith(".md"))
             return _while_rebuilding(fn.__name__, d, slug, kwargs) or _err(wb.rebuild.BUSY, 409)
         except wb.rebuild.ResultAccessError as e:
             return _err(e, 500)
@@ -104,11 +106,12 @@ def _while_rebuilding(name, d, slug, kwargs):
     published report, read whole so its swap is never held open, and the status with the rebuild badge, from
     their own small files. None for everything else: no store is opened."""
     if name == "inv_file":
+        from voyager import published
         want = os.path.normcase(os.path.normpath(d / kwargs.get("p", "")))
         for n in wb.rebuild.READABLE:
             if want == os.path.normcase(os.path.normpath(d / "entities" / n)):
                 try:
-                    data = (d / "entities" / n).read_bytes()
+                    data = published.path(d / "entities", n).read_bytes()
                 except FileNotFoundError:
                     abort(404)
                 if n.endswith(".md"):
@@ -291,6 +294,11 @@ def inv_file(slug, p):
         abort(404)
     if os.path.normcase(os.path.normpath(d / p)) == os.path.normcase(os.path.normpath(d / "entities" / _WORKBOOK)):
         return _send_workbook(d / "entities", _WORKBOOK)
+    from voyager import published
+    for n in published.NAMES:                       # the published set, read from its generation (#109)
+        if os.path.normcase(os.path.normpath(d / p)) == os.path.normcase(os.path.normpath(d / "entities" / n)):
+            f = published.path(d / "entities", n)
+            return send_from_directory(str(f.parent), n, as_attachment=n.endswith((".xlsx", ".csv", ".md")))
     return send_from_directory(str(d), p, as_attachment=p.endswith((".xlsx", ".csv", ".md")))
 
 
@@ -300,9 +308,10 @@ _WORKBOOK = "incident_events.xlsx"
 def _send_workbook(ed, download_name):
     """Audit A2/A3: the investigation's workbook, from a handle opened first and then checked to be the file the
     current generation wrote, so a later analysis replacing it is never served as this one's (409)."""
+    from voyager import published
     from voyager.analyzers.incident import workspace
     try:
-        fh = open(ed / _WORKBOOK, "rb")
+        fh = open(published.path(ed, _WORKBOOK), "rb")
     except FileNotFoundError:
         return _err("no workbook of this investigation yet", 404)
     current = workspace.workbook_current(ed, os.fstat(fh.fileno()))

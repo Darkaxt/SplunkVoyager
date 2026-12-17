@@ -119,7 +119,8 @@ def found_in(folder):
 def found(ed):
     """The report's rows (ref, value, verdict, shape), [] before the first report (cached by file signature)."""
     alt = _FOUND_IN.get()
-    p = alt / FOUND if alt is not None and (alt / FOUND).is_file() else Path(ed) / FOUND
+    from voyager import published
+    p = alt / FOUND if alt is not None and (alt / FOUND).is_file() else published.path(ed, FOUND)
     sig = _file_sig(p)
     if sig is None:
         return []
@@ -247,10 +248,12 @@ def auto_added(ed, prune_stale=False):
     clear passwords.
 
     Cached by file signatures (with a short WAL-churn TTL) so frequent polling never repeats SQLite scans."""
+    from voyager import published
     from voyager.analyzers.incident import creds
     ed_p = Path(ed)
+    found_path = published.path(ed_p, FOUND)
     case_sig = _file_sig(ed_p / "case.json")
-    found_sig = _file_sig(ed_p / FOUND)
+    found_sig = (str(found_path), _file_sig(found_path))
     db_sig = _file_sig(ed_p / "mapper.db")
     wal_sig = _file_sig(ed_p / "mapper.db-wal")
     base_sig = (case_sig, found_sig)
@@ -264,7 +267,6 @@ def auto_added(ed, prune_stale=False):
             return list(hit[3])
 
     case = _read(ed_p / "case.json", {})
-    found_path = ed_p / FOUND
     found_rows = found(ed_p) if found_path.is_file() else []
     by_val_fields = {}
     by_val_non_pw = set()

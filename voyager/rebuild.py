@@ -4,7 +4,6 @@ import json
 import math
 import os
 import re
-import shutil
 import sqlite3
 import subprocess
 import sys
@@ -14,15 +13,12 @@ import uuid
 from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 
-from voyager import jobrun, network_stream, owned_discard as owned, pivot_graph as pg, progress
+from voyager import jobrun, network_stream, owned_discard as owned, pivot_graph as pg, progress, published
 
 MARK = ".rebuild.json"
 # The last published report: kept through the rebuild (shown while it runs, and after a Stop or a failure), replaced
-# by the report the rebuild writes.
-PUBLISHED = ("incident_report.html", "incident_report.md", "incident_events.xlsx", "incident_facts.json",
-             "credentials_found.json")
-# In entities/: the rebuilt report, written whole here and only then published as one set (#109)
-STAGE = ".report-stage"
+# by the report the rebuild writes, which publishes its own generation (voyager/published.py, #109)
+PUBLISHED = published.NAMES
 # Readable while a rebuild holds the case (#110): the last published report, never a store
 READABLE = ("incident_report.html", "incident_report.md")
 REQUEST = ".rebuild-request.json"
@@ -663,7 +659,8 @@ def prepare(inv):
     if not entity and not networks:
         raise RuntimeError("No saved searches to rebuild")
     marks = _baselines(ed)
-    files = _database_files(ed, "mapper.db") + [ed / name for name in ("incident_events.xlsx.tmp", "report_check.json")]
+    files = _database_files(ed, "mapper.db") + [ed / name for name in ("incident_events.xlsx.tmp", "report_check.json",
+                                                                      "rebuild_mark.json")]
     for root in entity_roots:
         files += owned.search_files(root)
     for root, plan, stage in zip(roots, networks, stages):
@@ -801,57 +798,20 @@ def _restore(ed, marks):
         con.executemany("INSERT OR REPLACE INTO ws_baseline VALUES (?,?)", marks)
 
 
-def refresh(inv, out):
-    """The report step, its outputs written to `out`: the keys of the episodes it found."""
+def refresh(inv):
+    """The report step: the keys of the episodes it found. It writes its whole set into a generation of its own and
+    publishes it by one pointer replace (voyager/published.py), so a late failure or a Stop leaves the published set
+    as it was, readable as one (#109)."""
     from app.services.workbench import _report_step
     from voyager.analyzers.incident import workspace
-    subprocess.run(jobrun.resolve_argv(_report_step(inv)["argv"] + ["-o", str(out)]), check=True)
+    subprocess.run(jobrun.resolve_argv(_report_step(inv)["argv"]), check=True)
     snap = workspace.read(Path(inv) / "entities") or {}
     return {e["key"] for e in snap.get("episodes", [])}
 
 
-def stage_report(inv):
-    """Write the rebuilt report beside the published one (STAGE), never over it: (the names of the set it wrote,
-    its episode keys). A failure or a Stop leaves the published set as it was; the next attempt starts afresh."""
-    st = Path(inv) / "entities" / STAGE
-    if st.exists():
-        shutil.rmtree(st)
-    st.mkdir(parents=True)
-    keys = refresh(inv, st)
-    return sorted(n for n in PUBLISHED if (st / n).is_file()), keys
-
-
-def _swap(src, dst):
-    """One staged file over its published one. A reader of the published report reads it whole and closes it; on
-    Windows the move waits for that briefly."""
-    for _ in range(50):
-        try:
-            os.replace(src, dst)
-            return
-        except PermissionError:
-            time.sleep(0.1)
-    os.replace(src, dst)
-
-
-def publish(inv, names):
-    """The staged set (`names`, all written) swapped in as one: each staged file over its published one, a published
-    file the set lacks removed, then the stage. Resumable: a file already moved is not moved again."""
-    ed = Path(inv) / "entities"
-    st = ed / STAGE
-    for name in PUBLISHED:
-        if name not in names:
-            (ed / name).unlink(missing_ok=True)
-        elif (st / name).exists():
-            _swap(st / name, ed / name)
-    if st.exists():
-        shutil.rmtree(st)
-
-
 def replace_report(inv):
-    """Write the rebuilt report whole, then publish it over the last published one as one set (#109)."""
-    names, keys = stage_report(inv)
-    publish(inv, names)
-    return keys
+    """The rebuilt report, published over the last one as one set (#109)."""
+    return refresh(inv)
 
 
 def discard_file(p):
@@ -899,12 +859,7 @@ def run(inv, jid):
         if mark["phase"] == "report":
             progress.stage("Restoring baseline marks and writing the rebuilt report")
             _restore(ed, mark["baseline"])
-            names, keys = stage_report(inv)
-            mark.update(phase="publish", publish=names, keys=sorted(keys))
-            jobrun.write(p, mark)
-        progress.stage("Publishing the rebuilt report")
-        publish(inv, mark["publish"])
-        keys = set(mark["keys"])
+            keys = replace_report(inv)
         unmatched = [key for key, _ in mark["baseline"] if key not in keys]
         result = {"unmatched": unmatched, "unknown": mark["unknown"], "legacy_parts": mark["parts"]}
         jobrun.write(result_path, result)

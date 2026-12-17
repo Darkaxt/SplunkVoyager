@@ -1,6 +1,7 @@
 """Release 13.2 (O1-O4): one output. The page offers the Report (one self-contained file, the evolution graph inside)
 and the Workbook (one Excel file: findings, events, windows, logons, entities, network findings), the Graph tool and
 each network run's attack map; files earlier releases wrote stay on disk, unlinked. Invented fixtures only."""
+from voyager import published
 import json
 import re
 import sys
@@ -146,9 +147,9 @@ class OneOutputTest(unittest.TestCase):
             "credentials": [{"kind": "query", "site": "login.example", "masked": "se****", "requests": 3}]})
         cls.proc = run_incident(inv)
         ed = inv / "entities"
-        cls.raw = (ed / "incident_report.html").read_text(encoding="utf-8")
-        cls.md = (ed / "incident_report.md").read_text(encoding="utf-8")
-        cls.book = ed / "incident_events.xlsx"
+        cls.raw = published.path(ed, "incident_report.html").read_text(encoding="utf-8")
+        cls.md = published.path(ed, "incident_report.md").read_text(encoding="utf-8")
+        cls.book = published.path(ed, "incident_events.xlsx")
 
     @classmethod
     def tearDownClass(cls):

@@ -13,6 +13,7 @@ sys.path.insert(0, str(ROOT))
 
 from voyager import mapper_store as ms  # noqa: E402
 from voyager import splunk_export as se  # noqa: E402
+from voyager import published  # noqa: E402
 from voyager import storage_compact as sc  # noqa: E402
 from voyager.analyzers.anomalies import SCHEMA as ANOM_SCHEMA  # noqa: E402
 from voyager.analyzers.auth import report as auth_report  # noqa: E402
@@ -741,8 +742,8 @@ class StorageCompactTest(unittest.TestCase):
 
         opts = {"entities_dir": ed, "title": "Synthetic E2E"}
         Incident().analyze(None, ed, opts)
-        html_before = (ed / "incident_report.html").read_bytes()
-        md_before = (ed / "incident_report.md").read_bytes()
+        html_before = published.path(ed, "incident_report.html").read_bytes()
+        md_before = published.path(ed, "incident_report.md").read_bytes()
         self.assertIn(b"<h2>Credentials found</h2>", html_before)
         self.assertIn(b"## Credentials found", md_before)
 
@@ -755,8 +756,8 @@ class StorageCompactTest(unittest.TestCase):
         self.assertFalse((ed / "mapper.undo.db").exists())
 
         Incident().analyze(None, ed, opts)
-        html_after = (ed / "incident_report.html").read_bytes()
-        md_after = (ed / "incident_report.md").read_bytes()
+        html_after = published.path(ed, "incident_report.html").read_bytes()
+        md_after = published.path(ed, "incident_report.md").read_bytes()
 
         self.assertEqual(md_before, md_after, "incident_report.md changed after compaction!")
         self.assertEqual(html_before, html_after, "incident_report.html changed after compaction!")

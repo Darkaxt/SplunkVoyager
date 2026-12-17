@@ -16,6 +16,7 @@ Covers:
 
 Invented fixtures and RFC 5737 documentation IPs only.
 """
+from voyager import published
 import hashlib
 import json
 import shutil
@@ -428,7 +429,7 @@ class TemporalEvidenceModelTests(unittest.TestCase):
         (inv / "investigation.json").write_text('{"slug":"stored-v58","name":"Stored v58"}', encoding="utf-8")
         (ed / "case.json").write_text('{"seeds":[{"value":"acct_a"}]}', encoding="utf-8")
         (ed / "mapper.db").write_bytes(b"")
-        (ed / "incident_report.html").write_text(
+        published.path(ed, "incident_report.html").write_text(
             '<!doctype html><meta name="voyager-report" content="58"><title>Old v58</title>' + (" " * 600) + "</html>",
             encoding="utf-8",
         )
@@ -1210,7 +1211,7 @@ class TemporalEvidenceModelTests(unittest.TestCase):
         with mock.patch.object(behaviour, "write_behaviour", side_effect=sqlite3.OperationalError("disk full")):
             an.analyze(an.events(ed), ed, {"entities_dir": str(ed)})
         second = workspace.read_bundle(ed)
-        self.assertEqual(second["report"], incident.body_of((ed / "incident_report.html").read_text(encoding="utf-8")))
+        self.assertEqual(second["report"], incident.body_of(published.path(ed, "incident_report.html").read_text(encoding="utf-8")))
         self.assertIn("could not be saved", second["report"])
         self.assertNotEqual(second["generation"], first["generation"])
         self.assertFalse(second["proof"])                     # the stored proof is still the first analysis's
@@ -1257,8 +1258,8 @@ class TemporalEvidenceModelTests(unittest.TestCase):
         with mock.patch.object(temporal, "write_evidence", side_effect=sqlite3.OperationalError("disk I/O error")):
             an.analyze(an.events(ed), out, {"entities_dir": str(ed)})
 
-        md = (out / "incident_report.md").read_text(encoding="utf-8")
-        html_txt = (out / "incident_report.html").read_text(encoding="utf-8")
+        md = published.path(out, "incident_report.md").read_text(encoding="utf-8")
+        html_txt = published.path(out, "incident_report.html").read_text(encoding="utf-8")
         snap = workspace.read(ed)
         self.assertIsNotNone(snap)
         self.assertEqual((snap.get("coverage") or {}).get("temporal_evidence", {}).get("status"), "failed")
@@ -1289,8 +1290,8 @@ class TemporalEvidenceModelTests(unittest.TestCase):
         }
         with mock.patch.object(temporal.extract, "_scan_mapper_db_ro", return_value=err_scan):
             an.analyze(an.events(ed_c), out_c, {"entities_dir": str(ed_c)})
-        md_c = (out_c / "incident_report.md").read_text(encoding="utf-8")
-        html_c = (out_c / "incident_report.html").read_text(encoding="utf-8")
+        md_c = published.path(out_c, "incident_report.md").read_text(encoding="utf-8")
+        html_c = published.path(out_c, "incident_report.html").read_text(encoding="utf-8")
         snap_c = workspace.read(ed_c)
         self.assertIn("Not fully checked", md_c)
         self.assertIn("stored evidence could not be fully read", md_c)
@@ -2490,7 +2491,7 @@ class EncodedRevocationTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, tmp, True)
         inv = Path(tmp) / "v82"
         (inv / "entities").mkdir(parents=True)
-        (inv / "entities" / "incident_report.html").write_text(
+        published.path(inv / "entities", "incident_report.html").write_text(
             '<!doctype html><meta name="voyager-report" content="82"><title>Old</title>' + (" " * 600) + "</html>",
             encoding="utf-8",
         )

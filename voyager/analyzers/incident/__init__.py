@@ -108,10 +108,18 @@ class Incident(Analyzer):
         return iter(())
 
     def analyze(self, events, out_dir, options):
-        from voyager import cred_seeds
-        # the whole set goes to out_dir, its credential rows too, and its labels are read from them (#109)
-        with cred_seeds.found_in(out_dir):
-            return self._analyze(events, out_dir, options)
+        from voyager import cred_seeds, published
+        ed = Path(options["entities_dir"])
+        # written in place, the whole set goes to a generation folder of its own, published by one pointer replace
+        # once all of it is written (#109); an explicit other folder gets the files directly, as before
+        in_place = Path(out_dir).resolve() == ed.resolve()
+        out = published.begin(ed) if in_place else Path(out_dir)
+        # its credential rows go there too, and its labels are read from them, never the set it replaces
+        with cred_seeds.found_in(out):
+            result = self._analyze(events, out, options)
+        if in_place:
+            published.commit(ed, out)
+        return result
 
     def _analyze(self, events, out_dir, options):
         ed = Path(options["entities_dir"])
@@ -160,7 +168,7 @@ class Incident(Analyzer):
         tmp = out / "incident_events.xlsx.tmp"
         write_workbook(tmp, res, wins, ed, cmask, log=plog, snap=saved)
         os.replace(tmp, out / "incident_events.xlsx")
-        if Path(ed).resolve() in (out.resolve(), out.resolve().parent):     # in place, or staged to move there
+        if out.resolve().is_relative_to(Path(ed).resolve()):            # this case's own (published) workbook
             workspace.mark_workbook(ed, gen, os.stat(out / "incident_events.xlsx"))
         plog.emit(f"Stage 7/7 done in {plog.elapsed(t_wb)}")
         write_facts(out, res, lg_facts)

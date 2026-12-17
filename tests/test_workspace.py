@@ -2,6 +2,7 @@
 report is built on (key entities, episodes, the entities that link or drive them, the links, each source's series) in
 the investigation's mapper.db; the workspace and the export read only it. Marks of an episode as baseline are kept
 per investigation in the same store and survive a new analysis. Invented fixtures only (documentation addresses)."""
+from voyager import published
 import json
 import shutil
 import sys
@@ -46,7 +47,7 @@ class StoreTest(unittest.TestCase):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
     def test_the_episodes_are_the_reports(self):
-        md = (self.out / "incident_report.md").read_text(encoding="utf-8")
+        md = published.path(self.out, "incident_report.md").read_text(encoding="utf-8")
         self.assertEqual(sorted(self.eps, key=lambda n: int(n[1:])), [f"E{i}" for i in range(1, len(self.eps) + 1)])
         for n, e in self.eps.items():
             self.assertIn(f"### {n}: ", md)
@@ -445,7 +446,7 @@ class StoreTest(unittest.TestCase):
         self.assertFalse({e["id"]: e for e in workspace.read(self.ed)["episodes"]}["E10"]["marked"])
 
     def test_the_live_report_is_the_reports_own_body(self):
-        html = (self.out / "incident_report.html").read_text(encoding="utf-8")
+        html = published.path(self.out, "incident_report.html").read_text(encoding="utf-8")
         body = html[html.index("<body>") + len("<body>"):html.index("<script>")].strip()
         frag = workspace.read_report(self.ed)
         self.assertEqual(frag.strip(), body)                            # one renderer: the pane is the report
@@ -1363,7 +1364,7 @@ class RouteTest(unittest.TestCase):
         from unittest import mock
         from voyager.analyzers.incident import workspace
         ed = self.wb.core.INV_ROOT / "case" / "entities"
-        f = ed / "incident_events.xlsx"
+        f = published.path(ed, "incident_events.xlsx")
         routes = ("/inv/case/files/entities/incident_events.xlsx", "/inv/case/files/entities/INCIDENT_EVENTS.xlsx",
                   "/api/inv/case/workspace/export?what=workbook")
         for r in routes:

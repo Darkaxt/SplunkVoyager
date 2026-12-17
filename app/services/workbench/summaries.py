@@ -302,13 +302,15 @@ def _suggested_sig(d, bl):
         except OSError:
             pass
     bl_sig = (getattr(bl, "single_label", None), tuple(r[2] for r in getattr(bl, "rules", ()))) if bl else None
-    rep_sig = _file_sig(ed / "incident_report.html")
+    from voyager import published
+    rep = published.path(ed, "incident_report.html")
+    rep_sig = _file_sig(rep) and (str(rep), _file_sig(rep))
     # ws_snapshot is written alongside incident_report.html; omit mapper.db-wal once a report exists so
     # active Splunk pull writes do not thrash suggested_entities() on every poll.
     db_sig = None if rep_sig is not None else (_file_sig(ed / "mapper.db"), _file_sig(ed / "mapper.db-wal"))
     return (
         _file_sig(ed / "case.json"),
-        _file_sig(ed / "credentials_found.json"),
+        (str(published.path(ed, "credentials_found.json")), _file_sig(published.path(ed, "credentials_found.json"))),
         _file_sig(d / "credentials_unmapped.json"),
         rep_sig,
         db_sig,

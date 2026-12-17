@@ -1,6 +1,7 @@
 """Release 13 (K1-K5): a single report with everything. The incident report holds the evolution graph and the
 network analysis, and every job that changes what it tells writes it again. Invented fixtures only (documentation
 addresses, example domains)."""
+from voyager import published
 import json
 import re
 import sqlite3
@@ -92,10 +93,10 @@ class NetworkInReportTest(unittest.TestCase):
         make_network(cls.inv)
         cls.proc = run_incident(cls.inv)
         ed = cls.inv / "entities"
-        cls.raw = (ed / "incident_report.html").read_text(encoding="utf-8") if (ed / "incident_report.html").is_file() \
+        cls.raw = published.path(ed, "incident_report.html").read_text(encoding="utf-8") if published.path(ed, "incident_report.html").is_file() \
             else ""
         cls.html = text_of(cls.raw)
-        cls.md = (ed / "incident_report.md").read_text(encoding="utf-8") if (ed / "incident_report.md").is_file() \
+        cls.md = published.path(ed, "incident_report.md").read_text(encoding="utf-8") if published.path(ed, "incident_report.md").is_file() \
             else ""
 
     @classmethod
@@ -196,8 +197,8 @@ class GraphSectionTest(unittest.TestCase):
             make_network(inv)
             r = run_incident(inv)
             self.assertEqual(r.returncode, 0, r.stderr)
-            raw = (inv / "entities" / "incident_report.html").read_text(encoding="utf-8")
-            md = (inv / "entities" / "incident_report.md").read_text(encoding="utf-8")
+            raw = published.path(inv / "entities", "incident_report.html").read_text(encoding="utf-8")
+            md = published.path(inv / "entities", "incident_report.md").read_text(encoding="utf-8")
         self.assertNotIn("<iframe", raw)
         self.assertNotIn("Evolution graph", raw)
         tl = raw[raw.index("<h2>Timeline and episodes</h2>"):raw.index("<h2>Episodes</h2>")]
@@ -295,7 +296,7 @@ class PageTest(unittest.TestCase):
         (d / "jobs").mkdir(parents=True)
         (d / "entities").mkdir()
         (d / "entities" / "case.json").write_text(json.dumps({"seeds": [{"value": "203.0.113.9"}]}))
-        (d / "entities" / "incident_report.html").write_text("<html></html>")
+        published.path(d / "entities", "incident_report.html").write_text("<html></html>")
         (d / "investigation.json").write_text(json.dumps({"slug": "case", "name": "Case"}))
 
     @classmethod
@@ -386,10 +387,10 @@ class ReviewFixTest(unittest.TestCase):
         (self.d / "entities" / "case.json").unlink()
         make_network(self.d)
         self.wb._modify_job(self.d / "jobs" / "network-1", lambda j: j.update(status="done"))
-        (self.d / "entities" / "incident_report.html").write_text("old")
+        published.path(self.d / "entities", "incident_report.html").write_text("old")
         self.wb.delete_job("case", "network-1")
         self.assertEqual(self.jobs(), [])
-        self.assertFalse((self.d / "entities" / "incident_report.html").exists())
+        self.assertFalse(published.path(self.d / "entities", "incident_report.html").exists())
 
     def test_an_unreadable_store_skips_its_run(self):
         from voyager.analyzers.incident import network

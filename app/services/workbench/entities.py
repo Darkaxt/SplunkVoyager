@@ -70,14 +70,20 @@ def _analyzer_list(ed):
     for name, a in sorted(an.installed().items()):
         automatic = bool(getattr(a, "automatic", False))         # K1: no button, its files linked
         listed = getattr(a, "listed", True) and not automatic
-        if not listed and not automatic and not any((ed / f).is_file() for f in a.outputs):
+        if not listed and not automatic and not any(_output(ed, f).is_file() for f in a.outputs):
             continue
         out.append({"name": name, "title": a.title or name, "description": getattr(a, "description", "") or "",
                     "listed": listed, "automatic": automatic,
                     "broken": bool(a.broken), "error": a.error if a.broken else "",
                     "outputs": [{"file": f, "label": (getattr(a, "labels", None) or {}).get(f) or f"{a.title or name}: {f}",
-                                 "href": (ed / f).is_file() and f"entities/{f}"} for f in a.outputs]})
+                                 "href": _output(ed, f).is_file() and f"entities/{f}"} for f in a.outputs]})
     return out
+
+
+def _output(ed, f):
+    """An analyzer's output file; the report's own are read from its published generation (#109)."""
+    from voyager import published
+    return published.path(ed, f) if f in published.NAMES else Path(ed) / f
 
 
 def analyzers(slug):
@@ -217,7 +223,7 @@ def delete_entities(slug, values=None, include_creds=True, blacklist=None):
     case["groups"] = cleaned_groups
     _write(ed / "case.json", case)
     for f in entity_outputs():
-        (ed / f).unlink(missing_ok=True)
+        _output(ed, f).unlink(missing_ok=True)
     from voyager.analyzers import incident
     return _report_job(d, meta={"report": incident.REPORT_VERSION}, include_creds=include_creds)
 
@@ -240,11 +246,12 @@ def _has_report_input(d):
 
 
 def _drop_report(d):
-    from voyager import analyzers as an
+    from voyager import analyzers as an, published
     inc = an.installed().get("incident")
     for f in (inc.outputs if inc else ()):
         if Path(f).name == f:
             (d / "entities" / f).unlink(missing_ok=True)
+    published.drop(d / "entities")          # the published set, every generation of it
     from voyager.analyzers.incident import workspace
     workspace.clear(d / "entities")         # and no workspace of it
 

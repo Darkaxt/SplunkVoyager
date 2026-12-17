@@ -2,6 +2,7 @@
 credential, until no new one is found; such a value is named by its tag and shape everywhere but the report's
 Credentials found table (page, job log, folder names, logged searches, graph, the report's other sections, digest).
 Invented fixtures only (documentation addresses, example domains)."""
+from voyager import published
 import contextlib
 import hashlib
 import io
@@ -35,7 +36,7 @@ def write(p, obj):
 
 def case_with(ed, seeds, creds):
     write(Path(ed) / "case.json", {"seeds": seeds})
-    write(Path(ed) / "credentials_found.json", creds)
+    write(published.path(Path(ed), "credentials_found.json"), creds)
 
 
 class PendingTest(unittest.TestCase):
@@ -65,14 +66,14 @@ class PendingTest(unittest.TestCase):
     def test_a_value_with_spaces_is_searched_as_the_search_maps_it(self):
         # review of 13.3: the search maps the value stripped; pending kept the spaces, so the step never converged
         from voyager import cred_seeds
-        write(self.ed / "credentials_found.json", found((f" {CLEAR} ", "in clear")))
+        write(published.path(self.ed, "credentials_found.json"), found((f" {CLEAR} ", "in clear")))
         self.assertEqual(cred_seeds.pending(self.ed), [CLEAR])
         write(self.ed / "case.json", {"seeds": [{"value": CLEAR, "kind": "credential"}]})
         self.assertEqual(cred_seeds.pending(self.ed), [])
 
     def test_no_report_yet_nothing_pending(self):
         from voyager import cred_seeds
-        (self.ed / "credentials_found.json").unlink()
+        published.path(self.ed, "credentials_found.json").unlink()
         self.assertEqual(cred_seeds.pending(self.ed), [])
 
     def test_cloud_secret_access_keys_never_auto_seeded_and_previously_seeded_ones_pruned(self):
@@ -155,7 +156,7 @@ class LoopTest(unittest.TestCase):
             if name == "report":
                 rounds["n"] += 1
                 if rounds["n"] == 1 and report_adds:
-                    write(self.ed / "credentials_found.json",
+                    write(published.path(self.ed, "credentials_found.json"),
                           found((CLEAR, "in clear"), (SHORT, "in clear"), (report_adds, "in clear")))
             return 0
         return run
@@ -174,7 +175,7 @@ class LoopTest(unittest.TestCase):
                 self.assertNotIn(v, " ".join(c))
 
     def test_nothing_pending_runs_nothing(self):
-        write(self.ed / "credentials_found.json", found((SHORT, "in clear"), (HMAC, "hashed")))
+        write(published.path(self.ed, "credentials_found.json"), found((SHORT, "in clear"), (HMAC, "hashed")))
         self.assertEqual(self.loop(self.fake()), 0)
         self.assertEqual(self.calls, [])
 
@@ -573,7 +574,7 @@ class WorkbenchTest(unittest.TestCase):
     def test_opening_queues_suggested_credentials_instead_of_auto_searching(self):
         from voyager.analyzers import incident
         res = {"period": [None, None], "hits": [], "findings": []}
-        (self.ed / "incident_report.html").write_text(
+        published.path(self.ed, "incident_report.html").write_text(
             incident.render_html("Case", res, incident.build(res, set())), encoding="utf-8")
         write(self.ed / "case.json", {"seeds": [{"value": "203.0.113.9", "slug": "01_ip", "done": True}]})
         # Current report + pending password does NOT auto-trigger a Splunk search
@@ -730,9 +731,9 @@ class OutputsTest(unittest.TestCase):
         cls.r1 = run_incident(cls.inv)                                  # writes credentials_found.json
         cls.r2 = run_incident(cls.inv)                                  # the report, the value mapped
         # spec R13: the entity list is the workbook's Entities sheet, read from mapper.db
-        cls.g = json.dumps(list(xlsx.read_rows(cls.ed / "incident_events.xlsx", "Entities")))
-        cls.html = (cls.ed / "incident_report.html").read_text(encoding="utf-8")
-        cls.md = (cls.ed / "incident_report.md").read_text(encoding="utf-8")
+        cls.g = json.dumps(list(xlsx.read_rows(published.path(cls.ed, "incident_events.xlsx"), "Entities")))
+        cls.html = published.path(cls.ed, "incident_report.html").read_text(encoding="utf-8")
+        cls.md = published.path(cls.ed, "incident_report.md").read_text(encoding="utf-8")
 
     @classmethod
     def tearDownClass(cls):
@@ -743,7 +744,7 @@ class OutputsTest(unittest.TestCase):
         self.assertEqual(self.r2.returncode, 0, self.r2.stderr[-2000:])
 
     def test_credentials_file(self):
-        rows = json.loads((self.ed / "credentials_found.json").read_text(encoding="utf-8"))
+        rows = json.loads(published.path(self.ed, "credentials_found.json").read_text(encoding="utf-8"))
         row = next(r for r in rows if r["value"] == self.secret)
         self.assertEqual(row["verdict"], "in clear")
         self.assertRegex(row["ref"], r"^K\d+$")

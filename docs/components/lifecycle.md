@@ -142,22 +142,36 @@ Jobs run detached in `voyager.jobrun`; this package creates, queues, launches, s
   bump in scope regenerates the case. A rebuild discards the mark.
 - **Rebuild for new modules**: an entry may add `"rebuild": True` and `"module": "<name>"` when its module needs
   records discarded at ingest, which only the investigation's rebuild brings back. Each version's own scope decides
-  (unknown facts count as affected). The need is decided from the version whose code mapped the case's oldest
-  records (`mapper_meta.mapped_by_report`, kept at its minimum by every mapping; a store from before that record
-  counts as `report_scope.UNSTAMPED`, version 90), never from the report file, which may be missing, cut short or
-  already rewritten (#111); a case mapped once the module existed is never flagged. Such a case is still
+  (unknown facts count as affected). The need is never decided from the report file, which may be missing, cut
+  short or already rewritten (#111). When the entry names its typed analyzer (`"analyzer": "<name>"`, installed),
+  that analyzer's own window record decides: the case needs it while it holds committed windows the analyzer did not
+  measure, or measured under an older `selection_version` (its `coverage()` skipped count, from `an_win`). Otherwise
+  the version whose code mapped the case's oldest records decides (`mapper_meta.mapped_by_report`, kept at its
+  minimum by every mapping; a store from before that record, including one whose first stamp comes from a later
+  pull beside earlier windows, counts as `report_scope.UNSTAMPED`, version 90); a case mapped once the module
+  existed is never flagged. The check is marked in `entities/rebuild_mark.json` (version, the evidence fingerprint
+  `report_scope.state`, the named analyzers' selection versions): an unchanged case is not read again on each
+  open; a new pull, re-parse or version change checks it again. Such a case is still
   regenerated with what its stored records allow, and the need is recorded first, on every refresh, in
   `entities/rebuild_check.json` (`{version: {"version", "job", "state"}}`). The case
   shows "Rebuild needed for <module>"; nothing is queued automatically, because a rebuild deletes local results,
   some maybe past Splunk retention. The owner's click opens the existing confirmation and `start_rebuild`, whose
   job is recorded for every version waiting. A failed or refused rebuild shows its error and is never retried by
   itself; a completed one settles the record and clears the badge.
-- A rebuild keeps the published report (`rebuild.PUBLISHED`: the report, workbook, facts and
-  `credentials_found.json`) out of its discard. Its report step writes the whole new set to `entities/.report-stage`
-  (`-o`; the analyzer's credential rows go there too, and its labels are read from them), and only once all of it
-  is written does the job record it (phase `publish`) and move each file over its published one, removing a
-  published file the new set lacks; a publish interrupted between files is finished by the retry. A late failure
-  or a Stop leaves the published set as it was (#109).
+- **Published report generations** (`voyager/published.py`, #109, #113): every report run in place writes its
+  whole set (`published.NAMES`: the report, workbook, facts and `credentials_found.json`; its credential labels
+  are read from the rows it writes) into a fresh folder of its own, `entities/report/<gen>/`, and publishes it with
+  one atomic replace of `entities/report/current.json` (`{"gen": <gen>}`). Every reader (file links and routes, the
+  workbook download, the credential rows, the report stamp, the overview, cache signatures) resolves through the
+  pointer, so a late failure or a Stop leaves the previous set readable as one; a case with no pointer (from
+  before) reads its flat files in `entities/` until its next report, which then removes them. The previous
+  generation is cleared only after the pointer moved. A run refuses, before changing anything, when
+  `entities/report` is not a plain folder (a file or a link) or its new generation's name is already taken.
+  Clearing never follows a link and removes only the report's own files (and their writers' temporary files) from
+  a generation that is not published; any other file stays, and so does its folder. Same volume, nothing copied.
+- A rebuild keeps the published report (`rebuild.PUBLISHED` = `published.NAMES`, and `entities/report/`) out of its
+  discard; its report step publishes a generation as above.
 - While a rebuild holds the case (running, or stopped or failed part-way), only the published report
-  (`rebuild.READABLE`: HTML and Markdown, read whole) and the storage summary's status with the rebuild badge
+  (`rebuild.READABLE`: HTML and Markdown, read whole from the published generation), the overview's Report link
+  (a file check only; the workbook is not offered) and the storage summary's status with the rebuild badge
   (`rebuild_summary`, small files only) are served; every store stays closed (409) (#110).

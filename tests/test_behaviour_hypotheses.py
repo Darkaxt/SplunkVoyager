@@ -5,6 +5,7 @@ strict zero look-ahead (including future bins), and stored v59 regeneration.
 
 Invented fixtures and RFC 5737 IPs only.
 """
+from voyager import published
 import json
 import shutil
 import sqlite3
@@ -520,8 +521,8 @@ class StageDBehaviourAndHypothesesTests(unittest.TestCase):
         an = analyzers.discover(None)["incident"]
         an.analyze(an.events(ed), out, {"entities_dir": str(ed)})
 
-        md = (out / "incident_report.md").read_text(encoding="utf-8")
-        html_txt = (out / "incident_report.html").read_text(encoding="utf-8")
+        md = published.path(out, "incident_report.md").read_text(encoding="utf-8")
+        html_txt = published.path(out, "incident_report.html").read_text(encoding="utf-8")
         snap = workspace.read(ed)
         self.assertIsNotNone(snap)
         self.assertIn("behaviour", snap)
@@ -687,7 +688,7 @@ class StageDBehaviourAndHypothesesTests(unittest.TestCase):
         con.close()
 
         # Write a STALE v59 incident_report.html on disk
-        (ed / "incident_report.html").write_text(
+        published.path(ed, "incident_report.html").write_text(
             '<!doctype html><meta name="voyager-report" content="59"><title>Stale v59</title>'
             + (" " * 600) + "</html>",
             encoding="utf-8",
@@ -704,8 +705,8 @@ class StageDBehaviourAndHypothesesTests(unittest.TestCase):
         an.analyze(an.events(ed), ed, {"entities_dir": str(ed), "title": "Refreshed v60"})
 
         self.assertTrue(wb._report_is_valid_current(inv, incident.REPORT_VERSION))
-        html_txt = (ed / "incident_report.html").read_text(encoding="utf-8")
-        md_txt = (ed / "incident_report.md").read_text(encoding="utf-8")
+        html_txt = published.path(ed, "incident_report.html").read_text(encoding="utf-8")
+        md_txt = published.path(ed, "incident_report.md").read_text(encoding="utf-8")
         self.assertIn(f'<meta name="voyager-report" content="{incident.REPORT_VERSION}">', html_txt)
         self.assertIn("Severity ", md_txt)
 
@@ -1231,7 +1232,7 @@ class StageDBehaviourAndHypothesesTests(unittest.TestCase):
         inv_v61 = Path(tmp_v61) / "v61"
         ed_v61 = inv_v61 / "entities"
         ed_v61.mkdir(parents=True)
-        (ed_v61 / "incident_report.html").write_text(
+        published.path(ed_v61, "incident_report.html").write_text(
             '<!doctype html><meta name="voyager-report" content="61"><title>Old</title>' + (" " * 600) + "</html>",
             encoding="utf-8",
         )
@@ -1312,7 +1313,7 @@ class StageDBehaviourAndHypothesesTests(unittest.TestCase):
 
         # REPORT_VERSION >= 63 rejects stored v62 report
         self.assertGreaterEqual(incident.REPORT_VERSION, 63)
-        (ed / "incident_report.html").write_text(
+        published.path(ed, "incident_report.html").write_text(
             '<!doctype html><meta name="voyager-report" content="62"><title>Old</title>' + (" " * 600) + "</html>",
             encoding="utf-8",
         )
@@ -1918,7 +1919,7 @@ class StageDBehaviourAndHypothesesTests(unittest.TestCase):
         inv_v63 = Path(tmp_v63) / "v63"
         ed_v63 = inv_v63 / "entities"
         ed_v63.mkdir(parents=True)
-        (ed_v63 / "incident_report.html").write_text(
+        published.path(ed_v63, "incident_report.html").write_text(
             '<!doctype html><meta name="voyager-report" content="63"><title>Old</title>' + (" " * 600) + "</html>",
             encoding="utf-8",
         )
@@ -2338,7 +2339,7 @@ class StageDBehaviourAndHypothesesTests(unittest.TestCase):
         inv_v64 = Path(tmp_v64) / "v64"
         ed_v64 = inv_v64 / "entities"
         ed_v64.mkdir(parents=True)
-        (ed_v64 / "incident_report.html").write_text(
+        published.path(ed_v64, "incident_report.html").write_text(
             '<!doctype html><meta name="voyager-report" content="64"><title>Old</title>' + (" " * 600) + "</html>",
             encoding="utf-8",
         )
@@ -2580,7 +2581,7 @@ class StageDBehaviourAndHypothesesTests(unittest.TestCase):
         inv_v65 = Path(tmp_v65) / "v65"
         ed_v65 = inv_v65 / "entities"
         ed_v65.mkdir(parents=True)
-        (ed_v65 / "incident_report.html").write_text(
+        published.path(ed_v65, "incident_report.html").write_text(
             '<!doctype html><meta name="voyager-report" content="65"><title>Old</title>' + (" " * 600) + "</html>",
             encoding="utf-8",
         )
@@ -2958,7 +2959,7 @@ class StageDBehaviourAndHypothesesTests(unittest.TestCase):
         inv_v66 = Path(tmp_v66) / "v66"
         ed_v66 = inv_v66 / "entities"
         ed_v66.mkdir(parents=True)
-        (ed_v66 / "incident_report.html").write_text(
+        published.path(ed_v66, "incident_report.html").write_text(
             '<!doctype html><meta name="voyager-report" content="66"><title>Old</title>' + (" " * 600) + "</html>",
             encoding="utf-8",
         )
@@ -3389,7 +3390,7 @@ class StageDBehaviourAndHypothesesTests(unittest.TestCase):
         inv_v67 = Path(tmp_v67) / "v67"
         ed_v67 = inv_v67 / "entities"
         ed_v67.mkdir(parents=True)
-        (ed_v67 / "incident_report.html").write_text(
+        published.path(ed_v67, "incident_report.html").write_text(
             '<!doctype html><meta name="voyager-report" content="67"><title>Old</title>' + (" " * 600) + "</html>",
             encoding="utf-8",
         )

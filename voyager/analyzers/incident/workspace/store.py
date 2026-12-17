@@ -360,7 +360,8 @@ _REPORT_STAMP = re.compile(rb'<meta name="voyager-report" content="([1-9][0-9]{0
 def report_file_stamp(ed):
     """The standalone report's own version/completion and local file identity, without reading its body."""
     try:
-        with (Path(ed) / "incident_report.html").open("rb") as fh:
+        from voyager import published
+        with published.path(ed, "incident_report.html").open("rb") as fh:
             st = os.fstat(fh.fileno())
             match = _REPORT_STAMP.search(fh.read(4096))
             fh.seek(max(0, st.st_size - 512))

@@ -7,8 +7,8 @@ import os
 import time
 
 from voyager import voyager_settings
-from voyager import common, rebuild
-from .core import _keepalive, _keepalive_url, _now, _read, _requests_path, _write, slugify
+from voyager import common, published, rebuild
+from .core import _case_writer, _keepalive, _keepalive_url, _now, _read, _requests_path, _write, slugify
 from . import core as _core, entities as _entities, findings as _findings, jobs as _jobs, summaries as _summaries
 
 
@@ -63,10 +63,15 @@ def get_investigation(slug):
         with rebuild.result_access(d, "loading the investigation overview"):
             return _investigation_results(slug, d, inv, jobs)
     except (rebuild.ResultsBusy, rebuild.ResultAccessError):
-        # Keep the ordinary job controls visible, but do not open stores being replaced.
-        inv.update(network=[], entities={"seeds": [], "suggested": [], "analyzers": []}, rebuilding=True)
-        inv["report"] = archived_report(d, "entities/incident_report.html") and "entities/incident_report.html"
+        # Keep the ordinary job controls visible, but do not open stores being replaced. The published report stays
+        # readable (#110), from a file check only; the workbook is checked against the store, so it is not offered.
+        inv.update(network=[], entities={"seeds": [], "suggested": [], "analyzers": []}, rebuilding=True,
+                   report=_report_link(d / "entities"), workbook=False)
         return inv
+
+
+def _report_link(ed):
+    return published.path(ed, "incident_report.html").is_file() and "entities/incident_report.html"
 
 
 STANDALONE_REPORT = ("entities/incident_report.html", "entities/incident_report.md")
@@ -77,7 +82,8 @@ def archived_report(d, rel):
     rebuild's checkpoint. It is one complete file, written whole, so no store is opened; nothing runs on an archived
     case, and a rebuild still exiting keeps it closed."""
     from voyager import archive
-    return (rel in STANDALONE_REPORT and (d / rel).is_file() and archive.archived(d) is not None
+    return (rel in STANDALONE_REPORT and published.path(d / "entities", rel.split("/")[-1]).is_file()
+            and archive.archived(d) is not None
             and not rebuild.pending_job(d))
 
 
@@ -116,8 +122,8 @@ def _investigation_results(slug, d, inv, jobs):
     inv["network"] = net
     ed = d / "entities"
     # O3: the page opens two files, the report and the workbook; other files stay on disk, unlinked
-    inv["report"] = (ed / "incident_report.html").is_file() and "entities/incident_report.html"     # K1
-    inv["workbook"] = (ed / "incident_events.xlsx").is_file() and "entities/incident_events.xlsx"
+    inv["report"] = _report_link(ed)                                                                  # K1
+    inv["workbook"] = published.path(ed, "incident_events.xlsx").is_file() and "entities/incident_events.xlsx"
     case = _read(ed / "case.json", {"seeds": []})
     seeds = case.get("seeds", [])
     # each summary is bound to what it is computed from (the fingerprints its own cache uses): seeds and the
@@ -204,8 +210,8 @@ def investigation_shell(slug):
     inv.setdefault("slug", slug)
     _archive_view(d, inv)
     ed = d / "entities"
-    inv["report"] = (ed / "incident_report.html").is_file() and "entities/incident_report.html"
-    inv["workbook"] = (ed / "incident_events.xlsx").is_file() and "entities/incident_events.xlsx"
+    inv["report"] = _report_link(ed)
+    inv["workbook"] = published.path(ed, "incident_events.xlsx").is_file() and "entities/incident_events.xlsx"
     case = _read(ed / "case.json", {"seeds": []}) or {}
     inv["entities"] = {"seeds": [s for s in case.get("seeds") or () if isinstance(s, dict) and s.get("value")],
                        "analyzers": [{k: v for k, v in a.items() if k != "outputs"} for a in _entities._analyzer_list(ed)]}

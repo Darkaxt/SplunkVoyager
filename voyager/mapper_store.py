@@ -815,11 +815,18 @@ class RawSink(_Sink):
                 (run, ver_json, now_ts),
             )
             # the report version whose code mapped the store's oldest records: what a new module's rebuild is
-            # decided from (#111)
+            # decided from (#111). A store with windows from before this record was mapped by older code first.
+            from voyager import report_scope
             from voyager.analyzers import incident
+            ver = int(incident.REPORT_VERSION)
+            if not con.execute("SELECT 1 FROM mapper_meta WHERE key = 'mapped_by_report'").fetchone() and (
+                    con.execute("SELECT EXISTS (SELECT 1 FROM window_parsers WHERE NOT (run = ? AND n = ?))",
+                                (run, int(w["n"]))).fetchone()[0]
+                    or con.execute("SELECT EXISTS (SELECT 1 FROM run_parsers WHERE run != ?)", (run,)).fetchone()[0]):
+                ver = min(ver, report_scope.UNSTAMPED)
             con.execute("INSERT INTO mapper_meta (key, value) VALUES ('mapped_by_report', ?) ON CONFLICT (key) "
                         "DO UPDATE SET value = CAST(min(CAST(value AS INTEGER), CAST(excluded.value AS INTEGER)) "
-                        "AS TEXT)", (str(int(incident.REPORT_VERSION)),))
+                        "AS TEXT)", (str(ver),))
             self._meta_stamped = True
         if self.cov or self.typed or self.dead:
             self._write_cov(con, run, w)
