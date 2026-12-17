@@ -574,12 +574,22 @@ def cmd_seeds(args):
             gid0 = sd["group"]
             peers = [s for s in case["seeds"] if s.get("group") == gid0]
             if not _group_has_progress(args.case, gid0) and not any(p.get("done") for p in peers):
+                # Its folder goes, and with it the bounds a legacy stage 1 recorded: the definition (kept, or
+                # recovered now) stays with every member, which are searched again together (#97)
+                g0 = (case.get("groups") or {}).get(gid0) or {}
+                if not g0.get("search") and g0:
+                    _legacy_group_search(args, case, g0, peers, Path(args.case) / "groups" / gid0 / "stage1")
+                kept = g0.get("search")
                 for p in peers:
                     p.pop("group", None)
                     p.pop("gi", None)
+                    if kept and not p.get("search"):
+                        p["search"] = dict(kept)
                 (case.get("groups") or {}).pop(gid0, None)
                 shutil.rmtree(Path(args.case) / "groups" / gid0, ignore_errors=True)
-                new.append(sd)
+                for p in (peers if kept else [sd]):
+                    if p not in new:
+                        new.append(p)
             else:
                 resume.add(gid0)                       # searched with others with progress: resume that search
         elif sd and (Path(args.case) / "seeds" / sd["slug"] / "stage1").is_dir():
@@ -726,11 +736,12 @@ def legacy_definition(cdir, case, sd):
     """(definition, None) of the search a seed was made with: kept with it (or its group) since Release 19.1;
     before that, the bounds its stage-1 search recorded and the options of the job that searched it. (None, what
     is missing) when either was not recorded: such a search cannot be made again exactly, so it is left alone."""
-    if sd.get("search"):
-        return dict(sd["search"]), None
     g = (case.get("groups") or {}).get(sd.get("group") or "")
-    if g and g.get("search"):
-        return dict(g["search"]), None
+    for o in (sd.get("search"), g.get("search") if g else None):
+        if o and o.get("assumed"):
+            return None, "the options it was searched with (only assumed when it was resumed)"
+        if o:
+            return dict(o), None
     d = Path(cdir) / ("groups" if sd.get("group") else "seeds") / (sd.get("group") or sd.get("slug", "")) / "stage1"
     bounds = None
     try:
@@ -1368,14 +1379,17 @@ def _searched_span(o, stage1):
 def _legacy_group_search(args, case, g, members, stage1):
     """The search of a group made before Release 19.1, which kept only its seeds' bounds (often relative, "-7d"):
     the definition legacy_definition recovers (stage-1 bounds and the options of the job that made it), else this
-    job's options over the bounds its stage 1 recorded, else, never searched, over its bounds read now, as it is
+    job's options, marked assumed, over the bounds its stage 1 recorded, else, never searched, over its bounds read
+    now, as it is
     searched now. Kept with the group (saved before any reset), so a stage 1 reset later (members changed) searches
     the same span again. A stage 1 that recorded no bounds leaves its span unknown: nothing is kept, as before."""
     o, _ = legacy_definition(args.case, case, members[0])
     if o is None:
         span = _searched_span({}, stage1)
         if span:
-            o = {**search_definition(args, None, None), "earliest": span[0], "latest": span[1]}
+            # the span is the one searched; the options are this job's, assumed: a replay that must repeat the
+            # original search (rebuild, recreate) never takes them for the recorded ones (legacy_definition)
+            o = {**search_definition(args, None, None), "earliest": span[0], "latest": span[1], "assumed": True}
         elif not (Path(stage1) / "manifest.json").exists():
             o = search_definition(args, g["earliest"], g["latest"])
         else:

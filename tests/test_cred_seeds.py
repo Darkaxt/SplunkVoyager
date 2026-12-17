@@ -394,6 +394,61 @@ class SeedSearchTest(unittest.TestCase):
             later, _ = self._run_group(ed, gid, rc=1)
             self.assertEqual(later, first)
 
+    def _seeds(self, ed, iocs, rc=1):
+        """The supported retry: `seeds` over the same values, its stage-1 search interrupted (rc) as asked."""
+        from voyager import pivot_graph
+        calls = []
+
+        def fake_export(args, query, out_dir, earliest, latest, chunk, fmt, masks=(), **kw):
+            calls.append((Path(out_dir).name, earliest, latest))
+            return rc
+
+        ns = pivot_graph.argparse.Namespace(
+            case=str(ed), iocs=list(iocs), incomplete=False, credentials=False, reset_range=False,
+            base_search="", earliest="-7d", latest="now", chunk_stage1="1d", no_variants=True, dry_run=False,
+            stage1_only=False, include=[], max_events=500000, min_window_events=1, max_window_events=50000,
+            gap_hours=4,
+        )
+        out = io.StringIO()
+        with mock.patch.object(pivot_graph, "run_export", fake_export), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(out), self.assertRaises(SystemExit):
+            pivot_graph.cmd_seeds(ns)
+        return calls, json.loads((ed / "case.json").read_text())
+
+    def test_a_reset_then_interrupted_legacy_search_is_retried_over_its_original_span(self):
+        """Reset (members changed), interrupted before any stage-1 progress, retried: the zero-progress retry keeps
+        the team and the span the group was first searched over, never "-7d" read again."""
+        from voyager import pivot_graph
+        with tempfile.TemporaryDirectory() as tmp:
+            ed, gid = self._legacy_group(tmp, {"query_sha256": "old", "earliest": 1795300000,
+                                               "latest": 1795900000,
+                                               "windows": [{"state": "done"}, {"state": "pending"}]})
+            case = json.loads((ed / "case.json").read_text())
+            case["seeds"].append({"value": "198.51.100.7", "slug": "02_ip", "group": gid, "gi": 1,
+                                  "earliest": "-7d", "latest": "now"})
+            case["groups"][gid]["values"].append("198.51.100.7")
+            write(ed / "case.json", case)
+            first, _ = self._seeds(ed, ["203.0.113.9"])
+            self.assertEqual(first, [("stage1", "1795300000", "1795900000")])     # the reset, then interrupted
+            again, case = self._seeds(ed, ["203.0.113.9"])
+            self.assertEqual(again, [("stage1", "1795300000", "1795900000")])
+            groups = {s.get("group") for s in case["seeds"]}
+            self.assertEqual(len(groups), 1)                                    # the same team, together
+            g = case["groups"][groups.pop()]
+            self.assertEqual((g["search"]["earliest"], g["search"]["latest"]), (1795300000, 1795900000))
+            # its options were assumed from the job that resumed it: never offered as the original search
+            self.assertTrue(g["search"].get("assumed"))
+            got, why = pivot_graph.legacy_definition(ed, case, case["seeds"][0])
+            self.assertIsNone(got)
+            self.assertIn("assumed", why)
+
+    def test_a_legacy_search_with_only_pending_windows_keeps_its_planned_span(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ed, gid = self._legacy_group(tmp, {"query_sha256": "old", "earliest": 1795300000,
+                                               "latest": 1795900000, "windows": [{"state": "pending"}]})
+            calls, _ = self._seeds(ed, ["203.0.113.9"])
+            self.assertEqual(calls, [("stage1", "1795300000", "1795900000")])
+
 
 class WorkbenchTest(unittest.TestCase):
     """Y1, Y2: the step ends the entities jobs; the page names a credential by its tag; unmapping works by it."""
