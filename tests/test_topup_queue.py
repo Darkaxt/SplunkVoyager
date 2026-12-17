@@ -509,3 +509,13 @@ def test_each_version_settles_on_its_own(root):
     assert rec[str(V)] == {"version": V, "job": jid, "state": "done"}
     assert (rec[str(V2)]["state"], rec[str(V2)]["left"]) == ("partial", {"windows": 2})
     assert wb.jobs._spawn.call_count == 1
+
+
+def test_the_case_notice_says_the_update_fetches_the_launch_records_and_never_asks_for_a_rebuild():
+    """Manager (owner complaint): the case-level command-history notice says the automatic top-up fetches the
+    missing launch records; it never tells the owner to rebuild."""
+    js = (Path(__file__).parent.parent / "app" / "static" / "js" / "workbench.js").read_text(encoding="utf-8")
+    a = js.index("if (rs.command_history_gap")
+    notice = js[a:js.index("box.textContent", a)]
+    assert "automatic update" in notice and "launch records" in notice
+    assert "Rebuild" not in notice and "rebuild" not in notice.replace("rs.rebuild", "").replace("rebuilding", "")
