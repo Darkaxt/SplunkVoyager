@@ -8,14 +8,24 @@ from ipaddress import ip_address
 from voyager.families.base import Family, unwrap
 
 _EXEC_SYSCALLS = frozenset({"execve", "execveat"})
+_LOGIN_SESSION_ACTORS = frozenset({
+    # SSH & remote login daemons
+    "sshd", "sshd-session", "dropbear", "telnetd", "in.telnetd", "rlogind", "in.rlogind", "rshd", "in.rshd",
+    # Local / console / session login programs
+    "login", "agetty", "getty", "mingetty", "systemd-logind",
+    # Display managers & session workers
+    "gdm", "gdm-password", "gdm-session-worker", "gdm3",
+    "lightdm", "sddm", "sddm-helper", "xdm", "kdm", "lxdm", "mdm", "slim", "greetd",
+})
 
 
 def process_purpose(program=None, process=None):
     """Shared process/program purpose classifier for Unix.facts() and Linux session indexing.
-    Returns 'sudo', 'cron', or 'other': sudo/cron wrappers never open/close host login sessions and sudo
-    requests/auth are neither host logons nor confirmed execution."""
+    Returns 'login', 'sudo', 'cron', or 'other'."""
     prog = str(program or "").strip().lower()
     proc = str(process or "").strip().rsplit("/", 1)[-1].lower()
+    if prog in _LOGIN_SESSION_ACTORS or proc in _LOGIN_SESSION_ACTORS:
+        return "login"
     if prog in ("sudo", "sudo-i") or proc in ("sudo", "sudoedit"):
         return "sudo"
     if prog in ("cron", "crond") or proc in ("cron", "crond"):
@@ -24,8 +34,10 @@ def process_purpose(program=None, process=None):
 
 
 def is_login_session_actor(program=None, process=None):
-    """True when the process/program can legitimately open or close a host login session (not sudo/cron)."""
-    return process_purpose(program=program, process=process) == "other"
+    """Positive allowlist of host login contexts (SSH/remote-login daemons, login, display managers).
+    Privilege wrappers (su, sudo, runuser, pkexec), schedulers (cron), and unknown/missing actors
+    never open or close a host login origin."""
+    return process_purpose(program=program, process=process) == "login"
 
 
 def _audit_syscall_name(raw_sc, arch=None):
@@ -418,7 +430,7 @@ class Unix(Family):
         act = f.get("action")
         purpose = process_purpose(f.get("program"), f.get("process"))
         is_auth = (at in ("USER_LOGIN", "USER_AUTH", "USER_START")) if at else True
-        if is_auth and purpose == "other" and act in ("accepted", "opened"):
+        if is_auth and is_login_session_actor(f.get("program"), f.get("process")) and act in ("accepted", "opened"):
             if host:
                 out.append(("account", user, "logged-on-to", "host", host.lower()))
             if ip:

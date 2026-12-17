@@ -282,3 +282,24 @@ class UnixTest(unittest.TestCase):
         f_exec["host"] = "exec.example.net"
         self.assertEqual(f_exec.get("syscall"), "execve")
         self.assertIn(("account", "alice", "ran-command-on", "host", "exec.example.net"), UNIX.facts(f_exec))
+
+    def test_a2_round5_positive_login_allowlist_in_unix_facts(self):
+        # su / sudo / cron / runuser / pkexec / unknown processes must NEVER emit logged-on-to / logged-on-as
+        for exe in ("/usr/bin/su", "/usr/bin/sudo", "/usr/sbin/cron", "/usr/sbin/runuser",
+                    "/usr/bin/pkexec", "/usr/local/bin/unknown"):
+            raw = (
+                'node=exec.example.net type=USER_START msg=audit(1796810460.000:431): pid=700 uid=0 auid=1001 ses=3 '
+                f'msg=\'op=PAM:session_open acct="root" exe="{exe}" addr=192.0.2.5 terminal=pts/0 res=success\' AUID="alice"'
+            )
+            self.assertEqual(UNIX.facts(read(raw)), [], exe)
+
+        # Positive login contexts (sshd, login, telnetd, gdm, lightdm, sddm, xdm) emit login edges
+        for exe in ("/usr/sbin/sshd", "/bin/login", "/usr/sbin/telnetd", "/usr/libexec/gdm-session-worker",
+                    "/usr/sbin/lightdm", "/usr/bin/sddm", "/usr/bin/xdm"):
+            raw = (
+                'node=exec.example.net type=USER_START msg=audit(1796810460.000:432): pid=500 uid=0 auid=1001 ses=3 '
+                f'msg=\'op=PAM:session_open acct="alice" exe="{exe}" addr=198.51.100.5 terminal=ssh res=success\' AUID="alice"'
+            )
+            edges = UNIX.facts(read(raw))
+            self.assertIn(("account", "alice", "logged-on-to", "host", "exec.example.net"), edges, exe)
+            self.assertIn(("ip", "198.51.100.5", "logged-on-as", "account", "alice"), edges, exe)

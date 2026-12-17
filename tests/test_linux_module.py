@@ -766,7 +766,8 @@ class LinuxModuleTests(_LinuxCase):
                             "source_kind": "audit_session", "audit_type": "USER_LOGIN",
                             "host": "exec.example.net", "t": float(T0 + i),
                             "user": f"user{i}", "auid": (1000 + i) if mode == "distinct_auids" else 0,
-                            "audit_ses": 7, "src_ip": f"198.51.100.{(i % 250) + 1}", "outcome": "success",
+                            "audit_ses": 7, "process": "/usr/sbin/sshd",
+                            "src_ip": f"198.51.100.{(i % 250) + 1}", "outcome": "success",
                             "idx": "main", "st": "corp:audit", "rec": f"rec{i}",
                         },
                         "refs": ((f"e{i}", f"r{i}"),),
@@ -936,7 +937,7 @@ class LinuxModuleTests(_LinuxCase):
                     "body": {
                         "source_kind": "audit_session", "audit_type": "USER_LOGIN",
                         "host": "exec.example.net", "t": float(T0),
-                        "user": "alice", "auid": 1001, "audit_ses": 7,
+                        "user": "alice", "auid": 1001, "audit_ses": 7, "process": "/usr/sbin/sshd",
                         "src_ip": f"198.51.100.{i + 1}", "outcome": "success",
                         "idx": "main", "st": "corp:audit", "rec": f"rec{i}",
                     },
@@ -1086,6 +1087,209 @@ class LinuxModuleTests(_LinuxCase):
         f_closed = [f for f in self.mod.findings(self.ed) if f["rule"] == "linux.exec"]
         self.assertEqual(len(f_closed), 1)
         self.assertEqual(f_closed[0]["addresses"], [])
+
+    def test_a1_round5_recursive_quoted_commandline_shell_ops_and_no_regression(self):
+        import re
+        from voyager import pivot_graph
+        from voyager.analyzers.incident import creds as cr, evidence as ev_mask
+
+        # 1) Non-Linux CommandLine, sh -c '...', and unquoted shell operators (; | & && ||)
+        non_linux_cases = (
+            ("MarkerW", "/bin/sh -c 'example -u alice:MarkerW'", "MarkerW", "alice", "-u option"),
+            ("MarkerA", 'EventID=4688 CommandLine="example -u alice:MarkerA" Image=C:\\tools\\app.exe',
+             "MarkerA", "alice", "-u option"),
+            ("MarkerX", "example -u alice:MarkerX;date", "MarkerX", "alice", "-u option"),
+            ("MarkerX2", "example -u alice:MarkerX2|cat", "MarkerX2", "alice", "-u option"),
+            ("MarkerX3", "example -u alice:MarkerX3&&id", "MarkerX3", "alice", "-u option"),
+            ("MarkerX4", "example -u alice:MarkerX4||true", "MarkerX4", "alice", "-u option"),
+            ("MarkerX5", "example -u alice:MarkerX5&bg", "MarkerX5", "alice", "-u option"),
+            ("MarkerM", 'CommandLine="example -u alice:\\"part MarkerM\\""', "part MarkerM", "alice", "-u option"),
+            ("MarkerN", 'CommandLine="sh -c \\"example --user=alice:\'part MarkerN\'\\""',
+             "part MarkerN", "alice", "--user option"),
+            ("MarkerP", "example -u alice:part,MarkerP;id", "part,MarkerP", "alice", "-u option"),
+            ("MarkerQ", "example -u alice:****MarkerQ", "****MarkerQ", "alice", "-u option"),
+            ("MarkerJ", r"example -u alice:part\MarkerJ", r"part\MarkerJ", "alice", "-u option"),
+            ("MarkerK", 'example -u "alice:part MarkerK"', "part MarkerK", "alice", "-u option"),
+        )
+        for marker, text, want_val, want_acct, want_field in non_linux_cases:
+            with self.subTest(case=marker):
+                self.assertNotIn(marker, pivot_graph.redact(text), f"redact leaked {marker}")
+                self.assertNotIn(marker, ev_mask.mask(text), f"evidence.mask leaked {marker}")
+                got = cr.collect(text)
+                self.assertTrue(
+                    any(r["value"] == want_val and r["account"] == want_acct and r["field"] == want_field for r in got),
+                    f"{marker}: expected value={want_val!r} acct={want_acct!r} field={want_field!r}, got {got}",
+                )
+        # Shell operator ;date must NOT be eaten into the masked secret or collected value
+        self.assertIn(";date", ev_mask.mask("example -u alice:MarkerX;date"))
+        self.assertIn(";date", pivot_graph.redact("example -u alice:MarkerX;date"))
+        # Quoted secret preserves spaces, commas, and semicolons inside quotes
+        q_keep = 'example -u "alice:part, ;MarkerZ"'
+        self.assertNotIn("MarkerZ", ev_mask.mask(q_keep))
+        self.assertTrue(any(r["value"] == "part, ;MarkerZ" for r in cr.collect(q_keep)), cr.collect(q_keep))
+
+        # 2) No-regression guarantee against main (3a47dbe) RE_USEROPT: every shape main's regex masked stays masked
+        main_re_useropt = re.compile(
+            r"""((?<![\w-])(?:-u|--user)(?:\s+|=|,\s*)['"]?(?!\d+:\d+(?![^\s'",]))[^\s:'"]+:)"""
+            r"""(?!\*{3}|REDACTED)([^\s'",]+)"""
+        )
+        regression_corpus = (
+            ("Reg1", "curl -s -u alice:Reg1 https://example.org/"),
+            ("Reg2", "curl --user alice:Reg2 https://example.org/"),
+            ("Reg3", "curl --user=alice:Reg3 https://example.org/"),
+            ("Reg4", "curl -u=alice:Reg4 https://example.org/"),
+            ("Reg5", "curl -u 'alice:Reg5' https://example.org/"),
+            ("Reg6", 'curl -u "alice:Reg6" https://example.org/'),
+            ("Reg7", r"curl -s --ntlm -u CORP\jdoe:Reg7 -H Host: example.org"),
+            ("Reg8", '{"m":"curl, -u, corp\\\\jdoe:Reg8, https://example.org/"}'),
+            ("Reg9", "sudo: alice : COMMAND=/bin/sh -c 'example -u alice:Reg9'"),
+            ("Reg10", 'CommandLine="example -u alice:Reg10"'),
+            ("Reg11", "curl -u alice:Reg11;date"),
+            ("Reg12", "(alice) CMD (example -u alice:Reg12)"),
+        )
+        for marker, sample in regression_corpus:
+            with self.subTest(regression=marker):
+                self.assertNotIn(marker, main_re_useropt.sub(r"\1REDACTED", sample))
+                self.assertNotIn(marker, pivot_graph.redact(sample))
+                self.assertNotIn(marker, ev_mask.mask(sample))
+                self.assertTrue(any(marker in r["value"] for r in cr.collect(sample)), cr.collect(sample))
+
+        # 3) End-to-end Linux pipeline: /bin/sh -c 'example -u alice:MarkerW' + all earlier markers across all 3 forms
+        sudo_pfx = "2026-12-10T10:00:05Z exec.example.net sudo: alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND="
+        cron_d = "2026-12-10T10:00:01Z exec.example.net CRON[901]: (alice) CMD (example --token --password MarkerD)"
+        coal_e = json.loads(RECORDS["coalesced"])
+        coal_e["ID"] = "1772694101.012:82"
+        coal_e["EXECVE"]["ARGV"] = ["example", "--password=multi MarkerE", "ok"]
+        coal_f = json.loads(RECORDS["coalesced"])
+        coal_f["ID"] = "1772694102.012:83"
+        coal_f["EXECVE"]["ARGV"] = ["example", "-u", "alice:MarkerF"]
+        sudo_lines = (
+            "/bin/sh -c 'example -u alice:MarkerW'",
+            "example -u alice:MarkerX;date",
+            r"example -u alice:part\MarkerJ",
+            'example -u "alice:part MarkerK"',
+            'example -u alice:"part MarkerM"',
+            "example --user=alice:'part MarkerN'",
+            "example -u alice:part,MarkerP",
+            "example -u alice:****MarkerQ",
+        )
+        all_markers = ("MarkerD", "MarkerE", "MarkerF", "MarkerJ", "MarkerK",
+                       "MarkerM", "MarkerN", "MarkerP", "MarkerQ", "MarkerW", "MarkerX")
+        for form in FORMS:
+            with self.subTest(form=form):
+                self.setUp()
+                rows = [
+                    ev(cron_d, dt=0, st="corp:auth", form=form),
+                    ev(json.dumps(coal_e, separators=(",", ":")), dt=1, st="corp:audit", form=form),
+                    ev(json.dumps(coal_f, separators=(",", ":")), dt=2, st="corp:audit", form=form),
+                ] + [ev(sudo_pfx + cmd, dt=3 + i, st="corp:auth", form=form) for i, cmd in enumerate(sudo_lines)]
+                self.pull(rows)
+                out, md = self.report_out()
+                obs_dump = json.dumps([o["body"] for o in self.mod.observations(self.ed)])
+                fs_dump = json.dumps(self.mod.findings(self.ed))
+                non_k = "\n".join(ln for ln in md.splitlines() if not re.match(r"^\|\s*K\d+\b", ln))
+                xlsx = out / "incident_events.xlsx"
+                self.assertTrue(xlsx.exists())
+                with zipfile.ZipFile(xlsx) as zf:
+                    xml_all = "\n".join(zf.read(n).decode("utf-8", "replace") for n in zf.namelist() if n.endswith(".xml"))
+                for marker in all_markers:
+                    self.assertNotIn(marker, obs_dump, f"{marker} leaked in observations ({form})")
+                    self.assertNotIn(marker, fs_dump, f"{marker} leaked in findings ({form})")
+                    self.assertNotIn(marker, non_k, f"{marker} leaked in Markdown outside K ({form})")
+                    self.assertNotIn(marker, xml_all, f"{marker} leaked in XLSX XML ({form})")
+
+    def test_a2_round5_positive_login_allowlist_rejects_su_runuser_pkexec_and_unknown(self):
+        from voyager.families import unix as unix_fam
+
+        def exec_rows(serial, ts_str, dt_off):
+            return [
+                ev(RECORDS["syscall"].replace("1772694100.012:81", f"{ts_str}:{serial}").replace("items=1", "items=0"), dt=dt_off),
+                ev(f"node=exec.example.net type=EOE msg=audit({ts_str}:{serial}):", dt=dt_off),
+            ]
+
+        # Positive allowlist unit check
+        for allowed in ("/usr/sbin/sshd", "/bin/login", "/usr/sbin/telnetd", "/usr/sbin/in.rlogind",
+                        "/usr/libexec/gdm-session-worker", "/usr/sbin/lightdm", "/usr/bin/sddm", "/usr/bin/xdm"):
+            self.assertTrue(unix_fam.is_login_session_actor(process=allowed), allowed)
+        for denied in ("/usr/bin/su", "/usr/bin/sudo", "/usr/sbin/cron", "/usr/sbin/runuser",
+                       "/usr/bin/pkexec", "/usr/local/bin/custom", "", None):
+            self.assertFalse(unix_fam.is_login_session_actor(process=denied), denied)
+
+        ssh_login = ('node=exec.example.net type=USER_LOGIN msg=audit(1772694080.000:70): pid=400 uid=0 auid=1001 '
+                     'ses=7 msg=\'op=login acct="alice" exe="/usr/sbin/sshd" addr=203.0.113.17 terminal=ssh res=success\' '
+                     'AUID="alice"')
+        su_start = ('node=exec.example.net type=USER_START msg=audit(1772694090.000:71): pid=410 uid=0 auid=1001 '
+                    'ses=7 msg=\'op=PAM:session_open acct="root" exe="/usr/bin/su" addr=192.0.2.5 terminal=pts/0 res=success\' '
+                    'AUID="alice"')
+        su_end = ('node=exec.example.net type=USER_END msg=audit(1772694095.000:72): pid=410 uid=0 auid=1001 '
+                  'ses=7 msg=\'op=PAM:session_close acct="root" exe="/usr/bin/su" addr=? terminal=pts/0 res=success\' '
+                  'AUID="alice"')
+        runuser_start = su_start.replace("/usr/bin/su", "/usr/sbin/runuser").replace(":71)", ":73)").replace("192.0.2.5", "192.0.2.6")
+        pkexec_start = su_start.replace("/usr/bin/su", "/usr/bin/pkexec").replace(":71)", ":74)").replace("192.0.2.5", "192.0.2.7")
+        unknown_end = su_end.replace("/usr/bin/su", "/usr/local/bin/unknown").replace(":72)", ":75)")
+
+        # (a) su USER_START alone must NOT become execution origin
+        self.pull([ev(su_start, dt=-10), *exec_rows(81, "1772694100.012", 0)])
+        f_solo = [f for f in self.mod.findings(self.ed) if f["rule"] == "linux.exec"]
+        self.assertEqual(len(f_solo), 1)
+        self.assertEqual(f_solo[0]["addresses"], [])
+        self.assertNotIn("192.0.2.5", f_solo[0]["detail"])
+
+        # (b) su / runuser / pkexec / unknown USER_START & USER_END neither overwrite nor remove SSH origin
+        self.setUp()
+        self.pull([
+            ev(ssh_login, dt=-20), ev(su_start, dt=-10), ev(runuser_start, dt=-9), ev(pkexec_start, dt=-8),
+            ev(su_end, dt=-5), ev(unknown_end, dt=-4),
+            *exec_rows(81, "1772694100.012", 0),
+        ])
+        f_keep = [f for f in self.mod.findings(self.ed) if f["rule"] == "linux.exec"]
+        self.assertEqual(len(f_keep), 1)
+        self.assertEqual(f_keep[0]["addresses"], ["203.0.113.17"])
+        for bogus in ("192.0.2.5", "192.0.2.6", "192.0.2.7"):
+            self.assertNotIn(bogus, f_keep[0]["detail"])
+
+    def test_a3_round5_span_merge_linear_operation_count(self):
+        from voyager import pivot_graph
+
+        self.assertTrue(callable(getattr(pivot_graph, "_merge_user_option_spans", None)))
+
+        ops = [0]
+
+        class _CountedInt(int):
+            def __lt__(self, other):
+                ops[0] += 1
+                return int.__lt__(self, other)
+
+            def __le__(self, other):
+                ops[0] += 1
+                return int.__le__(self, other)
+
+            def __gt__(self, other):
+                ops[0] += 1
+                return int.__gt__(self, other)
+
+            def __ge__(self, other):
+                ops[0] += 1
+                return int.__ge__(self, other)
+
+        # JSON spans take precedence over overlapping token spans
+        j = [(_CountedInt(10), _CountedInt(20), "alice", "jsec", "-u")]
+        t = [
+            (_CountedInt(12), _CountedInt(18), "alice", "tsec_overlap", "-u"),
+            (_CountedInt(30), _CountedInt(40), "bob", "tsec_keep", "-u"),
+        ]
+        merged = pivot_graph._merge_user_option_spans(j, t)
+        self.assertEqual([(int(x[0]), int(x[1]), x[3]) for x in merged], [(10, 20, "jsec"), (30, 40, "tsec_keep")])
+
+        # Prove O(N log N) / linear sweep (never N*(N-1)/2) by operation count across N = 64, 256, 1024
+        for n in (64, 256, 1024):
+            json_spans = [(_CountedInt(i * 20), _CountedInt(i * 20 + 8), "alice", f"j{i}", "-u") for i in range(n)]
+            tok_spans = [(_CountedInt(i * 20 + 10), _CountedInt(i * 20 + 18), "bob", f"t{i}", "-u") for i in range(n)]
+            ops[0] = 0
+            out = pivot_graph._merge_user_option_spans(json_spans, tok_spans)
+            self.assertEqual(len(out), 2 * n)
+            # Linear merge + Python Timsort on pre-sorted inputs does O(N) comparisons (quadratic would be >= n^2)
+            self.assertLess(ops[0], 20 * n, f"span merge scaled quadratically for n={n}: {ops[0]} ops")
 
 
 if __name__ == "__main__":

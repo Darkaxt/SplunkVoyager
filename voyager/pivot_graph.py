@@ -1538,20 +1538,22 @@ KNOWN_SYSTEM_ACCOUNTS = frozenset({
 })
 JUNK_ENTITY_WORDS = frozenset((NOT_ACCOUNTS | PROSE) - KNOWN_SYSTEM_ACCOUNTS)
 STACK_LINE = re.compile(r"^\s*(?:at\s+[\w$.]+\(|\.\.\.\s*\d+\s+more|Caused by:)")
-_WS_TOKEN = re.compile(r"\S+")
+_FALLBACK_TOKEN = re.compile(r"[^\s;&|]+|[;&|]+")
 _USER_CRED_FLAG = re.compile(r"^(?:-u|--user)$", re.I)
 _UID_GID = re.compile(r"^\d+:\d+$")
+_MAX_USEROPT_DEPTH = 3
 
 
 def _shlex_tokens(text):
-    """Tokenise text once with stdlib shlex.shlex (posix=True, punctuation_chars=False, whitespace_split=True),
-    recording each token's (decoded_value, start, end) span in text. Falls back to a plain whitespace split on
-    unbalanced quotes and resumes shlex on the tail."""
+    """Tokenise text once with stdlib shlex.shlex (posix=True, punctuation_chars=';&|', whitespace_split=True),
+    recording each token's (decoded_value, start, end) span in text. Unquoted shell operators (; | & && ||)
+    end bare values; quoted values keep spaces, commas, and operators. On unbalanced quotes, falls back to a
+    plain non-whitespace/operator token for the offending span and resumes shlex on the tail."""
     n = len(text)
     out = []
     pos = 0
     while pos < n:
-        lex = shlex.shlex(io.StringIO(text[pos:]), posix=True)
+        lex = shlex.shlex(io.StringIO(text[pos:]), posix=True, punctuation_chars=";&|")
         lex.whitespace_split = True
         lex.commenters = ""
         ws = lex.whitespace
@@ -1566,7 +1568,8 @@ def _shlex_tokens(text):
                 tok = lex.get_token()
                 if tok is None:
                     break
-                end = base + lex.instream.tell() - len(lex.pushback)
+                pb = sum(len(x) for x in lex.pushback) + len(getattr(lex, "_pushback_chars", ()))
+                end = base + lex.instream.tell() - pb
                 while end > start and text[end - 1] in ws:
                     bs = 0
                     k = end - 2
@@ -1580,7 +1583,7 @@ def _shlex_tokens(text):
                 pos = end
             break
         except ValueError:
-            m = _WS_TOKEN.match(text, pos)
+            m = _FALLBACK_TOKEN.match(text, pos)
             if m is None:
                 break
             out.append((m.group(0), m.start(), m.end()))
@@ -1593,6 +1596,8 @@ def _parse_user_arg(raw_arg, arg_start, *, strip_trailing_comma=False):
     The secret is the whole rest of the argument after the first colon (including quotes, commas, and backslashes).
     Numeric uid:gid and full-value placeholders (**** / REDACTED) stay unmasked."""
     if strip_trailing_comma and raw_arg.endswith(","):
+        raw_arg = raw_arg[:-1]
+    while raw_arg.endswith(")") and raw_arg.count(")") > raw_arg.count("("):
         raw_arg = raw_arg[:-1]
     if not raw_arg or ":" not in raw_arg:
         return None
@@ -1622,8 +1627,44 @@ def _parse_user_arg(raw_arg, arg_start, *, strip_trailing_comma=False):
     return inner_start + colon + 1, inner_start + len(inner), user, sec_val
 
 
-def _scan_tokens_user_options(text, tokens):
-    """Extract (sec_start, sec_end, user, secret_val, flag) from pre-tokenised (tok, start, end) spans."""
+def _decode_dquote_slice(text, start, end):
+    """Decode shell double-quote escapes (\\" and \\\\) inside text[start:end], returning (decoded, pos_map)."""
+    chars, pos_map = [], []
+    i = start
+    while i < end:
+        ch = text[i]
+        if ch == "\\" and i + 1 < end and text[i + 1] in ('"', "\\"):
+            pos_map.append(i)
+            chars.append(text[i + 1])
+            i += 2
+            continue
+        pos_map.append(i)
+        chars.append(ch)
+        i += 1
+    pos_map.append(end)
+    return "".join(chars), pos_map
+
+
+def _recurse_user_slice(text, start, end, quote_ch, depth):
+    """Recursively scan a quoted or field-value slice text[start:end] and map spans back to text offsets."""
+    if depth >= _MAX_USEROPT_DEPTH or end <= start:
+        return []
+    sub_raw = text[start:end]
+    low = sub_raw.lower()
+    if "-u" not in low and "--user" not in low:
+        return []
+    if quote_ch == '"':
+        decoded, pos_map = _decode_dquote_slice(text, start, end)
+        return [(pos_map[a], pos_map[b], u, s, fl)
+                for a, b, u, s, fl in _scan_user_options_recursive(decoded, depth + 1)]
+    return [(start + a, start + b, u, s, fl)
+            for a, b, u, s, fl in _scan_user_options_recursive(sub_raw, depth + 1)]
+
+
+def _scan_user_options_recursive(text, depth=0):
+    """Extract (sec_start, sec_end, user, secret_val, flag) from text using _shlex_tokens, recursing up to
+    _MAX_USEROPT_DEPTH into quoted tokens and key='...' / key=\"...\" field values that contain a user option."""
+    tokens = _shlex_tokens(text)
     out = []
     i = 0
     n = len(tokens)
@@ -1634,15 +1675,16 @@ def _scan_tokens_user_options(text, tokens):
         raw_inner = raw[1:-1] if outer_q else raw
         inner_start = start + (1 if outer_q else 0)
         name, eq, arg = raw_inner.partition("=")
-        if eq and _USER_CRED_FLAG.fullmatch(name):
+        name_clean = name.lstrip("(") if name.startswith("(") else name
+        if eq and _USER_CRED_FLAG.fullmatch(name_clean):
             parsed = _parse_user_arg(arg, inner_start + len(name) + 1)
             if parsed is not None:
                 a, b, user, sec_val = parsed
-                out.append((a, b, user, sec_val, name.lower()))
+                out.append((a, b, user, sec_val, name_clean.lower()))
             i += 1
             continue
         comma_sep = raw.endswith(",")
-        flag_clean = (raw[:-1] if comma_sep else raw).strip("\"'").lower()
+        flag_clean = (raw[:-1] if comma_sep else raw).strip("\"'").lstrip("(").lower()
         if flag_clean in ("-u", "--user") and i + 1 < n:
             _, v_start, v_end = tokens[i + 1]
             parsed = _parse_user_arg(text[v_start:v_end], v_start, strip_trailing_comma=comma_sep)
@@ -1651,6 +1693,25 @@ def _scan_tokens_user_options(text, tokens):
                 out.append((a, b, user, sec_val, flag_clean))
                 i += 2
                 continue
+        if depth < _MAX_USEROPT_DEPTH:
+            if outer_q:
+                out.extend(_recurse_user_slice(text, start + 1, end - 1, outer_q, depth))
+            elif len(raw) >= 2 and raw[0] == "(" and raw[-1] == ")":
+                out.extend(_recurse_user_slice(text, start + 1, end - 1, None, depth))
+            elif eq and arg:
+                val_start = inner_start + len(name) + 1
+                if len(arg) >= 2 and arg[0] in ("'", '"') and arg[-1] == arg[0]:
+                    out.extend(_recurse_user_slice(text, val_start + 1, val_start + len(arg) - 1, arg[0], depth))
+                elif arg.lower() in ("-u", "--user") and i + 1 < n:
+                    _, v_start, v_end = tokens[i + 1]
+                    parsed = _parse_user_arg(text[v_start:v_end], v_start)
+                    if parsed is not None:
+                        a, b, user, sec_val = parsed
+                        out.append((a, b, user, sec_val, arg.lower()))
+                        i += 2
+                        continue
+                else:
+                    out.extend(_recurse_user_slice(text, val_start, val_start + len(arg), None, depth))
         i += 1
     return out
 
@@ -1688,7 +1749,7 @@ def _decode_json_slice(text, start, end):
 
 def _json_user_option_spans(text):
     """Scan JSON string arrays (e.g. EXECVE.ARGV) and JSON string field values for -u/--user credentials,
-    reusing the exact same _parse_user_arg and _shlex_tokens helpers and mapping spans back to raw offsets."""
+    reusing the exact same _parse_user_arg and _scan_user_options_recursive helpers and mapping spans back."""
     n = len(text)
     strings = []  # (quote_start, quote_end, prev_ch, prev_before_colon, next_ch)
     i = 0
@@ -1762,31 +1823,66 @@ def _json_user_option_spans(text):
                     out.append((pos_map[da], pos_map[db], user, sec_val, name.lower()))
                     idx += 1
                     continue
-        # JSON string field value containing a command line with -u/--user
-        if prev_colon_q and ("-u" in low or "--user" in low):
-            for da, db, user, sec_val, flag in _scan_tokens_user_options(decoded, _shlex_tokens(decoded)):
+        # JSON string field value (or quoted array command string) containing a command line with -u/--user
+        if (prev_colon_q or prev_ch in ("[", ",")) and ("-u" in low or "--user" in low):
+            for da, db, user, sec_val, flag in _scan_user_options_recursive(decoded, depth=1):
                 out.append((pos_map[da], pos_map[db], user, sec_val, flag))
         idx += 1
     return out
 
 
+def _merge_user_option_spans(json_spans, token_spans):
+    """Forward O(N log N) merge over spans sorted by start, with JSON spans taking precedence over overlapping
+    token spans (no quadratic overlap rescan)."""
+    kept_json = []
+    if json_spans:
+        for item in sorted(json_spans, key=lambda x: (x[0], x[1])):
+            if not kept_json or item[0] >= kept_json[-1][1]:
+                kept_json.append(item)
+    if not token_spans:
+        return kept_json
+    kept_tok = []
+    j = 0
+    nj = len(kept_json)
+    for item in sorted(token_spans, key=lambda x: (x[0], x[1])):
+        a, b = item[0], item[1]
+        if kept_tok and a < kept_tok[-1][1]:
+            continue
+        while j < nj and kept_json[j][1] <= a:
+            j += 1
+        if j < nj and kept_json[j][0] < b:
+            continue
+        kept_tok.append(item)
+    if not kept_json:
+        return kept_tok
+    merged = []
+    ij, it = 0, 0
+    nt = len(kept_tok)
+    while ij < nj and it < nt:
+        if kept_json[ij][0] <= kept_tok[it][0]:
+            merged.append(kept_json[ij])
+            ij += 1
+        else:
+            merged.append(kept_tok[it])
+            it += 1
+    if ij < nj:
+        merged.extend(kept_json[ij:])
+    if it < nt:
+        merged.extend(kept_tok[it:])
+    return merged
+
+
 def user_option_spans(text):
     """Single shared extractor returning [(start, end, user, secret_val, flag), ...] for every -u/--user user:secret
-    option in text. Uses stdlib shlex (posix=True, punctuation_chars=False, whitespace_split=True; whitespace fallback
-    on unbalanced quotes) plus JSON array/string decoding when quotes are present."""
+    option in text. Uses recursive stdlib shlex (posix=True, punctuation_chars=';&|', whitespace_split=True; bounded
+    at depth 3) plus JSON array/string decoding, merged in a forward linear sweep with JSON precedence."""
     text = str(text or "")
     low = text.lower()
     if "-u" not in low and "--user" not in low:
         return []
-    found = _json_user_option_spans(text) if '"' in text else []
-    taken = [(a, b) for a, b, _, _, _ in found]
-    for item in _scan_tokens_user_options(text, _shlex_tokens(text)):
-        a, b = item[0], item[1]
-        if not any(a < y and x < b for x, y in taken):
-            found.append(item)
-            taken.append((a, b))
-    found.sort(key=lambda x: (x[0], x[1]))
-    return found
+    json_spans = _json_user_option_spans(text) if '"' in text else []
+    token_spans = _scan_user_options_recursive(text, depth=0)
+    return _merge_user_option_spans(json_spans, token_spans)
 
 
 def mask_user_options(text, mark):
