@@ -486,9 +486,13 @@ class App(Family):
         out = str(f.get("outcome") or "").lower()
         if out and out not in ("success", "succeeded", "ok", "allow", "allowed"):
             return []
-        if f.get("action") and f.get("user") and f.get("client_ip") and not f.get("error"):
-            return [("ip", f["client_ip"], "logged-on-as", "account", f["user"])]
-        return []
+        action = f.get("action")
+        if not (action and f.get("user") and f.get("client_ip") and not f.get("error")):
+            return []
+        # Cloud and SaaS audit records emit logged-on-as only for operations with logon semantics (A2 #101).
+        if "outcome" in f and not f.get("audit_phase") and not _is_logon_action(action):
+            return []
+        return [("ip", f["client_ip"], "logged-on-as", "account", f["user"])]
 
 
 def _trace(line):
@@ -837,17 +841,47 @@ _OUTCOME_WORDS = {
     "failure": "failure", "failed": "failure", "fail": "failure", "denied": "failure", "deny": "failure",
     "error": "failure", "false": "failure",
     "partial": "partial", "partiallysucceeded": "partial", "partialsuccess": "partial",
+    "unknown": "unknown", "other": "unknown",
 }
+_LOGON_ACTION_RE = re.compile(
+    r"(?:^|[^a-z])(?:log(?:in|on|gedin)|sign(?:in|on)|auth(?:enticate|entication)?|sso|connect)(?:$|[^a-z])|"
+    r"(?:console|user|account|session|admin|sso)(?:log(?:in|on|gedin)|sign(?:in|on))",
+    re.I,
+)
+_NON_LOGON_ACTION_RE = re.compile(
+    r"(?:log(?:out|off)|sign(?:out|off)|fail|denied|revoke|reset|expire|lock)",
+    re.I,
+)
+
+
+def _is_logon_action(action: str | None) -> bool:
+    s = (action or "").strip()
+    return bool(s) and not _NON_LOGON_ACTION_RE.search(s) and bool(_LOGON_ACTION_RE.search(s))
 
 
 def _norm_outcome(v):
     if isinstance(v, bool):
         return None
     if isinstance(v, int):
-        return "success" if v == 1 else "failure" if v == 2 else None
+        return "success" if v == 1 else "failure" if v == 2 else "unknown" if v in (0, 99) else None
     if isinstance(v, str):
         return _OUTCOME_WORDS.get(v.strip().lower().replace("_", "").replace("-", "").replace(" ", ""))
     return None
+
+
+def _resolve_outcome(err, *values) -> str:
+    if err:
+        return "failure"
+    seen = {o for v in values if (o := _norm_outcome(v)) is not None}
+    if not seen:
+        return "unknown"
+    if "failure" in seen:
+        return "failure"
+    if "partial" in seen:
+        return "partial"
+    if len(seen) > 1:
+        return "unknown"
+    return next(iter(seen))
 
 
 def _keep_audit(pairs):
@@ -881,12 +915,7 @@ def _cloud_api_obj(ev: dict) -> dict:
     res_list = ev.get("resources")
     res0 = _obj(res_list[0]) if isinstance(res_list, list) and res_list else {}
     err = _str_val(resp.get("error"))
-    outcome = ("failure" if err
-               else _norm_outcome(ev.get("status_id"))
-               or _norm_outcome(ev.get("status"))
-               or _norm_outcome(resp_data.get("result"))
-               or _norm_outcome(resp_data.get("status"))
-               or "unknown")
+    outcome = _resolve_outcome(err, ev.get("status_id"), ev.get("status"), resp_data.get("result"), resp_data.get("status"))
     return _keep_audit((
         ("action", op),
         ("component", _obj(api.get("service")).get("name")),
@@ -925,12 +954,7 @@ def _native_cloud_obj(ev: dict) -> dict:
     res0 = (_obj(res_list[0]) if isinstance(res_list, list) and res_list
             else _obj(reqp.get("resource")) or _obj(resp.get("resource")))
     err = _str_val(ev.get("errorCode")) or _str_val(ev.get("errorMessage"))
-    outcome = ("failure" if err
-               else _norm_outcome(resp.get("result"))
-               or _norm_outcome(resp.get("status"))
-               or _norm_outcome(resp.get("outcome"))
-               or _norm_outcome(resp.get(op))
-               or "unknown")
+    outcome = _resolve_outcome(err, resp.get("result"), resp.get("status"), resp.get("outcome"), resp.get(op))
     user = (_str_val(uid.get("userName"))
             or _str_val(sctx.get("sourceIdentity"))
             or _str_val(issuer.get("userName"))
@@ -992,7 +1016,7 @@ def _saas_audit_obj(ev: dict) -> dict:
         ("resource_id", ev.get("ObjectId")),
         ("tenant", tenant),
         ("request_id", ev.get("Id")),
-        ("outcome", _norm_outcome(ev.get("ResultStatus")) or "unknown"),
+        ("outcome", _resolve_outcome(None, ev.get("ResultStatus"))),
         ("grantee", grantee),
         ("old_role", old_role),
         ("new_role", new_role),
@@ -1020,7 +1044,7 @@ def _cloud_saas_audit(raw: str) -> dict:
         first = {}
         for child in ev["Records"]:
             if isinstance(child, dict):
-                got = _cloud_api_obj(child) or _native_cloud_obj(child)
+                got = _cloud_api_obj(child) or _native_cloud_obj(child) or _saas_audit_obj(child)
                 if got:
                     if got.get("user") or got.get("client_ip"):
                         return got

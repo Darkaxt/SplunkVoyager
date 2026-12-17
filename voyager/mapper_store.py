@@ -261,7 +261,9 @@ def kind_family(raw, terms):
         return None
     if f is None:
         return None
-    got = {k: str(v) for k, v in (got or {}).items() if v not in (None, "")}
+    _SENSITIVE_KIND_FIELDS = frozenset({"session", "external_session"})
+    got = {k: ("****" if k in _SENSITIVE_KIND_FIELDS else str(v))
+           for k, v in (got or {}).items() if v not in (None, "")}
     role = next((k.replace("_", " ") for k in f.fields if k in got
                  and any(var and var in got[k].lower() for _, var in terms)), "")
     action = next((got[k] for k in ACTION_FIELDS if got.get(k)), "")

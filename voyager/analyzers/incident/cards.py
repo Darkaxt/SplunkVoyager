@@ -122,8 +122,14 @@ def _kind_items(e, examples):
             inl.append(f" (read as {fam or 'its family'}" + (f", the key entity as {k['role']}" if k.get("role") else "")
                        + ")")
         if examples and k.get("fields"):
-            inl += ["; fields: "] + [x for i, (f, v) in enumerate(sorted(k["fields"].items()))
-                                     for x in ([", "] if i else []) + [("code", f"{f}={_clip(mask(str(v)))}")]]
+            inl += ["; fields: "] + [
+                x for i, (f, v) in enumerate(sorted(k["fields"].items()))
+                for x in ([", "] if i else []) + [(
+                    "code",
+                    f"{f}=****" if any(s in f.lower() for s in ("session", "secret", "token", "password", "cred"))
+                    else f"{f}={_clip(mask(str(v)))}",
+                )]
+            ]
         if examples and k.get("raw"):
             early = k.get("t") is not None and e.get("t") is not None and k["t"] < e["t"]
             inl += [f"; example{' from before this change' if early else ''} ({when(k['t'])}): ",

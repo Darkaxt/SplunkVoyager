@@ -56,13 +56,16 @@ _OUTCOME_WORDS = {
     "failure": "failure", "failed": "failure", "fail": "failure", "denied": "failure", "deny": "failure",
     "error": "failure", "false": "failure",
     "partial": "partial", "partiallysucceeded": "partial", "partialsuccess": "partial",
+    "unknown": "unknown", "other": "unknown",
 }
 
 _CONSOLE_OPS = frozenset({"consolesignin", "consolelogin", "console_signin", "console_login"})
-_DELEGATION_OPS = frozenset({
-    "assumerole", "assumerolewithwebidentity", "assumerolewithsaml", "getsessiontoken",
-    "getfederationtoken", "switchrole", "impersonate", "impersonateserviceaccount",
+_ROLE_ASSUME_OPS = frozenset({
+    "assumerole", "assumerolewithwebidentity", "assumerolewithsaml",
+    "switchrole", "impersonate", "impersonateserviceaccount",
 })
+_DELEGATION_OPS = _ROLE_ASSUME_OPS | frozenset({"getsessiontoken", "getfederationtoken"})
+_ROLE_RESOURCE_TYPES = frozenset({"role", "iamrole", "assumedrole", "serviceaccount", "principal", "identity"})
 _READ_PREFIXES = ("get", "read", "list", "describe", "head", "lookup", "search", "query", "view", "check", "fetch")
 _CREATE_PREFIXES = ("create", "put", "add", "register", "new", "enable", "attach", "grant", "assign", "share", "invite")
 _UPDATE_PREFIXES = ("update", "set", "modify", "change", "edit", "patch", "replace", "rotate", "reset")
@@ -73,20 +76,30 @@ _HIGH_RISK_WORDS = re.compile(
     re.I,
 )
 
-# Exact SaaS grant vs revoke/removal semantics (A2 #101): only explicit grant/add/assign/share/invite/consent
-# operations emit granted-access-to; revocations and removals never do.
-_SAAS_REVOKE_RE = re.compile(
-    r"(?:revoke|remove|delete|unshare|deny|disable|withdraw|drop|unbind|clear)", re.I
-)
-_SAAS_GRANT_RE = re.compile(
-    r"(?:grant|add|assign|share|sharing|invite|allow|delegate|consent)", re.I
-)
+# Exact SaaS grant vs read/revoke operation semantics (A2 #101): decide from the leading operation verb,
+# never substrings of ListSharingLinks, CheckConsent, ReadFile, or Revoke*.
+_OP_WORD_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z]|\b)|[A-Z]?[a-z]+|[0-9]+")
+_SAAS_READ_VERBS = frozenset({
+    "get", "read", "list", "describe", "head", "lookup", "search", "query",
+    "view", "check", "fetch", "show", "inspect", "export", "audit", "find",
+})
+_SAAS_REVOKE_VERBS = frozenset({
+    "revoke", "remove", "delete", "unshare", "deny", "disable", "withdraw",
+    "drop", "unbind", "clear", "cancel", "block", "reject", "reset",
+})
+_SAAS_GRANT_VERBS = frozenset({
+    "grant", "add", "assign", "share", "invite", "allow", "delegate", "consent", "approve",
+})
+_SAAS_CREATE_GRANT_NOUNS = frozenset({
+    "sharing", "share", "invitation", "invite", "grant", "consent", "delegation",
+})
 
 # Semantic sensitive parameter/property matcher applied after stripping separators & lowercasing (A3 #102):
-# catches ClientSecret, AccessToken, RefreshToken, ApiKey, PrivateKey, PasswordCredentials, etc. in any case style.
+# catches ClientSecret, AccessToken, RefreshToken, ApiKey, PrivateKey, SessionId, session_uid, etc. in any case style.
 _SENSITIVE_KEY_RE = re.compile(
     r"(?:pass(?:w(?:or)?d)?|pwd|secret|token|apikey|accesskey|privatekey|signingkey|masterkey|"
-    r"credential|cred|authorization|bearer|cookie|sessionkey|clientkey|sharedkey|connectionstring|sas)",
+    r"credential|cred|authorization|bearer|cookie|session(?:id|uid|key|token|cookie|secret|handle)?|"
+    r"clientkey|sharedkey|connectionstring|sas)",
     re.I,
 )
 _KEY_SEP_RE = re.compile(r"[^a-z0-9]+")
@@ -141,10 +154,26 @@ def _outcome(v):
     if isinstance(v, bool):
         return None
     if isinstance(v, int):
-        return "success" if v == 1 else "failure" if v == 2 else None
+        return "success" if v == 1 else "failure" if v == 2 else "unknown" if v in (0, 99) else None
     if isinstance(v, str):
         return _OUTCOME_WORDS.get(v.strip().lower().replace("_", "").replace("-", "").replace(" ", ""))
     return None
+
+
+def _resolve_outcome(err, *values) -> str:
+    """Resolve outcome across all status fields; conflicting signals resolve to failure/partial/unknown, never success."""
+    if err:
+        return "failure"
+    seen = {o for v in values if (o := _outcome(v)) is not None}
+    if not seen:
+        return "unknown"
+    if "failure" in seen:
+        return "failure"
+    if "partial" in seen:
+        return "partial"
+    if len(seen) > 1:
+        return "unknown"
+    return next(iter(seen))
 
 
 def _epoch(native_time, fallback):
@@ -205,8 +234,33 @@ def _is_delegation(op: str) -> bool:
     return compact in _DELEGATION_OPS or compact.startswith("assumerole")
 
 
+def _is_role_assumption(op: str | None) -> bool:
+    compact = (op or "").strip().lower().replace("_", "").replace("-", "")
+    return compact in _ROLE_ASSUME_OPS or compact.startswith("assumerole")
+
+
+def _is_role_target(b: dict) -> bool:
+    """A1 (#100): require an actual role/principal target before emitting assumed-role."""
+    target = b.get("resource_name") or b.get("resource_id") or ""
+    if not target:
+        return False
+    rt = (b.get("resource_type") or "").strip().lower().replace("_", "").replace("-", "").replace(":", "").replace(" ", "")
+    if rt:
+        return rt in _ROLE_RESOURCE_TYPES or "role" in rt or "serviceaccount" in rt
+    low = target.lower()
+    return ":role/" in low or "/roles/" in low or low.startswith("role:")
+
+
 def _is_saas_grant(op: str | None) -> bool:
-    return bool(op) and not _SAAS_REVOKE_RE.search(op) and bool(_SAAS_GRANT_RE.search(op))
+    words = [w.lower() for w in _OP_WORD_RE.findall(op or "")]
+    if not words:
+        return False
+    verb = words[0]
+    if verb in _SAAS_READ_VERBS or verb in _SAAS_REVOKE_VERBS or any(w in _SAAS_REVOKE_VERBS for w in words):
+        return False
+    if verb in _SAAS_GRANT_VERBS:
+        return True
+    return verb == "create" and any(w in _SAAS_CREATE_GRANT_NOUNS for w in words[1:])
 
 
 def _child_rec_key(r, child_idx: int, ev: dict) -> str:
@@ -284,12 +338,7 @@ class Cloud(Analyzer):
         mfa = _bool(sess_obj.get("is_mfa"))
 
         err = _mask(resp.get("error"))
-        outcome = ("failure" if err
-                   else _outcome(ev.get("status_id"))
-                   or _outcome(ev.get("status"))
-                   or _outcome(resp_data.get("result"))
-                   or _outcome(resp_data.get("status"))
-                   or "unknown")
+        outcome = _resolve_outcome(err, ev.get("status_id"), ev.get("status"), resp_data.get("result"), resp_data.get("status"))
 
         res_list = ev.get("resources")
         res0 = _obj(res_list[0]) if isinstance(res_list, list) and res_list else {}
@@ -297,8 +346,11 @@ class Cloud(Analyzer):
         res_id = _mask(res0.get("uid"))
         res_name = _mask(res0.get("name"))
         req_params = _obj(req.get("parameters"))
-        if not res_name and (role_p := _mask(req_params.get("role"))):
+        if not res_name and (role_p := _mask(req_params.get("role")) or _mask(req_params.get("roleArn"))
+                             or _mask(req_params.get("roleName"))):
             res_name = role_p
+            if not res_type:
+                res_type = "role"
 
         # A1 (#100): require positive issuer/source-actor evidence on actor/session; NEVER treat target resource as issuer
         sess_issuer = (_mask(sess_obj.get("issuer"))
@@ -385,12 +437,7 @@ class Cloud(Analyzer):
         mfa = _bool(attrs.get("mfaAuthenticated"))
 
         err = _mask(_str(ev.get("errorCode")) or _str(ev.get("errorMessage")))
-        outcome = ("failure" if err
-                   else _outcome(resp.get("result"))
-                   or _outcome(resp.get("status"))
-                   or _outcome(resp.get("outcome"))
-                   or _outcome(resp.get(op))
-                   or "unknown")
+        outcome = _resolve_outcome(err, resp.get("result"), resp.get("status"), resp.get("outcome"), resp.get(op))
 
         res_list = ev.get("resources")
         res0 = (_obj(res_list[0]) if isinstance(res_list, list) and res_list
@@ -399,6 +446,11 @@ class Cloud(Analyzer):
         res_id = _mask(_str(res0.get("id")) or _str(res0.get("uid")) or _str(res0.get("ARN")))
         res_name = _mask(_str(res0.get("name")) or _str(_obj(resp.get("resource")).get("name"))
                          or _str(reqp.get("name")) or _str(resp.get("name")))
+        if not res_name and (role_p := _mask(reqp.get("roleArn")) or _mask(reqp.get("roleName"))
+                             or _mask(reqp.get("role"))):
+            res_name = role_p
+            if not res_type:
+                res_type = "role"
 
         native_time = _str(ev.get("eventTime"))
         t = _epoch(native_time, r["t"])
@@ -500,7 +552,7 @@ class Cloud(Analyzer):
         if params:
             change["params"] = params
 
-        outcome = _outcome(ev.get("ResultStatus")) or "unknown"
+        outcome = _resolve_outcome(None, ev.get("ResultStatus"))
         err = _mask(ev.get("ResultReason")) if outcome == "failure" else None
         req_id = _mask(ev.get("Id"))
         t = _epoch(native_time, r["t"])
@@ -603,7 +655,7 @@ class Cloud(Analyzer):
                             continue
                         if okind == "cloud_console" and not b["source_ip"]:
                             continue
-                        if okind == "cloud_api" and not (_is_delegation(b["operation"]) and (b["resource_name"] or b["resource_id"])):
+                        if okind == "cloud_api" and not (_is_role_assumption(b["operation"]) and _is_role_target(b)):
                             continue
                         if okind == "saas_admin" and not (_is_saas_grant(b["operation"]) and (b.get("change") or {}).get("grantee")):
                             continue
@@ -718,7 +770,10 @@ class Cloud(Analyzer):
         target = b["resource_name"] or b["resource_id"] or ""
         out = b["outcome"]
         if out == "success":
-            title = f"{who} assumed role {target}".strip() if target else f"{who} ran {b['operation']}"
+            if _is_role_assumption(b["operation"]) and _is_role_target(b):
+                title = f"{who} assumed role {target}".strip()
+            else:
+                title = f"{who} ran {b['operation']}" + (f" on {target}" if target else "")
         elif out == "failure":
             title = f"{who} failed {b['operation']}" + (f" for {target}" if target else "")
         else:
@@ -892,7 +947,7 @@ class Cloud(Analyzer):
             actor = b["actor"]
             if o["kind"] == "cloud_console" and b["source_ip"]:
                 add_rel("ip", b["source_ip"], "logged-on-as", "account", actor, b["t"], b["operation"])
-            elif o["kind"] == "cloud_api" and _is_delegation(b["operation"]):
+            elif o["kind"] == "cloud_api" and _is_role_assumption(b["operation"]) and _is_role_target(b):
                 target = b["resource_name"] or b["resource_id"]
                 if target:
                     add_rel("account", actor, "assumed-role", "account", target, b["t"], b["operation"])

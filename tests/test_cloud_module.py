@@ -10,6 +10,7 @@ import base64
 import json
 import re
 import shutil
+import sqlite3
 import tempfile
 import unittest
 import zipfile
@@ -467,6 +468,126 @@ class CloudModuleTests(_CloudCase):
         self.pull(rows)
         fs = [f for f in self.mod.findings(self.ed) if f["rule"] == "cloud.saas_change"]
         self.assertEqual(len(fs), 30)
+
+    def test_r2_a1_get_session_token_with_file_resource_never_emits_assumed_role(self):
+        # Round 2 A1 (#100): GetSessionToken (and non-role targets) must NOT emit "assumed role ..." or assumed-role edge
+        gst_file = {
+            "class_uid": 6003, "time_dt": "2026-10-20T08:30:00Z",
+            "actor": {"user": {"name": "alice@example.net", "type": "User"}},
+            "api": {"operation": "GetSessionToken", "service": {"name": "sts.example.net"},
+                    "request": {"uid": "req-gst-1"}},
+            "cloud": {"region": "example-west", "account": {"uid": "acct-1"}},
+            "src_endpoint": {"ip": "192.0.2.31"},
+            "resources": [{"type": "file", "uid": "file-1", "name": "example-report.txt"}],
+            "status_id": 1, "status": "Success",
+        }
+        assume_file = dict(gst_file, api={"operation": "AssumeRole", "service": {"name": "sts.example.net"},
+                                          "request": {"uid": "req-ar-file"}})
+        for label, rec in (("GetSessionToken+file", gst_file), ("AssumeRole+file", assume_file)):
+            for form in FORMS:
+                with self.subTest(case=label, form=form):
+                    self.setUp()
+                    self.pull([ev(rec, dt=0, form=form)])
+                    fs = self.mod.findings(self.ed)
+                    self.assertEqual(len(fs), 1)
+                    self.assertNotIn("assumed role", fs[0]["title"].lower())
+                    _, rels = self.mod.facts(self.ed)
+                    self.assertEqual([r for r in rels if r["kind"] == "assumed-role"], [])
+
+    def test_r2_a2_operation_and_logon_semantics_plus_conflicting_status(self):
+        # Round 2 A2 (#101):
+        # 1) ListSharingLinks / CheckConsent / ReadFile / RevokeSharingLink must NEVER emit granted-access-to OR logged-on-as
+        list_links = dict(EVENTS["file-share"], Operation="ListSharingLinks", Id="op-list-1")
+        check_cons = dict(EVENTS["consent-grant"], Operation="CheckConsent", Id="op-check-1")
+        read_file = dict(EVENTS["file-share"], Operation="ReadFile", Id="op-read-1")
+        revoke_link = dict(EVENTS["file-share"], Operation="RevokeSharingLink", Id="op-rev-1")
+        for label, rec in (("ListSharingLinks", list_links), ("CheckConsent", check_cons),
+                           ("ReadFile", read_file), ("RevokeSharingLink", revoke_link)):
+            for form in FORMS:
+                with self.subTest(saas=label, form=form):
+                    self.setUp()
+                    self.pull([ev(rec, dt=0, form=form)])
+                    _, rels = self.mod.facts(self.ed)
+                    self.assertEqual([r for r in rels if r["kind"] == "granted-access-to"], [])
+                    fam, got = fam_read({"_raw": _as_raw(rec)}, "app")
+                    self.assertEqual(fam.facts(got), [], f"{label} should not emit App.facts logged-on-as")
+
+        # 2) Conflicting status_id=1 with status=Failure must NEVER resolve to success (neither in Cloud nor App)
+        conflict = {
+            "class_uid": 6003, "time_dt": "2026-10-20T08:31:00Z",
+            "actor": {"user": {"name": "alice@example.net", "type": "User"}},
+            "api": {"operation": "ConsoleSignIn", "service": {"name": "console.example.net"}},
+            "src_endpoint": {"ip": "192.0.2.32"},
+            "status_id": 1, "status": "Failure",
+        }
+        for form in FORMS:
+            with self.subTest(conflict=form):
+                self.setUp()
+                self.pull([ev(conflict, dt=0, form=form)])
+                obs = list(self.mod.observations(self.ed))
+                self.assertEqual(len(obs), 1)
+                self.assertEqual(obs[0]["body"]["outcome"], "failure")
+                self.assertEqual(self.mod.facts(self.ed), ([], []))
+                fam, got = fam_read({"_raw": _as_raw(conflict)}, "app")
+                self.assertEqual(got.get("outcome"), "failure")
+                self.assertEqual(fam.facts(got), [])
+
+    def test_r2_a3_session_id_param_and_kind_fam_session_uid_masked_everywhere(self):
+        # Round 2 A3 (#102): SessionId parameter marker AND actor.session.uid must be masked in obs, findings,
+        # non-K Markdown, HTML, XLSX, and kind_fam.fields across plain/URL/Base64 forms.
+        saas_sid = dict(EVENTS["mailbox"])
+        saas_sid["Parameters"] = [
+            {"Name": "SessionId", "Value": "SessionParamMarker9"},
+            {"Name": "session_uid", "Value": "SessionUidMarker8"},
+        ]
+        ocsf_sid = {
+            "class_uid": 6003, "time_dt": "2026-10-20T08:32:00Z",
+            "actor": {"user": {"name": "alice@example.net", "type": "User"},
+                      "session": {"uid": "ActorSessionUidMarker7", "is_mfa": True}},
+            "api": {"operation": "ConsoleSignIn", "service": {"name": "console.example.net"},
+                    "response": {"data": {"result": "success"}}},
+            "src_endpoint": {"ip": "192.0.2.33"},
+        }
+        for form in FORMS:
+            with self.subTest(form=form):
+                self.setUp()
+                self.pull([ev(saas_sid, dt=0, form=form), ev(ocsf_sid, dt=1, form=form)])
+                out, md = self.report_out()
+                html = (out / "incident_report.html").read_text(encoding="utf-8")
+                obs_dump = json.dumps([o["body"] for o in list(self.mod.observations(self.ed))])
+                fs_dump = json.dumps(self.mod.findings(self.ed))
+                non_k = "\n".join(ln for ln in md.splitlines() if not re.match(r"^\|\s*K\d+\b", ln))
+                with zipfile.ZipFile(out / "incident_events.xlsx") as zf:
+                    xml_all = "\n".join(zf.read(n).decode("utf-8", "replace") for n in zf.namelist() if n.endswith(".xml"))
+                con = sqlite3.connect(str(self.ed / "mapper.db"))
+                try:
+                    kf_dump = json.dumps(con.execute("SELECT fields FROM kind_fam").fetchall())
+                finally:
+                    con.close()
+                for marker in ("SessionParamMarker9", "SessionUidMarker8", "ActorSessionUidMarker7"):
+                    self.assertNotIn(marker, obs_dump, f"{marker} leaked in obs ({form})")
+                    self.assertNotIn(marker, fs_dump, f"{marker} leaked in findings ({form})")
+                    self.assertNotIn(marker, non_k, f"{marker} leaked in md ({form})")
+                    self.assertNotIn(marker, html, f"{marker} leaked in html ({form})")
+                    self.assertNotIn(marker, xml_all, f"{marker} leaked in XLSX XML ({form})")
+                    self.assertNotIn(marker, kf_dump, f"{marker} leaked in kind_fam ({form})")
+
+    def test_r2_a4_saas_records_batch_admitted_across_all_forms(self):
+        # Round 2 A4 (#112): Records=[file-share, mailbox] must be recognised as app and emit 2 SaaS observations/findings
+        batch = {"Records": [EVENTS["file-share"], EVENTS["mailbox"]]}
+        for form in FORMS:
+            with self.subTest(form=form):
+                self.setUp()
+                fam, got = fam_read({"_raw": wire(batch, form)})
+                self.assertIsNotNone(fam, f"SaaS Records batch not recognised ({form})")
+                self.assertEqual(fam.name, "app")
+                self.pull([ev(batch, dt=0, form=form)])
+                obs = list(self.mod.observations(self.ed))
+                self.assertEqual(len(obs), 2)
+                self.assertEqual({o["body"]["operation"] for o in obs}, {"CreateSharingLink", "SetMailboxRule"})
+                self.assertEqual({o["body"]["child"] for o in obs}, {0, 1})
+                fs = self.mod.findings(self.ed)
+                self.assertEqual(len(fs), 2)
 
 
 if __name__ == "__main__":

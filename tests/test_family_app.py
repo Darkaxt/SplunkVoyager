@@ -197,9 +197,11 @@ class AppTest(unittest.TestCase):
         ])
         app = families.get("app")
         rows = events("app_cloud_api_activity.log")
-        self.assertEqual(app.facts(self.parse(rows[0]["_raw"])), [("ip", "192.0.2.60", "logged-on-as", "account",
-                                                                   "jdoe")])
+        self.assertEqual(app.facts(self.parse(rows[0]["_raw"])), [])          # GetObject is a read, not a logon
         self.assertEqual(app.facts(self.parse(rows[1]["_raw"])), [])
+        signin = ('{"class_uid": 6003, "status": "Success", "api": {"operation": "ConsoleSignIn"}, '
+                  '"actor": {"user": {"name": "jdoe"}}, "src_endpoint": {"ip": "192.0.2.60"}}')
+        self.assertEqual(app.facts(self.parse(signin)), [("ip", "192.0.2.60", "logged-on-as", "account", "jdoe")])
         for raw in ('{"class_uid": 6003, "api": {"operation": "GetObject"}}',
                     '{"class_uid": 3002, "actor": {"user": {"name": "jdoe"}}}'):
             with self.subTest(raw=raw):
