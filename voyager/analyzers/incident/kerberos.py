@@ -720,8 +720,11 @@ def _launch_coverage(ed, read_failed=False):
         legacy = "ver" not in {r[1] for r in cols}
         measured = "0" if legacy else ("EXISTS (SELECT 1 FROM an_win a WHERE a.analyzer = 'actions' AND a.run = w.run "
                                        f"AND a.n = w.n AND a.ver = {int(ANALYZER.selection_version)})")
+        # Stage 1 stores hourly counts, not events. It cannot cover a launch or require an Actions stamp.
+        # Match only the discovery path: a raw pull can itself be named stage1.
         windows = _rows(con, f"SELECT w.earliest, w.latest, w.run, {measured} FROM pull_window w WHERE w.earliest IS "
-                             "NOT NULL AND w.latest IS NOT NULL")
+                             "NOT NULL AND w.latest IS NOT NULL AND NOT ((w.run GLOB 'groups/*/stage1' OR "
+                             "w.run GLOB 'seeds/*/stage1') AND w.run NOT GLOB '*/*/*/*')")
         incomplete = [] if legacy else _rows(con, "SELECT DISTINCT run FROM an_cov WHERE analyzer = 'actions' AND view "
                                                   "IN ('failed', 'error', 'oversized') AND n > 0")
         # a pull a top-up could not update (#149, R4): incomplete by run, whatever its window stamps say

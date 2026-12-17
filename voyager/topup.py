@@ -7,7 +7,7 @@ from the store (mapper.db), the case's files and the settings. The store's top-u
 counts every committed change of evidence or completeness a top-up made; the published report says which revision
 it was written from (published_rev), so a committed unit reaches the report through a local refresh only.
 
-The job's record (Record, jobs/<id>/topup.json) is the attempt's own: its transport, its replay folders and their
+The job's record (Record, entities/topup/<id>/topup.json) is the attempt's own: its transport, its replay folders and their
 progress, its outcome. A job-control Stop marker (stop.json beside it) is written by the owner's Stop before the
 job is revoked or ended. One case at a time: the runner holds an attempt lock (its own job), then the machine's
 top-up lock, then the case's entities lock, never waiting while it holds a case lock (acquire)."""
@@ -176,7 +176,7 @@ def revision(ed):
         finally:
             con.close()
     except sqlite3.Error:
-        return 0
+        return None  # not the same as a store that has never been updated
     return int(row[0][0]) if row else 0
 
 
@@ -279,39 +279,59 @@ def check_instance(d, argv, app=None):
     return None
 
 
-def wanted(d, name):
-    """Whether a top-up for module `name` is positively wanted (#152): a typed version of it applies to the case's
-    records, which hold its evidence, and it has windows it did not measure under its current selection. True or
-    False; None when any of it cannot be known (an unavailable module, unreadable records): never a search."""
+def applicability(d, name):
+    """(applicable, needs measurement). Current stamps do not imply every input was readable."""
     from voyager import report_scope
     from voyager.analyzers import incident
     scopes = [s for s in incident.REPORT_SCOPE.values() if report_scope.valid(s) and s.get("analyzer") == name]
     if not scopes:
-        return False
+        return False, False
     try:
         got = report_scope.facts(d)
         if got is None:
-            return None
+            return None, None
         scopes = [s for s in scopes if report_scope._applies(got, s)]
         if not scopes:
-            return False
+            return False, False
         a = module(name)
         if a is None:
-            return None
+            return None, None
         ev = [report_scope._evidence(d, s) for s in scopes]
         if True not in ev:
-            return None if None in ev else False
-        return report_scope._unmeasured(d, a)
+            return (None, None) if None in ev else (False, False)
+        return True, report_scope._unmeasured(d, a)
     except (OSError, ValueError, TypeError, sqlite3.Error):
-        return None
+        return None, None
+
+
+def wanted(d, name):
+    return applicability(d, name)[1]
 
 
 # ---------------------------------------------------------------------------------------------- the job's record
 RECORD, STOP = "topup.json", "stop.json"
 
 
+def home(d, jid):
+    """Attempt state belongs to the case, never to its removable Jobs view."""
+    import re
+    if not re.fullmatch(r"entities-[0-9]{8}-[0-9]{6}(?:-[0-9]+)?", jid or ""):
+        raise ValueError("bad top-up id")
+    return Path(d) / "entities" / "topup" / jid
+
+
+def claimable(rec):
+    """The parent may spend longer than the launch grace waiting for compaction."""
+    from voyager import jobrun
+    if rec.get("started") or rec.get("outcome"):
+        return False
+    if rec.get("runner"):
+        return jobrun.launch_state(rec["runner"], rec["job"], rec.get("runner_ctime")) != "gone"
+    return time.time() - rec.get("queued", 0) <= jobrun.QUEUED_GRACE_S
+
+
 class Record:
-    """The attempt's own record (jobs/<id>/topup.json), written whole (a new file replaced) by the app when it
+    """The attempt's own record (entities/topup/<id>/topup.json), written whole (a new file replaced) by the app when it
     queues the job (names, selections, transport) and then by the runner alone: "attempt" (its unique id), "rev0"
     (the store's revision at admission), "admitted", "plan" ({run: windows}), "pulls" ({run: {"dir", "windows",
     "done", "exported", "units"}}), "sids" (searches still running when a replay was removed), "outcome" ("ok",
@@ -368,10 +388,21 @@ class Record:
             if live:
                 self.data["sids"] = sorted(set(self.data.get("sids") or []) | set(live))
                 self.save()
-            shutil.rmtree(p["dir"], ignore_errors=True)
+            folder = Path(p["dir"])
+            if self.data.get("job"):
+                expected = self.path.parents[2] / run / ".topup"
+                if (folder.parent != expected or not folder.name.startswith(self.data["job"] + "-")
+                        or not expected.resolve().is_relative_to(self.path.parents[2].resolve())
+                        or (self.data.get("attempt") and folder.name != self.data["attempt"])):
+                    raise ValueError("not this attempt's replay")
+            shutil.rmtree(folder, ignore_errors=True)
+            if folder.exists():
+                return  # retry under the attempt lock after exit; never forget a remaining file
             parent = Path(p["dir"]).parent
-            if parent.is_dir() and not any(parent.iterdir()):
-                parent.rmdir()
+            try:
+                parent.rmdir()  # only when empty; another attempt can own a sibling
+            except OSError:
+                pass
         p["dir"] = None
         self.save()
 
@@ -389,7 +420,7 @@ class Record:
         done = total = 0
         for run, n in (self.data.get("plan") or {}).items():
             p = self.data["pulls"].get(run) or {}
-            names = len(self.data.get("names") or ())
+            names = len((self.data.get("modules") or {}).get(run, self.data.get("names") or ()))
             total += int(n) + names
             done += int(p.get("done") or 0) + len(p.get("units") or {})
         return done, total
@@ -454,8 +485,9 @@ def _note(fd, text):
 
 @contextmanager
 def attempt_lock(jd):
-    """The attempt's own lock (jobs/<id>/topup.lock), held by its runner for its whole life: free means no process
+    """The attempt's own lock (entities/topup/<id>/topup.lock), held by its runner for its whole life: free means no process
     of it is alive (the system releases it at exit, a forced kill included). Busy when it is held."""
+    Path(jd).mkdir(parents=True, exist_ok=True)
     fd = _lock_fd(Path(jd) / "topup.lock")
     if fd is None:
         raise Busy("a runner of this attempt is still alive")

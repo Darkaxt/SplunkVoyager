@@ -10,6 +10,7 @@ the report itself when the revision moved, and a later refresh does when it died
 import json
 import os
 import sys
+import time
 import uuid
 from pathlib import Path
 
@@ -109,7 +110,7 @@ def _pull_state(out):
         done = _done(m.get("windows"))
         if done is None:
             return None
-        return done, m.get("query_sha256"), (out / "node.json").read_text(encoding="utf-8")
+        return done, m.get("query_sha256"), m.get("app"), (out / "node.json").read_text(encoding="utf-8")
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
 
@@ -127,11 +128,19 @@ class Attempt:
     dispatch check of a pull's app (`check(app)`: a reason refuses), the stop reason (`halt()`) and how the
     modules still wanted for a pull are found again right before its export (`rederive(run, names)`)."""
 
-    def __init__(self, ed, jid, names, plan, record, check, halt, rederive=None):
+    def __init__(self, ed, jid, names, plan, record, check, halt, rederive=None, guard=None):
         self.ed, self.names, self.plan, self.record = Path(ed), list(names), plan, record
         self.attempt = f"{jid}-{uuid.uuid4().hex[:8]}"
         self.check, self.halt = check, halt
         self.rederive = rederive or self._rederive
+        self.guard = guard or (lambda: None)
+        self.seen = set()
+
+    def ready(self):
+        why = self.halt()
+        if why:
+            raise topup.Stopped(why)
+        self.guard()
 
     def _rederive(self, run, names):
         keep = []
@@ -144,12 +153,14 @@ class Attempt:
         return keep
 
 
-def _export(args, query, rdir, earliest, latest, windows, masks, sink, app):
+def _export(args, query, rdir, earliest, latest, windows, masks, sink, app, ready):
     """The replay's export: one window per range, newest first, into the attempt's own folder."""
     from voyager import pivot_graph as pg
     from voyager import pull as _pull
     print(f"\n>>> top-up -> {rdir}\n    {(pg.mask_all(query, masks) if masks else query)[:300]}", flush=True)
     se, sp = pg.exporter(args)
+    if not ready():
+        return None
     Path(rdir).mkdir(parents=True, exist_ok=True)
     return _pull.run_pull((se, sp), query, rdir, earliest, latest, sink, chunk=None, windows=windows,
                           max_jobs=args.max_jobs, app=app, poll=int(args.poll or 15),
@@ -170,11 +181,12 @@ def _valid(args, q, out, run):
         return None, "not read: the pull's manifest cannot be read"
     if man.data.get("query_sha256") != splunk_export.query_hash(q):
         return None, "not read: the pull's search changed since it was made"
-    held = topup_unit.pull_windows(args.case, run)
+    pin = topup_unit.pull_windows(args.case, run)
+    held = {n: (e, lt) for n, (e, lt, _) in pin.items()}
     done = _done(man.data.get("windows"))
     if not held or done != held or len(set(held.values())) != len(held):
         return None, "not read: the pull's windows and its records disagree"
-    return (held, man.data.get("app")), None
+    return (held, man.data.get("app"), pin), None
 
 
 def pull(args, top, q, out, earliest, latest, masks, meta):
@@ -187,12 +199,14 @@ def pull(args, top, q, out, earliest, latest, masks, meta):
     out, rec = Path(out), top.record
     run = ms.run_of(args.case, out)
     names = list(top.plan.get(run) or ())
-    why = top.halt() if names else None
-    if why:
-        raise topup.Stopped(why)
-    names = top.rederive(run, names) if names else []
+    if not names or run in top.seen:
+        return 0
+    top.seen.add(run)
+    top.ready()
+    names = top.rederive(run, names)
     if not names:
         return 0
+    still = still_of(out)
     got, why = _valid(args, q, out, run)
     if why:
         print(f"         top-up: {why}; what the pull holds is kept")
@@ -201,35 +215,53 @@ def pull(args, top, q, out, earliest, latest, masks, meta):
             for n in names:
                 rec.unit(run, n, f"not updated: {why}")
         return 0
-    held, app = got
-    why = top.check(app) if app else "its search's Splunk app is not recorded"
-    if why:
-        raise topup.Refused(why)
+    held, app, pin = got
+    if not app:
+        raise topup.Refused("its search's Splunk app is not recorded")
+
+    def ready():
+        # Authentication may have waited while the owner stopped, archived or changed settings.
+        top.ready()
+        names[:] = top.rederive(run, names)
+        if not names:
+            return False
+        why = top.check(app)
+        if why or not still():
+            raise topup.Refused(why or "the pull changed before export")
+        return True
+
     if getattr(args, "dry_run", False):
-        print(f"         top-up for {', '.join(names)}: {len(held)} window(s) to read again")
+        ready()
         return 0
     rdir = out / exportfiles.REPLAY_DIR / top.attempt
-    still = still_of(out)
     rec.pull(run, rdir, held)
     try:
         files = ReplayFiles(rdir, {b: n for n, b in held.items()}, on_commit=lambda: rec.window(run))
         print(f"         top-up for {', '.join(names)}: {len(held)} window(s) read again")
         try:
-            rc = _export(args, q, rdir, earliest, latest, sorted(held.values()), masks, files, app)
+            rc = _export(args, q, rdir, earliest, latest, sorted(held.values()), masks, files, app, ready)
         except OSError as e:                        # a full disk: this attempt's folder goes, what was held stays
             print(f"  !! top-up export stopped ({e})", file=sys.stderr)
             return 1
         finally:
             files.close()
+        if rc is None:
+            return 0
+        top.ready()
         if rc or not all(files.file(n) for n in held):
             return rc or 1
+        replay = json.loads((rdir / "manifest.json").read_text(encoding="utf-8"))["windows"]
+        mapped = _done(replay)
+        if not mapped or len(mapped) != len(replay) or sorted(mapped.values()) != sorted(held.values()):
+            return 1
         (rdir / "exported.json").write_text(json.dumps({"attempt": top.attempt}), encoding="utf-8")
         rec.data["pulls"][run]["exported"] = True
         rec.save()
         for name in names:
+            top.ready()
             wins = [({"n": n, "earliest": e, "latest": lt}, batches(files.file(n)))
                     for n, (e, lt) in sorted(held.items())]
-            status, why = topup_unit.topup_unit(args.case, out, meta, name, wins, still=still)
+            status, why = topup_unit.topup_unit(args.case, out, meta, name, wins, still=still, pin=pin)
             said = status if why is None else f"{status}: {why}"
             rec.unit(run, name, said)
             print(f"         top-up {name}: {said}")
@@ -241,13 +273,12 @@ def pull(args, top, q, out, earliest, latest, masks, meta):
 def cleanup(jd):
     """The replay folders a dead attempt of this job left, removed (its own record lists them); a live one is
     left alone (Busy)."""
-    rec = topup.Record(Path(jd) / topup.RECORD)
-    if not any(p.get("dir") for p in rec.data["pulls"].values()):
-        return
     try:
         with topup.attempt_lock(jd):
-            for run in list(rec.data["pulls"]):
-                rec.drop(run)
+            rec = topup.Record(Path(jd) / topup.RECORD)
+            for run, pull in rec.data["pulls"].items():
+                if pull.get("dir"):
+                    rec.drop(run)
     except topup.Busy:
         pass
 
@@ -258,8 +289,7 @@ def _argv(args):
             + (["--app", args.app] if args.app else []))
 
 
-def _admit(args, d, ed, names, rec, halt):
-    """The attempt's one admission, under its locks: the Attempt, or None when no module wants a top-up."""
+def _guard(d, ed):
     from voyager import common, rebuild
     try:
         rebuild.require_available(d)
@@ -267,6 +297,10 @@ def _admit(args, d, ed, names, rec, halt):
         raise topup.Refused(str(e)) from e
     if (common.read_json(ed / "case.json", {}) or {}).get("recreate"):
         raise topup.Refused("a discard-and-search-again run has not finished yet")
+
+
+def _admit(args, d, ed, names, rec, halt):
+    _guard(d, ed)
     argv = _argv(args)
     why = topup.check_instance(d, argv)
     if why:
@@ -280,10 +314,11 @@ def _admit(args, d, ed, names, rec, halt):
             keep.append(n)
     pl = topup.plan(ed, keep) if keep else {}
     wins = topup.windows(ed, list(pl))
-    rec.save(admitted=True, names=keep, plan={r: len(wins.get(r) or ()) for r in pl})
+    rec.save(admitted=True, modules=pl, plan={r: len(wins.get(r) or ()) for r in pl})
     if not pl:
         return None
-    att = Attempt(ed, args.job, keep, pl, rec, check=lambda app: topup.check_instance(d, argv, app), halt=halt)
+    att = Attempt(ed, args.job, keep, pl, rec, check=lambda app: topup.check_instance(d, argv, app),
+                  halt=halt, guard=lambda: _guard(d, ed))
     rec.save(attempt=att.attempt)
     return att
 
@@ -304,6 +339,8 @@ def _attempt(args, d, ed, rec, halt):
     from voyager import common
     from voyager import pivot_graph as pg
     names = [n.strip() for n in (args.analyzers or "").split(",") if n.strip()]
+    if names != rec.data.get("names"):
+        raise topup.Refused("the requested modules changed since queueing")
     att = _admit(args, d, ed, names, rec, halt)
     if att is None:
         print("Nothing to read again.")
@@ -314,6 +351,16 @@ def _attempt(args, d, ed, rec, halt):
     failed = sum(pg.run_group(args, gid) for gid in gids)
     if failed:
         return "failed", f"{failed} group search(es) did not finish their top-up", 1
+    if not args.dry_run:
+        from voyager import topup_unit
+        for run in sorted(att.plan.keys() - att.seen):
+            att.ready()
+            missing = att.rederive(run, att.plan[run])
+            if missing:
+                why = "not read: the group search did not reach this pull"
+                topup_unit.topup_gap(ed, ed / run, missing, why)
+                for name in missing:
+                    rec.unit(run, name, "not updated: " + why)
     units = [u for p in rec.data["pulls"].values() for u in (p.get("units") or {}).values()]
     return ("partial" if any(str(u).startswith("not updated") for u in units) else "ok"), None, 0
 
@@ -324,19 +371,18 @@ def run(args):
     from voyager import archive
     ed = Path(args.case)
     d, jid = ed.parent, args.job
-    jd = d / "jobs" / jid
+    jd = topup.home(d, jid)
     try:
         with topup.attempt_lock(jd):
             rec = topup.Record(jd / topup.RECORD)
-            for run_ in list(rec.data["pulls"]):          # an earlier launch's folders: never adopted
-                rec.drop(run_)
-            rec.data["pulls"] = {}
-            rec.save(attempt=None, rev0=topup.revision(ed), outcome=None, reason=None, admitted=False, waiting=None)
+            if not topup.claimable(rec.data) or rec.data.get("job") != jid:
+                return 1  # already claimed, expired or revoked; never replay an old launch
+            rec.save(started=time.time(), rev0=topup.revision(ed), admitted=False)
 
             def halt():
                 if topup.stopped(jd):
                     return "stopped by the owner"
-                return "the investigation was archived" if archive.frozen(d) else None
+                return "the investigation was archived" if archive.frozen(d) is not None or (jd / "cancel").exists() else None
             try:
                 locks = topup.acquire(d, jid, halt, waiting=lambda why: rec.save(waiting=why))
             except topup.Stopped as e:
@@ -361,6 +407,8 @@ def _locked(args, d, ed, jd, rec, halt, locks):
         outcome, reason, rc = ("stopped" if topup.stopped(jd) else "archived"), str(e), 0
     except Exception as e:                              # StoreFailed and any other: failed, never a success
         outcome, reason, rc = "failed", f"{type(e).__name__}: {e}", 1
+    if stop_reason := halt():
+        outcome, reason, rc = ("stopped" if topup.stopped(jd) else "archived"), stop_reason, 0
     rec.save(outcome=outcome, reason=reason)
     print(f"\nTop-up {outcome}" + (f": {reason}" if reason else "") + ".")
     topup.release(locks, 0)                             # the machine's lock: another case may go on

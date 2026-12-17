@@ -339,6 +339,13 @@ class Job:
             job = queued()
             if job is None:
                 return 1
+            if (job.get("meta") or {}).get("topup"):
+                from voyager import topup
+                rec = topup.Record(topup.home(inv, self.dir.name) / topup.RECORD)
+                if not topup.claimable(rec.data):
+                    self.update(status="interrupted", ended=now(), pid=None)
+                    return 1
+                rec.save(runner=pid, runner_ctime=ctime(pid))
             self.update(runner_worker=pid, runner_worker_ctime=ctime(pid))
             common.check_version(job, "This job")
         if job.get("kind") not in ("compact", "rebuild"):

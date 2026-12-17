@@ -4,10 +4,10 @@ Nothing here decides what a top-up reads or admits it: the store says what is le
 admits its attempt at dispatch (voyager.topup_replay). The page reads topup_state(), which writes nothing. A case
 gets at most one queued or live top-up job. An attempt that was refused, failed, was stopped by the owner, or died
 three times without the store moving latches its module until the owner's Resume (resume_topup) is admitted."""
+import time
 from pathlib import Path
 
 from voyager import rebuild
-from .core import _read
 from . import core as _core, jobs as _jobs
 
 DEATHS = 3                  # attempts that died without a durable store change before the module latches (D2)
@@ -25,21 +25,15 @@ def _typed():
 
 
 def _attempts(d):
-    """[(job folder, job, record)] of the case's top-up jobs, oldest first."""
+    """Case-owned attempts in queue order, including ones whose log was deleted."""
     from voyager import topup
-    jobs = Path(d) / "jobs"
-    out = []
-    for jd in (sorted(p for p in jobs.iterdir() if p.is_dir()) if jobs.is_dir() else ()):
-        job = _read(jd / "job.json", {}) or {}
-        if (job.get("meta") or {}).get("topup"):
-            out.append((jd, job, topup.Record(jd / topup.RECORD).data))
-    return out
+    records = [(p.parent, topup.Record(p).data) for p in (Path(d) / "entities" / "topup").glob("*/topup.json")]
+    return sorted(records, key=lambda pair: pair[1].get("queued", 0))
 
 
-def _live(jd, job, rec):
-    """Whether a launch of the attempt may still run: its record has no outcome, and its job or runner is alive."""
+def _live(home, rec):
     from voyager import topup
-    return rec.get("outcome") is None and (_jobs._launch_live(job, jd.name) or topup.alive(jd))
+    return topup.alive(home) or (topup.claimable(rec) and not topup.stopped(home) and not (home / "cancel").exists())
 
 
 def _selection(name):
@@ -47,32 +41,27 @@ def _selection(name):
     return int(getattr(topup.module(name), "selection_version", 1))
 
 
-def _latch(d, name, rev):
-    """Why the module's top-up is paused for the owner, or None (ADD-2): the attempts of its current selection,
-    in order. Refused, failed and the owner's Stop latch; a finished attempt clears; an attempt that died without
-    an outcome counts when the store has not moved since it started, and DEATHS of them latch. The owner's Resume
-    clears the latch once its attempt was admitted."""
+def _latch(attempts, name, rev):
+    """Only a fresh admission explicitly superseding the controlling attempt clears a pause."""
     from voyager import topup
-    why, deaths, sel = None, 0, _selection(name)
-    for jd, job, rec in _attempts(d):
-        if (rec.get("sel") or {}).get(name) != sel or _live(jd, job, rec):
+    why, owner, deaths, sel = None, None, 0, _selection(name)
+    for home, rec in attempts:
+        if (rec.get("sel") or {}).get(name) != sel or _live(home, rec):
             continue
-        if rec.get("supersedes") and rec.get("admitted"):
-            why, deaths = None, 0
+        if owner and rec.get("supersedes") == owner and rec.get("admitted"):
+            why, owner, deaths = None, None, 0
         out = rec.get("outcome")
-        if topup.stopped(jd) and out not in ("ok", "partial"):
-            why = "stopped by the owner"
+        if topup.stopped(home) or out == "stopped":
+            why, owner = "stopped by the owner", home.name
         elif out in ("refused", "failed"):
-            why = rec.get("reason") or out
-        elif out in ("ok", "partial", "archived"):
-            why, deaths = None, 0
-        elif out is None and job.get("error") and not rec.get("admitted"):
-            why = str(job["error"])
-        elif out is None and rec.get("rev0", rev) == rev:
+            why, owner = rec.get("reason") or out, home.name
+        elif out in ("ok", "partial"):
+            deaths = 0
+        elif out is None and not (home / "cancel").exists() and rec.get("rev0", rev) == rev:
             deaths += 1
-    if why is None and deaths >= DEATHS:
-        why = f"it stopped {deaths} times without finishing"
-    return why
+            if not owner and deaths >= DEATHS:
+                why, owner = f"it stopped {deaths} times without finishing", home.name
+    return why, owner
 
 
 def topup_state(d):
@@ -88,29 +77,28 @@ def topup_state(d):
         return []
     out, attempts = [], _attempts(d)
     for name, (v, scope) in sorted(_typed().items()):
-        w = topup.wanted(d, name)
-        if w is False:
+        applies, w = topup.applicability(d, name)
+        if applies is False:
             continue
         st = {"state": None, "version": v, "module": scope.get("module") or name, "analyzer": name, "reason": None,
               "left": None, "reasons": None, "job": None, "progress": None}
-        live = [(jd, job, rec) for jd, job, rec in attempts
-                if name in ((job.get("meta") or {}).get("analyzers") or ()) and _live(jd, job, rec)]
+        live = [(jd, rec) for jd, rec in attempts if name in rec.get("names", ()) and _live(jd, rec)]
         if live:
-            jd, job, rec = live[-1]
+            jd, rec = live[-1]
             done, total = topup.Record(jd / topup.RECORD).progress()
-            st.update(state="waiting" if job.get("status") == "queued" or rec.get("waiting") else "fetching",
+            st.update(state="waiting" if not rec.get("started") or rec.get("waiting") else "fetching",
                       reason=rec.get("waiting"), job=jd.name,
                       progress={"done": done, "total": total} if total else None)
             out.append(st)
             continue
         todo = topup.plan(ed, [name]) if w else {}
-        left = topup.left(ed, [name]) if w else None
+        left = topup.left(ed, [name]) if w is not None else None
         if left is None:
             st.update(state="unknown", reason="whether its records need it cannot be known here")
         elif todo:
-            why = _latch(d, name, topup.revision(ed))
+            why, owner = _latch(attempts, name, topup.revision(ed))
             if why:
-                st.update(state="paused", reason=why)
+                st.update(state="paused", reason=why, job=owner)
             elif archive.frozen(d) is not None:
                 st.update(state="ineligible", reason="the investigation is archived")
             else:
@@ -136,14 +124,16 @@ def _start(d, names, version, module, supersedes=None):
     meta = {"topup": version, "analyzers": list(names), **({"resume_of": supersedes} if supersedes else {})}
     jid = _jobs._new_job(d, "entities", title, steps, lock=None, meta=meta)
     jd = d / "jobs" / jid
-    rec = topup.Record(jd / topup.RECORD)
-    rec.save(job=jid, names=list(names), sel={n: _selection(n) for n in names}, supersedes=supersedes,
+    rec = topup.Record(topup.home(d, jid) / topup.RECORD)
+    rec.save(job=jid, queued=time.time(), version=version, module=module,
+             names=list(names), sel={n: _selection(n) for n in names}, supersedes=supersedes,
              transport={k[2:]: _rb._arg(argv, k) for k in ("--base", "--locale", "--app") if _rb._arg(argv, k)})
     _jobs._modify_job(jd, lambda job: job["steps"][0]["argv"].extend(["--job", jid]))
     try:
         _jobs._spawn(jd)
     except (OSError, RuntimeError, ValueError) as e:
         rec.save(outcome="failed", reason=f"it could not be started ({e})")
+        _jobs._modify_job(jd, lambda job: job.update(status="failed", error=rec.data["reason"]))
     return jid
 
 
@@ -156,7 +146,7 @@ def queue_topup(d):
             rebuild.require_available(d)
         except (RuntimeError, ValueError, OSError):
             return None
-        if any(_live(jd, job, rec) for jd, job, rec in _attempts(d)):
+        if any(_live(*a) for a in _attempts(d)):
             return None
         due = [s for s in topup_state(d) if s["state"] == "eligible"]
         if not due:
@@ -168,18 +158,25 @@ def queue_topup(d):
 def resume_topup(d, jid):
     """The owner's Resume of a top-up job: a new attempt superseding it (its latch clears once admitted)."""
     d = Path(d)
-    job = _read(d / "jobs" / jid / "job.json", {}) or {}
-    meta = job.get("meta") or {}
-    names = list(meta.get("analyzers") or ())
-    if not names:
-        raise RuntimeError("This update names no module to read again.")
-    module = (_typed().get(names[0]) or (0, {}))[1].get("module") or names[0]
-    return _start(d, names, meta["topup"], module, supersedes=jid)
+    from voyager import topup
+    with rebuild.admission(d):
+        rebuild.require_available(d)
+        attempts = _attempts(d)
+        if any(_live(*a) for a in attempts):
+            raise RuntimeError("An update is already queued or running.")
+        rec = dict(attempts).get(topup.home(d, jid), {})
+        rev = topup.revision(d / "entities")
+        names = [n for n in rec.get("names", ()) if _latch(attempts, n, rev)[1] == jid]
+        if not names:
+            raise RuntimeError("This update is no longer paused. Refresh the investigation.")
+        return _start(d, names, rec["version"], rec["module"], supersedes=jid)
 
 
 def cleanup(d):
     """The replay folders that dead attempts left (their own records list them), removed."""
-    from voyager import topup_replay
-    for jd, job, rec in _attempts(d):
-        if any(p.get("dir") for p in (rec.get("pulls") or {}).values()) and not _live(jd, job, rec):
+    from voyager import archive, topup_replay
+    if archive.frozen(d) is not None:
+        return
+    for jd, rec in _attempts(d):
+        if any(p.get("dir") for p in (rec.get("pulls") or {}).values()) and not _live(jd, rec):
             topup_replay.cleanup(jd)

@@ -47,9 +47,9 @@
 
   const known = (states) => (Array.isArray(states) ? states : []).filter((s) => s && BADGE[s.state]);
 
-  // The command-history line: the first module's state (the report's own wording says which records lack).
+  // The command-history line: only Actions supplies launch evidence.
   function line(states) {
-    const s = known(states)[0];
+    const s = known(states).find(item => item.analyzer === 'actions');
     return s ? LINE[s.state](s) : null;
   }
 

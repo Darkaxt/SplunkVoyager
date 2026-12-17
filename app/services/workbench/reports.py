@@ -79,9 +79,11 @@ def _report_is_valid_current(d, target_version):
 
 
 def _rev(d):
-    """The store's top-up revision, read only for a case a top-up ever ran on (no SQLite otherwise); 0 for none."""
+    """Job history is removable; only the case store knows the evidence revision."""
     from voyager import topup
-    return topup.revision(Path(d) / "entities") if any((Path(d) / "jobs").glob("*/topup.json")) else 0
+    ed = Path(d) / "entities"
+    # The durable attempt directory is created before the first export; deleting a log never removes it.
+    return topup.revision(ed) if (ed / "topup").is_dir() else 0
 
 
 def _report_current(d, evaluate=True, *, stamp=None):
@@ -98,7 +100,7 @@ def _report_current(d, evaluate=True, *, stamp=None):
         report_scope.flag_rebuild(d, incident.REPORT_VERSION, incident.REPORT_SCOPE)
     from voyager import topup
     rev = _rev(d)
-    if rev and rev != topup.published_rev(Path(d) / "entities"):
+    if rev is None or (rev and rev != topup.published_rev(Path(d) / "entities")):
         return False            # a top-up committed evidence the report has not read (ADD-1): a local refresh
     try:
         version, complete, _ = stamp or workspace.report_file_stamp(Path(d) / "entities")
@@ -174,7 +176,7 @@ def report_status(slug):
             meta = job.get("meta") or {}
             # A detached report can outlive an app update. Show it, but never charge a previous
             # version's failures against this version's retry budget.
-            same = meta.get("report") == incident.REPORT_VERSION and meta.get("rev", 0) == rev
+            same = meta.get("report") == incident.REPORT_VERSION and (rev is None or meta.get("rev", 0) == rev)
             if not same and not (meta.get("report") and job.get("status") in ("queued", "running", "waiting")
                                  and job.get("kind") == "entities" and job.get("title") == "Incident report"):
                 continue
@@ -294,7 +296,7 @@ def refresh_report(slug, include_creds=True):
         for jd in (sorted(p for p in jobs.iterdir() if p.is_dir()) if jobs.is_dir() else ()):
             job = _read(jd / "job.json", {}) or {}
             meta = job.get("meta") or {}
-            if meta.get("report") != incident.REPORT_VERSION or meta.get("rev", 0) != rev:
+            if meta.get("report") != incident.REPORT_VERSION or (rev is not None and meta.get("rev", 0) != rev):
                 continue
             st = _jobs.job_status(d, jd.name, tail=0)["status"]
             if st in ("queued", "running", "waiting"):

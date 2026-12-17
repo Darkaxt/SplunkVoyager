@@ -573,6 +573,17 @@ def test_d2_one_job_per_case_lock_none_its_record_and_one_step(root):
         assert states(d)[0][0] == "fetching"
 
 
+def test_a_compaction_wait_does_not_expire_a_live_launch(root):
+    d = case(root)
+    jid = reports.queue_topup(d)
+    rec_of(d, jid).save(queued=time.time() - 300, runner=123, runner_ctime=1.0)
+    with mock.patch.object(jobrun, "launch_state", return_value="ours"):
+        assert states(d)[0][0] == "waiting"
+        assert reports.queue_topup(d) is None
+    with mock.patch.object(jobrun, "launch_state", return_value="gone"):
+        assert states(d)[0][0] == "eligible"
+
+
 def test_d2_a_spawn_error_is_a_failure_that_latches(root, monkeypatch):
     d = case(root)
     monkeypatch.setattr(wb.jobs, "_spawn", mock.Mock(side_effect=OSError("invented launch failure")))
@@ -591,7 +602,6 @@ def test_d2_three_deaths_without_store_progress_latch_one_does_not(root):
         jid = reports.queue_topup(d)
         _ended(d, jid, rev0=0, admitted=True)                # died with no outcome, the store unchanged
         jids.append(jid)
-        time.sleep(1.05)                                     # job ids are by the second
     (st,) = reports.topup_state(d)
     assert (st["state"], st["reason"]) == ("paused", "it stopped 3 times without finishing")
     assert reports.queue_topup(d) is None
@@ -686,7 +696,8 @@ def test_a7_165_the_owners_stop_outlives_its_job_and_only_its_admitted_resume_cl
     assert not (d / "jobs" / jid).exists()
     assert states(d) == [("paused", "stopped by the owner")]
     assert reports.queue_topup(d) is None and wb.jobs._spawn.call_count == 1
-    new = reports.resume_topup(d, jid)                       # a Resume the archive interrupted before admission
+    assert reports.topup_state(d)[0]["job"] == jid
+    new = wb.jobs.start_job("case-a", jid)                   # same action as the button after deletion
     _ended(d, new, "archived", admitted=False, rev0=0)
     assert states(d) == [("paused", "stopped by the owner")]
     again = reports.resume_topup(d, jid)                     # not admitted: the owner may resume again
@@ -699,7 +710,6 @@ def test_a7_165_an_archive_interruption_is_neither_a_clearance_nor_a_death(root)
     for _ in range(3):
         jid = reports.queue_topup(d)
         _ended(d, jid, "archived", admitted=True, rev0=0)
-        time.sleep(1.05)                                     # job ids are by the second
     assert states(d) == [("eligible", None)]
 
 
@@ -932,13 +942,20 @@ def test_highest_value_admit_commit_crash_local_publication_no_second_export(tmp
     """A stored case: admitted, its v1 launches committed as v2 through the real group routing, pull and exporter
     (#162: only Splunk is faked), the runner dies before its outcome; the next refresh publishes the new evidence
     locally, with no second export; the refresh after that changes nothing."""
+    from test_kerberos import ExplicitTargetCommandTest as E
     from voyager import published
+    from voyager.analyzers import run
+    from voyager.analyzers.incident import workspace
     d, ed, sp = _stored(tmp_path, monkeypatch)
     incident.ANALYZER.analyze(iter(()), ed, {"entities_dir": str(ed)})
     first = published.path(ed, "incident_report.html").read_text(encoding="utf-8")
     assert 'voyager-command-history" content="incomplete"' in first and "voyager-evidence" not in first
     assert [s["state"] for s in reports.topup_state(d)] == ["eligible"]
     jid = reports.queue_topup(d)
+
+    # The original launch has another PID. Only the replay returns the matching launch.
+    assert workspace.read(ed)["kerberos_analysis"]["explicit_targets"][0]["commands"] == []
+    sp.events.append({**win(E.launch(20, "runas /user:bob cmd.exe")), "voyager_seeds": "0"})
 
     def crash(rec, run, name, status):
         raise SystemExit("the runner died")                     # after the unit's commit, before any outcome
@@ -951,7 +968,10 @@ def test_highest_value_admit_commit_crash_local_publication_no_second_export(tmp
     assert reports.report_status("case-a")["current"] is False             # due by its revision alone
     rep = reports.refresh_report("case-a", False)
     assert rep and jobrun.read(d / "jobs" / rep / "job.json")["meta"]["rev"] == 1
-    incident.ANALYZER.analyze(iter(()), ed, {"entities_dir": str(ed)})     # the report job's own work
+    run.main(jobrun.read(d / "jobs" / rep / "job.json")["steps"][0]["argv"][3:])
+    target = workspace.read(ed)["kerberos_analysis"]["explicit_targets"][0]
+    assert [(c["command"], c["how"]) for c in target["commands"]] == [("runas /user:bob cmd.exe", "process launch")]
+    assert not target["command_gaps"]
     _set(d, rep, status="done", pid=None)
     page = published.path(ed, "incident_report.html").read_text(encoding="utf-8")
     assert '<meta name="voyager-evidence" content="1">' in page

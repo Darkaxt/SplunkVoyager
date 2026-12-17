@@ -54,7 +54,7 @@ class TopUpSink(RawSink):
         self._dispatch()
         self.hook_failed = hook
 
-    def unit(self, windows, still=None):
+    def unit(self, windows, still=None, pin=None):
         """("committed", None) or ("not updated", why). `windows`: [(window {n, earliest, latest}, row batches)],
         every committed window of the pull. A rollback writes the pull's gap (an_gap) in a transaction of its own;
         an exception (a crash, a Stop) rolls back and writes nothing."""
@@ -65,7 +65,7 @@ class TopUpSink(RawSink):
         a, con = self.typed[0], self.con
         con.execute("BEGIN IMMEDIATE")
         try:
-            why = self._read(a, list(windows), still)
+            why = self._read(a, list(windows), still, pin)
             if why is None:
                 topup.bump(con)
                 con.execute("COMMIT")
@@ -77,13 +77,11 @@ class TopUpSink(RawSink):
             raise
         return "not updated", why
 
-    def _held(self):
-        return {int(n): (e, lt, r) for n, e, lt, r in self.con.execute(
-            "SELECT n, earliest, latest, records FROM pull_window WHERE run = ?", (self.run,))}
-
-    def _read(self, a, windows, still):
+    def _read(self, a, windows, still, pin):
         con, run = self.con, self.run
-        held = self._held()
+        held = _held(con, run)
+        if pin is not None and held != pin:
+            return CHANGED
         got = {int(w["n"]): (float(w["earliest"]), float(w["latest"])) for w, _ in windows}
         if len(got) != len(windows) or set(got) != set(held) or any(
                 None in held[n][:2] or (float(held[n][0]), float(held[n][1])) != b for n, b in got.items()):
@@ -105,7 +103,7 @@ class TopUpSink(RawSink):
                 unknown += 1
             elif count < int(records):
                 short += 1
-        if self._held() != held or (still is not None and not still()):      # D5: at the swap, in the transaction
+        if _held(con, run) != held or (still is not None and not still()):      # D5: at the swap, in the transaction
             return CHANGED
         if self.hook_failed:
             return "it failed while reading them again"
@@ -120,6 +118,8 @@ class TopUpSink(RawSink):
         lost = self._unmatched(a, mark)
         if lost:
             return f"{lost:,} observation(s) held were not found again"
+        if still is not None and not still():
+            return CHANGED
         con.execute("DELETE FROM an_obs WHERE analyzer = ? AND run = ? AND rowid <= ?", (a.name, run, mark))
         con.execute("DELETE FROM an_cov WHERE analyzer = ? AND run = ? AND view != 'failed'", (a.name, run))
         con.executemany("INSERT INTO an_cov VALUES (?,?,?,?,?,?)",
@@ -208,22 +208,26 @@ def topup_gap(cdir, folder, names, reason):
         raise topup.StoreFailed(f"the store could not record a gap ({e})") from e
 
 
+def _held(con, run):
+    return {int(n): (e, lt, r) for n, e, lt, r in con.execute(
+        "SELECT n, earliest, latest, records FROM pull_window WHERE run = ?", (run,))}
+
+
 def pull_windows(cdir, run):
-    """{n: (earliest, latest)}: the pull's committed windows (pull_window), read only."""
+    """Pin the committed bounds AND counts before starting a replay."""
     db = path(cdir)
     if not db.is_file():
         return {}
     con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=300)
     try:
-        return {int(n): (float(e), float(lt)) for n, e, lt in con.execute(
-            "SELECT n, earliest, latest FROM pull_window WHERE run = ?", (run,)) if e is not None and lt is not None}
+        return _held(con, run)
     except sqlite3.OperationalError:
         return {}
     finally:
         con.close()
 
 
-def topup_unit(cdir, folder, meta, name, windows, still=None):
+def topup_unit(cdir, folder, meta, name, windows, still=None, pin=None):
     """One top-up unit: the pull `folder` read again for the module `name` (TopUpSink.unit). A unit that cannot be
     opened, or rolls back, is its pull's gap (an_gap) with why; the held data stays."""
     try:
@@ -232,7 +236,7 @@ def topup_unit(cdir, folder, meta, name, windows, still=None):
         status, why = "not updated", f"could not be opened: {type(e).__name__}: {e}"
     else:
         try:
-            status, why = s.unit(windows, still)
+            status, why = s.unit(windows, still, pin)
         finally:
             s.close()
     if why is not None and why != FAILED_BEFORE:

@@ -31,7 +31,7 @@ def _new_job(d, kind, title, steps, lock=None, meta=None):
 def _allocate_job(d, kind, title, steps, lock=None, meta=None):
     jid = f"{kind}-{datetime.now():%Y%m%d-%H%M%S}"
     n = 2
-    while (d / "jobs" / jid).exists():
+    while (d / "jobs" / jid).exists() or (kind == "entities" and (d / "entities" / "topup" / jid).exists()):
         jid = f"{kind}-{datetime.now():%Y%m%d-%H%M%S}-{n}"
         n += 1
     jd = d / "jobs" / jid
@@ -63,6 +63,9 @@ def _record_runner_exit(jd, launch_id, rc, log_start):
             message = f"Runner exited before starting the job (exit {rc})"
             message += f": {detail}" if detail else "; it produced no diagnostic output."
             log.write(f"\n[{_now()}] {message}\n".encode("utf-8"))
+        if (job.get("meta") or {}).get("topup"):
+            from voyager import topup
+            topup.Record(topup.home(jd.parent.parent, jd.name) / topup.RECORD).save(outcome="failed", reason=message)
         job.update(status="interrupted", rc=rc, ended=_now(), error=message)
         jobrun.write(path, job)
 
@@ -125,7 +128,9 @@ def start_job(slug, jid):
             return _queue_rebuild(d, jid)
         if st["status"] in ("running", "waiting") or (st["kind"] == "compact" and st["status"] == "queued"):
             raise RuntimeError("job is already running")
-        if (st.get("meta") or {}).get("topup"):          # the owner's Resume: a new attempt, admitted at dispatch
+        # A paused update can still be resumed after the owner removed its job and log.
+        if (st.get("meta") or {}).get("topup") or (
+                st["status"] == "missing" and (d / "entities" / "topup" / _core.check_job_id(jid)).is_dir()):
             from . import topups
             return topups.resume_topup(d, jid)
         if st["kind"] == "compact":
@@ -211,8 +216,10 @@ def stop_job(slug, jid, d=None, expect=None, owner=False):
         if (job.get("meta") or {}).get("topup"):
             from voyager import topup
             if owner:
-                topup.mark_stop(jd)
-            top = topup.Record(jd / topup.RECORD)
+                topup.mark_stop(topup.home(inv, jid))
+            else:
+                (topup.home(inv, jid) / "cancel").touch()
+            top = topup.Record(topup.home(inv, jid) / topup.RECORD)
             top_sids = top.sids()                # its own searches, kept before its runner is ended
         if job.get("kind") == "discard" and job.get("status") != "queued":
             raise RuntimeError("Cleanup has already started. Check its result in Jobs.")
@@ -285,6 +292,10 @@ def stop_job(slug, jid, d=None, expect=None, owner=False):
     sids, transport = [], []
     st = (job.get("steps") or [{}])[min(job.get("step", 0), max(len(job.get("steps") or [1]) - 1, 0))]
     if top is not None:     # a top-up: only its own attempt's searches, through the transport it recorded
+        from voyager import archive, topup_replay
+        if not survivors and archive.frozen(inv) is None:
+            topup_replay.cleanup(top.path.parent)
+        top = topup.Record(top.path)
         tr = top.data.get("transport") or {}
         transport = [x for k in ("base", "locale") if tr.get(k) for x in (f"--{k}", str(tr[k]))]
         sids = sorted(set(top_sids) | set(top.sids())) if tr.get("base") else []
@@ -379,7 +390,7 @@ def _progress(job, jd=None):
     """Windows done / total across the exporter manifests of the current step; a top-up's from its own record."""
     if (job.get("meta") or {}).get("topup") and jd is not None:
         from voyager import topup
-        done, total = topup.Record(Path(jd) / topup.RECORD).progress()
+        done, total = topup.Record(topup.home(Path(jd).parent.parent, Path(jd).name) / topup.RECORD).progress()
         return {"done": done, "total": total} if total else None
     st = job["steps"][min(job.get("step", 0), len(job["steps"]) - 1)] if job.get("steps") else {}
     done = total = 0

@@ -574,6 +574,18 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
           } else if (tu) {
             rrec.hidden = false;
             rrec.replaceChildren(Object.assign(document.createElement('span'), {textContent: tu}));
+            const paused = rs.topup.find(t => t.state === 'paused' && t.job);
+            if (paused && !(last ? last.archived : $('#inv-rebuild')?.hidden)) {
+              const resume = document.createElement('button');
+              resume.textContent = 'Resume update';
+              resume.dataset.rebuildAction = '1';
+              resume.onclick = async () => {
+                resume.disabled = true;
+                try { await api(`${base}/jobs/${encodeURIComponent(paused.job)}/resume`, {}); refresh(); loadStorage(); }
+                catch (e) { notice(e.message); resume.disabled = false; }
+              };
+              rrec.append(resume);
+            }
           } else if (rs.needs_manual_retry) {
             rrec.hidden = false;
             rrec.replaceChildren();
@@ -1364,7 +1376,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
           const running = ['running', 'waiting', 'queued'].includes(j.status);
           const stepName = j.steps[Math.min(j.step, j.steps.length - 1)] || '';
           const pr = j.progress ? `<div class="bar"><i style="width:${(100 * j.progress.done / j.progress.total).toFixed(1)}%"></i></div>
-            <div class="muted" style="font-size:11.5px">${j.progress.done}/${j.progress.total} Splunk windows</div>` : '';
+            <div class="muted" style="font-size:11.5px">${j.progress.done}/${j.progress.total} ${j.meta?.topup ? 'update steps' : 'Splunk windows'}</div>` : '';
           return `<tr><td><b>${esc(j.title)}</b><div class="muted mono" style="font-size:11.5px">${esc(j.kind)} · ${esc(j.id)}</div>
               ${j.error ? `<div class="err">${esc(j.error)}</div>` : ''}${j.kind === 'compact' ? `<div class="muted" data-compact-job="${esc(j.id)}"></div>` : ''}${j.rebuild_result ? `<div class="muted" data-rebuild-job="${esc(j.id)}"></div>` : ''}</td>
             <td>${badge(j.stop_requested ? 'stopping' : j.status)}${j.waiting_reason ? `<div class="muted">${esc(j.waiting_reason)}</div>` : ''}</td>
@@ -1483,8 +1495,8 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
     }
     function render(inv) {
       if (!inv) return;
-      const storageJobs = data => data.jobs.filter(j => j.kind === 'discard' || ((j.kind === 'compact' || j.meta?.report) && ACTIVE.has(j.status)))
-        .map(j => `${j.id}:${j.status}`).join(',');
+      const storageJobs = data => data.jobs.filter(j => j.kind === 'discard' || ((j.kind === 'compact' || j.meta?.report || j.meta?.topup) && ACTIVE.has(j.status)))
+        .map(j => `${j.id}:${j.status}:${j.meta?.topup ? j.progress?.done : ''}`).join(',');
       if (last && storageJobs(last) !== storageJobs(inv)) {
         storageRevision++;
         if (storageInFlight) storageInFlight.then(loadStorage);

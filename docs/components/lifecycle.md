@@ -164,21 +164,24 @@ Jobs run detached in `voyager.jobrun`; this package creates, queues, launches, s
   job is recorded for every version waiting. A failed or refused rebuild shows its error and is never retried by
   itself; a completed one settles the record and clears the badge.
 - **Auto top-up** (`voyager/topup.py`, `reports.queue_topup`): a needed version whose scope names a typed module
-  installed here is not rebuilt; the report refresh queues one background job (kind `entities`, lock `entities`,
+  installed here is not rebuilt; the report refresh queues one background job (kind `entities`, runner-owned locks,
   `meta.topup`) for one case at a time, admitted through `rebuild.require_available`, so a case the guard refuses
-  never tops up. Its `pivot_graph topup` step takes one group pull at a time: it exports the windows the module
-  has not measured at its current selection (`an_win`) once, outside SQLite, into the pull's replay
+  never tops up. Its `pivot_graph topup` step takes one group pull at a time: if a committed window lacks the current
+  selection (`an_win`), it exports all committed windows of that pull once, outside SQLite, into the pull's replay
   (`.topup/<key>`, never enumerated as a pull nor counted in coverage or sync), then reads it for each pending
   module in one transaction per module and pull (`TopUpSink`; the graph, manifest, `pull_window` and parser
   history are not touched). At the swap the query, run and windows are checked again and every count and identity
   held must be found again; otherwise nothing is written and the pull is recorded in `an_gap` with its reason
-  ("not updated in N pull(s)"; never "verified zero" for Kerberos). The job's record (`jobs/<id>/topup.json`)
+  ("not updated in N pull(s)"; never "verified zero" for Kerberos). The case record (`entities/topup/<id>/topup.json`)
   holds its pulls, replays, units and non-secret transport: its progress is read from it and Stop cancels only its
   own replays' searches. Every start and resume is admitted like the queueing (same instance and options, a module
   still wanted, no other case updating; a module that dropped out is planned out, otherwise it pauses with the
   reason). Stop, a refusal, a failure or a partial result is never retried by itself. Each version settles on its
   own: done, or partial with what is left by kind (windows, earlier versions' pulls, pulls not updated and why,
-  records not read, failures), which the badge says; the report step then runs.
+  records not read, failures), which the badge says. Deleting a log removes neither the Stop nor its Resume
+  action. A dead runner without an outcome is replanned from remaining work; three deaths without store progress
+  pause the update. Each committed unit or changed gap advances `topup_rev` in the same transaction. The runner
+  publishes a local report; if interrupted, the next refresh compares the published revision and catches up.
   The manual Rebuild keeps its confirmation.
 - **Published report generations** (`voyager/published.py`, #109, #113): every report run in place writes its
   whole set (`published.NAMES`: the report, workbook, facts and `credentials_found.json`; its credential labels
