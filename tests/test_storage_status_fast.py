@@ -306,17 +306,16 @@ class StorageRouteTest(unittest.TestCase):
 
     def test_the_idle_check_measures_without_holding_the_compactor_lock(self):
         seen = []
-        real = sc.inspect_investigation
 
-        def spy(p, **kw):
-            seen.append((self.wb._COMPACT_LOCK.locked(), kw.get("verify", True)))
-            return real(p, **kw)
+        def spy(p):
+            seen.append(self.wb._COMPACT_LOCK.locked())
+            return {"needs_compaction": p == self.inv}
         with mock.patch.object(self.wb.jobs, "is_app_idle", return_value=True), \
-                mock.patch.object(sc, "inspect_investigation", spy), \
+                mock.patch.object(self.wb.compaction, "_idle_estimate", spy), \
                 mock.patch.object(self.wb.compaction, "_compact_job", return_value={"failed": False}) as comp:
             self.wb.compact_idle_tick()
         self.assertTrue(seen)
-        self.assertEqual(seen, [(False, False)] * len(seen))
+        self.assertEqual(seen, [False] * len(seen))
         comp.assert_called_once()                 # the idle pass compacts it as an automatic compaction job
         self.assertEqual(Path(comp.call_args.args[0]).resolve(), self.inv.resolve())
         self.assertNotIn("recovery_only", comp.call_args.kwargs)

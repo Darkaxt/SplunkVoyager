@@ -901,7 +901,7 @@ def test_add1_the_report_is_stamped_with_the_revision_it_read():
 
 
 # ============================================================================ the highest-value check
-def _stored(tmp_path, monkeypatch):
+def _stored(tmp_path, monkeypatch, *, launch=True):
     """A case whose group search was made by the real search path (stage 1, then its pull), under the actions
     module as first shipped (v1); only Splunk's answers are faked (FakeSplunk), here and in the top-up."""
     from test_kerberos import ExplicitTargetCommandTest as E
@@ -923,7 +923,7 @@ def _stored(tmp_path, monkeypatch):
                                                                                          "locale": "en-US"}}}})
     events = [{**win(E.launch(10, "notepad.exe", pid="0x10")), "voyager_seeds": "0"},
               {**win(E.explicit(30)), "voyager_seeds": "0"}]                       # its own launch not held (v1)
-    sp = FakeSplunk(events)
+    sp = FakeSplunk(events if launch else events[1:])
     monkeypatch.setattr(pg, "exporter", lambda args: (se, sp))
     monkeypatch.setattr(se, "keep_awake", lambda on: None)
     monkeypatch.setattr(se.time, "sleep", lambda s: None)
@@ -1233,3 +1233,39 @@ def test_review_f1_archive_cannot_win_between_check_and_unlink(root, monkeypatch
     assert seen and (archive.frozen(d) is None or part.exists())
     if archive.frozen(d) is not None:
         assert rec_of(d, jid).data["pulls"][RUN]["dir"] == str(rd)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_explicit_target_without_any_launch_queues_and_recovers_command(tmp_path, monkeypatch, legacy):
+    from contextlib import closing
+    from test_kerberos import ExplicitTargetCommandTest as E
+    from voyager.analyzers.incident import workspace
+    d, ed, sp = _stored(tmp_path, monkeypatch, launch=False)
+    with closing(sqlite3.connect(ed / "mapper.db")) as con, con:
+        if legacy:
+            con.execute("DELETE FROM window_parsers")  # only the committed pull windows remain
+        assert not con.execute("SELECT 1 FROM kind_fam WHERE action = '4688'").fetchone()
+    incident.ANALYZER.analyze(iter(()), ed, {"entities_dir": str(ed)})
+    assert workspace.read(ed)["kerberos_analysis"]["explicit_targets"][0]["launch_history_gap"]
+    assert [s["state"] for s in reports.topup_state(d)] == ["eligible"]
+    sp.events.append({**win(E.launch(20, "example.exe /check")), "voyager_seeds": "0"})
+    jid = reports.queue_topup(d)
+    assert _run_topup(d, jid) == 0
+    assert sp.created == [("raw", "search")]
+    target = workspace.read(ed)["kerberos_analysis"]["explicit_targets"][0]
+    assert target["commands"][0]["command"] == "example.exe /check"
+    assert target["commands"][0]["how"] == "process launch"
+    assert reports.queue_topup(d) is None
+
+
+def test_explicit_target_fallback_rechecks_evidence_not_banner_or_family(tmp_path, monkeypatch):
+    from contextlib import closing
+    d, ed, sp = _stored(tmp_path, monkeypatch, launch=False)
+    incident.ANALYZER.analyze(iter(()), ed, {"entities_dir": str(ed)})
+    jid = reports.queue_topup(d)
+    assert jid
+    with closing(sqlite3.connect(ed / "mapper.db")) as con, con:
+        con.execute("DELETE FROM auth_sample")
+        con.execute("UPDATE kind_fam SET action = '4624', fields = '{}'")
+    assert _run_topup(d, jid) == 0
+    assert not sp.created and reports.queue_topup(d) is None

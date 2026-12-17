@@ -613,6 +613,9 @@ class StorageCompactTest(unittest.TestCase):
         saved_root = wb.core.INV_ROOT
         self.addCleanup(lambda: setattr(wb.core, "INV_ROOT", saved_root))
         wb.core.INV_ROOT = self.root / "investigations"
+        estimate = mock.patch.object(wb.compaction, "_idle_estimate", return_value={"needs_compaction": True})
+        estimate.start()
+        self.addCleanup(estimate.stop)
         inv = wb.core.INV_ROOT / "case-idle"
         nd = inv / "network" / "net-01"
         nd.mkdir(parents=True)

@@ -176,7 +176,7 @@ class CompactJobTests(unittest.TestCase):
 
         with mock.patch.object(wb.core, "INV_ROOT", self.inv.parent), mock.patch.object(wb.jobs, "_spawn", side_effect=spawn), \
                 _runner(True), \
-                mock.patch.object(sc, "inspect_investigation", return_value={"needs_compaction": True}):
+                mock.patch.object(wb.compaction, "_idle_estimate", return_value={"needs_compaction": True}):
             (result,) = wb.compact_idle_tick(threading.Event())
         self.assertIn("report check before pruning", seen)
         self.assertTrue(result["aborted"])
@@ -206,7 +206,7 @@ class CompactJobTests(unittest.TestCase):
         self.assertFalse(sc.last_compaction(self.inv)["retry"])
         jobrun.modify(jd / "job.json", lambda j: j.update(status="done", pid=None, rc=0))
         with mock.patch.object(wb.core, "INV_ROOT", self.inv.parent), \
-                mock.patch.object(sc, "inspect_investigation", return_value={"needs_compaction": True}), \
+                mock.patch.object(wb.compaction, "_idle_estimate", return_value={"needs_compaction": True}), \
                 mock.patch.object(wb.jobs, "_spawn", side_effect=AssertionError("unchanged case was queued")):
             self.assertEqual(wb.compact_idle_tick(), [])
 
@@ -234,7 +234,7 @@ class CompactJobTests(unittest.TestCase):
         stop.wait.side_effect = wait
         with mock.patch.object(wb.core, "INV_ROOT", self.inv.parent), mock.patch.object(wb.jobs, "_spawn", side_effect=spawn), \
                 _runner(True), \
-                mock.patch.object(sc, "inspect_investigation", side_effect=inspect):
+                mock.patch.object(wb.compaction, "_idle_estimate", side_effect=inspect):
             (result,) = wb.compact_idle_tick(stop)
         self.assertEqual(result["rounds"], 1, result)
         self.assertEqual(result["status"], "stopped")

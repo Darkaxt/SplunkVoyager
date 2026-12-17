@@ -266,7 +266,7 @@ class UserStopTests(unittest.TestCase):
     def _pass(self, *, undo=False):
         seen = []
         with mock.patch.object(wb.core, "INV_ROOT", self.inv.parent), \
-                mock.patch.object(sc, "inspect_investigation", return_value={"needs_compaction": True}), \
+                mock.patch.object(compaction, "_idle_estimate", return_value={"needs_compaction": True}), \
                 mock.patch.object(sc, "interrupted_undo", return_value=undo), \
                 mock.patch.object(compaction, "_compact_job",
                                   side_effect=lambda p, *a, **k: seen.append(k.get("recovery_only", False)) or {}):

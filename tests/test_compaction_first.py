@@ -42,7 +42,7 @@ class CompactionFirst(unittest.TestCase):
     def _tick(self, compact):
         info = {"needs_compaction": True, "total_bytes": 100, "reclaimable_bytes_est": 50}
         with mock.patch.object(self.wb.core, "INV_ROOT", self.root), \
-                mock.patch.object(sc, "inspect_investigation", return_value=info), \
+                mock.patch.object(self.wb.compaction, "_idle_estimate", return_value=info), \
                 mock.patch.object(self.wb.compaction, "_compact_job", side_effect=compact) as comp:
             self.wb.compact_idle_tick()
         return [Path(c.args[0]).name for c in comp.call_args_list]
@@ -62,7 +62,7 @@ class CompactionFirst(unittest.TestCase):
             updater.holding.set()                   # the update starts waiting while the pass looks at the cases
             return info
         with mock.patch.object(self.wb.core, "INV_ROOT", self.root), \
-                mock.patch.object(sc, "inspect_investigation", side_effect=inspect), \
+                mock.patch.object(self.wb.compaction, "_idle_estimate", side_effect=inspect), \
                 mock.patch.object(self.wb.compaction, "_compact_job",
                                   side_effect=lambda p, *_: {"failed": False, "reclaimed_bytes": 1}) as comp:
             self.wb.compact_idle_tick()
@@ -81,7 +81,7 @@ class CompactionFirst(unittest.TestCase):
             if Path(p).name == "a-one":
                 return {"failed": True, "aborted": True, "busy": True}      # its job came under the case lock
             return {"failed": False, "reclaimed_bytes": 1}
-        with mock.patch.object(self.wb.core, "INV_ROOT", self.root),                 mock.patch.object(sc, "inspect_investigation", side_effect=inspect),                 mock.patch.object(self.wb.compaction, "_compact_job", side_effect=compact) as comp:
+        with mock.patch.object(self.wb.core, "INV_ROOT", self.root),                 mock.patch.object(self.wb.compaction, "_idle_estimate", side_effect=inspect),                 mock.patch.object(self.wb.compaction, "_compact_job", side_effect=compact) as comp:
             self.wb.compact_idle_tick()
         self.assertEqual([Path(c.args[0]).name for c in comp.call_args_list], ["a-one", "b-two"])
 
@@ -120,7 +120,7 @@ class CompactionFirst(unittest.TestCase):
             return sc.compact_investigation(p, by="automatic")
 
         with mock.patch.object(self.wb.core, "INV_ROOT", self.root), \
-                mock.patch.object(sc, "inspect_investigation", return_value=info), \
+                mock.patch.object(self.wb.compaction, "_idle_estimate", return_value=info), \
                 mock.patch.object(self.wb.compaction, "_compact_job", side_effect=compact), \
                 mock.patch.object(sc.compact, "_compact_investigation", side_effect=inner) as comp:
             self.wb.compact_idle_tick()
@@ -214,3 +214,45 @@ class LegacyRunReport(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_idle_skips_low_or_unknown_space_without_scanning_and_explains_why(tmp_path, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+    from app.services import workbench as wb
+    monkeypatch.setattr(wb.core, "INV_ROOT", tmp_path)
+    small = _inv(tmp_path, "small")
+    (small / "entities").mkdir()
+    with closing(sqlite3.connect(small / "entities/mapper.db")) as con, con:
+        con.execute("CREATE TABLE kind_ex(run, tag, sig)")
+        con.executemany("INSERT INTO kind_ex VALUES (1, 1, 1)", [()] * 500)
+    bad = _inv(tmp_path, "bad")
+    (bad / "entities").mkdir()
+    (bad / "entities/mapper.db").write_bytes(b"not a database" * 40)
+    compact = mock.Mock(return_value={"busy": True})
+    monkeypatch.setattr(wb.compaction, "_compact_job", compact)
+    with mock.patch.object(sc, "inspect_investigation", wraps=sc.inspect_investigation) as heavy:
+        wb.compact_idle_tick()
+        assert not compact.called and not heavy.called
+    assert "64 MiB" in wb.storage_info("small", summary=True)["auto_compact_skip"]
+    assert "Compact to prune rows" in wb.storage_info("small", summary=True)["auto_compact_skip"]
+    assert "unknown" in wb.storage_info("bad", summary=True)["auto_compact_skip"]
+
+
+def test_idle_counts_only_returnable_pages_and_respects_disk_reserve(tmp_path, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+    from app.services.workbench import compaction
+    ed = tmp_path / "entities"
+    ed.mkdir()
+    with closing(sqlite3.connect(ed / "mapper.db")) as con, con:
+        con.execute("PRAGMA auto_vacuum=INCREMENTAL")
+        con.execute("CREATE TABLE spare(payload)")
+        con.execute("INSERT INTO spare VALUES (zeroblob(67108864))")
+        con.execute("DROP TABLE spare")
+        expected = con.execute("PRAGMA freelist_count").fetchone()[0] * con.execute("PRAGMA page_size").fetchone()[0]
+    room = mock.Mock(free=sc.FREE_RESERVE + sc.ROUND_MIN)
+    monkeypatch.setattr(compaction.shutil, "disk_usage", lambda p: room)
+    assert compaction._idle_estimate(tmp_path)["reclaimable_bytes_est"] == expected >= 64 * 2**20
+    room.free -= 1
+    assert "not enough disk" in compaction._idle_estimate(tmp_path)["skip"]

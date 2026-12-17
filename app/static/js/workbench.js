@@ -488,6 +488,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
             + ((s.conversion_runs || []).some(r => r.state === 'installed')
               ? '; a conversion is installed and waits for Convert old network runs to finish it' : '')
             + (s.busy && s.can_compact ? `; Compact is unavailable while ${s.busy_reason}` : '')
+            + (s.auto_compact_skip ? `; ${s.auto_compact_skip}` : '')
             + lastTxt
             + (s.stale ? ' (figures from before the running job)' : '');
         }

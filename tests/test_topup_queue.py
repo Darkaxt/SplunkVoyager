@@ -136,11 +136,10 @@ def test_an_endpoint_keeps_its_port_and_path_case():
 
 
 def test_eligible_topup_precedes_idle_compaction_without_opening_a_page(root, monkeypatch):
-    from voyager import storage_compact as sc
     d = case(root)
     compact = mock.Mock(return_value={"busy": True})
     monkeypatch.setattr(wb.compaction, "_compact_job", compact)
-    monkeypatch.setattr(sc, "inspect_investigation", lambda *a, **k: {"needs_compaction": True})
+    monkeypatch.setattr(wb.compaction, "_idle_estimate", lambda *a, **k: {"needs_compaction": True})
     wb.COMPACT_FIRST.clear()
     try:
         wb.compact_idle_tick()

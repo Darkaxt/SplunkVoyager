@@ -1,5 +1,8 @@
 """Storage compaction: the Compact job, recovery, storage status, the automatic idle pass."""
+import shutil
+import sqlite3
 import threading
+from contextlib import closing
 from pathlib import Path
 
 from voyager import rebuild
@@ -8,6 +11,7 @@ from . import core as _core, entities as _entities, jobs as _jobs, reports as _r
 
 
 _COMPACT_LOCK = threading.Lock()
+_AUTO_SKIP = {}  # last idle decision; storage summaries never open the database for it
 TOPUP_YIELD_REASON = "an evidence update is waiting"
 USER_STOP_REASON = "stopped by you"     # a Compact job's yield the user asked for: automatic passes keep off (#81)
 
@@ -39,6 +43,7 @@ def storage_info(slug, *, summary=False):
     d = _core.inv_dir(slug)
     reason = _jobs._busy_reason(d)
     info = storage_compact.inspect_investigation(d, verify=False, allow_stale=bool(reason) and not summary, summary=summary)
+    info["auto_compact_skip"] = _AUTO_SKIP.get(d, "")
     info["busy"] = bool(reason)
     info["busy_reason"] = reason
     if summary:
@@ -383,8 +388,41 @@ def _compact_job(p, stop_event, log, *, recovery_only=False):
             return {"busy": True, "detached": True}
 
 
+def _idle_estimate(p):
+    """Only already free SQLite pages count. Row pruning requires the manual proof, not an idle scan."""
+    from voyager import storage_compact as sc
+    ed = p / "entities"
+    db = ed / "mapper.db"
+
+    def skip(why):
+        return {"needs_compaction": False, "skip": f"Automatic compaction skipped: {why}; run Compact to prune rows."}
+
+    if sc._recovery_status(ed)[0]:
+        return {"needs_compaction": False}  # recovery has its own instructions
+    try:
+        with closing(sqlite3.connect(db.absolute().as_uri() + "?mode=ro", uri=True, timeout=0)) as con:
+            con.execute("BEGIN")
+            page, pages, unused, mode = (int(con.execute(f"PRAGMA {key}").fetchone()[0])
+                                         for key in ("page_size", "page_count", "freelist_count", "auto_vacuum"))
+        if page <= 0 or not 0 <= unused < pages:
+            return skip("reclaimable space unknown")
+        total, reclaim = pages * page, unused * page
+        mib = 2**20
+        threshold = max(64, min(1024, (total + 100 * mib - 1) // (100 * mib)))
+        if reclaim < threshold * mib:
+            return skip(f"under {threshold} MiB reclaimable")
+        free = shutil.disk_usage(ed).free
+        if free < sc.FREE_RESERVE + sc.ROUND_MIN or (mode == 0 and free < 2 * (total - reclaim) + sc.FREE_RESERVE):
+            return skip("not enough disk space to return free pages")
+        if mode not in (0, 2):
+            return skip("free pages can only be reused")
+        return {"needs_compaction": True, "total_bytes": total, "reclaimable_bytes_est": reclaim}
+    except (sqlite3.Error, OSError, TypeError, ValueError):
+        return skip("reclaimable space unknown")
+
+
 def _compact_pass(stop_event, log, *, recovery_only=False):
-    from voyager import archive, storage_compact, updater
+    from voyager import archive, updater
     done = []
     candidates = []
     for p in sorted(_core.INV_ROOT.iterdir()):
@@ -409,7 +447,11 @@ def _compact_pass(stop_event, log, *, recovery_only=False):
                     continue
                 if recovery_only or stopped:      # a user's Stop holds until a Compact by hand; recovery still runs
                     continue
-                info = storage_compact.inspect_investigation(p, verify=False)
+                info = _idle_estimate(p)
+                if info.get("skip"):
+                    _AUTO_SKIP[p] = info["skip"]
+                else:
+                    _AUTO_SKIP.pop(p, None)
         except Exception:
             continue
         if info.get("needs_compaction") and not _automatic_unchanged(p):

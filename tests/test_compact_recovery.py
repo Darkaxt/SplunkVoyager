@@ -178,7 +178,7 @@ class CompactSettingsAndRouteTests(unittest.TestCase):
 
         with mock.patch.object(wb.core, "INV_ROOT", self.root), \
                 mock.patch.object(wb.compaction, "_compact_job", side_effect=compact), \
-                mock.patch.object(sc, "inspect_investigation", return_value={"needs_compaction": True}), \
+                mock.patch.object(wb.compaction, "_idle_estimate", return_value={"needs_compaction": True}), \
                 mock.patch.object(sc.compact, "_compact_investigation", return_value=failed) as comp:
             wb.compact_idle_tick()
             wb.compact_idle_tick()

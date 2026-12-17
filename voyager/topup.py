@@ -64,6 +64,16 @@ def _state(con, name):
     return failed, gaps
 
 
+def _group_raw(run):
+    parts = run.split("/")
+    return len(parts) == 4 and parts[0] == "groups" and parts[2] == "raw" and all(parts)
+
+
+def _committed_raw(con):
+    # Older stores can have the pull ledger but no corresponding parser stamps.
+    return {(r, int(n)) for r, n in _rows(con, "SELECT run, n FROM pull_window") if _group_raw(r)}
+
+
 def plan(ed, names):
     """{run: [module, ...]}: the pulls of group searches (groups/<gid>/raw/<pull>) with a committed window a named
     module did not measure under its current selection, and those modules: the pull is the unit, its current
@@ -75,7 +85,8 @@ def plan(ed, names):
         return {}
     out = {}
     try:
-        windows = [(r, int(n)) for r, n in _rows(con, "SELECT run, n FROM window_parsers WHERE run LIKE 'groups/%'")]
+        windows = {(r, int(n)) for r, n in _rows(con, "SELECT run, n FROM window_parsers") if _group_raw(r)}
+        windows.update(_committed_raw(con))
         for name in names:
             a = module(name)
             if a is None:
@@ -125,7 +136,8 @@ def left(ed, names):
         return None
     win, pulls, gap, bad, unread = set(), set(), set(), set(), 0
     try:
-        every = [(r, int(n)) for r, n in _rows(con, "SELECT run, n FROM window_parsers")]
+        every = {(r, int(n)) for r, n in _rows(con, "SELECT run, n FROM window_parsers")}
+        every.update(_committed_raw(con))
         legacy = {r for (r,) in _rows(con, "SELECT run FROM run_parsers")} - {r for r, _ in every}
         for a in mods:
             cur = int(getattr(a, "selection_version", 1))
@@ -310,6 +322,30 @@ def preview(d, argv, runs):
     return None
 
 
+def _missing_launch_input(ed, a, *, require_target):
+    """An unstamped raw window and positive case evidence, never a saved report warning."""
+    from voyager import report_scope
+    from voyager.analyzers.incident import kerberos
+    con = _open(ed)
+    if con is None:
+        return False
+    try:
+        versions = _versions(con, a.name)
+        if not any(versions.get(w) != a.selection_version for w in _committed_raw(con)):
+            return False
+        if not require_target:
+            return True
+        for (fields,) in con.execute("SELECT fields FROM kind_fam WHERE fam = 'windows' AND action = '4648'"):
+            target = report_scope._fields(fields).get("target_server")
+            if isinstance(target, str) and target.strip() not in ("", "-"):
+                return True
+        if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='auth_sample'").fetchone():
+            return False
+        return any(kerberos.explicit_target(raw) for (raw,) in con.execute("SELECT raw FROM auth_sample"))
+    finally:
+        con.close()
+
+
 def applicability(d, name):
     """(applicable, needs measurement). Current stamps do not imply every input was readable."""
     from voyager import report_scope
@@ -322,12 +358,14 @@ def applicability(d, name):
         if got is None:
             return None, None
         scopes = [s for s in scopes if report_scope._applies(got, s)]
-        if not scopes:
+        if not scopes and name != "actions":
             return False, False
         a = module(name)
         if a is None:
             return None, None
         ev = [report_scope._evidence(d, s) for s in scopes]
+        if name == "actions" and _missing_launch_input(Path(d) / "entities", a, require_target=True not in ev):
+            return True, True
         if True not in ev:
             return (None, None) if None in ev else (False, False)
         return True, report_scope._unmeasured(d, a)
