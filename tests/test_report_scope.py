@@ -14,6 +14,9 @@ from unittest import mock
 from voyager import families, report_scope
 from voyager.analyzers import incident
 
+# the shipped table and version, before a test patches them
+SCOPE, VERSION = incident.REPORT_SCOPE, incident.REPORT_VERSION
+
 
 def _report(version):
     head = f'<!doctype html><html><head><meta name="voyager-report" content="{version}"></head><body>'
@@ -142,6 +145,43 @@ class ScopedRegeneration(unittest.TestCase):
         self.assertEqual(self.background(), [])
         self.version(90, {89: {"families": {"unix"}}, 90: {"families": {"unix"}, "unread": True}})
         self.assertEqual(self.background(), ["case-windows"])
+
+    def test_version_97_regenerates_windows_cases_and_cases_with_gaps_only(self):
+        """The top-up's wording: Kerberos commands (Windows records) and the coverage reasons of a case holding
+        windows read again short (an_short, an_gap) or an earlier version's pulls (run_parsers with no window
+        records); any other case keeps its report."""
+        def sql(d, *qs):
+            with closing(sqlite3.connect(d / "entities" / "mapper.db")) as con, con:
+                for q in qs:
+                    con.execute(q)
+        make_case(self.root, "case-windows", ["windows"], stored=96)
+        make_case(self.root, "case-plain", ["mail"], stored=96)
+        sql(make_case(self.root, "case-short", ["mail"], stored=96),
+            "CREATE TABLE an_short (analyzer TEXT, run TEXT, n INTEGER, held INTEGER, got INTEGER)",
+            "INSERT INTO an_short VALUES ('typed_t', 'r1', 1, 5, 3)")
+        sql(make_case(self.root, "case-gap", ["mail"], stored=96),
+            "CREATE TABLE an_gap (analyzer TEXT, run TEXT, n INTEGER, kind TEXT, held INTEGER, got INTEGER)",
+            "INSERT INTO an_gap VALUES ('typed_t', 'r1', 0, 'failed', NULL, NULL)")
+        sql(make_case(self.root, "case-legacy", ["mail"], stored=96),
+            "CREATE TABLE run_parsers (run TEXT, versions TEXT, recorded_at REAL)",
+            "INSERT INTO run_parsers VALUES ('r0', '{}', 0)")
+        sql(make_case(self.root, "case-measured", ["mail"], stored=96),
+            "CREATE TABLE run_parsers (run TEXT, versions TEXT, recorded_at REAL)",
+            "INSERT INTO run_parsers VALUES ('r1', '{}', 0)",                     # its windows are recorded
+            "CREATE TABLE an_short (analyzer TEXT, run TEXT, n INTEGER, held INTEGER, got INTEGER)",
+            "CREATE TABLE an_gap (analyzer TEXT, run TEXT, n INTEGER, kind TEXT, held INTEGER, got INTEGER)")
+        self.version(97, {97: SCOPE[97]})
+        self.assertEqual(self.background(), ["case-gap", "case-legacy", "case-short", "case-windows"])
+        self.assertEqual(self.opened("case-plain"), ([], True))
+        self.assertEqual(self.opened("case-measured"), ([], True))
+
+    def test_the_gaps_fact_and_its_span(self):
+        self.assertEqual(VERSION, 97)
+        self.assertEqual(report_scope.span(96, 97, SCOPE),
+                         {"families": {"windows"}, "network": False, "unread": False, "gaps": True})
+        self.assertTrue(report_scope.valid({"gaps": True}))
+        self.assertFalse(report_scope.valid({"gaps": "yes"}))
+        self.assertFalse(report_scope.facts(make_case(self.root, "case-none", ["mail"]))["gaps"])
 
     def test_a_skipped_case_is_not_evaluated_again_on_the_next_start_or_open(self):
         make_case(self.root, "case-windows", ["windows"])
@@ -570,7 +610,7 @@ class ActionsTopUpRegistration(unittest.TestCase):
     def test_local_regeneration_is_unchanged(self):
         d = self.case("logons", 1, action="4624")
         self.assertEqual(report_scope.span(90, 91, incident.REPORT_SCOPE),
-                         {"families": {"windows"}, "network": False, "unread": True})
+                         {"families": {"windows"}, "network": False, "unread": True, "gaps": False})
         self.assertTrue(report_scope._applies(report_scope.facts(d), incident.REPORT_SCOPE[91]))
 
 

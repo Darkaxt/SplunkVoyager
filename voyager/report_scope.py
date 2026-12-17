@@ -34,7 +34,7 @@ MARKER = "report_check.json"
 REBUILDS = "rebuild_check.json"
 # entities/: the rebuild need was checked at this version against this evidence (no table read until it changes)
 REBUILD_MARK = "rebuild_mark.json"
-_FACTS = {"families", "network", "unread"}
+_FACTS = {"families", "network", "unread", "gaps"}
 _KEYS = _FACTS | {"rebuild", "module", "analyzer", "evidence"}
 
 
@@ -46,10 +46,10 @@ def valid(scope):
     return isinstance(scope, dict) and set(scope) <= _KEYS and bool(set(scope) & _FACTS) \
         and isinstance(scope.get("families", set()), (set, frozenset, list, tuple)) \
         and all(isinstance(f, str) and families.get(f) for f in scope.get("families", ())) \
-        and all(isinstance(scope.get(k, False), bool) for k in ("network", "unread", "rebuild")) \
+        and all(isinstance(scope.get(k, False), bool) for k in ("network", "unread", "gaps", "rebuild")) \
         and isinstance(scope.get("module", ""), str) and isinstance(scope.get("analyzer", ""), str) \
         and _evidence_ok(scope.get("evidence", {})) \
-        and bool(scope.get("families") or scope.get("network") or scope.get("unread"))
+        and bool(scope.get("families") or scope.get("network") or scope.get("unread") or scope.get("gaps"))
 
 
 def _evidence_ok(ev):
@@ -88,7 +88,7 @@ def _evidence(d, scope):
 def span(stored, current, table):
     """The union of the scopes of every version in (stored, current]; None when any of them is "all", missing or
     unreadable (every investigation, as before)."""
-    out = {"families": set(), "network": False, "unread": False}
+    out = {"families": set(), "network": False, "unread": False, "gaps": False}
     for v in range(stored + 1, current + 1):
         scope = table.get(v)
         if not valid(scope):
@@ -96,6 +96,7 @@ def span(stored, current, table):
         out["families"] |= set(scope.get("families", ()))
         out["network"] |= scope.get("network", False)
         out["unread"] |= scope.get("unread", False)
+        out["gaps"] |= scope.get("gaps", False)
     return out
 
 
@@ -130,9 +131,11 @@ def state(d):
 
 
 def facts(d):
-    """{"families", "unread", "network"} of the records the case holds; None when they cannot be known."""
+    """{"families", "unread", "network", "gaps"} of the records the case holds; None when they cannot be known.
+    "gaps": the case holds what its coverage reports as not confirmed or not measured by pull: windows a top-up read
+    again short (an_short, an_gap) or an earlier version's pulls, with no window records."""
     d = Path(d)
-    out = {"families": set(), "unread": False, "network": bool(_network_runs(d))}
+    out = {"families": set(), "unread": False, "network": bool(_network_runs(d)), "gaps": False}
     db = _mapper(d)
     if db is None:
         seeds = (common.read_json(d / "entities" / "case.json", {}) or {}).get("seeds")
@@ -149,6 +152,11 @@ def facts(d):
             out["unread"] = bool(con.execute(
                 "SELECT EXISTS (SELECT 1 FROM kind k WHERE NOT EXISTS (SELECT 1 FROM kind_fam f "
                 "WHERE f.run = k.run AND f.tag = k.tag AND f.sig = k.sig))").fetchone()[0])
+            legacy = ("SELECT 1 FROM run_parsers r WHERE NOT EXISTS (SELECT 1 FROM window_parsers w WHERE w.run = "
+                      "r.run)") if "window_parsers" in have else "SELECT 1 FROM run_parsers"
+            out["gaps"] = any(con.execute(f"SELECT EXISTS ({q})").fetchone()[0] for t, q in (
+                ("an_short", "SELECT 1 FROM an_short"), ("an_gap", "SELECT 1 FROM an_gap"), ("run_parsers", legacy))
+                if t in have)
         finally:
             con.close()
     except sqlite3.Error:
@@ -158,7 +166,7 @@ def facts(d):
 
 def _applies(got, scope):
     return bool(got["families"] & set(scope.get("families", ())) or (got["unread"] and scope.get("unread"))
-                or (got["network"] and scope.get("network")))
+                or (got["network"] and scope.get("network")) or (got.get("gaps") and scope.get("gaps")))
 
 
 def _typed(name):
@@ -366,7 +374,7 @@ def skips(d, stored, current, table):
         if got is None:
             return False
         if got["families"] & scope["families"] or (got["unread"] and scope["unread"]) \
-                or (got["network"] and scope["network"]):
+                or (got["network"] and scope["network"]) or (got.get("gaps") and scope.get("gaps")):
             return False
         # an archived case is read as usual, never marked
         _write_unfrozen(d, [(mark_path, {"checked": current, "from": stored, "state": fp})])

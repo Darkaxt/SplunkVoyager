@@ -73,11 +73,12 @@ __all__ = ["actions", "_AFTER_MASK", "_AKID", "_amount", "ANALYZER", "_asset", "
 
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 96                       # publish command evidence gaps with the report
+REPORT_VERSION = 97                       # the top-up's wording: Kerberos command coverage, coverage gaps
 # What each bump applies to (voyager/report_scope.py): only investigations holding records it reads are written
 # again. EVERY bump adds its own entry here: "families" (the families whose records its change reads, an analyzer
 # built on them included), "network": True when it changes the network-run analysis, "unread": True when a family
-# learns to read records it did not read before. A version without an entry, or with "all", rewrites every
+# learns to read records it did not read before, "gaps": True when it changes what coverage says of windows a
+# top-up could not confirm or an earlier version's pulls. A version without an entry, or with "all", rewrites every
 # investigation (the behaviour before scopes), so a forgotten entry costs time, never a stale report.
 REPORT_SCOPE = {
     89: "all",                            # the Linux analyzer, and the shared command masking (every family)
@@ -97,6 +98,12 @@ REPORT_SCOPE = {
     94: {"families": {"http", "app"}},
     95: "all",                            # an unrelated group's one line, in any case: commas for overlapping windows
     96: {"display_only": True},             # command coverage is already in the saved v95 target rows
+    # the top-up's wording (#148-#150): Kerberos command coverage (a launch gap is incomplete) reads Windows records
+    # only; the module coverage reasons changed only where a case holds windows read again short (an_short; an_gap
+    # rows are new, so no stored case has them yet) or an earlier version's pulls with no window records ("not
+    # measured in N pull(s) from an earlier version"). Every other case's report reads the same; the top-up badge
+    # is the workbench, not the report
+    97: {"families": {"windows"}, "gaps": True},
 }
 
 
