@@ -446,7 +446,7 @@ class ExplicitTargetCommandTest(unittest.TestCase):
         self.assertEqual([(c["command"], c["how"]) for c in r["commands"]],
                          [("runas /user:bob notepad.exe", "same event")])
 
-    def test_no_launch_record_is_told_not_guessed(self):
+    def test_no_matching_launch_is_told_for_its_host_and_time_not_guessed(self):
         for events in ([self.explicit(30)],
                        [self.explicit(30), self.launch(40, "runas /user:bob cmd.exe")],              # after it
                        [self.explicit(30), self.launch(10, "runas /user:bob cmd.exe", host="ws02.example")],
@@ -454,7 +454,11 @@ class ExplicitTargetCommandTest(unittest.TestCase):
             with self.subTest(events=events[1:]):
                 r = self.row(events)
                 self.assertEqual(r["commands"], [])
-                self.assertEqual(r["command_gaps"], [{"reason": "no launch record", "count": 1}])
+                self.assertEqual(r["command_gaps"], [{"reason": NO_MATCH, "host": self.HOST, "t0": 30.0,
+                                                      "t1": 30.0, "count": 1}])
+        r = self.row([self.explicit(30), self.explicit(50)])
+        self.assertEqual(r["command_gaps"], [{"reason": NO_MATCH, "host": self.HOST, "t0": 30.0, "t1": 50.0,
+                                              "count": 2}])
 
     def test_a_reused_pid_links_only_the_launch_still_running(self):
         r = self.row([self.launch(10, "runas /user:bob old.exe"), self.launch(20, "runas /user:bob new.exe"),
@@ -506,7 +510,7 @@ class ExplicitTargetCommandTest(unittest.TestCase):
         ka = analyze_kerberos(raw_events=[self.explicit(30)])
         html, _ = pdf_report._sec_kerberos_auth({"kerberos_analysis": ka}, lambda s: str(s or ""))
         self.assertIn("<th>Command</th>", html)
-        self.assertIn("no launch record", html)
+        self.assertIn(f"{NO_MATCH} for {self.HOST} in ", html)
 
     def test_the_kerberos_dock_shows_the_commands_and_hides_an_empty_column(self):
         from voyager.analyzers.incident.pages import workspace_js
@@ -553,6 +557,96 @@ class ExplicitTargetCommandTest(unittest.TestCase):
                 head, _, rest = md.partition("\n## Credentials found")
                 nxt = rest.find("\n## ")
                 self.assertNotIn("MarkerK9", head + (rest[nxt:] if nxt >= 0 else "") + book)
+
+
+NO_MATCH = "no matching launch in the pulled data"
+REBUILD = "command evidence needs a rebuild of this investigation"
+
+
+class LaunchProjectionTest(unittest.TestCase):
+    """v91: the process launches an explicit-credential target's command comes from are kept at pull time (host,
+    process ID, logon session, time, masked command, source, record), before the graph keeps only examples; a pull
+    made before that says its command evidence needs a rebuild."""
+
+    def pull(self, records, wrap=lambda s: s):
+        from voyager import common, mapper_store
+        t0 = common.to_epoch("2026-10-20T08:00:00Z")
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(__import__("shutil").rmtree, tmp, True)
+        ed = tmp / "entities"
+        d = ed / "seeds" / "01_k" / "raw" / "a"
+        d.mkdir(parents=True)
+        events = [{"_time": t0 + t, "host": ExplicitTargetCommandTest.HOST, "sourcetype": "corp:win",
+                   "index": "main", "_raw": wrap(raw)} for _, t, _, raw, _ in records]
+        sink = mapper_store.RawSink(ed, d, {"index": "main", "sourcetype": "corp:win"})
+        w = {"n": 1, "earliest": int(t0 - 60), "latest": int(t0 + 600)}
+        try:
+            sink.begin(w)
+            sink.rows(events)
+            sink.commit(w, len(events))
+        finally:
+            sink.close()
+        return ed, t0
+
+    @staticmethod
+    def sql(ed, *queries):
+        con = sqlite3.connect(ed / "mapper.db")
+        try:
+            out = [con.execute(q).fetchall() for q in queries]
+            con.commit()
+            return out
+        finally:
+            con.close()
+
+    def forget_examples(self, ed):
+        """What compaction and the graph may drop: every stored copy of the launch (as written or wrapped)."""
+        from voyager.families import base as fbase
+        con = sqlite3.connect(ed / "mapper.db")
+        try:
+            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            for t in ("sample_ev", "anom_hit", "auth_sample", "an_evidence"):
+                if t in tables:
+                    gone = [rid for rid, raw in con.execute(f"SELECT rowid, raw FROM {t}")
+                            if any("EventCode=4688" in v for v in (raw, *fbase.shared_views(raw or "")))]
+                    con.executemany(f"DELETE FROM {t} WHERE rowid = ?", [(rid,) for rid in gone])
+            con.commit()
+        finally:
+            con.close()
+
+    def test_the_launch_kept_at_pull_time_gives_the_command_without_any_example(self):
+        import base64
+        from urllib.parse import quote
+
+        from voyager.analyzers.incident import evidence
+        cmd = "tool.exe -u alice --password MarkerK9 run"
+        for name, wrap in (("plain", lambda s: s), ("url", lambda s: quote(s, safe="")),
+                           ("base64", lambda s: "base64:" + base64.b64encode(s.encode()).decode("ascii"))):
+            with self.subTest(form=name):
+                ed, t0 = self.pull([ExplicitTargetCommandTest.launch(10, cmd), ExplicitTargetCommandTest.explicit(30)],
+                                   wrap)
+                self.forget_examples(ed)
+                kept = self.sql(ed, "SELECT body FROM an_obs WHERE analyzer = 'actions'")[0]
+                self.assertEqual(len(kept), 1)
+                self.assertNotIn("MarkerK9", kept[0][0])
+                r = analyze_kerberos(ed)["explicit_targets"][0]
+                self.assertEqual([(c["command"], c["how"], c["t"]) for c in r["commands"]],
+                                 [(evidence.mask(cmd), "process launch", t0 + 10)])
+                self.assertEqual(r["command_gaps"], [])
+
+    def test_a_pulled_window_without_a_launch_says_so_for_its_host(self):
+        ed, t0 = self.pull([ExplicitTargetCommandTest.explicit(30)])
+        r = analyze_kerberos(ed)["explicit_targets"][0]
+        self.assertEqual(r["command_gaps"], [{"reason": NO_MATCH, "host": ExplicitTargetCommandTest.HOST,
+                                              "t0": t0 + 30, "t1": t0 + 30, "count": 1}])
+
+    def test_a_pull_made_before_launches_were_kept_needs_a_rebuild(self):
+        ed, _ = self.pull([ExplicitTargetCommandTest.launch(10, "runas /user:bob cmd.exe"),
+                           ExplicitTargetCommandTest.explicit(30)])
+        self.forget_examples(ed)
+        self.sql(ed, "DELETE FROM an_obs WHERE analyzer = 'actions'", "DELETE FROM an_win WHERE analyzer = 'actions'")
+        r = analyze_kerberos(ed)["explicit_targets"][0]
+        self.assertEqual(r["commands"], [])
+        self.assertEqual(r["command_gaps"], [{"reason": REBUILD, "count": 1}])
 
 
 if __name__ == "__main__":

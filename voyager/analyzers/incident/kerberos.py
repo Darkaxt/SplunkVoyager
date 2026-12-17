@@ -444,11 +444,19 @@ def _session(got):
     return lid if lid not in ("", "0x0") else _norm_logon_id(got.get("subject_logon_id") or "")
 
 
+NO_MATCH = "no matching launch in the pulled data"
+REBUILD = "command evidence needs a rebuild of this investigation"
+
+
 def _launch(raw, host):
-    """(host, pid, session, command) of a process-launch record, else None: a 4688 names the new process by its
-    NewProcessId (never the creator's ProcessId), a Sysmon process create by its ProcessId."""
+    """(host, pid, session, command) of a process-launch record, else None."""
+    return _launch_of(_windows(raw), host)
+
+
+def _launch_of(got, host):
+    """(host, pid, session, command) of a process launch's Windows fields, else None: a 4688 names the new process
+    by its NewProcessId (never the creator's ProcessId), a Sysmon process create by its ProcessId."""
     from voyager.analyzers.incident.win_match import _norm_host, _norm_pid
-    got = _windows(raw)
     eid = str(got.get("event_id") or "")
     if eid == "4688":
         pid = got.get("new_process_id")
@@ -468,10 +476,77 @@ def _add_command(row, command, src, t, ref, how):
         c.update(source=src, t=t, ref=ref, how=how)
 
 
-def _link_launches(launches, pending, rows):
+def _kept_launches(ed, launches):
+    """The process launches the pull kept (the actions store), into `launches` as the stored examples go: their
+    command was masked when it was kept."""
+    from voyager.analyzers.base import Analyzer
+    for o in Analyzer().observations(ed, "action", analyzer="actions"):
+        b = o["body"]
+        got = dict(b.get("fields") or {}, event_id=b.get("action") or "", channel="sysmon" if b.get("action") == "1" else "")
+        lau = _launch_of(got, b.get("host") or "") if o["t"] is not None else None
+        if lau:
+            launches.append(f"{lau[0]}|{lau[1]}", [float(o["t"]), lau[2], lau[3], b.get("source") or "",
+                                                   bytes(o["ref"]).hex()])
+
+
+def _rebuild_check(ed):
+    """Whether an event at t needs a rebuild for its command evidence: t falls in a pulled window read before the
+    pull kept the actions (no an_win row of "actions"), or in no pulled window at all. Never for events given
+    directly (no store)."""
+    import bisect
+    if ed is None:
+        return lambda t: False
+    from voyager import mapper_store
+    db = mapper_store.path(ed)
+    rows = []
+    if db.is_file():
+        con = sqlite3.connect(f"file:{Path(db).as_posix()}?mode=ro", uri=True)
+        try:
+            try:
+                rows = con.execute("SELECT w.earliest, w.latest, EXISTS (SELECT 1 FROM an_win a WHERE "
+                                   "a.analyzer = 'actions' AND a.run = w.run AND a.n = w.n) FROM pull_window w "
+                                   "WHERE w.earliest IS NOT NULL AND w.latest IS NOT NULL").fetchall()
+            except sqlite3.OperationalError:
+                try:
+                    rows = [(a, b, 0) for a, b in con.execute(
+                        "SELECT earliest, latest FROM pull_window WHERE earliest IS NOT NULL AND latest IS NOT NULL")]
+                except sqlite3.OperationalError:
+                    rows = []
+        finally:
+            con.close()
+
+    def merged(spans):
+        out = []
+        for a, b in sorted(spans):
+            if out and a <= out[-1][1]:
+                out[-1][1] = max(out[-1][1], b)
+            else:
+                out.append([a, b])
+        return [x[0] for x in out], [x[1] for x in out]
+
+    def inside(sp, t):
+        i = bisect.bisect_right(sp[0], t) - 1
+        return i >= 0 and t <= sp[1][i]
+    pulled = merged((float(a), float(b)) for a, b, _ in rows)
+    unmeasured = merged((float(a), float(b)) for a, b, m in rows if not m)
+    return lambda t: inside(unmeasured, t) or not inside(pulled, t)
+
+
+def _gap(row, reason, host=None, t=None):
+    g = row["command_gaps"].setdefault((reason, host or ""), {"reason": reason, "count": 0})
+    g["count"] += 1
+    if host and t is not None:
+        g["host"] = host
+        g["t0"] = t if g.get("t0") is None else min(g["t0"], t)
+        g["t1"] = t if g.get("t1") is None else max(g["t1"], t)
+
+
+def _link_launches(launches, pending, rows, needs_rebuild=lambda t: False):
     """Each explicit-credential event whose own record has no command gets the command of its process's launch: the
     latest launch of that PID on that host at or before the event (an earlier one is a reused PID), only when its
-    logon session matches; never one inferred from a time or a name. One pass per host+PID over both indexes."""
+    logon session matches; never one inferred from a time or a name. One pass per host+PID over both indexes.
+    Without a launch: its pulled data has none for that host (said with the host and time), or it was pulled before
+    launches were kept (a rebuild gives its command evidence)."""
     import bisect
     for key, events in pending.iter_items():
         cands = {}
@@ -485,8 +560,12 @@ def _link_launches(launches, pending, rows):
             i = bisect.bisect_right(times, t)
             latest = [c for c in cands[:i] if c[0] == times[i - 1]] if i else []
             if not latest:
-                reason = "no launch record"
-            elif len(latest) > 1:
+                if needs_rebuild(t):
+                    _gap(row, REBUILD)
+                else:
+                    _gap(row, NO_MATCH, key.rsplit("|", 1)[0], float(t))
+                continue
+            if len(latest) > 1:
                 reason = f"ambiguous: {len(latest)} launches"
             elif sess and latest[0][1] and sess != latest[0][1]:
                 reason = "launch in another logon session"
@@ -496,7 +575,7 @@ def _link_launches(launches, pending, rows):
                 lt, _, cmd, src, ref = latest[0]
                 _add_command(row, cmd, src, lt, ref, "process launch")
                 continue
-            row["command_gaps"][reason] += 1
+            _gap(row, reason)
 
 
 def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None) -> dict:
@@ -726,7 +805,7 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
                 x = targets.setdefault(key, {"target_server": f["target_server"], "target_info": f["target_info"],
                     "subject_account": f["subject_account"], "target_account": f["target_account"],
                     "process": f["process"], "hosts": set(), "src_ips": set(), "count": 0, "t0": None, "t1": None,
-                    "commands": {}, "command_gaps": Counter(), "_id": len(target_rows_by_id)})
+                    "commands": {}, "command_gaps": {}, "_id": len(target_rows_by_id)})
                 if x["_id"] == len(target_rows_by_id):
                     target_rows_by_id.append(x)
                 x["count"] += 1
@@ -737,7 +816,7 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
                 if cmd:
                     _add_command(x, evidence.mask(cmd), src, t, ref, "same event")
                 elif not pid or not h or t is None:
-                    x["command_gaps"]["no process id" if not pid else "no launch record"] += 1
+                    _gap(x, "no process id" if not pid else "no host or time on the record")
                 else:
                     pending.append(f"{h}|{pid}", [t, _session(got), x["_id"]])
                 if machine:
@@ -805,7 +884,12 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
                     eid, t, acct, ip, machine, service, src, ep_id, priv_labels,
                     hi=(eid in {"4625", "4740", "4771", "4648"} or enc in WEAK),
                 )
-        _link_launches(launches, pending, target_rows_by_id)
+        if ed is not None and raw_events is None:
+            try:
+                _kept_launches(ed, launches)
+            except sqlite3.Error as exc:
+                read_errors.append(f"kept actions read failed ({type(exc).__name__})")
+        _link_launches(launches, pending, target_rows_by_id, _rebuild_check(ed if raw_events is None else None))
 
         findings = []
 
@@ -924,7 +1008,7 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
     for row in target_rows:
         del row["_id"]
         row["commands"] = sorted(row["commands"].values(), key=lambda c: (c["t"] is None, c["t"] or 0, c["command"]))
-        row["command_gaps"] = [{"reason": k, "count": n} for k, n in sorted(row["command_gaps"].items())]
+        row["command_gaps"] = [g for _, g in sorted(row["command_gaps"].items())]
     target_rows.sort(key=lambda x: (-x["count"], x["target_server"], x["target_account"]))
     failure_rows = finish(list(failures.values()), ("src_ips", "dcs", "services"))
     failure_rows.sort(key=lambda x: (-x["count"], x["status_code"], x["account"]))

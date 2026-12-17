@@ -253,6 +253,8 @@ def _sec_kerberos_auth(snap, scrub):
                          f'{_e(scrub(c.get("source") or ""))} · {_e(_utc(c.get("t"), True))} · record '
                          f'{_e(c.get("ref") or "")}</span>' for c in r.get("commands") or []]
                 lines += [f'<span class="small">no command: {_e(g.get("reason") or "")}'
+                          + (f' for {_e(scrub(g["host"]))} in {_e(_utc_span(g.get("t0"), g.get("t1"), sec=True))}'
+                             if g.get("host") else '')
                           + (f' ({int(g.get("count") or 0):,})' if int(g.get("count") or 0) > 1 else '') + '</span>'
                           for g in r.get("command_gaps") or []]
                 cmd = f'<td class="mono small">{"<br>".join(lines) or "—"}</td>'
