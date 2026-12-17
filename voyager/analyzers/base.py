@@ -52,9 +52,14 @@ OBS_TABLES = ("""CREATE TABLE IF NOT EXISTS an_obs(
               """CREATE TABLE IF NOT EXISTS an_wcov(
     analyzer TEXT NOT NULL, run TEXT NOT NULL, n INTEGER NOT NULL, family TEXT NOT NULL, event_type TEXT NOT NULL,
     view TEXT NOT NULL, cnt INTEGER NOT NULL, PRIMARY KEY (analyzer, run, n, family, event_type, view)) WITHOUT ROWID""",
+              # a window read again with fewer records than it held (events aged out of the index): what it held is
+              # kept, and its coverage says the reading was cut short (INCOMPLETE, retention)
+              """CREATE TABLE IF NOT EXISTS an_short(
+    analyzer TEXT NOT NULL, run TEXT NOT NULL, n INTEGER NOT NULL, held INTEGER NOT NULL, got INTEGER NOT NULL,
+    PRIMARY KEY (analyzer, run, n)) WITHOUT ROWID""",
               # the investigation's key for scoped references (scoped()): random, made once, never leaves mapper.db
               "CREATE TABLE IF NOT EXISTS an_key(id INTEGER PRIMARY KEY CHECK (id = 1), k BLOB NOT NULL)")
-MODULE_TABLES = ("an_obs", "an_cov", "an_win", "an_wcov")       # rows per run; an_evidence goes with the last citation
+MODULE_TABLES = ("an_obs", "an_cov", "an_win", "an_wcov", "an_short")       # rows per run; an_evidence goes with the last citation
 UNREAD = {"error": "a family failed on it", "oversized": "too large to decode",
           "not_read": "in a format no family reads",     # not_read: only for a module whose unread_hint it matched
           # observe() said so of its own record
@@ -444,7 +449,7 @@ class Analyzer:
         if not self.consumes:
             return None
         db = Path(entities_dir) / "mapper.db"
-        rows, windows, measured, stale, pulled = [], set(), set(), set(), set()
+        rows, windows, measured, stale, pulled, short = [], set(), set(), set(), set(), 0
         cur_ver = int(getattr(self, "selection_version", 1))
         if db.is_file():
             con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
@@ -478,6 +483,11 @@ class Analyzer:
                 except sqlite3.OperationalError as e:
                     if not _no_tables(e):
                         raise
+                try:
+                    short = con.execute("SELECT count(*) FROM an_short WHERE analyzer = ?", (self.name,)).fetchone()[0]
+                except sqlite3.OperationalError as e:
+                    if not _no_tables(e):
+                        raise
             finally:
                 con.close()
         seen = sum(n for _, v, n in rows if v == "seen")
@@ -495,6 +505,9 @@ class Analyzer:
         if stale_active:
             parts.append(f"not measured under current selection (v{cur_ver}) in {len(stale_active):,} window(s) "
                          f"of {len(stale_runs):,} pull(s)")
+        if short:
+            parts.append(f"INCOMPLETE (retention) in {short:,} window(s): read again after some of their events had "
+                         "aged out of the index; what was held is kept")
         unmeasured = len(missing) + len(legacy_runs - failed_runs - {r for r, _ in measured})
         if unmeasured:
             parts.append(f"not measured in {unmeasured:,} window(s) of {len(missing_runs):,} pull(s) read while "

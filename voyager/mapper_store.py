@@ -432,6 +432,11 @@ class _Sink(WindowSink):
                 old = {k: c - done[k] for k, c in snap.items() if c - done[k] > 0}
             held = con.execute("SELECT records FROM pull_window WHERE run = ? AND n = ?", (run, n)).fetchone()
             short = held is not None and held[0] is not None and getattr(self, "records", held[0]) < held[0]
+            if short:
+                con.execute("INSERT OR REPLACE INTO an_short VALUES (?,?,?,?,?)",
+                            (a.name, run, n, int(held[0]), int(self.records)))
+            else:
+                con.execute("DELETE FROM an_short WHERE analyzer = ? AND run = ? AND n = ?", (a.name, run, n))
             if short and split:
                 final = {k: max(old.get(k, 0), new.get(k, 0)) for k in set(old) | set(new)}
             con.executemany("UPDATE an_cov SET n = n + ? WHERE analyzer = ? AND run = ? AND family = ? AND "
@@ -455,6 +460,12 @@ class _Sink(WindowSink):
         con.execute("DELETE FROM an_wcov WHERE analyzer = ? AND run = ? AND n = ?", (a.name, run, n))
         con.executemany("INSERT INTO an_wcov VALUES (?,?,?,?,?,?,?)",
                         [(a.name, run, n, "", "", "", 0)] + [(a.name, run, n, *k, c) for k, c in final.items() if c])
+
+    def kept_records(self, w, records):
+        """A window read again with fewer records than it held keeps the count it held (what its rows still are)."""
+        held = self.con.execute("SELECT records FROM pull_window WHERE run = ? AND n = ?",
+                                (self.run, int(w["n"]))).fetchone()
+        return max(records, int(held[0])) if held and held[0] is not None else records
 
     def _write_cov(self, con, run, w):
         """In the window's transaction: the failures of this pull again (idempotent), the modules' counts, and the
@@ -554,6 +565,8 @@ def pull_tags(cdir, folder, meta, case=None):
 class RawSink(_Sink):
     """A raw pull (_time, _raw, index, sourcetype, host[, voyager_seeds]): graph facts for the pull's values and
     the authentication events, per window."""
+    record_parsers = True                        # the window's parser versions and the store's mapping stamp
+
     def __init__(self, cdir, folder, meta, case=None):
         super().__init__(cdir, folder)
         self.fields = _analyzers.allowlist_setting()     # sourcetypes whose Splunk fields analyzers may see (P5)
@@ -870,6 +883,11 @@ class RawSink(_Sink):
                               "AND x.sig = ? AND x.hr = ?", (run, tg, sig, hr)).fetchone()
             if old is None or t < old[0]:
                 con.execute("INSERT OR REPLACE INTO kind_ex VALUES (?,?,?,?,?)", (run, tg, sig, hr, self._ev(h)))
+        if not self.record_parsers:          # a top-up: the graph side was not read again
+            if self.cov or self.typed or self.dead:
+                self._write_cov(con, run, w)
+            self.texts = {}
+            return
         from voyager import families
         ver_json = json.dumps(families.versions(), sort_keys=True)
         now_ts = time.time()
@@ -929,6 +947,35 @@ def _orphans(con):
 
 def raw_sink(cdir, folder, meta, case=None):
     return RawSink(cdir, folder, meta, case)
+
+
+class TopUpSink(RawSink):
+    """A top-up of a raw pull (auto top-up): its windows read again for the named typed modules only (a module
+    added or whose selection changed since). Nothing else is read: no graph facts, no parser record, no other
+    module; each named module's rows of a window are replaced by the new reading (_window_share). A window is done
+    once every named module measured it at its current selection, so an interrupted top-up resumes where it
+    stopped."""
+    record_parsers = False
+
+    def __init__(self, cdir, folder, meta, names, case=None):
+        super().__init__(cdir, folder, meta, case)
+        names = set(names)
+        self.analyzers = [a for a in self.analyzers if a.name in names and a.consumes]
+        self.dead = [a for a in self.dead if a.name in names]
+        self._dispatch()
+        self.tags, self.alone = {}, False
+
+    def done(self, n):
+        for a in self.typed:
+            row = self.con.execute("SELECT ver FROM an_win WHERE analyzer = ? AND run = ? AND n = ?",
+                                   (a.name, self.run, int(n))).fetchone()
+            if row is None or int(row[0]) != int(getattr(a, "selection_version", 1)):
+                return False
+        return True
+
+
+def topup_sink(cdir, folder, meta, names, case=None):
+    return TopUpSink(cdir, folder, meta, names, case)
 
 
 # ---------------------------------------------------------------------- runs
