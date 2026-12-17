@@ -143,11 +143,6 @@ def reasons(ed, names):
     return out
 
 
-def unread(ed, names):
-    """Everything left() counts, summed: 0 when nothing is left."""
-    return sum(left(ed, names).values())
-
-
 # ---------------------------------------------------------------------------------------------- the replay
 class ReplayFiles:
     """The export's sink for a replay: each window of the pull written to a file of its own (r<replay n>-w<pull n>
@@ -306,16 +301,12 @@ class Record:
     def progress(self):
         """(done, total): windows exported and units read, of the record's plan."""
         done = total = 0
-        for p in self.data["pulls"].values():
+        for run, p in self.data["pulls"].items():
             wins, names = p.get("windows") or [], p.get("names") or []
             total += len(wins) + len(names)
             if p.get("exported"):
                 done += len(wins)
             elif p.get("dir") and Path(p["dir"]).is_dir():
                 done += min(len(wins), len(list(Path(p["dir"]).glob("r*-w*.jsonl"))))
-            done += sum(1 for n in names if self.done_unit(p, n))
+            done += sum(1 for n in names if self.done(run, n))
         return done, total
-
-    @staticmethod
-    def done_unit(p, name):
-        return str((p.get("units") or {}).get(name, "")).startswith(TERMINAL)

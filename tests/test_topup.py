@@ -599,7 +599,7 @@ class TopUpPullTest(_Group):
                 mock.patch.object(_pull, "run_pull", side_effect=run_pull), \
                 mock.patch.object(pg, "run_export") as old, \
                 mock.patch.object(pg, "_reset_export_dir") as reset:
-            rc = pg._topup_pull(args, top, self.Q, self.folder, str(W1["earliest"]), str(W2["latest"]), [], [],
+            rc = pg._topup_pull(args, top, self.Q, self.folder, str(W1["earliest"]), str(W2["latest"]), [],
                                 {"index": "main", "sourcetype": "corp:sec"})
         self.assertFalse(reset.called)
         self.assertFalse(old.called)

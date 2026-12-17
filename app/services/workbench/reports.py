@@ -165,8 +165,8 @@ def _rebuild_status(d):
            "state": st.get("status"), "error": error, "topup": topup}
     if partial:
         out["count"] = int(r.get("count") or 0)
-        out["left"] = r.get("left") if isinstance(r.get("left"), dict) else {"windows": out["count"]}
-        if isinstance(r.get("reasons"), dict):
+        out["left"] = r.get("left") or {}
+        if r.get("reasons"):
             out["reasons"] = r["reasons"]
     if r.get("refused"):
         out["refused"] = r["refused"]

@@ -901,8 +901,6 @@ class TopUpSink(RawSink):
         an exception (a crash, a Stop) rolls back and writes nothing."""
         if self.failed_before:
             return "not updated", "it failed in this pull when it was made"
-        if not self.typed:
-            return "not updated", "the module is not installed"
         a, con = self.typed[0], self.con
         con.execute("BEGIN IMMEDIATE")
         try:

@@ -282,7 +282,7 @@ def test_a_finished_top_up_settles_without_the_page_and_lets_the_next_need_start
     first = reports.queue_topup(d)
     _finish(d, first)
     report_scope.record_rebuild(d, V2, None, "needed")
-    with mock.patch.dict(incident.REPORT_SCOPE, SCOPE2), mock.patch.object(topup, "unread", return_value=0):
+    with mock.patch.dict(incident.REPORT_SCOPE, SCOPE2), mock.patch.object(topup, "left", return_value={}):
         second = reports.queue_topup(d)
     assert second and second != first
     rec = report_scope.rebuilds(d)

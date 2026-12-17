@@ -1342,7 +1342,7 @@ def _manifest_state(out_dir, query):
     return "same" if same else "changed"
 
 
-def _topup_pull(args, top, q, out, earliest, latest, masks, windows, meta):
+def _topup_pull(args, top, q, out, earliest, latest, masks, meta):
     """Auto top-up of one finished raw pull (round 3): its committed windows exported once into a replay of their own
     (<pull>/.topup/<key>, exportfiles.REPLAY_DIR: never the pull's manifest, records, coverage or resume state), then
     read locally once per planned module (top["plan"][run]), each in one transaction (mapper_store.topup_unit). A
@@ -1350,7 +1350,7 @@ def _topup_pull(args, top, q, out, earliest, latest, masks, windows, meta):
     records is not read: its modules record it as not updated (an_gap), and a top-up never resets a pull. The key
     binds the search and the windows: a replay resumes only under the same ones; another key's is removed. The job's
     record (top["record"], topup.Record) holds the replay folder, whether it was exported and each unit's outcome.
-    `windows` (the pull's planned ranges) is not used. Returns the export's exit code (1 for a full disk)."""
+    Returns the export's exit code (1 for a full disk)."""
     import hashlib
     from voyager import exportfiles, topup
     from voyager import mapper_store as ms
@@ -1594,7 +1594,7 @@ def run_group(args, gid):
         out = gdir / "raw" / slug(f"{idx}__{st}", 90)
         meta = {"index": idx, "sourcetype": st, "seeds": [str(i) for i in take]}
         if top is not None:
-            if _topup_pull(args, top, q2, out, str(o["earliest"]), str(o["latest"]), masks, rngs, meta):
+            if _topup_pull(args, top, q2, out, str(o["earliest"]), str(o["latest"]), masks, meta):
                 failed += 1
                 print(f"  !! top-up of {idx}/{st} did not finish; the next start resumes it")
             continue
