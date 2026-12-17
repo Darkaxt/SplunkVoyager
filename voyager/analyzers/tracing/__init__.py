@@ -220,14 +220,11 @@ def _extract_meta(r, text: str) -> dict:
                     add_bool(bv, true_out="failure", false_out="success")
                 for sv in flat.get(fk, ()):
                     add_bool(sv, true_out="failure", false_out="success")
-            for ek, bvals in bools.items():
-                if ek == "error" or ek.endswith(".error"):
-                    for bv in bvals:
-                        add_error_flag(bv)
-            for ek, fvals in flat.items():
-                if ek == "error" or ek.endswith(".error"):
-                    for sv in fvals:
-                        add_error_flag(sv)
+            for ek in ("error", "event.error"):
+                for bv in bools.get(ek, ()):
+                    add_error_flag(bv)
+                for sv in flat.get(ek, ()):
+                    add_error_flag(sv)
             for ek in ("error.message", "error.code"):
                 if any(_str(v) for v in flat.get(ek, ())):
                     signals.add("failure")

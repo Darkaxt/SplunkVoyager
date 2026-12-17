@@ -672,6 +672,35 @@ class TracingModuleTests(_TracingCase):
                 self.assertEqual(fs[0]["rule"], "tracing.chain")
                 self.assertEqual(fs[0]["outcome"], "success")
 
+    def test_r5_non_event_error_keys_do_not_fail_successful_span(self):
+        # #125 follow-up: only event-owned `error` and `event.error` count; foreign paths ending in `.error`
+        # (request.body.error, previous_attempt.error, dotted collector.error) must NOT turn a 200/success span
+        # into tracing.failure in any transport form (plain, URL, Base64).
+        edge_ok = {
+            "time": "2026-03-05T07:04:00.000Z", "level": "INFO", "service": {"name": "edge"}, "message": "done",
+            "trace_id": TRACE_A, "span_id": "0000000000000001", "status": 200, "outcome": "success",
+        }
+        back_base = {
+            "time": "2026-03-05T07:04:00.010Z", "level": "INFO", "service": {"name": "backend"}, "message": "done",
+            "trace_id": TRACE_A, "span_id": "0000000000000002", "parent_span_id": "0000000000000001",
+            "status": 200, "outcome": "success",
+        }
+        fp_cases = (
+            ("request.body.error", {**back_base, "request": {"body": {"error": True}}}),
+            ("previous_attempt.error", {**back_base, "previous_attempt": {"error": True}}),
+            ("collector.error", {**back_base, "collector.error": True}),
+        )
+        for label, child in fp_cases:
+            for form in FORMS:
+                with self.subTest(foreign_key=label, form=form):
+                    self.setUp()
+                    self.pull([ev(edge_ok, dt=0, form=form, st="app:edge"),
+                               ev(child, dt=0, form=form, st="app:backend")])
+                    fs = self.mod.findings(self.ed)
+                    self.assertEqual(len(fs), 1)
+                    self.assertEqual(fs[0]["rule"], "tracing.chain")
+                    self.assertEqual(fs[0]["outcome"], "success")
+
 
 if __name__ == "__main__":
     unittest.main()
