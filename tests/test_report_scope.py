@@ -608,16 +608,17 @@ class RebuildPublishesOneSet(unittest.TestCase):
 
     def test_the_switch_is_one_pointer_replace_and_a_failed_one_keeps_the_old_set(self):
         """A1: the new set fully written, the switch itself failing: the old set is still read whole, never a mix."""
-        from voyager import common, rebuild
+        import os
+        from voyager import rebuild
         self.analysis()
-        real = common.write_json_atomic
+        real = os.replace
 
-        def pointer_fails(path, obj, *a, **kw):
-            if Path(path).name == "current.json":
+        def pointer_fails(src, dst):
+            if Path(dst).name == "current.json":
                 raise OSError(28, "no space left on device (example)")
-            return real(path, obj, *a, **kw)
+            return real(src, dst)
 
-        with mock.patch.object(common, "write_json_atomic", pointer_fails), self.assertRaises(OSError):
+        with mock.patch.object(os, "replace", pointer_fails), self.assertRaises(OSError):
             rebuild.replace_report(self.inv)
         self.assertEqual(self.published(), self.old)
         # the retry publishes; the failed attempt's generation is cleared, only the published one is left

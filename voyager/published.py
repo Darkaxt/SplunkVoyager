@@ -16,10 +16,10 @@ import os
 import re
 import secrets
 import stat
+import threading
 import time
 from pathlib import Path
 
-from voyager import common
 from voyager.owned_discard import linked
 
 NAMES = ("incident_report.html", "incident_report.md", "incident_events.xlsx", "incident_facts.json",
@@ -92,6 +92,16 @@ def _refuse_archived(ed):
         raise RuntimeError(archive.REFUSED)
 
 
+def _unless_archived(ed, fn):
+    """Run fn under the archive flag's lock, only while the case is not archived (positively read, as a running
+    job stops): the archive lands before (refused) or after fn. fn never waits (#141)."""
+    from voyager import archive
+    with archive.held(Path(ed).parent) as rec:
+        if rec is not None and not rec.get("unreadable"):
+            raise RuntimeError(archive.REFUSED)
+        return fn()
+
+
 def begin(ed):
     """A fresh generation folder for one report run. Refused before anything changes when entities/report is not a
     plain folder or the name is already taken (a folder this run did not make is never written into), or when the
@@ -104,18 +114,39 @@ def begin(ed):
     if os.path.lexists(g):
         raise FileExistsError(f"Cannot write the report: entities/report/{g.name} already exists; nothing was changed")
     d.mkdir(exist_ok=True)
-    sweep(ed)
+    _unless_archived(ed, lambda: sweep(ed))         # a frozen case's generations are never swept
     g.mkdir()                                       # never exist_ok: a folder made meanwhile is refused too
     return g
 
 
-def commit(ed, g):
+def commit(ed, g, tries=40, wait=0.25):
     """Publish generation `g`: the pointer moves in one replace; then the set it replaced is cleared. Never on a case
-    archived meanwhile: its unpublished generation is swept by the next run after Unarchive."""
+    archived meanwhile (#141): each replace attempt, and the clearing after the one that succeeds, run under the
+    archive flag's lock after checking it, which is never held across the waits for a reader to let the pointer go.
+    A frozen case's pointer never moves and its generations are never swept; the unpublished one is swept by the
+    next run after Unarchive."""
     _refuse_archived(ed)
-    common.write_json_atomic(Path(ed) / DIR / POINTER, {"gen": Path(g).name})
-    _clear_flat(ed)
-    sweep(ed, keep=g)                               # kept whatever the pointer reads back as now
+    ptr = Path(ed) / DIR / POINTER
+    tmp = ptr.with_name(f"{POINTER}.{os.getpid()}-{threading.get_ident()}.tmp")
+
+    def attempt():
+        try:
+            os.replace(tmp, ptr)
+        except PermissionError:                     # a reader holds the pointer (Windows): wait outside the lock
+            return False
+        _clear_flat(ed)
+        sweep(ed, keep=g)                           # kept whatever the pointer reads back as now
+        return True
+    try:
+        tmp.write_text(json.dumps({"gen": Path(g).name}, indent=2), encoding="utf-8")
+        for i in range(tries):
+            if _unless_archived(ed, attempt):
+                return
+            if i < tries - 1:
+                time.sleep(wait)
+        raise PermissionError(f"could not replace {ptr}: the file stayed in use")
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _remove(p):

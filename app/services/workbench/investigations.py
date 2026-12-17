@@ -367,14 +367,17 @@ def archive_investigation(slug, wait=False):
     d = _core.inv_dir(slug)
     if not (d / "investigation.json").is_file():
         raise FileNotFoundError(slug)
-    try:
-        version = workspace.report_file_stamp(d / "entities")[0]
-    except OSError:
-        version = None
+
+    def version():
+        try:
+            return {"report_version": workspace.report_file_stamp(d / "entities")[0]}
+        except OSError:
+            return {"report_version": None}
     # Not behind the case's admission (a rebuild inventory or a discard may hold it for long): the flag's own lock
     # only. An admission already past its check ends in a job the stop below catches, or that its launch refuses.
+    # The report version is read under that lock, where a publish checks the flag (#141).
     import secrets
-    rec = archive.mark(d, {"at": _now(), "report_version": version, "token": secrets.token_hex(8)})
+    rec = archive.mark(d, {"at": _now(), "report_version": None, "token": secrets.token_hex(8)}, bound=version)
     targets = _stop_targets(d)
     if wait:
         _after_archive(slug, d, rec.get("token"), targets)

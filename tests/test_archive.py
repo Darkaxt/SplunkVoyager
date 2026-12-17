@@ -601,6 +601,46 @@ def test_an_archived_case_publishes_no_report_generation(root):
     assert not (ed / published.DIR / published.POINTER).exists()
 
 
+def _stamped(version):
+    head = f'<!doctype html><html><head><meta name="voyager-report" content="{version}"></head><body>'
+    return head + "<p>example report</p>" * 40 + "</body></html>"
+
+
+def test_a_publish_retried_past_an_archive_never_moves_the_pointer(root):
+    """#141 (A2): the pointer's replace is refused by a reader holding it (Windows); the case is archived while it
+    waits. No later attempt publishes: the archived version stays published and its generation is never swept."""
+    import os
+    from voyager import published
+    a = make_case(root, "case-a")
+    ed = a / "entities"
+    old_g, new_g = ed / "report" / "g20260101000000-0000aaaa", ed / "report" / "g20260101000001-0000bbbb"
+    for g, v in ((old_g, 90), (new_g, 91)):
+        g.mkdir(parents=True)
+        (g / "incident_report.html").write_text(_stamped(v), encoding="utf-8")
+    (ed / "report" / "current.json").write_text(json.dumps({"gen": old_g.name}), encoding="utf-8")
+    real = os.replace
+    held = []
+
+    def replace(src, dst):
+        if str(dst).endswith("current.json") and not held:
+            held.append(1)                                 # a reader holds the pointer
+            raise PermissionError(13, "in use")
+        return real(src, dst)
+
+    def wait(seconds):                                     # the owner archives while the publish waits
+        if held == [1]:
+            held.append(2)
+            with mock.patch.object(wb.investigations, "_after_archive"):
+                wb.archive_investigation("case-a")
+    with mock.patch.object(os, "replace", side_effect=replace), mock.patch("time.sleep", side_effect=wait):
+        with pytest.raises(RuntimeError, match="archived"):
+            published.commit(ed, new_g)
+    assert held == [1, 2]
+    assert published.current(ed) == old_g
+    assert (old_g / "incident_report.html").is_file()
+    assert flag(a)["report_version"] == 90
+
+
 def test_a_confirmed_delete_removes_an_archived_case(root):
     a = make_case(root, "case-a")
     with mock.patch.object(wb.investigations, "_after_archive"):

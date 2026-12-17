@@ -106,11 +106,13 @@ def _update(inv, fn):
         return out
 
 
-def mark(inv, record):
-    """Archive the case; an archived case keeps its first record. Returns the record in force."""
+def mark(inv, record, bound=None):
+    """Archive the case; an archived case keeps its first record. Returns the record in force. `bound()`: fields
+    read under the flag's lock as it is written (the published report's version), so a writer checking the flag under
+    that lock (published.commit) changes them either before or never (#141)."""
     def put(meta):
         if not isinstance(meta.get(KEY), dict):
-            meta[KEY] = dict(record)
+            meta[KEY] = dict(record, **(bound() if bound else {}))
         return meta[KEY]
     return _update(inv, put)
 
