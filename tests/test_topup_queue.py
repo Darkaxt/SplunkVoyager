@@ -107,3 +107,50 @@ def test_an_archived_case_gets_no_top_up(root):
     assert not list((d / "jobs").iterdir()) and not wb.jobs._spawn.called
     assert report_scope.rebuilds(d)[str(V)]["state"] == "needed"
 
+
+def _finish(d, jid):
+    jd = d / "jobs" / jid
+    jobrun.write(jd / "job.json", {**jobrun.read(jd / "job.json"), "status": "done", "pid": None})
+
+
+def test_a_top_up_leaving_windows_it_cannot_read_settles_partial(root):
+    """Windows a top-up cannot read (a single-value search, an earlier version's files, a changed search) stay
+    to be rebuilt: the record settles "partial" with their count, the badge says so with the owner's Rebuild,
+    and nothing is queued again by itself."""
+    from voyager import topup
+    d = case(root, "case-a")
+    jid = reports.queue_topup(d)
+    _finish(d, jid)
+    with mock.patch.object(topup, "unread", return_value=3) as unread:
+        st = reports._rebuild_status(d)
+    unread.assert_called_once_with(d / "entities", ["typed_t"])
+    assert (st["state"], st["count"], st["module"], st["topup"]) == ("partial", 3, "the example module", False)
+    assert report_scope.rebuilds(d)[str(V)] == {"version": V, "job": jid, "state": "partial", "count": 3}
+    with mock.patch.object(topup, "unread", return_value=3), mock.patch.object(wb.jobs, "start_job") as start:
+        assert reports.queue_topup(d) is None              # the owner's Rebuild is the only remedy
+        assert reports._rebuild_status(d)["count"] == 3
+    assert not start.called and wb.jobs._spawn.call_count == 1
+    assert [p.name for p in (d / "jobs").iterdir()] == [jid]
+    js = (Path(__file__).parent.parent / "app" / "static" / "js" / "workbench.js").read_text(encoding="utf-8")
+    assert "`${rbd.count} windows need a full rebuild `" in js
+
+
+def test_a_top_up_that_read_every_window_settles_done(root):
+    from voyager import topup
+    d = case(root, "case-a")
+    jid = reports.queue_topup(d)
+    _finish(d, jid)
+    with mock.patch.object(topup, "unread", return_value=0):
+        assert reports._rebuild_status(d) is None
+    assert report_scope.rebuilds(d)[str(V)] == {"version": V, "job": jid, "state": "done"}
+
+
+def test_the_owner_rebuild_settles_a_partial_record(root):
+    from voyager import topup
+    d = case(root, "case-a")
+    jid = reports.queue_topup(d)
+    _finish(d, jid)
+    with mock.patch.object(topup, "unread", return_value=2):
+        reports._rebuild_status(d)
+    reports.note_rebuild(d, "rebuild-20260102-000000")
+    assert report_scope.rebuilds(d)[str(V)]["state"] == "queued"

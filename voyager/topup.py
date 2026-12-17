@@ -60,3 +60,28 @@ def plan(ed, names):
     finally:
         con.close()
     return {r: sorted(ns) for r, ns in sorted(out.items())}
+
+
+def unread(ed, names):
+    """The windows the named modules still have not measured under their current selection, wherever they are
+    (group or single-value searches, an earlier version's pulls, a changed search): what is left after a top-up,
+    which only a rebuild reads. 0 when none."""
+    from voyager import analyzers
+    db = Path(ed) / "mapper.db"
+    if not db.is_file():
+        return 0
+    installed = analyzers.installed()
+    left = set()
+    con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
+    try:
+        windows = [(r, int(n)) for r, n in _rows(con, "SELECT run, n FROM window_parsers")]
+        for name in names:
+            a = installed.get(name)
+            if a is None or getattr(a, "broken", False) or not getattr(a, "consumes", None):
+                continue
+            cur = int(getattr(a, "selection_version", 1))
+            ver = _versions(con, name)
+            left |= {w for w in windows if ver.get(w) != cur}
+    finally:
+        con.close()
+    return len(left)

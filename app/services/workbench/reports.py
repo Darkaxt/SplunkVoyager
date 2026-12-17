@@ -107,8 +107,9 @@ def _rebuild_status(d):
     """The rebuild this case still needs for a new module: {"version", "module", "job", "state", "error"} (job and
     live state of the rebuild the owner started for it, if any); None when none is needed. Driven by the record
     (rebuild_check.json), never by the report's version; a completed rebuild job settles every version it was
-    started for."""
-    from voyager import report_scope
+    started for. A completed top-up settles "done" only when its modules have no window left to read; otherwise
+    "partial" with that count ("count"): those windows need the owner's rebuild, nothing reads them by itself."""
+    from voyager import report_scope, topup as _topup
     from voyager.analyzers import incident
 
     rec = report_scope.rebuilds(d)
@@ -116,9 +117,21 @@ def _rebuild_status(d):
     for r in rec.values():
         if not isinstance(r, dict) or r.get("state") == "done" or not isinstance(r.get("version"), int):
             continue
+        if r.get("state") == "partial":
+            pending.append((r["version"], r, {"status": "partial"}))
+            continue
         st = _jobs.job_status(d, r["job"], tail=0) if r.get("job") else {}
         if st.get("status") == "done":
-            r["state"], settled = "done", True
+            job = _read(Path(d) / "jobs" / r["job"] / "job.json", {}) or {}
+            names = (job.get("meta") or {}).get("analyzers") if (job.get("meta") or {}).get("topup") else None
+            left = _topup.unread(Path(d) / "entities", names) if names else 0
+            if left:
+                r.update(state="partial", count=left)
+                pending.append((r["version"], r, {"status": "partial"}))
+            else:
+                r["state"] = "done"
+                r.pop("count", None)
+            settled = True
         else:
             pending.append((r["version"], r, st))
     if settled:
@@ -126,12 +139,16 @@ def _rebuild_status(d):
     if not pending:
         return None
     version, r, st = max(pending, key=lambda x: x[0])
+    partial = r.get("state") == "partial"
     job = (_read(Path(d) / "jobs" / r["job"] / "job.json", {}) or {}) if r.get("job") else {}
-    topup = bool((job.get("meta") or {}).get("topup"))
+    topup = bool((job.get("meta") or {}).get("topup")) and not partial
     analyzer = (incident.REPORT_SCOPE.get(version) or {}).get("analyzer") if topup else None
-    return {"version": version, "module": report_scope.module(incident.REPORT_SCOPE, version), "job": r.get("job"),
-            "state": st.get("status"), "error": st.get("error"), "topup": topup,
-            "short": _short_windows(d, analyzer) if analyzer else 0}
+    out = {"version": version, "module": report_scope.module(incident.REPORT_SCOPE, version), "job": r.get("job"),
+           "state": st.get("status"), "error": st.get("error"), "topup": topup,
+           "short": _short_windows(d, analyzer) if analyzer else 0}
+    if partial:
+        out["count"] = int(r.get("count") or 0)
+    return out
 
 
 def _short_windows(d, analyzer):
@@ -175,8 +192,8 @@ def queue_topup(d):
     rec = report_scope.rebuilds(d)
     want = []
     for r in rec.values():
-        if not isinstance(r, dict) or not isinstance(r.get("version"), int) or r.get("state") == "done":
-            continue
+        if not isinstance(r, dict) or not isinstance(r.get("version"), int) or r.get("state") in ("done", "partial"):
+            continue                                    # "partial": the owner's rebuild is the only remedy
         scope = incident.REPORT_SCOPE.get(r["version"])
         if report_scope.valid(scope) and report_scope._typed(scope.get("analyzer")) is not None:
             want.append(r)

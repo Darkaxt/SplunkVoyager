@@ -265,3 +265,27 @@ class TopUpPullTest(_Group):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TopUpUnreadTest(_Group):
+    def test_the_windows_a_module_still_lacks_are_counted_wherever_they_are(self):
+        """After a top-up: every window, of a group search or a single-value search, the module has not measured
+        under its current selection; a rebuild reads them."""
+        from voyager import topup
+        with self.install():
+            self.window(W1, [logon("alice", T0)])
+        self.folder = self.ed / "seeds" / "01_k" / "raw" / "a"
+        with self.install():
+            self.window(W1, [logon("bob", T0)])
+        with self.install(self.typed):
+            self.window(W2, [logon("carol", T0 + 4000)])
+            self.assertEqual(topup.unread(self.ed, ["typed_t"]), 2)
+        with self.install(self.typed), mock.patch.object(Typed, "selection_version", 2):
+            self.assertEqual(topup.unread(self.ed, ["typed_t"]), 3)
+
+    def test_nothing_to_count_once_every_window_is_measured(self):
+        from voyager import topup
+        with self.install(self.typed):
+            self.window(W1, [logon("alice", T0)])
+            self.assertEqual(topup.unread(self.ed, ["typed_t"]), 0)
+        self.assertEqual(topup.unread(self.ed / "missing", ["typed_t"]), 0)

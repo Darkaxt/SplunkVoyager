@@ -552,7 +552,10 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
             const running = ['queued', 'running', 'waiting'].includes(rbd.state);
             // the automatic top-up of a new module: nothing to start or confirm; Jobs pauses and resumes it
             const short = rbd.short ? ` ${rbd.short} window(s) came back short: some of their events had aged out of the index; what was held is kept.` : '';
-            txt.textContent = rbd.topup
+            // a finished top-up that could not read every window: only the owner's rebuild reads the rest
+            txt.textContent = rbd.state === 'partial'
+              ? `${rbd.count} windows need a full rebuild `
+              : rbd.topup
               ? (running
                 ? `Updating for ${rbd.module}. The current report stays until the update finishes.`
                 : `The update for ${rbd.module} is paused (${rbd.error || rbd.state}); resume it in Jobs. The current report is kept.`) + short
