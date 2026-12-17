@@ -42,7 +42,7 @@ class WhatHappenedWordingTest(unittest.TestCase):
     def test_changes_alone_are_linked_activity_not_an_attack(self):
         txt = narrative()
         self.assertNotIn("attack chain", txt)
-        self.assertIn("E10–E50", txt)
+        self.assertIn("(E10, E50)", txt)                    # two episodes, not a run between them
         self.assertIn("linked activity", txt)
 
     def test_a_key_entity_taking_part_is_not_called_independent(self):
@@ -212,6 +212,18 @@ class SequenceWordingTest(unittest.TestCase):
         self.assertNotIn("follows an earlier one when", episodes.CRITERION_LINK)
         self.assertIn("overlap", episodes.CRITERION_LINK)
         self.assertNotIn("confirm", episodes.CRITERION_CORR)
+
+    def test_an_unrelated_group_joins_overlapping_titles_without_arrows(self):
+        from voyager.analyzers.incident import report
+        a, b, c = detection("E20", T), detection("E21", T + 30), detection("E22", T + 7200)
+        b["obj"]["f"]["title"], c["obj"]["f"]["title"] = "Mailbox rule created", "Large response"
+        said = text(report._unrelated_line([a, b])[0])
+        self.assertNotIn("->", said)                         # overlapping windows: no order is told
+        self.assertIn("SQL injection request, Mailbox rule created (", said)
+        said = text(report._unrelated_line([a, b, c])[0])
+        self.assertIn("SQL injection request, Mailbox rule created -> Large response (", said)
+        b["t"], b["t1"] = T, T + 60                          # identical windows
+        self.assertNotIn("->", text(report._unrelated_line([a, b])[0]))
 
     def test_a_window_after_another_follows_it(self):
         first, second, cell, card = self.told(*self.pair(T + 7200, T + 9000))

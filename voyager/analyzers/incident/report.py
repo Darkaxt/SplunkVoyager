@@ -174,15 +174,22 @@ def _forest(res, model, ep):
 
 
 def _unrelated_line(g):
-    """A linked group no key entity takes part in, in one line: what it shows, its episodes and its severity."""
+    """A linked group no key entity takes part in, in one line: what it shows, its episodes and its severity. Its
+    titles in time order (episodes.in_time_order): those of overlapping windows joined by commas, "->" only where
+    one window ends before the next starts (each title once)."""
     from voyager.analyzers.incident import episodes
-    titles = []
-    for e in g:
-        for t in [s["f"]["title"] for s in episodes.steps_of(e)] or [mask(e["what"])]:
-            if t not in titles:
-                titles.append(t)
+    seen, runs = set(), []
+    for run in episodes.in_time_order(g):
+        titles = []
+        for e in run:
+            for t in [s["f"]["title"] for s in episodes.steps_of(e)] or [mask(e["what"])]:
+                if t not in seen:
+                    seen.add(t)
+                    titles.append(t)
+        if titles:
+            runs.append(", ".join(titles))
     sev = min((e["sev"] for e in g), key=lambda s: episodes.SEV.get(s, 2))
-    return ([" -> ".join(titles) + " ("] + _refs([e["n"] for e in g]) + [f"; {sev} severity)."], [],
+    return ([" -> ".join(runs) + " ("] + _refs([e["n"] for e in g]) + [f"; {sev} severity)."], [],
             {"data-ep": g[0]["n"]})
 
 

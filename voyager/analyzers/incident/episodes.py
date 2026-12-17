@@ -306,6 +306,23 @@ def sequence(a, b):
     return "before" if end_a < b["t"] else "after" if end_b < a["t"] else "overlapping"
 
 
+def in_time_order(eps):
+    """Episodes in time order, in runs of overlapping windows (by sequence): a run's episodes are told together,
+    and an order ("->") only between runs, where every window of a run ends before the next run starts."""
+    def end(e):
+        return e["t"] if e.get("t1") is None else e["t1"]
+    runs, last = [], None                           # last: the episode of the current run ending last
+    for e in sorted(eps, key=lambda e: (e.get("t") is None, e.get("t") or 0.0)):
+        if last is not None and sequence(last, e) == "overlapping":
+            runs[-1].append(e)
+            if end(e) > end(last):
+                last = e
+        else:
+            runs.append([e])
+            last = e if e.get("t") is not None else None
+    return runs
+
+
 def steps_of(e):
     """The detections of an episode: its own, then the ones inside it."""
     return ([] if e["kind"] == "change" else [e["obj"]]) + e["inside"]

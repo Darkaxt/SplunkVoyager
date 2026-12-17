@@ -15,27 +15,14 @@ def _told(e, mask, steps_of):
     return ", ".join(titles) or mask(e.get("what") or "")
 
 
-def _chronology(scen, mask, steps_of, sequence):
-    """The episodes in their actual time order (episodes.sequence, the order the scenario lines and the table tell
-    too): windows that overlap the ones told so far are told together as overlapping windows, linked by the entity
-    they share (an overlap is no proof the events were simultaneous), and "->" only where the windows told so far
-    end before the next starts."""
-    def end(e):
-        return e["t"] if e.get("t1") is None else e["t1"]
-    groups, last = [], None                         # last: the episode of the current group ending last
-    for e in sorted(scen, key=lambda e: (e.get("t") is None, e.get("t") or 0.0)):
-        told = _told(e, mask, steps_of)
-        if not told:
-            continue
-        if last is not None and sequence(last, e) == "overlapping":
-            groups[-1].append((e, told))
-            if end(e) > end(last):
-                last = e
-        else:
-            groups.append([(e, told)])
-            last = e if e.get("t") is not None else None
+def _chronology(scen, mask, steps_of, in_time_order):
+    """The episodes in their actual time order (episodes.in_time_order, the order the scenario lines, the table and
+    the unrelated groups tell too): windows that overlap the ones told so far are told together as overlapping
+    windows, linked by the entity they share (an overlap is no proof the events were simultaneous), and "->" only
+    where the windows told so far end before the next starts."""
+    told = {id(e): _told(e, mask, steps_of) for e in scen}
     out = []
-    for g in groups:
+    for g in ([(e, told[id(e)]) for e in run] for run in in_time_order([e for e in scen if told[id(e)]])):
         if len(g) == 1:
             out.append(g[0][1])
             continue
@@ -168,7 +155,7 @@ def what_happened_narrative(res, model, snap, ep=None):
         numbers = [int(ref[1:]) for ref in refs]
         consecutive = all(b == a + 1 for a, b in zip(numbers, numbers[1:]))
         span_refs = f"{refs[0]}–{refs[-1]}" if len(refs) > 1 and consecutive else ", ".join(refs)
-        chain_desc = _chronology(scen, inc.mask, ep_mod.steps_of, ep_mod.sequence) or "linked activity"
+        chain_desc = _chronology(scen, inc.mask, ep_mod.steps_of, ep_mod.in_time_order) or "linked activity"
         beh = (res or {}).get("behaviour") or {}
         # established only by evidence of THIS activity: a compromise lead whose supporting episodes are in it, or an
         # entry verified here by an observed effect; a lead resting elsewhere or severity alone does not promote it
