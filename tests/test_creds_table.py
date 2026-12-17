@@ -584,14 +584,35 @@ class SudoWorkingDirectoryTest(unittest.TestCase):
         return ([c["value"] for c in cr.collect(line)],
                 [c["value"] for c in cr.collect_event(line, decoded=True)])
 
+    @staticmethod
+    def forms(line):
+        """The line as stored: plain, URL-encoded and Base64-wrapped."""
+        import base64
+        from urllib.parse import quote
+        return {"plain": line, "url": quote(line, safe=""),
+                "base64": "base64:" + base64.b64encode(line.encode()).decode("ascii")}
+
     def test_sudo_working_directory_is_no_credential(self):
+        fixture = json.loads((Path(__file__).parent / "fixtures" / "linux" / "records.json")
+                             .read_text(encoding="utf-8"))["sudo"]
         for line in ("sudo[4242]: alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/usr/bin/id",
                      "Oct 20 08:00:00 web-01 sudo: alice : TTY=pts/1 ; PWD=/srv/app data ; USER=root ; "
                      "GROUP=wheel ; COMMAND=/usr/bin/id",
-                     "alice : TTY=unknown ; PWD=/home/alice ; USER=root ; COMMAND=/usr/bin/id"):
+                     "alice : TTY=unknown ; PWD=/home/alice ; USER=root ; COMMAND=/usr/bin/id",
+                     fixture):
             with self.subTest(line=line):
                 for found in self.values(line):
                     self.assertEqual(found, [])
+
+    def test_only_the_sudo_working_directory_before_its_command_is_left_out(self):
+        """A PWD field in a record that is not sudo's, and a PWD= after COMMAND= (the command's own text), are
+        still credentials, in every stored form."""
+        from voyager.analyzers.incident import creds as cr
+        for line in ("dbsync: PWD=ExampleMarker ; USER=bob ; COMMAND=sync",
+                     "sudo[4242]: alice : TTY=pts/0 ; USER=root ; COMMAND=example ; PWD=ExampleMarker ; USER=bob"):
+            for form, stored in self.forms(line).items():
+                with self.subTest(line=line, form=form):
+                    self.assertIn("ExampleMarker", [c["value"] for c in cr.collect_event(stored, decoded=True)])
 
     def test_a_command_credential_and_a_pwd_field_elsewhere_are_kept(self):
         line = ("sudo[4242]: alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; "

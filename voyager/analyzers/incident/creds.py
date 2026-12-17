@@ -293,10 +293,48 @@ def _clean_value(raw, next_ch=""):
     return v.strip()
 
 
-# sudo's working-directory column (#95): "[sudo[pid]: ]<invoker> : TTY=.. ; PWD=<dir> ; USER=.. ; COMMAND=..", the
-# grammar families/unix.py reads; its PWD is a path, never a password (a PWD field elsewhere still is one)
-_SUDO_PWD = re.compile(r"(?:\A\s*|\bsudo(?:\[\d+\])?:\s+)[^\s:;()]+\s*:(?:[^;\n]*;)*?\s*PWD=([^;\n]*?)\s*;"
-                       r"(?=(?:[^;\n]*;)*\s*(?:USER|GROUP|TSID|COMMAND)=)")
+# sudo's working-directory column (#95), in the grammar families/unix.py reads:
+#   [<syslog envelope naming sudo> | sudo[pid]: ] <invoker> : [<error> ; ] TTY=.. ; PWD=<dir> ; USER=.. ; COMMAND=..
+# Its PWD (or CWD) before COMMAND= is a path, never a password. A record not marked as sudo's (no envelope program,
+# no sudo prefix) counts only when its first column is TTY=; a PWD= after COMMAND= is the command's own text.
+_SUDO_PREFIX = re.compile(r"\s*sudo(?:\[\d+\])?:\s+", re.I)
+_SUDO_INVOKER = re.compile(r"\s*[^\s:;()]+\s*:\s")
+_SUDO_COL = re.compile(r"\s*(TTY|PWD|CWD|USER|GROUP|TSID|ENV|CHROOT|ROLE|TYPE)=", re.I)
+
+
+def _sudo_pwd_spans(text):
+    """The (start, end) spans in text of a sudo record's working-directory values; [] for any other record."""
+    from voyager.families.envelope import envelope
+    payload, head = envelope(text)
+    if not text.endswith(payload):
+        return []
+    off = len(text) - len(payload)
+    marked = bool(head and str(head.get("program") or "").lower() == "sudo")
+    pm = _SUDO_PREFIX.match(payload)
+    pos = pm.end() if pm else 0
+    marked = marked or bool(pm)
+    m = _SUDO_INVOKER.match(payload, pos)
+    if not m:
+        return []
+    line_end = payload.find("\n", m.end())
+    line_end = len(payload) if line_end < 0 else line_end
+    spans, first_col, a = [], None, m.end()
+    while a < line_end:
+        b = payload.find(";", a, line_end)
+        b = line_end if b < 0 else b
+        seg = payload[a:b]
+        if seg.strip().startswith("COMMAND="):
+            break
+        km = _SUDO_COL.match(seg)
+        if km:
+            first_col = first_col or km.group(1).upper()
+            if km.group(1).upper() in ("PWD", "CWD"):
+                v = payload[a + km.end():b].strip()
+                if v:
+                    s = payload.index(v, a + km.end())
+                    spans.append((off + s, off + s + len(v)))
+        a = b + 1
+    return spans if marked or first_col == "TTY" else []
 
 
 def _account_near(text):
@@ -352,8 +390,7 @@ def collect(text):
     read over the original text; where two overlap, the first (the most specific) wins."""
     text = str(text)
     out, taken = [], []
-    for m in _SUDO_PWD.finditer(text):
-        taken.append(m.span(1))
+    taken.extend(_sudo_pwd_spans(text))
 
     def add(a, b, value, account, field, clean=True):
         if clean:

@@ -1112,5 +1112,48 @@ class FollowupAuditTest(unittest.TestCase):
                 self.assertNotIn("123456", outside + book)
 
 
+class SudoWorkingDirectoryReportTest(unittest.TestCase):
+    """#95 end to end: the Linux fixture's RFC 5424 sudo record, pulled plain, URL-encoded or Base64-wrapped, gives
+    no credential row for its working directory."""
+
+    def report(self, form):
+        import base64
+        from urllib.parse import quote
+
+        from voyager import common, mapper_store
+        line = json.loads((Path(__file__).parent / "fixtures" / "linux" / "records.json")
+                          .read_text(encoding="utf-8"))["sudo"]
+        raw = {"plain": line, "url": quote(line, safe=""),
+               "base64": "base64:" + base64.b64encode(line.encode()).decode("ascii")}[form]
+        t0 = common.to_epoch("2026-03-05T07:02:02Z")
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        ed, out = tmp / "entities", tmp / "out"
+        d = ed / "seeds" / "01_k" / "raw" / "a"
+        d.mkdir(parents=True)
+        out.mkdir()
+        sink = mapper_store.RawSink(ed, d, {"index": "main", "sourcetype": "corp:auth"})
+        w = {"n": 1, "earliest": int(t0 - 60), "latest": int(t0 + 60)}
+        try:
+            sink.begin(w)
+            sink.rows([{"_time": t0, "host": "exec.example.net", "sourcetype": "corp:auth", "index": "main",
+                        "_raw": raw}])
+            sink.commit(w, 1)
+        finally:
+            sink.close()
+        an = analyzers.discover(None)["incident"]
+        an.analyze(an.events(ed), out, {"entities_dir": str(ed)})
+        return (out / "incident_report.md").read_text(encoding="utf-8")
+
+    def test_the_fixture_sudo_working_directory_is_no_credential(self):
+        for form in ("plain", "url", "base64"):
+            with self.subTest(form=form):
+                md = self.report(form)
+                self.assertNotIn("K1", md)
+                self.assertNotIn("/home/alice", md[md.find("## Credentials found"):] if "## Credentials found" in md
+                                 else "")
+                self.assertNotIn("root password", md.lower())
+
+
 if __name__ == "__main__":
     unittest.main()
