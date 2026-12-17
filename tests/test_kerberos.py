@@ -754,8 +754,8 @@ class LaunchProjectionTest(unittest.TestCase):
         self.assertEqual(analyze_kerberos(ed)["explicit_targets"][0]["command_gaps"], [{"reason": REBUILD, "count": 1}])
 
     def test_a_window_kept_under_another_selection_needs_a_rebuild(self):
-        """What the store keeps is versioned (an_win.ver, the analyzer's selection_version): a window kept under an
-        older selection is not covered by a newer one."""
+        """What the store keeps is versioned (an_win.ver, the analyzer's selection_version): a window kept under
+        another selection, older or newer (after a downgrade), is not covered by this one, as in coverage()."""
         from unittest import mock
 
         from voyager.analyzers import actions
@@ -764,6 +764,8 @@ class LaunchProjectionTest(unittest.TestCase):
         with mock.patch.object(actions.ANALYZER, "selection_version", actions.ANALYZER.selection_version + 1):
             gaps = analyze_kerberos(ed)["explicit_targets"][0]["command_gaps"]
         self.assertEqual(gaps, [{"reason": REBUILD, "count": 1}])
+        self.sql(ed, "UPDATE an_win SET ver = ver + 1 WHERE analyzer = 'actions'")
+        self.assertEqual(analyze_kerberos(ed)["explicit_targets"][0]["command_gaps"], [{"reason": REBUILD, "count": 1}])
 
     def test_a_pull_the_store_failed_in_is_incomplete_not_a_rebuild(self):
         E = ExplicitTargetCommandTest

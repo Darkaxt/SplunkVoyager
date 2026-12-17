@@ -528,8 +528,8 @@ def _launch_coverage(ed, read_failed=False):
     """Why an event at t has no launch, from the store's window metadata (never a rescan):
     - NO_COVERAGE: no pulled window [earliest, latest) holds t; pulling the same searches again gives none;
     - REBUILD: a window starting at or before t (the launch can be hours earlier) was read before the store kept
-      launches, or under an older selection (an_win.ver below the actions analyzer's selection_version; a store
-      from before an_win.ver is version 1);
+      launches, or under another selection (an_win.ver other than the actions analyzer's selection_version, the
+      rule Analyzer.coverage() applies);
     - INCOMPLETE: such a window's pull could not keep all it read (the store failed in it, or a family failed on a
       record or found it too large), or the store cannot be read now;
     - NO_MATCH otherwise, and for events given directly (no store)."""
@@ -546,9 +546,7 @@ def _launch_coverage(ed, read_failed=False):
             measured = "EXISTS (SELECT 1 FROM an_win a WHERE a.analyzer = 'actions' AND a.run = w.run AND a.n = w.n{})"
             q = ("SELECT w.earliest, w.latest, w.run, {} FROM pull_window w WHERE w.earliest IS NOT NULL AND "
                  "w.latest IS NOT NULL")
-            v = int(ANALYZER.selection_version)
-            windows = (_rows(con, q.format(measured.format(f" AND a.ver >= {v}")))
-                       or (_rows(con, q.format(measured.format(""))) if v <= 1 else None)
+            windows = (_rows(con, q.format(measured.format(f" AND a.ver = {int(ANALYZER.selection_version)}")))
                        or _rows(con, q.format("0"), []))
             incomplete = {r for (r,) in _rows(con, "SELECT DISTINCT run FROM an_cov WHERE analyzer = 'actions' AND "
                                                    "view IN ('failed', 'error', 'oversized') AND n > 0", [])}
