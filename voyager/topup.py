@@ -412,7 +412,7 @@ class Record:
     def drop(self, run):
         """The pull's replay removed after its last consumer: the searches its manifest still says are running are
         kept first (sids), so a Stop can still cancel them."""
-        import shutil
+        from voyager import archive
         p = self.data["pulls"].get(run) or {}
         if p.get("dir"):
             live = self._live(p["dir"])
@@ -423,22 +423,38 @@ class Record:
             if self.data.get("job"):
                 expected = self.path.parents[2] / run / ".topup"
                 if (folder.parent != expected or not folder.name.startswith(self.data["job"] + "-")
+                        or folder.resolve() != expected.resolve() / folder.name
                         or not expected.resolve().is_relative_to(self.path.parents[2].resolve())
                         or (self.data.get("attempt") and folder.name != self.data["attempt"])):
                     raise ValueError("not this attempt's replay")
-                from voyager import archive
-                if archive.frozen(self.path.parents[3]) is not None:
-                    return  # the locator stays in the case until cleanup after Unarchive
-            shutil.rmtree(folder, ignore_errors=True)
-            if folder.exists():
-                return  # retry under the attempt lock after exit; never forget a remaining file
-            parent = Path(p["dir"]).parent
+            # Replays are flat. Give Archive a turn between files, never between the check
+            # and an unlink. An interruption leaves the original locator for Unarchive.
+            d = self.path.parents[3] if self.path.parents[1].name == "topup" else self.path.parent
             try:
-                parent.rmdir()  # only when empty; another attempt can own a sibling
+                for file in folder.iterdir():
+                    with archive.held(d) as frozen:
+                        if frozen is not None:
+                            return
+                        file.unlink(missing_ok=True)
+            except FileNotFoundError:
+                pass  # no folder yet, or a crash after rmdir
             except OSError:
-                pass
-        p["dir"] = None
-        self.save()
+                return  # retry after exit; do not recurse into unexpected directories
+            with archive.held(d) as frozen:
+                if frozen is not None:
+                    return
+                try:
+                    folder.rmdir()
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    return
+                try:
+                    folder.parent.rmdir()  # only when empty; a sibling may belong to another attempt
+                except OSError:
+                    pass
+                p["dir"] = None
+                self.save()
 
     def sids(self):
         """[sid]: the searches of this attempt's own replays still running on Splunk (its manifests, and the ones

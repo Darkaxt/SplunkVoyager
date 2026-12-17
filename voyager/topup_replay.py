@@ -72,12 +72,11 @@ class ReplayFiles:
 
     def abort(self, w=None):
         self.close()
-        if self.part is not None and (not self.attempt or archive.frozen(self.attempt.ed.parent) is None):
-            try:
-                self.part.unlink()
-            except FileNotFoundError:
-                pass
-            self.part = None
+        if self.part is not None:
+            with (archive.held(self.attempt.ed.parent) if self.attempt else nullcontext()) as frozen:
+                if frozen is None:
+                    self.part.unlink(missing_ok=True)
+                    self.part = None
 
     def close(self):
         if self.fh is not None:

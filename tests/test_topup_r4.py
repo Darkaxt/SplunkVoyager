@@ -781,7 +781,6 @@ def test_a6_164_deleting_the_job_keeps_the_revision_and_an_unknown_one_is_never_
 
 
 def test_a9_168_a_removal_that_failed_keeps_the_locator_and_a_stop_after_exit_cleans(root):
-    import shutil
     d = case(root)
     jid = reports.queue_topup(d)
     r = rec_of(d, jid)
@@ -790,7 +789,7 @@ def test_a9_168_a_removal_that_failed_keeps_the_locator_and_a_stop_after_exit_cl
     rd.mkdir(parents=True)
     (rd / "r1-w1.jsonl").write_text("{}\n")
     r.pull(RUN, rd, [1])
-    with mock.patch.object(shutil, "rmtree"):                # the removal did nothing
+    with mock.patch.object(Path, "unlink", side_effect=PermissionError("busy")):
         r.drop(RUN)
     assert rd.is_dir() and rec_of(d, jid).data["pulls"][RUN]["dir"] == str(rd)
     _set(d, jid, status="running", pid=None)                 # its runner was killed
@@ -1194,3 +1193,43 @@ def test_review_parity_counts_gaps_and_revision():
         con.execute("CREATE TABLE an_gap(reason TEXT)")
         topup.bump(con)
         assert parity._invariant_counts(con, {"an_gap", "topup_rev"}) == {"an_gap": 0, "topup_rev": 1}
+
+
+@pytest.mark.parametrize("route", ["drop", "cleanup", "abort"])
+def test_review_f1_archive_cannot_win_between_check_and_unlink(root, monkeypatch, route):
+    from voyager import archive, topup_replay as tr
+    d = case(root)
+    jid = reports.queue_topup(d)
+    rec = rec_of(d, jid)
+    att = tr.Attempt(d / "entities", jid, [], {}, rec, lambda app: None, lambda: None)
+    rd = att.ed / RUN / ".topup" / att.attempt
+    rd.mkdir(parents=True)
+    rec.pull(RUN, rd, [1])
+    sink = tr.ReplayFiles(rd, {(0, 1): 1}, attempt=att)
+    sink.begin({"earliest": 0, "latest": 1, "n": 1})
+    sink.close()
+    part = sink.part
+    unlink, seen = os.unlink, []
+
+    def race(path, *args, **kw):
+        if Path(path).name == part.name:
+            seen.append(path)
+            try:
+                with jobrun.locked(d / "investigation.json", timeout=0):
+                    pass
+            except jobrun.LockBusy:
+                pass  # Archive must wait until the unlink is over
+            else:
+                archive.mark(d, {"at": "2026-01-02T00:00:00", "token": "race"})
+        return unlink(path, *args, **kw)
+
+    monkeypatch.setattr(os, "unlink", race)
+    if route == "abort":
+        sink.abort()
+    elif route == "cleanup":
+        tr.cleanup(rec.path.parent)
+    else:
+        rec.drop(RUN)
+    assert seen and (archive.frozen(d) is None or part.exists())
+    if archive.frozen(d) is not None:
+        assert rec_of(d, jid).data["pulls"][RUN]["dir"] == str(rd)
