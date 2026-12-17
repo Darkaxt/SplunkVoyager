@@ -771,6 +771,7 @@ def _link_launches(launches, pending, rows, cov=None):
             if lt is None or (last_end is not None and last_end >= lt):
                 why = cov.gap(last_end if last_end is not None else float("-inf"), t, last_end is not None)
                 if why == REBUILD:
+                    row["launch_history_gap"] = True
                     _gap(row, REBUILD)
                 else:
                     _gap(row, why, host, float(t))
@@ -789,6 +790,8 @@ def _link_launches(launches, pending, rows, cov=None):
                 lt, lsess, cmd, src, ref, _, fp = one
                 how = "process launch" if sess and lsess else "process launch, logon session not confirmed"
                 why = cov.qualify(lt, t)
+                if why == Q_REBUILD:
+                    row["launch_history_gap"] = True
                 if why:
                     how = f"{how}; not confirmed: {why}"
                 _add_command(row, cmd, src, lt, ref, how, host, ident=(key, lt, lsess, fp))

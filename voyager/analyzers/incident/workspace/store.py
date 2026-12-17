@@ -359,16 +359,23 @@ _REPORT_STAMP = re.compile(rb'<meta name="voyager-report" content="([1-9][0-9]{0
 
 def report_file_stamp(ed):
     """The standalone report's own version/completion and local file identity, without reading its body."""
+    return report_file_info(ed)[0]
+
+
+def report_file_info(ed):
+    """The stamp and command-history flag from the same published file, never the live mapper store."""
     try:
         from voyager import published
         with published.path(ed, "incident_report.html").open("rb") as fh:
             st = os.fstat(fh.fileno())
-            match = _REPORT_STAMP.search(fh.read(4096))
+            head = fh.read(4096)
+            match = _REPORT_STAMP.search(head)
             fh.seek(max(0, st.st_size - 512))
             complete = bool(match) and st.st_size >= 500 and fh.read(512).lower().rstrip().endswith(b"</html>")
-            return [int(match[1]) if match else None, complete, _file_id(st)]
+            gap = complete and b'<meta name="voyager-command-history" content="incomplete">' in head
+            return [int(match[1]) if match else None, complete, _file_id(st)], gap
     except FileNotFoundError:
-        return [None, False, None]
+        return [None, False, None], False
 
 
 def report_generation(ed):

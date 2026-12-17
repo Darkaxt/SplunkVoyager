@@ -239,26 +239,20 @@ def _sec_kerberos_auth(snap, scrub):
         out.append('</tbody></table>')
     if exps:
         out.append(f'<h3>Explicit Credential Destinations (Event 4648 · {len(exps)})</h3>')
-        # the command behind each target (masked, with its source, time and record), or why there is none; the column
-        # only when some row has one or the other
-        with_cmd = any(r.get("commands") or r.get("command_gaps") for r in exps)
-        out.append('<table class="pdf-tbl"><thead><tr><th>Target Server</th><th>Process</th>'
-                   + ('<th>Command</th>' if with_cmd else '')
-                   + '<th>Subject → Target</th><th>Window (UTC)</th><th>Count</th></tr></thead><tbody>')
+        out.append('<table class="pdf-tbl"><thead><tr><th>Target Server</th><th>Process</th><th>Command</th>'
+                   '<th>Subject → Target</th><th>Window (UTC)</th><th>Count</th></tr></thead><tbody>')
         for r in exps:
             who = _e(scrub(r.get("subject_account") or "—")) + " → " + _e(scrub(r.get("target_account") or "—"))
-            cmd = ""
-            if with_cmd:
-                lines = [f'{_e(scrub(c.get("command") or ""))}<br><span class="small">{_e(c.get("how") or "")} · '
-                         f'{_e(scrub(c.get("host") or ""))} · '
-                         f'{_e(scrub(c.get("source") or ""))} · {_e(_utc(c.get("t"), True))} · record '
-                         f'{_e(c.get("ref") or "")}</span>' for c in r.get("commands") or []]
-                lines += [f'<span class="small">no command: {_e(g.get("reason") or "")}'
-                          + (f' for {_e(scrub(g["host"]))} in {_e(_utc_span(g.get("t0"), g.get("t1"), sec=True))}'
-                             if g.get("host") else '')
-                          + (f' ({int(g.get("count") or 0):,})' if int(g.get("count") or 0) > 1 else '') + '</span>'
-                          for g in r.get("command_gaps") or []]
-                cmd = f'<td class="mono small">{"<br>".join(lines) or "—"}</td>'
+            lines = [f'{_e(scrub(c.get("command") or ""))}<br><span class="small">{_e(c.get("how") or "")} · '
+                     f'{_e(scrub(c.get("host") or ""))} · '
+                     f'{_e(scrub(c.get("source") or ""))} · {_e(_utc(c.get("t"), True))} · record '
+                     f'{_e(c.get("ref") or "")}</span>' for c in r.get("commands") or []]
+            lines += [f'<span class="small">no command: {_e(g.get("reason") or "")}'
+                      + (f' for {_e(scrub(g["host"]))} in {_e(_utc_span(g.get("t0"), g.get("t1"), sec=True))}'
+                         if g.get("host") else '')
+                      + (f' ({int(g.get("count") or 0):,})' if int(g.get("count") or 0) > 1 else '') + '</span>'
+                      for g in r.get("command_gaps") or []]
+            cmd = f'<td class="mono small">{"<br>".join(lines) or "Not evaluated in this snapshot"}</td>'
             out.append(
                 f'<tr><td class="mono">{_e(scrub(r.get("target_server") or "—"))}</td>'
                 f'<td class="mono">{_e(scrub(r.get("process") or "—"))}</td>'

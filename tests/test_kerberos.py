@@ -634,20 +634,22 @@ class ExplicitTargetCommandTest(unittest.TestCase):
         self.assertIn("tool.exe -u alice --password ", html)
         self.assertNotIn("Marker", html)
 
-    def test_the_command_column_is_shown_only_when_a_row_has_a_command_or_a_reason(self):
+    def test_legacy_targets_explain_missing_command_analysis_instead_of_hiding_the_column(self):
         from voyager.analyzers.incident import pdf_report
         ka = analyze_kerberos(raw_events=[self.explicit(30)])
         ka["explicit_targets"][0].pop("commands")
         ka["explicit_targets"][0].pop("command_gaps")
         html, _ = pdf_report._sec_kerberos_auth({"kerberos_analysis": ka}, lambda s: str(s or ""))
         self.assertIn("app02.example", html)
-        self.assertNotIn("<th>Command</th>", html)
+        self.assertIn("<th>Command</th>", html)
+        self.assertIn("Not evaluated", html)
+        self.assertNotIn(NO_MATCH, html)
         ka = analyze_kerberos(raw_events=[self.explicit(30)])
         html, _ = pdf_report._sec_kerberos_auth({"kerberos_analysis": ka}, lambda s: str(s or ""))
         self.assertIn("<th>Command</th>", html)
         self.assertIn(f"{NO_MATCH} for {self.HOST} in ", html)
 
-    def test_the_kerberos_dock_shows_the_commands_and_hides_an_empty_column(self):
+    def test_the_kerberos_dock_includes_command_evidence(self):
         from voyager.analyzers.incident.pages import workspace_js
         js = workspace_js()
         self.assertIn('el("th", { text: "Command" })', js)
@@ -793,6 +795,35 @@ class LaunchProjectionTest(unittest.TestCase):
         r = analyze_kerberos(ed)["explicit_targets"][0]
         self.assertEqual(r["commands"], [])
         self.assertEqual(r["command_gaps"], [{"reason": REBUILD, "count": 1}])
+
+    def test_case_distinguishes_waiting_for_report_from_missing_launch_history(self):
+        import threading
+        from unittest import mock
+        from app.services.workbench import core, reports
+        from voyager.analyzers import incident
+        from voyager.analyzers.incident import workspace
+
+        ed, _ = self.pull([ExplicitTargetCommandTest.explicit(30)])
+        inv = ed.parent / "case-example"
+        inv.mkdir()
+        ed = ed.rename(inv / "entities")
+        (inv / "investigation.json").write_text(json.dumps({"slug": inv.name}), encoding="utf-8")
+        (ed / "case.json").write_text(json.dumps({"seeds": [{"slug": "01_k", "value": "alice"}]}), encoding="utf-8")
+        with mock.patch.object(core, "INV_ROOT", inv.parent):
+            with mock.patch.object(reports, "COMPACT_FIRST", threading.Event()):
+                status = reports.report_status(inv.name)
+                self.assertEqual(status["refresh_state"], "waiting_compaction")
+                self.assertFalse(status["command_history_gap"])
+            for old in (False, True):
+                if old:
+                    self.sql(ed, "DELETE FROM an_win WHERE analyzer = 'actions'")
+                incident.ANALYZER.analyze(iter(()), ed, {"entities_dir": str(ed)})
+                target = workspace.read(ed)["kerberos_analysis"]["explicit_targets"][0]
+                self.assertEqual(target["command_gaps"][0]["reason"], REBUILD if old else NO_MATCH)
+                with mock.patch.object(sqlite3, "connect", side_effect=AssertionError("status opened the store")):
+                    status = reports.report_status(inv.name)
+                self.assertTrue(status["current"])
+                self.assertEqual(status["command_history_gap"], old)
 
     def test_an_event_no_pulled_window_holds_needs_no_rebuild(self):
         """Pulling the same searches again cannot give a launch for a time no pull covered."""

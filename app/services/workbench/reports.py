@@ -77,7 +77,7 @@ def _report_is_valid_current(d, target_version):
         return False
 
 
-def _report_current(d, evaluate=True):
+def _report_current(d, evaluate=True, *, stamp=None):
     """The one rule both the background refresh and opening a case use: the report is complete and either written
     at REPORT_VERSION, or written earlier by a format whose later bumps none apply to this case's records
     (report_scope). False regenerates it."""
@@ -90,7 +90,7 @@ def _report_current(d, evaluate=True):
         # says: a missing or cut-short report is written again and must never hide it (#111)
         report_scope.flag_rebuild(d, incident.REPORT_VERSION, incident.REPORT_SCOPE)
     try:
-        version, complete, _ = workspace.report_file_stamp(Path(d) / "entities")
+        version, complete, _ = stamp or workspace.report_file_stamp(Path(d) / "entities")
     except OSError:
         return False
     if not complete or version is None:
@@ -146,7 +146,12 @@ def report_status(slug):
     from voyager.analyzers import incident
     d = _core.inv_dir(slug)
     has_input = _entities._has_report_input(d)
-    current = _report_current(d, evaluate=False) if has_input else False
+    from voyager.analyzers.incident.workspace.store import report_file_info
+    try:
+        stamp, history_gap = report_file_info(d / "entities") if has_input else ([None, False, None], False)
+    except OSError:
+        stamp, history_gap = [None, False, None], False
+    current = has_input and _report_current(d, evaluate=False, stamp=stamp)
     active = False
     auto_failed = 0
     last_error = ""
@@ -166,13 +171,22 @@ def report_status(slug):
                     auto_failed += 1
                 if st_info.get("error"):
                     last_error = str(st_info["error"])
+    retry = bool(has_input and not current and not active and auto_failed >= REPORT_AUTO_RETRIES)
+    # A missing mark may just mean the scope check has not run yet. Do not promise a job or a rebuild.
+    state = None
+    if has_input and not current:
+        state = ("active" if active else "retry" if retry else
+                 "waiting_compaction" if not COMPACT_FIRST.is_set() else "pending")
     return {
+        "refresh_state": state,
+        "report_version": stamp[0] if stamp[1] else None,
+        "command_history_gap": history_gap,
         "has_input": has_input,
         "current": current,
         "active": active,
         "auto_failed": auto_failed,
         "max_auto_retries": REPORT_AUTO_RETRIES,
-        "needs_manual_retry": bool(has_input and not current and not active and auto_failed >= REPORT_AUTO_RETRIES),
+        "needs_manual_retry": retry,
         "last_error": last_error,
         "rebuild": _rebuild_status(d),
     }

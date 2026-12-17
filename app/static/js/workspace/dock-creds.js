@@ -210,17 +210,18 @@
     ]));
     if (exps.length) {
       wrap.appendChild(el("h5", { class: "dk-subhead", style: { marginTop: "12px" }, text: "Explicit Credential Destinations (Event 4648 · " + exps.length + ")" }));
-      // the command behind each target (masked, with its source, time and record), or why there is none; the column
-      // only when some row has one or the other
-      const withCmd = exps.some((r) => (r.commands || []).length || (r.command_gaps || []).length);
+      // A saved snapshot from before command matching is not a negative result.
+      if (exps.some(r => !r.commands?.length && !r.command_gaps?.length)) {
+        wrap.appendChild(el("p", { text: "This saved analysis lacks command results for some targets. Check the report refresh on the investigation page." }));
+      }
       const cmdCell = (r) => el("td", { class: "mono", style: { fontSize: "11px", whiteSpace: "pre-wrap" },
         text: [...(r.commands || []).map((c) => c.command + "\n  " + [c.how, c.host, c.source, utc(c.t, true), "record " + c.ref].filter(Boolean).join(" · ")),
           ...(r.command_gaps || []).map((g) => "no command: " + g.reason
-            + (g.host ? " for " + g.host + " in " + utcSpan(g.t0, g.t1, true).replace(/\n/g, " ") : "") + (g.count > 1 ? " (" + fmtNum(g.count) + ")" : ""))].join("\n") || "—" });
+            + (g.host ? " for " + g.host + " in " + utcSpan(g.t0, g.t1, true).replace(/\n/g, " ") : "") + (g.count > 1 ? " (" + fmtNum(g.count) + ")" : ""))].join("\n") || "Not evaluated in this snapshot" });
       const xtbl = el("table", { class: "dk-table" },
         el("thead", null, el("tr", null,
           el("th", { text: "Target Server / SPN" }), el("th", { text: "Process" }),
-          withCmd ? el("th", { text: "Command" }) : null,
+          el("th", { text: "Command" }),
           el("th", { text: "Subject → Target Account" }), el("th", { text: "Window (UTC)" }),
           el("th", { text: "Hosts & Source IPs" }), el("th", { text: "Count" }))));
       const xtb = el("tbody");
@@ -229,7 +230,7 @@
         xtb.appendChild(el("tr", null,
           el("td", { class: "mono", style: { fontWeight: 600 }, text: tgt || "—" }),
           el("td", { class: "mono", style: { fontSize: "11px" }, text: r.process || "—" }),
-          withCmd ? cmdCell(r) : null,
+          cmdCell(r),
           el("td", { class: "mono", style: { fontSize: "11px" }, text: (r.subject_account || "—") + " → " + (r.target_account || "—") }),
           el("td", { class: "mono", style: { fontSize: "11px", whiteSpace: "pre" }, text: utcSpan(r.t0, r.t1, false) }),
           el("td", { class: "mono", style: { fontSize: "11px" }, text: [(r.hosts || []).join(", "), (r.src_ips || []).join(", ")].filter(Boolean).join("\n") || "—" }),

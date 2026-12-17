@@ -395,11 +395,41 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       if (job.status === 'running') return 'Pausing jobs and checking the export before discard…';
       return `Cleanup ${job.status}: ${job.error || 'check Jobs for details.'}`;
     }
+    let reportInfo = null;
+    function renderReportState() {
+      const box = $('#inv-report-state');
+      if (!box || !reportInfo) return;
+      const rs = reportInfo.report_status || {};
+      const archived = last ? !!last.archived : !!$('#inv-rebuild')?.hidden;
+      const jobs = (last?.jobs || []).filter(j => ACTIVE.has(j.status));
+      const parts = [];
+      if (rs.refresh_state && !rs.rebuild && !rs.needs_manual_retry) {
+        const version = rs.report_version ? `Saved report v${rs.report_version}. ` : '';
+        let reason = 'Report refresh check pending.';
+        if (archived) reason = 'Report refresh paused while archived.';
+        else if (reportInfo.rebuilding) reason = 'Report refresh waits for the investigation rebuild.';
+        else if (rs.active) reason = 'Report refresh in progress. See Jobs below.';
+        else if (jobs.some(j => j.kind === 'compact') || rs.refresh_state === 'waiting_compaction')
+          reason = 'Report refresh waiting for storage compaction.';
+        else if (reportInfo.busy_reason) reason = `Report refresh pending while ${reportInfo.busy_reason}.`;
+        parts.push(version + reason);
+        if (rs.report_version && rs.report_version < 91)
+          parts.push('This saved report predates Kerberos command matching.');
+      }
+      if (rs.command_history_gap && !rs.rebuild && !reportInfo.rebuilding) {
+        parts.push('Kerberos command lines: some searches predate process launch tracking. A local refresh cannot restore discarded events.');
+        if (!archived && rs.current && !rs.active) parts.push('Maintenance → Rebuild investigation can repeat the searches, but replaces local results.');
+      }
+      box.textContent = parts.join(' ');
+      box.hidden = !parts.length;
+    }
     const loadStorageNow = async () => {
       const box = $('#inv-storage'), btn = $('#inv-compact'), cbtn = $('#inv-convert'), rrec = $('#inv-report-recovery');
       if (!box) return;
       try {
         const s = await api(`${base}/storage?summary=1`);
+        reportInfo = s;
+        renderReportState();
         const maintMenu = $('#inv-maint-menu');
         if (maintMenu) maintMenu.classList.toggle('has-warn', !!(s.recovery_pending || s.interrupted_recovery));
         if (details) details.hidden = false;
@@ -548,6 +578,11 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
           }
         }
       } catch (e) {
+        const state = $('#inv-report-state');
+        if (state && !reportInfo) {
+          state.hidden = false;
+          state.textContent = 'Report refresh status is unavailable. Check Jobs below.';
+        }
         box.textContent = `Storage status could not be read now (${e.message}).`;
         if (btn) btn.hidden = true;
         if (cbtn) cbtn.hidden = true;
@@ -1433,7 +1468,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
     }
     function render(inv) {
       if (!inv) return;
-      const storageJobs = data => data.jobs.filter(j => j.kind === 'discard' || (j.kind === 'compact' && ACTIVE.has(j.status)))
+      const storageJobs = data => data.jobs.filter(j => j.kind === 'discard' || ((j.kind === 'compact' || j.meta?.report) && ACTIVE.has(j.status)))
         .map(j => `${j.id}:${j.status}`).join(',');
       if (last && storageJobs(last) !== storageJobs(inv)) {
         storageRevision++;
@@ -1441,6 +1476,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
         else loadStorage();
       }
       last = inv;
+      renderReportState();
       // Archived: the badge, the toggle, and the maintenance actions out of the way (the server refuses them too)
       const arch = inv.archived;
       if (archiveButton) {
