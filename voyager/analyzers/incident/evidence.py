@@ -57,7 +57,23 @@ def mask(text):
     text = _SECRET.sub(lambda m: m.group(1) + "****", text)
     text = _SCHEME.sub(lambda m: m.group(1) + "****", text)
     text = _AFTER_MASK.sub(lambda m: m.group(1) + "****", text)
-    text = _USER_SECRET.sub(lambda m: m.group(1) + "****", text)
+    exempt = pivot_graph.user_option_exempt_spans(text)
+    if exempt:
+        pos_ex = [0]
+
+        def _sub_user_secret(m):
+            s2, e2 = m.start(2), m.end(2)
+            i = pos_ex[0]
+            while i < len(exempt) and exempt[i][1] <= s2:
+                i += 1
+            pos_ex[0] = i
+            if i < len(exempt) and exempt[i][0] < e2:
+                return m.group(0)
+            return m.group(1) + "****"
+
+        text = _USER_SECRET.sub(_sub_user_secret, text)
+    else:
+        text = _USER_SECRET.sub(lambda m: m.group(1) + "****", text)
     return _AKID.sub(lambda m: m.group(1)[:4] + "****", text)
 
 

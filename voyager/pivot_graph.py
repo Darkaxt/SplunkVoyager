@@ -2124,18 +2124,45 @@ def _merge_user_option_spans(json_spans, token_spans, legacy_spans=(), recognize
     return merged
 
 
-def user_option_spans(text):
-    """Single shared extractor returning [(start, end, user, secret_val, flag), ...] for every -u/--user user:secret
-    option in text. The recursive shlex/JSON tokeniser is primary (every recognised occurrence—masked or exempted—is
-    final); verbatim 3a47dbe _LEGACY_USEROPT adds coverage only for occurrences the tokeniser did not recognise."""
+def user_option_analysis(text):
+    """Single shared extractor returning (spans, exempt_spans) for every -u/--user user:secret option in text.
+    `spans` is [(start, end, user, secret_val, flag), ...] to mask (recursive shlex/JSON tokeniser primary, verbatim
+    3a47dbe _LEGACY_USEROPT fallback only for unrecognised occurrences); `exempt_spans` is coalesced sorted
+    [(start, end), ...] of tokeniser-recognised occurrences that were exempted (e.g. --user=1000:1000,
+    --user=alice:REDACTED) so downstream user-field passes honour those exemptions too (#96)."""
     text = str(text or "")
     low = text.lower()
     if "-u" not in low and "--user" not in low:
-        return []
+        return [], []
     json_spans, json_occs = _json_user_option_spans(text) if '"' in text else ([], [])
     token_spans, token_occs = _scan_user_options_recursive(text, depth=0)
     legacy_spans = _legacy_user_option_spans(text)
-    return _merge_user_option_spans(json_spans, token_spans, legacy_spans, json_occs + token_occs, json_occs)
+    all_occs = json_occs + token_occs
+    spans = _merge_user_option_spans(json_spans, token_spans, legacy_spans, all_occs, json_occs)
+    exempt = []
+    if all_occs:
+        j, ns = 0, len(spans)
+        for oa, ob in sorted(all_occs, key=lambda x: (x[0], x[1])):
+            while j < ns and spans[j][1] <= oa:
+                j += 1
+            if j < ns and spans[j][0] < ob:
+                continue
+            if not exempt or oa > exempt[-1][1]:
+                exempt.append([oa, ob])
+            elif ob > exempt[-1][1]:
+                exempt[-1][1] = ob
+    return spans, [(a, b) for a, b in exempt]
+
+
+def user_option_spans(text):
+    """Single shared extractor returning [(start, end, user, secret_val, flag), ...] for every -u/--user user:secret
+    option in text."""
+    return user_option_analysis(text)[0]
+
+
+def user_option_exempt_spans(text):
+    """Sorted disjoint [(start, end), ...] spans of -u/--user occurrences recognised and exempted by the option pass."""
+    return user_option_analysis(text)[1]
 
 
 def mask_user_options(text, mark):

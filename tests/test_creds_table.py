@@ -574,6 +574,41 @@ class CloudExecuteCommandCredsTest(unittest.TestCase):
             with self.subTest(good_host=good_host):
                 self.assertTrue(pivot_graph.valid_entity("host", good_host))
 
+    def test_inline_user_option_exemptions_carry_through_user_field_pass(self):
+        """#96: inline --user=1000:1000 and --user=alice:REDACTED exemptions from pivot_graph carry through
+        evidence._USER_SECRET and creds.collect without suppressing real adjacent user-field secrets."""
+        from voyager.analyzers import incident
+        from voyager.analyzers.incident import creds
+
+        cases = (
+            ("plain-uid", "example --user=1000:1000", "1000:1000"),
+            ("plain-redacted", "example --user=alice:REDACTED", "alice:REDACTED"),
+            ("quoted-uid", 'example --user="1000:1000"', '"1000:1000"'),
+            ("quoted-redacted", "example --user='alice:REDACTED'", "'alice:REDACTED'"),
+            ("json-array-uid", '["example", "--user=1000:1000"]', "--user=1000:1000"),
+            ("json-array-redacted", '["example", "--user=alice:REDACTED"]', "--user=alice:REDACTED"),
+            ("json-field-inline", '{"cmd": "example --user=1000:1000 --user=alice:REDACTED"}', "--user=1000:1000"),
+        )
+        for label, raw, preserved in cases:
+            with self.subTest(case=label):
+                self.assertIn(preserved, incident.mask(raw))
+                self.assertNotIn("****", incident.mask(raw))
+                self.assertEqual(creds.collect(raw), [])
+
+        mixed = "example --user=1000:1000 --user=alice:REDACTED --user=bob:OptSecret9 user=carol:FieldSecret9"
+        masked = incident.mask(mixed)
+        self.assertIn("--user=1000:1000", masked)
+        self.assertIn("--user=alice:REDACTED", masked)
+        self.assertIn("--user=bob:****", masked)
+        self.assertIn("user=carol:****", masked)
+        self.assertNotIn("OptSecret9", masked)
+        self.assertNotIn("FieldSecret9", masked)
+        found = [(c["account"], c["value"], c["field"]) for c in creds.collect(mixed)]
+        self.assertEqual(found, [
+            ("bob", "OptSecret9", "--user option"),
+            ("carol", "FieldSecret9", "user field"),
+        ])
+
 
 class SudoWorkingDirectoryTest(unittest.TestCase):
     """#95: sudo's working-directory column (PWD=/home/alice) is a path, not a password; a command's own credential

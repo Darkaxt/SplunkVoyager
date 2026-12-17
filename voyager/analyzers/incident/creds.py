@@ -449,8 +449,11 @@ def collect(text):
 
     for m in _inc._KEY.finditer(text):
         add(m.start(), m.end(), (m.group(1) + m.group(2) + m.group(3)).strip(), "", "private key block", clean=False)
-    for a, b, user, secret, flag in pivot_graph.user_option_spans(text):
+    opt_spans, opt_exempt = pivot_graph.user_option_analysis(text)
+    for a, b, user, secret, flag in opt_spans:
         add(a, b, secret, user, flag + " option")
+    for a, b in opt_exempt:
+        taken.append((a, b))
     for m in pivot_graph.RE_USERINFO.finditer(text):
         user, _, pw = m.group(2).partition(":")
         if pw:
