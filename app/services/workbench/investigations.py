@@ -238,8 +238,9 @@ def impact(slug, action, jid=None, values=None, earliest=None, latest=None):
             return None
         running = [j for j in _jobs._active_jobs(d)]
         lines = ["Its report, workspace, workbook and exports stay open to read.",
-                 "Nothing runs on it while it is archived: no searches, extensions, refreshes, report rewrites or "
-                 "publishing. Unarchive turns that back on; it starts nothing by itself."]
+                 "Once its jobs have stopped, its storage is compacted once in the background (Jobs shows it).",
+                 "Nothing else runs on it while it is archived: no searches, extensions, refreshes, report rewrites "
+                 "or publishing. Unarchive turns that back on; it starts nothing by itself."]
         if running:
             lines.insert(0, f"{len(running)} running job(s) are stopped: "
                          + ", ".join((j.get("title") or j["id"])[:60] for j in running[:5]))
@@ -380,12 +381,27 @@ def archive_investigation(slug, wait=False):
 
 def _launch(d, jid):
     """What tells one launch of a job from the next: queuing and starting stamp it anew."""
-    job = _read(d / "jobs" / jid / "job.json", {}) or {}
-    return [job.get("queued_at") or job.get("created"), job.get("started")]
+    return _launch_of(_read(d / "jobs" / jid / "job.json", {}) or {})
+
+
+def _launch_of(job):
+    """Its queuing and start stamps (seconds) and its runner's launch id, which tells launches of one second apart."""
+    return [job.get("queued_at") or job.get("created"), job.get("started"), job.get("launch_id")]
+
+
+def _same_launch(now, then):
+    """`then` taken before its runner claimed it (no launch id yet) still matches that same launch."""
+    return list(now[:2]) == list(then[:2]) and (len(then) < 3 or then[2] is None or now[2] == then[2])
 
 
 def _stop_targets(d):
-    return [[st["id"], _launch(d, st["id"])] for st in _jobs._active_jobs(d)]
+    """The active jobs to stop, the archive's own compaction excepted."""
+    from voyager import archive
+    try:
+        owner = (archive.state(d) or {}).get("job")
+    except (OSError, ValueError):
+        owner = None
+    return [[st["id"], _launch(d, st["id"])] for st in _jobs._active_jobs(d) if st["id"] != owner]
 
 
 def _job_processes(d, jid):
@@ -430,11 +446,15 @@ def _stop_archived(slug, d, token, targets):
     for jid, launch in targets:
         if _in_force(d, token) is None:
             break
-        if _launch(d, jid) != launch:
+        if not _same_launch(_launch(d, jid), launch):
             continue
         procs += _job_processes(d, jid)
+
+        def bound(job, jid=jid, launch=launch):         # read again under admission, at the moment of the Stop
+            rec = _in_force(d, token)
+            return rec is not None and rec.get("job") != jid and _same_launch(_launch_of(job), launch)
         try:
-            _jobs.stop_job(slug, jid)
+            _jobs.stop_job(slug, jid, expect=bound)
         except (RuntimeError, ValueError, OSError) as e:      # a survivor, or a cleanup finishing on its own
             logger.warning("archive of %s: job %s not stopped: %s", slug, jid, e)
     return procs
@@ -501,15 +521,41 @@ def resume_archives(wait=False):
             continue
         targets = _stop_targets(d)
         compacted = rec.get("job") or rec.get("compaction")
-        if compacted and not targets:
+        owner = rec.get("job") if not rec.get("compaction") else None
+        if compacted and not targets and not owner:
             continue
-        fn, args = ((_stop_archived, (d.name, d, rec.get("token"), targets)) if compacted
+        fn, args = ((_resume_archive, (d.name, d, rec.get("token"), targets, owner)) if compacted
                     else (_after_archive, (d.name, d, rec.get("token"), targets)))
         if wait:
             fn(*args)
         else:
             import threading
             threading.Thread(target=fn, args=args, daemon=True, name=f"archive-{d.name[:24]}").start()
+
+
+def _resume_archive(slug, d, token, targets, owner):
+    """A restart of an archive whose compaction was allocated: stop its other jobs still active, then launch its own
+    compaction again when no runner has it (queued, or interrupted); one stopped by the user stays stopped."""
+    from voyager import archive
+    from app.config import logger
+    _stop_archived(slug, d, token, targets)
+    if not owner or _job_processes(d, owner):
+        return
+    rec = _in_force(d, token)
+    if rec is None or rec.get("job") != owner or rec.get("compaction"):
+        return
+    try:
+        st = _jobs.job_status(d, owner, tail=0)["status"]
+        if st == "queued":
+            _jobs._spawn(d / "jobs" / owner)
+        elif st == "interrupted":
+            _jobs.start_job(slug, owner)
+    except (RuntimeError, ValueError, OSError) as e:
+        logger.warning("archive of %s: compaction not resumed: %s", slug, e)
+        try:
+            archive.amend(d, token, compaction="failed", compaction_error=str(e)[:300])
+        except (OSError, ValueError):
+            pass
 
 
 def _archive_view(d, inv):

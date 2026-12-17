@@ -188,8 +188,9 @@ def _refresh_analysis_steps(d, job):
     job["step"] = step
 
 
-def stop_job(slug, jid, d=None):
-    """`d`: the jobs' folder when they are not an investigation's (the source profiler's)."""
+def stop_job(slug, jid, d=None, expect=None):
+    """`d`: the jobs' folder when they are not an investigation's (the source profiler's). `expect(job)`: checked
+    under the case's admission, at the moment of the Stop; when it says no, nothing is stopped (returns None)."""
     inv = Path(d or _core.inv_dir(slug))
     jd = inv / "jobs" / jid
 
@@ -199,6 +200,8 @@ def stop_job(slug, jid, d=None):
 
     with rebuild.admission(inv):
         job = _read(jd / "job.json", {})
+        if expect is not None and not expect(job):
+            return None
         if job.get("kind") == "discard" and job.get("status") != "queued":
             raise RuntimeError("Cleanup has already started. Check its result in Jobs.")
         if job.get("kind") == "compact":
@@ -218,17 +221,34 @@ def stop_job(slug, jid, d=None):
             job = _modify_job(jd, stopped)
     survivors = []
     if pid:
+        # Only a process seen gone counts as gone: one the system will not let us look at or end (AccessDenied,
+        # any other error) is a survivor, and the job keeps its pid and status.
+        import psutil
+        procs, unsure = [], False
         try:
-            import psutil
             p = psutil.Process(int(pid))
-            kids = p.children(recursive=True)
-            for k in kids:
-                k.terminate()
-            p.terminate()
-            _gone, alive = psutil.wait_procs(kids + [p], timeout=10)
-            survivors = sorted(x.pid for x in alive)
-        except Exception as e:  # already gone
+            procs = [p]
+            procs = [*p.children(recursive=True), p]
+        except psutil.NoSuchProcess:
+            pass
+        except Exception as e:
             logger.info(f"stop {jid}: {e}")
+            unsure = True
+        for x in procs:
+            try:
+                x.terminate()
+            except psutil.NoSuchProcess:
+                pass
+            except Exception as e:
+                logger.info(f"stop {jid}: {e}")
+        try:
+            _gone, alive = psutil.wait_procs(procs, timeout=10)
+            survivors = sorted(x.pid for x in alive)
+        except Exception as e:
+            logger.info(f"stop {jid}: {e}")
+            survivors = sorted(x.pid for x in procs)
+        if unsure and not survivors:
+            survivors = [int(pid)]
         if not survivors:       # a process still there: no proof of exit, so its pid and status stay
             with rebuild.admission(inv):
                 def stopped_claim(job):

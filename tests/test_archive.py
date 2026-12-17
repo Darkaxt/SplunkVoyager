@@ -531,3 +531,118 @@ def test_a_late_compaction_step_of_a_superseded_archive_does_nothing(root):
         wb.archive_investigation("case-a")                 # archived anew: its own step compacts it
     assert wb.investigations._after_archive(*stale, poll=0.05) is None
     assert not list((a / "jobs").glob("compact-*")) and not flag(a).get("job")
+
+
+def test_a_stop_refused_by_the_system_keeps_the_job_and_no_compaction_starts(root):
+    """A1 (#126): terminate denied is no proof of exit: the job keeps its pid and status, and the archive's
+    compaction waits for the process to really exit, across a restart too."""
+    import functools
+    import psutil
+    from voyager import archive
+    a = make_case(root, "case-a")
+    jid = "entities-20260101-000000"
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", "jobrun", jid])
+    try:
+        jd = add_job(a, jid, "running", pid=proc.pid)
+        with mock.patch.object(psutil.Process, "terminate", side_effect=psutil.AccessDenied(proc.pid)):
+            with pytest.raises(RuntimeError, match="not exited"):
+                wb.stop_job("case-a", jid)
+            job = jobrun.read(jd / "job.json")
+            assert job["status"] == "running" and job["pid"] == proc.pid
+            archive.mark(a, {"at": "2026-01-01T00:00:00", "report_version": None, "token": "t-a"})
+            real = wb.investigations._after_archive
+            with mock.patch.object(wb.investigations, "_after_archive",
+                                   functools.partial(real, poll=0.05, grace=0.2)):
+                wb.resume_archives()                       # the next start, its stop denied again
+                time.sleep(1.5)
+                assert not wb.jobs._spawn.called           # the process lives: no compaction
+                assert jobrun.read(jd / "job.json")["pid"] == proc.pid
+        proc.kill()
+        proc.wait(timeout=30)
+        end = time.monotonic() + 30
+        while not wb.jobs._spawn.called and time.monotonic() < end:
+            time.sleep(0.05)
+        assert wb.jobs._spawn.called                       # exited for real: compacted
+    finally:
+        proc.kill()
+
+
+def _archived_with_targets(root, launch_id="first"):
+    a = make_case(root, "case-a")
+    jd = add_job(a, "entities-20260101-000000", "queued", runner=None, queued_at="2999-01-01T00:00:00",
+                 launch_id=launch_id)
+    with mock.patch.object(wb.investigations, "_after_archive") as later:
+        wb.archive_investigation("case-a")
+    return a, jd, later.call_args.args
+
+
+def test_a_stop_is_bound_to_its_archive_and_launch_at_the_moment_of_stop(root):
+    """A1 (#126): an unarchive and a new launch of the same job (same second, new launch id) between the archive's
+    checks and its Stop: the new launch is not stopped."""
+    a, jd, args = _archived_with_targets(root)
+
+    def relaunch(d, jid):                                  # interleaves inside the archive's stop
+        wb.unarchive_investigation("case-a")
+        jobrun.write(jd / "job.json", {**jobrun.read(jd / "job.json"), "launch_id": "second"})
+        return []
+    with mock.patch.object(wb.investigations, "_job_processes", side_effect=relaunch):
+        wb.investigations._stop_archived(*args)
+    assert jobrun.read(jd / "job.json")["status"] == "queued"
+
+
+def test_a_stop_never_takes_a_later_launch_of_the_same_second(root):
+    a, jd, args = _archived_with_targets(root)
+
+    def relaunch(d, jid):
+        jobrun.write(jd / "job.json", {**jobrun.read(jd / "job.json"), "launch_id": "second"})
+        return []
+    with mock.patch.object(wb.investigations, "_job_processes", side_effect=relaunch):
+        wb.investigations._stop_archived(*args)
+    assert jobrun.read(jd / "job.json")["status"] == "queued"
+
+
+def test_a_restart_or_a_repeated_archive_keeps_the_archives_own_compaction(root):
+    """A2 (#131): the archive's own queued Compact is not stopped by a restart or a second Archive; a restart
+    launches it again when no runner has it."""
+    a = make_case(root, "case-a")
+    wb.archive_investigation("case-a", wait=True)
+    cj = a / "jobs" / flag(a)["job"]
+    assert wb.jobs._spawn.call_count == 1
+    wb.archive_investigation("case-a", wait=True)          # Archive again
+    assert jobrun.read(cj / "job.json")["status"] == "queued"
+    wb.resume_archives(wait=True)                          # the next start
+    assert jobrun.read(cj / "job.json")["status"] == "queued"
+    assert not (cj / "yield.json").exists()
+    assert wb.jobs._spawn.call_count == 2 and wb.jobs._spawn.call_args.args == (cj,)
+
+
+def test_a_restart_resumes_an_interrupted_archive_compaction(root):
+    a = make_case(root, "case-a")
+    wb.archive_investigation("case-a", wait=True)
+    cj = a / "jobs" / flag(a)["job"]
+    jobrun.write(cj / "job.json", {**jobrun.read(cj / "job.json"), "status": "running", "pid": None})  # its runner died
+    wb.resume_archives(wait=True)
+    assert jobrun.read(cj / "job.json")["status"] == "queued"
+    assert wb.jobs._spawn.call_count == 2
+
+
+def test_no_phantom_compaction_behind_a_stopped_rebuild_checkpoint(root):
+    """A3 (#132): refused before any job is allocated; a launch that fails leaves no queued job either."""
+    from voyager import rebuild
+    a = make_case(root, "case-a")
+    jobrun.write(a / rebuild.MARK, {"phase": "search", "job": "rebuild-20260101-000000"})
+    wb.archive_investigation("case-a", wait=True)
+    assert flag(a)["compaction"] == "failed" and not flag(a).get("job")
+    assert not list((a / "jobs").glob("compact-*"))
+    b = make_case(root, "case-b")
+    wb.jobs._spawn.side_effect = OSError("example launch failure")
+    wb.archive_investigation("case-b", wait=True)
+    assert flag(b)["compaction"] == "failed"
+    for j in (b / "jobs").glob("compact-*"):
+        assert wb.job_status(b, j.name, tail=0)["status"] not in ("queued", "running", "waiting")
+
+
+def test_the_archive_confirmation_names_the_compaction(root):
+    make_case(root, "case-a")
+    text = " ".join(wb.investigations.impact("case-a", "archive")["lines"]).lower()
+    assert "compact" in text

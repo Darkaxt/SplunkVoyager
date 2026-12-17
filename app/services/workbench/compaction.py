@@ -107,11 +107,19 @@ def compact_archived(d, token=None):
         rec_pending, rec_reason = storage_compact._recovery_status(d / "entities")
         if rec_pending and not storage_compact.interrupted_undo(d):
             raise RuntimeError(f"Compaction blocked: {rec_reason}")
+        rebuild.require_available(d, archived_ok=True)     # its launch's own check, before any job exists (#132)
         argv = [PY, "-m", "voyager.storage_compact", "compact", str(d)]
         jid = _jobs._allocate_job(d, "compact", "Compact storage (archived investigation)",
                                   [{"name": "Compact storage", "argv": argv}], meta={"compact": True, "by": "Archive"})
         archive.amend(d, token, job=jid)
-        _jobs._spawn(d / "jobs" / jid)
+        try:
+            _jobs._spawn(d / "jobs" / jid)
+        except Exception as e:              # never launched: not left queued behind the failure the flag shows
+            def failed(job, e=e):
+                if job.get("status") == "queued":
+                    job.update(status="failed", ended=_core._now(), pid=None, error=str(e)[:300])
+            _core._modify_job(d / "jobs" / jid, failed)
+            raise
     return jid
 
 
