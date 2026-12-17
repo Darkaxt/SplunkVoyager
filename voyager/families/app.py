@@ -843,20 +843,18 @@ _OUTCOME_WORDS = {
     "partial": "partial", "partiallysucceeded": "partial", "partialsuccess": "partial",
     "unknown": "unknown", "other": "unknown",
 }
-_LOGON_ACTION_RE = re.compile(
-    r"(?:^|[^a-z])(?:log(?:in|on|gedin)|sign(?:in|on)|auth(?:enticate|entication)?|sso|connect)(?:$|[^a-z])|"
-    r"(?:console|user|account|session|admin|sso)(?:log(?:in|on|gedin)|sign(?:in|on))",
-    re.I,
-)
-_NON_LOGON_ACTION_RE = re.compile(
-    r"(?:log(?:out|off)|sign(?:out|off)|fail|denied|revoke|reset|expire|lock)",
+# Short positive authentication operation semantics (#101): explicit sign-in/logon/authenticate operations only,
+# never embedded substrings inside read/list operations such as ListUserLoginEvents.
+_LOGON_OP_EXACT = re.compile(
+    r"^(?:(?:console|user|account|admin|sso|federated|interactive|portal|app|web|session|mfa)?)"
+    r"(?:log(?:in|on|gedin)|sign(?:in|on)|authenticate|authentication)$",
     re.I,
 )
 
 
 def _is_logon_action(action: str | None) -> bool:
-    s = (action or "").strip()
-    return bool(s) and not _NON_LOGON_ACTION_RE.search(s) and bool(_LOGON_ACTION_RE.search(s))
+    compact = re.sub(r"[^a-z0-9]+", "", (action or "").strip().lower())
+    return bool(compact) and bool(_LOGON_OP_EXACT.fullmatch(compact))
 
 
 def _norm_outcome(v):

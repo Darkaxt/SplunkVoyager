@@ -26,9 +26,9 @@ Use one typed observation per native audit record in the existing family-reading
 
 ## Implementation status (Module 5)
 
-Implemented as `voyager/analyzers/cloud/__init__.py` (`Cloud`, `name = "cloud"`, `consumes = {"app": None}`, `keeps = ("cloud_api", "cloud_console", "saas_admin")`) on top of `App` v22 (`voyager/families/app.py`):
+Implemented as `voyager/analyzers/cloud/__init__.py` (`Cloud`, `name = "cloud"`, `consumes = {"app": None}`, `keeps = ("cloud_api", "cloud_console", "saas_admin")`) on top of `App` v23 (`voyager/families/app.py`):
 
-- **App extraction (v22):** Additive JSON audit extraction for normalized OCSF cloud API activity, native control-plane records (`eventName`/`eventSource`), `Records` batches (first valid child only, zero wrapper/sibling leakage), and SaaS admin audit records (`CreationTime`/`Operation`/`Workload`/`OrganizationId`). `App.facts` withholds `logged-on-as` edges on failed or unknown outcomes.
+- **App extraction (v23):** Additive JSON audit extraction for normalized OCSF cloud API activity, native control-plane records (`eventName`/`eventSource`), `Records` batches (OCSF, native, and SaaS; first valid child only, zero wrapper/sibling leakage), and SaaS admin audit records (`CreationTime`/`Operation`/`Workload`/`OrganizationId`). Conflicting status fields resolve to failure/partial/unknown (never success), and `App.facts` emits `logged-on-as` for cloud/SaaS records only on explicit authentication/sign-in operations with confirmed success.
 - **Batch splitting and proof merging:** `Cloud.observe` splits `Records` arrays into independent per-child observations (`child = 0, 1, ...`) in the existing pull pass without reading wrapper metadata or cross-binding siblings. Plain, Base64, and URL-quoted copies of the same record merge into one observation/finding while preserving all proof references.
 - **Masking and scoped references:** Raw access keys and session UIDs are never stored; `credential_ref` and `session_ref` use investigation-scoped HMAC-SHA256 (`scoped()`), and all retained text passes through the shared `incident.evidence.mask` / `pivot_graph` masker.
 - **Rules, outcomes, and facts:**

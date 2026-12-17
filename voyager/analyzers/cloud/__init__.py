@@ -76,22 +76,15 @@ _HIGH_RISK_WORDS = re.compile(
     re.I,
 )
 
-# Exact SaaS grant vs read/revoke operation semantics (A2 #101): decide from the leading operation verb,
-# never substrings of ListSharingLinks, CheckConsent, ReadFile, or Revoke*.
+# Short positive SaaS grant semantics (#101): granted-access-to only when the operation is a permission,
+# role, member, sharing, access, invitation, or consent grant (never a generic Add* like AddComment or
+# AddToBlockedUsers, and never reads or revocations).
 _OP_WORD_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z]|\b)|[A-Z]?[a-z]+|[0-9]+")
-_SAAS_READ_VERBS = frozenset({
-    "get", "read", "list", "describe", "head", "lookup", "search", "query",
-    "view", "check", "fetch", "show", "inspect", "export", "audit", "find",
-})
-_SAAS_REVOKE_VERBS = frozenset({
-    "revoke", "remove", "delete", "unshare", "deny", "disable", "withdraw",
-    "drop", "unbind", "clear", "cancel", "block", "reject", "reset",
-})
-_SAAS_GRANT_VERBS = frozenset({
-    "grant", "add", "assign", "share", "invite", "allow", "delegate", "consent", "approve",
-})
-_SAAS_CREATE_GRANT_NOUNS = frozenset({
-    "sharing", "share", "invitation", "invite", "grant", "consent", "delegation",
+_SAAS_DIRECT_GRANT_VERBS = frozenset({"share", "invite", "consent"})
+_SAAS_GRANT_VERBS = frozenset({"grant", "add", "assign", "allow", "delegate", "create"})
+_SAAS_GRANT_OBJECTS = frozenset({
+    "permission", "permissions", "role", "roles", "member", "members", "membership",
+    "share", "sharing", "access", "consent", "delegation", "invitation", "invite", "grant",
 })
 
 # Semantic sensitive parameter/property matcher applied after stripping separators & lowercasing (A3 #102):
@@ -255,12 +248,10 @@ def _is_saas_grant(op: str | None) -> bool:
     words = [w.lower() for w in _OP_WORD_RE.findall(op or "")]
     if not words:
         return False
-    verb = words[0]
-    if verb in _SAAS_READ_VERBS or verb in _SAAS_REVOKE_VERBS or any(w in _SAAS_REVOKE_VERBS for w in words):
-        return False
-    if verb in _SAAS_GRANT_VERBS:
+    verb, rest = words[0], set(words[1:])
+    if verb in _SAAS_DIRECT_GRANT_VERBS:
         return True
-    return verb == "create" and any(w in _SAAS_CREATE_GRANT_NOUNS for w in words[1:])
+    return verb in _SAAS_GRANT_VERBS and bool(rest & _SAAS_GRANT_OBJECTS)
 
 
 def _child_rec_key(r, child_idx: int, ev: dict) -> str:

@@ -551,6 +551,9 @@ class CloudModuleTests(_CloudCase):
         for form in FORMS:
             with self.subTest(form=form):
                 self.setUp()
+                (self.ed / "case.json").write_text(
+                    json.dumps({"seeds": [{"value": "alice@example.net", "slug": "01_k"}]}), encoding="utf-8",
+                )
                 self.pull([ev(saas_sid, dt=0, form=form), ev(ocsf_sid, dt=1, form=form)])
                 out, md = self.report_out()
                 html = (out / "incident_report.html").read_text(encoding="utf-8")
@@ -561,9 +564,12 @@ class CloudModuleTests(_CloudCase):
                     xml_all = "\n".join(zf.read(n).decode("utf-8", "replace") for n in zf.namelist() if n.endswith(".xml"))
                 con = sqlite3.connect(str(self.ed / "mapper.db"))
                 try:
-                    kf_dump = json.dumps(con.execute("SELECT fields FROM kind_fam").fetchall())
+                    kf_rows = con.execute("SELECT fields FROM kind_fam").fetchall()
                 finally:
                     con.close()
+                self.assertGreaterEqual(len(kf_rows), 1, f"kind_fam should be populated with seed ({form})")
+                kf_dump = json.dumps(kf_rows)
+                self.assertIn("****", kf_dump, f"masked session marker expected in kind_fam ({form})")
                 for marker in ("SessionParamMarker9", "SessionUidMarker8", "ActorSessionUidMarker7"):
                     self.assertNotIn(marker, obs_dump, f"{marker} leaked in obs ({form})")
                     self.assertNotIn(marker, fs_dump, f"{marker} leaked in findings ({form})")
@@ -588,6 +594,46 @@ class CloudModuleTests(_CloudCase):
                 self.assertEqual({o["body"]["child"] for o in obs}, {0, 1})
                 fs = self.mod.findings(self.ed)
                 self.assertEqual(len(fs), 2)
+
+    def test_r4_a1_positive_grant_and_logon_semantics(self):
+        # Round 4 A1 (#101):
+        # 1) AddComment and AddToBlockedUsers on the file-share fixture must NEVER emit granted-access-to
+        for op in ("AddComment", "AddToBlockedUsers"):
+            rec = dict(EVENTS["file-share"], Operation=op, Id=f"op-{op}")
+            for form in FORMS:
+                with self.subTest(non_grant=op, form=form):
+                    self.setUp()
+                    self.pull([ev(rec, dt=0, form=form)])
+                    _, rels = self.mod.facts(self.ed)
+                    self.assertEqual([r for r in rels if r["kind"] == "granted-access-to"], [])
+
+        # Positive grant controls (grant verb + permission/role/member/share/access/consent object) still emit
+        for op in ("CreateSharingLink", "GrantConsent", "AddMemberToRole", "AssignRole", "ShareFile", "InviteGuest"):
+            rec = dict(EVENTS["file-share"], Operation=op, Id=f"op-{op}")
+            with self.subTest(grant_positive=op):
+                self.setUp()
+                self.pull([ev(rec, dt=0)])
+                _, rels = self.mod.facts(self.ed)
+                self.assertEqual(len([r for r in rels if r["kind"] == "granted-access-to"]), 1)
+
+        # 2) ListUserLoginEvents on OCSF class 6003 (success + actor + IP) must NEVER emit App.facts logged-on-as
+        list_login = {
+            "class_uid": 6003, "time_dt": "2026-10-20T08:33:00Z",
+            "actor": {"user": {"name": "alice@example.net", "type": "User"}},
+            "api": {"operation": "ListUserLoginEvents", "service": {"name": "audit.example.net"}},
+            "src_endpoint": {"ip": "192.0.2.34"},
+            "status_id": 1, "status": "Success",
+        }
+        for form in FORMS:
+            with self.subTest(list_login=form):
+                fam, got = fam_read({"_raw": wire(list_login, form)}, "app")
+                self.assertIsNotNone(fam)
+                self.assertEqual(fam.facts(got), [])
+
+        # Positive logon control (ConsoleSignIn on OCSF class 6003) still emits App.facts logged-on-as
+        console_ok = dict(list_login, api={"operation": "ConsoleSignIn", "service": {"name": "console.example.net"}})
+        fam, got = fam_read({"_raw": _as_raw(console_ok)}, "app")
+        self.assertEqual(fam.facts(got), [("ip", "192.0.2.34", "logged-on-as", "account", "alice@example.net")])
 
 
 if __name__ == "__main__":
