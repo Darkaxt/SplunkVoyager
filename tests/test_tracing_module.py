@@ -559,6 +559,80 @@ class TracingModuleTests(_TracingCase):
         self.assertTrue(topo.startswith("t0 -> t1 -> "))
         self.assertTrue(topo.endswith(" -> t498 -> t499"))
 
+    def test_r4_a1_dotted_and_nested_same_path_status_conflict_all_forms(self):
+        # A1 (#117): literal dotted "http.response.status_code": 200 BEFORE nested http.response.status_code: 503
+        # must collect BOTH signals and resolve to failure across plain, URL, and Base64 forms.
+        edge_503 = {
+            "time": "2026-03-05T07:04:00.000Z", "level": "INFO", "service": {"name": "edge"}, "message": "done",
+            "trace_id": TRACE_A, "span_id": "0000000000000001",
+            "http.response.status_code": 200,
+            "http": {"response": {"status_code": 503}},
+        }
+        back_ok = {
+            "time": "2026-03-05T07:04:00.010Z", "level": "INFO", "service": {"name": "backend"}, "message": "done",
+            "trace_id": TRACE_A, "span_id": "0000000000000002", "parent_span_id": "0000000000000001", "status": 200,
+        }
+        for form in FORMS:
+            with self.subTest(conflict="503", form=form):
+                self.setUp()
+                self.pull([ev(edge_503, dt=0, form=form, st="app:edge"),
+                           ev(back_ok, dt=0, form=form, st="app:backend")])
+                fs = self.mod.findings(self.ed)
+                self.assertEqual(len(fs), 1)
+                self.assertEqual(fs[0]["rule"], "tracing.failure")
+                self.assertEqual(fs[0]["outcome"], "failure")
+
+        # Literal dotted 200 before nested 404 -> unclear (conflict, never success)
+        edge_404 = dict(edge_503, http={"response": {"status_code": 404}})
+        for form in FORMS:
+            with self.subTest(conflict="404", form=form):
+                self.setUp()
+                self.pull([ev(edge_404, dt=0, form=form, st="app:edge"),
+                           ev(back_ok, dt=0, form=form, st="app:backend")])
+                fs = self.mod.findings(self.ed)
+                self.assertEqual(len(fs), 1)
+                self.assertEqual(fs[0]["outcome"], "unclear")
+
+    def test_r4_a2_2k_alternating_chain_topology_memory_stays_proportional(self):
+        # A2 (#118): 2000-hop alternating-tier chain must stay well below 2 MB tracemalloc peak (was ~17 MB)
+        import tracemalloc
+        from voyager.analyzers.tracing import _format_topology, _order_and_link
+
+        hops = [
+            {
+                "t": float(i), "tier": f"tier{i % 2}", "span_id": f"{i + 1:016x}",
+                "parent_span_id": f"{i:016x}" if i > 0 else None,
+                "rec": f"r{i}", "occ": 0,
+            }
+            for i in range(2000)
+        ]
+        _, edges, _ = _order_and_link(hops)
+        tracemalloc.start()
+        try:
+            topo = _format_topology(hops, edges)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertTrue(topo.startswith("tier0 -> tier1 -> "))
+        self.assertTrue(topo.endswith(" -> tier0 -> tier1"))
+        self.assertLess(peak, 2 * 1024 * 1024, f"2k chain topology peak {peak / (1024 * 1024):.2f} MB (expected < 2 MB)")
+
+    def test_r4_nit_disconnected_missing_parent_labeled_separately(self):
+        # Nit: when alpha->beta is causally linked and an unlinked span in the same trace has a missing parent,
+        # label the disconnected missing-parent note separately from the causal chain's missing parents.
+        alpha = {"time": "2026-03-05T07:04:00.000Z", "level": "INFO", "service": {"name": "alpha"}, "message": "ok",
+                 "trace_id": TRACE_A, "span_id": "0000000000000001", "status": 200}
+        beta = {"time": "2026-03-05T07:04:00.010Z", "level": "INFO", "service": {"name": "beta"}, "message": "ok",
+                "trace_id": TRACE_A, "span_id": "0000000000000002", "parent_span_id": "0000000000000001", "status": 200}
+        orphan = {"time": "2026-03-05T07:04:00.020Z", "level": "INFO", "service": {"name": "orphan"}, "message": "ok",
+                  "trace_id": TRACE_A, "span_id": "0000000000000099", "parent_span_id": "000000000000dead", "status": 200}
+        self.pull([ev(alpha, dt=0, st="app:alpha"), ev(beta, dt=0, st="app:beta"), ev(orphan, dt=0, st="app:orphan")])
+        fs = self.mod.findings(self.ed)
+        self.assertEqual(len(fs), 1)
+        self.assertNotIn("missing parent spans in collected logs:", fs[0]["detail"])
+        self.assertIn("unlinked spans in same trace missing parent:", fs[0]["detail"])
+        self.assertIn("000000000000dead before orphan", fs[0]["detail"])
+
 
 if __name__ == "__main__":
     unittest.main()

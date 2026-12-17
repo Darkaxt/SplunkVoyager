@@ -54,7 +54,7 @@ SHAPE = "(?i)(?:" + "|".join((
 )) + ")"
 
 _KV_META_RE = re.compile(
-    r"""(?<![\w.-])(peer|upstream|upstream_addr|duration_ms|latency_ms|request_time|rt|urt|service|tier|operation|outcome|result|status|success|ok|failed|error|tenant|env|environment)\s*=\s*(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s,;\]\)]+))""",
+    r"""(?<![\w.-])(peer|upstream|upstream_addr|duration_ms|latency_ms|request_time|rt|urt|service|tier|operation|outcome|result|status|status_code|success|ok|failed|error|tenant|env|environment)\s*=\s*(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s,;\]\)]+))""",
     re.I,
 )
 _OUTCOME_MAP = {
@@ -110,6 +110,10 @@ def _num_ms(val, div: float = 1.0) -> float | None:
     return round(num / div, 3)
 
 
+class _JsonObj(list):
+    """Distinguishes JSON objects from arrays while preserving duplicate keys during object_pairs_hook decoding."""
+
+
 def _extract_meta(r, text: str) -> dict:
     """Extract small non-raw context (tier, peer, operation, status, outcome, duration_ms, tenant, env, native time)
     from the event's own fields/payload without reading wrapper metadata sub-objects."""
@@ -140,100 +144,116 @@ def _extract_meta(r, text: str) -> dict:
 
     if payload_s.startswith("{"):
         try:
-            obj = json.loads(payload_s)
+            obj = json.loads(payload_s, object_pairs_hook=_JsonObj)
         except (ValueError, RecursionError):
             obj = None
-        if isinstance(obj, dict):
-            flat: dict = {}
-            bools: dict[str, bool] = {}
+        if isinstance(obj, _JsonObj):
+            flat: dict[str, list] = defaultdict(list)
+            bools: dict[str, list[bool]] = defaultdict(list)
 
-            def walk(node: dict, prefix: str, depth: int):
+            def walk(node: _JsonObj, prefix: str, depth: int):
                 if depth > 3:
                     return
-                for k, v in node.items():
+                for k, v in node:
                     kl = str(k).lower()
-                    if depth == 0 and kl in _WRAPPER_KEYS and isinstance(v, dict):
+                    if depth == 0 and kl in _WRAPPER_KEYS and isinstance(v, _JsonObj):
                         continue
                     path = f"{prefix}.{kl}" if prefix else kl
-                    if isinstance(v, dict):
+                    if isinstance(v, _JsonObj):
                         walk(v, path, depth + 1)
                     elif isinstance(v, bool):
-                        bools.setdefault(path, v)
+                        bools[path].append(v)
                     elif isinstance(v, (str, int, float)):
-                        flat.setdefault(path, v)
+                        flat[path].append(v)
 
             walk(obj, "", 0)
+
+            def first(key: str):
+                vals = flat.get(key)
+                return vals[0] if vals else None
+
             meta["tier"] = _mask(
-                _str(flat.get("service.name")) or _str(flat.get("service")) or _str(flat.get("tier"))
-                or _str(flat.get("component")) or _str(flat.get("logger"))
+                _str(first("service.name")) or _str(first("service")) or _str(first("tier"))
+                or _str(first("component")) or _str(first("logger"))
             )
-            peer = _str(flat.get("peer")) or _str(flat.get("upstream")) or _str(flat.get("upstream_addr"))
-            if not peer and (da := _str(flat.get("destination.address"))):
-                dp = _str(str(flat["destination.port"])) if "destination.port" in flat else None
+            peer = _str(first("peer")) or _str(first("upstream")) or _str(first("upstream_addr"))
+            if not peer and (da := _str(first("destination.address"))):
+                dp_raw = first("destination.port")
+                dp = _str(str(dp_raw)) if dp_raw is not None else None
                 peer = f"{da}:{dp}" if (dp and ":" not in da) else da
             meta["peer"] = _mask(peer)
             meta["operation"] = _mask(
-                _str(flat.get("operation")) or _str(flat.get("rpc.method")) or _str(flat.get("db.operation"))
+                _str(first("operation")) or _str(first("rpc.method")) or _str(first("db.operation"))
             )
             for st_key in (
                 "status", "status_code", "http.status_code",
                 "http.response.status_code", "http.response.status",
                 "response.status", "response.status_code",
             ):
-                if st_key in flat:
-                    add_status(flat[st_key])
+                for raw_v in flat.get(st_key, ()):
+                    add_status(raw_v)
             for ok_key in ("event.outcome", "outcome", "result"):
-                if (out_raw := _str(flat.get(ok_key))) and (mapped := _OUTCOME_MAP.get(out_raw.lower())):
-                    signals.add(mapped)
+                for raw_v in flat.get(ok_key, ()):
+                    if (out_raw := _str(raw_v)) and (mapped := _OUTCOME_MAP.get(out_raw.lower())):
+                        signals.add(mapped)
             for bk in ("success", "ok", "event.success"):
-                if bk in bools:
-                    add_bool(bools[bk])
-                elif bk in flat:
-                    add_bool(flat[bk])
+                for bv in bools.get(bk, ()):
+                    add_bool(bv)
+                for sv in flat.get(bk, ()):
+                    add_bool(sv)
             for fk in ("failed", "is_error"):
-                if fk in bools:
-                    add_bool(bools[fk], true_out="failure", false_out="success")
-            if _str(flat.get("error")) or _str(flat.get("error.message")) or _str(flat.get("error.code")):
-                signals.add("failure")
+                for bv in bools.get(fk, ()):
+                    add_bool(bv, true_out="failure", false_out="success")
+                for sv in flat.get(fk, ()):
+                    add_bool(sv, true_out="failure", false_out="success")
+            for ek in ("error", "error.message", "error.code"):
+                if any(_str(v) for v in flat.get(ek, ())):
+                    signals.add("failure")
             for key, div in (("duration_ms", 1.0), ("latency_ms", 1.0), ("request_time", 0.001),
                              ("event.duration", 1_000_000.0)):
-                if (d := _num_ms(flat.get(key), div)) is not None:
+                if (d := _num_ms(first(key), div)) is not None:
                     meta["duration_ms"] = d
                     break
-            meta["tenant"] = (_str(flat.get("tenant")) or _str(flat.get("organization_id")) or "").lower()
-            meta["env"] = (_str(flat.get("env")) or _str(flat.get("environment")) or "").lower()
+            meta["tenant"] = (_str(first("tenant")) or _str(first("organization_id")) or "").lower()
+            meta["env"] = (_str(first("env")) or _str(first("environment")) or "").lower()
             meta["native_time"] = (
-                _str(flat.get("time")) or _str(flat.get("timestamp"))
-                or _str(flat.get("@timestamp")) or _str(flat.get("time_dt"))
+                _str(first("time")) or _str(first("timestamp"))
+                or _str(first("@timestamp")) or _str(first("time_dt"))
             )
     else:
-        kv: dict[str, str] = {}
+        kv_all: dict[str, list[str]] = defaultdict(list)
         for m in _KV_META_RE.finditer(payload_s):
             val = m.group(2) if m.group(2) is not None else (m.group(3) if m.group(3) is not None else m.group(4))
-            kv.setdefault(m.group(1).lower(), val)
-        meta["tier"] = _mask(kv.get("service") or kv.get("tier") or (head.get("program") if head else None))
-        meta["peer"] = _mask(kv.get("peer") or kv.get("upstream") or kv.get("upstream_addr"))
-        meta["operation"] = _mask(kv.get("operation"))
+            kv_all[m.group(1).lower()].append(val)
+
+        def kv_first(key: str):
+            vals = kv_all.get(key)
+            return vals[0] if vals else None
+
+        meta["tier"] = _mask(kv_first("service") or kv_first("tier") or (head.get("program") if head else None))
+        meta["peer"] = _mask(kv_first("peer") or kv_first("upstream") or kv_first("upstream_addr"))
+        meta["operation"] = _mask(kv_first("operation"))
         for st_key in ("status", "status_code"):
-            if st_key in kv:
-                add_status(kv[st_key])
+            for raw_v in kv_all.get(st_key, ()):
+                add_status(raw_v)
         for ok_key in ("outcome", "result"):
-            if (out_s := kv.get(ok_key)) and (mapped := _OUTCOME_MAP.get(out_s.lower())):
-                signals.add(mapped)
+            for out_s in kv_all.get(ok_key, ()):
+                if mapped := _OUTCOME_MAP.get(out_s.lower()):
+                    signals.add(mapped)
         for bk in ("success", "ok"):
-            if bk in kv:
-                add_bool(kv[bk])
-        if "failed" in kv:
-            add_bool(kv["failed"], true_out="failure", false_out="success")
-        if _str(kv.get("error")):
+            for bv in kv_all.get(bk, ()):
+                add_bool(bv)
+        for fv in kv_all.get("failed", ()):
+            add_bool(fv, true_out="failure", false_out="success")
+        if any(_str(v) for v in kv_all.get("error", ())):
             signals.add("failure")
         for key, div in (("duration_ms", 1.0), ("latency_ms", 1.0), ("request_time", 0.001),
                          ("rt", 0.001), ("urt", 0.001)):
-            if (d := _num_ms(kv.get(key), div)) is not None:
+            if (d := _num_ms(kv_first(key), div)) is not None:
                 meta["duration_ms"] = d
                 break
-        meta["tenant"] = (kv.get("tenant") or "").lower()
-        meta["env"] = (kv.get("env") or kv.get("environment") or "").lower()
+        meta["tenant"] = (kv_first("tenant") or "").lower()
+        meta["env"] = (kv_first("env") or kv_first("environment") or "").lower()
 
     # Fall back to family-parsed fields (HTTP method/uri/query/status, App component/time)
     if r["family"] == "http":
@@ -354,49 +374,84 @@ def _order_and_link(hops: list[dict]):
 def _format_topology(hops: list[dict], causal_edges: list[tuple[int, int]]) -> str:
     """Iteratively render acyclic causal edges as a call graph using an explicit stack (A4 #124: no recursion limit;
     A2 #115: branches rendered as `parent -> [b1, b2]`, never sibling -> sibling, and unlinked contextual hops are
-    never merged into the transaction call graph)."""
+    never merged into the transaction call graph; A2 #118: linear runs compressed into list + join and consumed child
+    renders freed immediately so memory stays proportional to output)."""
     if not causal_edges:
         return ""
     children: dict[int, list[int]] = defaultdict(list)
-    has_parent: set[int] = set()
+    in_count: dict[int, int] = defaultdict(int)
     involved: set[int] = set()
     for p_i, c_i in causal_edges:
         children[p_i].append(c_i)
-        has_parent.add(c_i)
+        in_count[c_i] += 1
         involved.add(p_i)
         involved.add(c_i)
 
     def _node_key(i: int):
         return (hops[i]["tier"], hops[i]["t"], hops[i].get("span_id") or "", hops[i]["rec"], hops[i]["occ"])
 
-    roots = sorted((i for i in involved if i not in has_parent), key=_node_key)
+    for p_i in children:
+        if len(children[p_i]) > 1:
+            children[p_i].sort(key=_node_key)
+
+    roots = sorted((i for i in involved if in_count[i] == 0), key=_node_key)
     rendered: dict[int, str] = {}
+
+    def _consume(c: int) -> str:
+        in_count[c] -= 1
+        return rendered.pop(c) if in_count[c] <= 0 else rendered[c]
+
+    def _join_run(prefix: list[int], tail_str: str) -> str:
+        if not prefix:
+            return tail_str
+        parts_rev = [tail_str]
+        single: str | None = tail_str
+        for u in reversed(prefix):
+            tier = hops[u]["tier"]
+            if single is not None and tier == single:
+                continue
+            parts_rev.append(tier)
+            single = None
+        parts_rev.reverse()
+        return " -> ".join(parts_rev)
+
     for root in roots:
         if root in rendered:
             continue
-        stack: list[tuple[int, bool]] = [(root, False)]
+        stack: list[tuple[int, list[int], int | None]] = [(root, [], None)]
         while stack:
-            node, expanded = stack.pop()
-            if node in rendered:
+            entry, prefix, tail = stack.pop()
+            if entry in rendered:
                 continue
-            ch = sorted(children.get(node, ()), key=_node_key)
-            if not ch:
-                rendered[node] = hops[node]["tier"]
-                continue
-            if not expanded:
-                stack.append((node, True))
-                for c in reversed(ch):
-                    if c not in rendered:
-                        stack.append((c, False))
-            else:
-                tier = hops[node]["tier"]
-                sub_dedup = list(dict.fromkeys(rendered[c] for c in ch))
-                if len(sub_dedup) == 1:
-                    rendered[node] = sub_dedup[0] if sub_dedup[0] == tier else f"{tier} -> {sub_dedup[0]}"
+            if tail is None:
+                run: list[int] = []
+                cur = entry
+                while True:
+                    ch = children.get(cur)
+                    if ch and len(ch) == 1 and in_count[ch[0]] == 1 and ch[0] not in rendered:
+                        run.append(cur)
+                        cur = ch[0]
+                    else:
+                        break
+                ch = children.get(cur)
+                if not ch:
+                    rendered[entry] = _join_run(run, hops[cur]["tier"])
                 else:
-                    rendered[node] = f"{tier} -> [{', '.join(sub_dedup)}]"
+                    stack.append((entry, run, cur))
+                    for c in reversed(ch):
+                        if c not in rendered:
+                            stack.append((c, [], None))
+            else:
+                ch = children[tail]
+                sub_dedup = list(dict.fromkeys(_consume(c) for c in ch))
+                tail_tier = hops[tail]["tier"]
+                if len(sub_dedup) == 1:
+                    tail_str = sub_dedup[0] if sub_dedup[0] == tail_tier else f"{tail_tier} -> {sub_dedup[0]}"
+                else:
+                    tail_str = f"{tail_tier} -> [{', '.join(sub_dedup)}]"
+                rendered[entry] = _join_run(prefix, tail_str)
 
-    parts = list(dict.fromkeys(rendered[r] for r in roots))
+    parts = list(dict.fromkeys(rendered.pop(r) for r in roots))
     return "; ".join(parts)
 
 
@@ -615,8 +670,10 @@ class Tracing(Analyzer):
             involved = {i for p, c in causal_edges for i in (p, c)}
             involved_ids = {id(hops[i]) for i in involved}
             active_hops = [h for h in ordered if id(h) in involved_ids]
+            unlinked_hops = [h for h in ordered if id(h) not in involved_ids]
         else:
             active_hops = ordered
+            unlinked_hops = []
         tier_list = list(dict.fromkeys(h["tier"] for h in active_hops))
         failed_hops = [h for h in active_hops if h["outcome"] == "failure"]
         has_unclear = any(h["outcome"] == "unclear" for h in active_hops)
@@ -682,9 +739,35 @@ class Tracing(Analyzer):
         ops = list(dict.fromkeys(f"{h['tier']}: {h['operation']}" for h in active_hops if h["operation"]))
         if ops:
             parts.append("operations: " + ", ".join(ops))
-        if missing:
+        if causal_edges and missing:
+            present_spans = {h["span_id"] for h in hops if h.get("span_id")}
+            causal_missing: list[tuple[str, str]] = []
+            seen_cm: set[tuple[str, str]] = set()
+            for h in active_hops:
+                pref = h.get("parent_span_id")
+                if pref and pref != h.get("span_id") and pref not in present_spans:
+                    key = (pref, h["tier"])
+                    if key not in seen_cm:
+                        seen_cm.add(key)
+                        causal_missing.append(key)
+            unlinked_missing: list[tuple[str, str]] = []
+            seen_um: set[tuple[str, str]] = set()
+            for h in unlinked_hops:
+                pref = h.get("parent_span_id")
+                if pref and pref != h.get("span_id") and pref not in present_spans:
+                    key = (pref, h["tier"])
+                    if key not in seen_cm and key not in seen_um:
+                        seen_um.add(key)
+                        unlinked_missing.append(key)
+        else:
+            causal_missing = missing
+            unlinked_missing = []
+        if causal_missing:
             parts.append("missing parent spans in collected logs: "
-                         + ", ".join(f"{pid} before {tier}" for pid, tier in missing))
+                         + ", ".join(f"{pid} before {tier}" for pid, tier in causal_missing))
+        if unlinked_missing:
+            parts.append("unlinked spans in same trace missing parent: "
+                         + ", ".join(f"{pid} before {tier}" for pid, tier in unlinked_missing))
         sess_refs = sorted({h["session_ref"] for h in active_hops if h["session_ref"]})
         if sess_refs:
             parts.append(f"session_ref {sess_refs[0]}")
