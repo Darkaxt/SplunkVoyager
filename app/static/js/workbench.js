@@ -555,6 +555,8 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
             // a finished top-up that could not read every window: only the owner's rebuild reads the rest
             txt.textContent = rbd.state === 'partial'
               ? `${rbd.count} windows need a full rebuild `
+              : rbd.refused
+              ? `The update for ${rbd.module} cannot run by itself: ${rbd.refused}. The current report is kept. `
               : rbd.topup
               ? (running
                 ? `Updating for ${rbd.module}. The current report stays until the update finishes.`

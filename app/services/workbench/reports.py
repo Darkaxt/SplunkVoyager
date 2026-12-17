@@ -148,6 +148,8 @@ def _rebuild_status(d):
            "short": _short_windows(d, analyzer) if analyzer else 0}
     if partial:
         out["count"] = int(r.get("count") or 0)
+    if r.get("refused"):
+        out["refused"] = r["refused"]
     return out
 
 
@@ -178,6 +180,47 @@ def _topup_elsewhere():
                     and _jobs.job_status(c, jd.name, tail=0)["status"] in ("queued", "running", "waiting"):
                 return True
     return False
+
+
+def _endpoint(base):
+    from urllib.parse import urlsplit
+    u = urlsplit(str(base).strip())
+    return f"{u.scheme}://{u.netloc}{u.path.rstrip('/')}".lower()
+
+
+def _topup_transport(d):
+    """The exporter options of the case's own Splunk instance for an automatic search (#151): the instance it names,
+    by exact name, only while it points where the case's searches went. ValueError (the reason) when it was removed,
+    now points elsewhere, or the searches recorded no endpoint or several: never another instance or the default."""
+    from voyager import voyager_settings
+    d = Path(d)
+    name = (_read(d / "investigation.json", {}) or {}).get("instance")
+    s = voyager_settings.load()
+    inst = next((i for i in s.get("instances") or [] if name and i.get("name") == name), None)
+    if inst is None or not inst.get("base"):
+        raise ValueError("its Splunk instance is no longer in Settings")
+    used = set()
+    jobs = d / "jobs"
+    for jd in (sorted(p for p in jobs.iterdir() if p.is_dir()) if jobs.is_dir() else ()):
+        job = _read(jd / "job.json", {}) or {}
+        if job.get("kind") != "entities" or (job.get("meta") or {}).get("topup"):
+            continue
+        for step in job.get("steps") or []:
+            argv = step.get("argv") or []
+            base = rebuild._arg(argv, "--base") if "voyager.pivot_graph" in argv else None
+            if base:
+                used.add(_endpoint(base))
+    groups = (_read(d / "entities" / "case.json", {}) or {}).get("groups") or {}
+    used |= {_endpoint(g["rebuild_transport"]["base"]) for g in groups.values()
+             if isinstance(g, dict) and isinstance(g.get("rebuild_transport"), dict)
+             and g["rebuild_transport"].get("base")}
+    if not used:
+        raise ValueError("its searches recorded no Splunk endpoint")
+    if used != {_endpoint(inst["base"])}:
+        raise ValueError("its Splunk instance now points elsewhere than its searches went")
+    args = ["--base", inst["base"], "--locale", inst.get("locale") or "en-US",
+            "--max-jobs", str(s.get("max_jobs") or 2)]
+    return args + (["--app", inst["app"]] if inst.get("app") else [])
 
 
 def queue_topup(d):
@@ -213,8 +256,14 @@ def queue_topup(d):
         return None
     try:
         rebuild.require_available(d)
-        common = _core._common_export_args(d)
     except (RuntimeError, ValueError, TypeError, KeyError):
+        return None
+    try:
+        common = _topup_transport(d)
+    except (ValueError, TypeError, KeyError, OSError) as e:     # refused, said on the badge; nothing falls back
+        for r in want:
+            r["refused"] = str(e)
+        report_scope.save_rebuilds(d, rec)
         return None
     version = max(r["version"] for r in want)
     names = sorted({incident.REPORT_SCOPE[r["version"]]["analyzer"] for r in want})
@@ -227,6 +276,7 @@ def queue_topup(d):
     jid = _jobs._new_job(d, "entities", title, steps, lock="entities", meta={"topup": version, "analyzers": names})
     for r in want:
         r.update(job=jid, state="queued")
+        r.pop("refused", None)
     report_scope.save_rebuilds(d, rec)
     _jobs._spawn(d / "jobs" / jid)
     return jid

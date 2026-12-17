@@ -17,6 +17,8 @@ from voyager.analyzers import incident  # noqa: E402
 
 V = 9001
 SCOPE = {V: {"families": {"windows"}, "rebuild": True, "analyzer": "typed_t", "module": "the example module"}}
+WINDOWS = {"families": {"windows"}, "unread": False, "network": False}
+_TRANSPORT = reports._topup_transport if hasattr(reports, "_topup_transport") else None
 
 
 @pytest.fixture
@@ -26,6 +28,11 @@ def root(tmp_path, monkeypatch):
     monkeypatch.setattr(wb.core, "INV_ROOT", r)
     monkeypatch.setattr(wb.jobs, "_spawn", mock.Mock())
     monkeypatch.setattr(wb.core, "_common_export_args", lambda d: ["--base", "https://splunk.example:8089"])
+    # the case's current facts: Windows records the module has not measured; its original instance
+    monkeypatch.setattr(report_scope, "facts", lambda d: WINDOWS)
+    monkeypatch.setattr(report_scope, "_unmeasured", lambda d, a: True)
+    monkeypatch.setattr(reports, "_topup_transport", lambda d: ["--base", "https://splunk.example:8089"],
+                        raising=False)
     with mock.patch.dict(incident.REPORT_SCOPE, SCOPE), \
             mock.patch.object(analyzers, "installed", return_value={"typed_t": Typed()}):
         yield r
@@ -154,3 +161,69 @@ def test_the_owner_rebuild_settles_a_partial_record(root):
         reports._rebuild_status(d)
     reports.note_rebuild(d, "rebuild-20260102-000000")
     assert report_scope.rebuilds(d)[str(V)]["state"] == "queued"
+
+
+# ---------------------------------------------------------------- A4 (#151): the original instance only
+LAB = {"name": "lab", "base": "https://splunk.example:8089", "locale": "en-US"}
+
+
+def _settings(*instances, default=None):
+    default = default or (instances[0] if instances else {"name": "", "base": "", "locale": "en-US"})
+    return {"instances": list(instances), "default": default, "default_instance": default["name"], "max_jobs": 2}
+
+
+def _searched(d, base):
+    """An entities job of the case that searched through `base`."""
+    jd = d / "jobs" / "entities-20260101-000000"
+    jd.mkdir()
+    jobrun.write(jd / "job.json", {"id": jd.name, "kind": "entities", "status": "done", "meta": {},
+                                   "steps": [{"name": "Search", "argv": ["py", "-m", "voyager.pivot_graph", "seeds",
+                                                                          str(d / "entities"), "--base", base,
+                                                                          "--locale", "en-US"]}]})
+
+
+def _bound(d, name):
+    jobrun.write(d / "investigation.json", {**jobrun.read(d / "investigation.json"), "instance": name})
+
+
+@pytest.mark.parametrize("settings,name,why", [
+    (_settings({"name": "other", "base": "https://new.example.net", "locale": "en-US"}), "lab", "no longer"),
+    (_settings({**LAB, "base": "https://moved.example.net"}), "lab", "elsewhere"),
+])
+def test_an_automatic_top_up_never_searches_another_instance(root, monkeypatch, settings, name, why):
+    from voyager import voyager_settings
+    monkeypatch.setattr(reports, "_topup_transport", _TRANSPORT)
+    d = case(root, "case-a")
+    _bound(d, name)
+    _searched(d, LAB["base"])
+    with mock.patch.object(voyager_settings, "load", return_value=settings):
+        assert reports.queue_topup(d) is None
+    assert not wb.jobs._spawn.called and [p.name for p in (d / "jobs").iterdir()] == ["entities-20260101-000000"]
+    rec = report_scope.rebuilds(d)[str(V)]
+    assert rec["state"] == "needed" and why in rec["refused"]
+    assert why in reports._rebuild_status(d)["refused"]
+
+
+def test_the_original_instance_carries_the_top_up(root, monkeypatch):
+    from voyager import voyager_settings
+    monkeypatch.setattr(reports, "_topup_transport", _TRANSPORT)
+    d = case(root, "case-a")
+    _bound(d, "lab")
+    _searched(d, LAB["base"] + "/")
+    other = {"name": "other", "base": "https://new.example.net", "locale": "en-US"}
+    with mock.patch.object(voyager_settings, "load", return_value=_settings(other, LAB, default=other)):
+        jid = reports.queue_topup(d)
+    argv = jobrun.read(d / "jobs" / jid / "job.json")["steps"][0]["argv"]
+    assert argv[argv.index("--base") + 1] == LAB["base"]
+    assert "refused" not in report_scope.rebuilds(d)[str(V)]
+
+
+def test_a_case_whose_searches_recorded_no_endpoint_is_refused(root, monkeypatch):
+    from voyager import voyager_settings
+    monkeypatch.setattr(reports, "_topup_transport", _TRANSPORT)
+    d = case(root, "case-a")
+    _bound(d, "lab")
+    with mock.patch.object(voyager_settings, "load", return_value=_settings(LAB)):
+        assert reports.queue_topup(d) is None
+    assert "recorded no" in report_scope.rebuilds(d)[str(V)]["refused"]
+
