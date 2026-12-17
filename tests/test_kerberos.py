@@ -476,6 +476,21 @@ class ExplicitTargetCommandTest(unittest.TestCase):
                'ProcessName="C:\\Windows\\System32\\runas.exe"')
         return "corp · win", t, h, raw, ""
 
+    def test_each_record_keeps_its_exact_time_however_close_another_is(self):
+        """#107 (A2): two events or two launches a few hundredths of a second apart, across an end, are distinct
+        records; copies of one record still count once."""
+        r = self.row([self.launch(10, "runas.exe example"), self.explicit(30.01), self.ended(30.015),
+                      self.explicit(30.02), self.explicit(30.02)])
+        self.assertEqual([(c["command"], c["how"], c["count"]) for c in r["commands"]],
+                         [("runas.exe example", "process launch", 1)])
+        self.assertEqual(r["command_gaps"], [{"reason": ENDED, "host": self.HOST, "t0": 30.02, "t1": 30.02,
+                                              "count": 1}])
+        r = self.row([self.launch(10.01, "runas.exe example"), self.ended(10.02), self.launch(10.03, "runas.exe example"),
+                      self.explicit(30)])
+        self.assertEqual([(c["command"], c["how"], c["t"]) for c in r["commands"]],
+                         [("runas.exe example", "process launch", 10.03)])
+        self.assertEqual(r["command_gaps"], [])
+
     def test_a_process_that_ended_before_the_event_is_not_its_process(self):
         """#105 (A1): an end of the PID between its launch and the event closes that process; a later launch of the
         PID is the one running; an end at the event's own time does not close it (a process writes before it
@@ -892,6 +907,51 @@ class LaunchProjectionTest(unittest.TestCase):
         self.sql(ed, "DROP TABLE an_cov")
         self.assertEqual(analyze_kerberos(ed)["explicit_targets"][0]["command_gaps"],
                          [{"reason": INCOMPLETE, "host": E.HOST, "t0": t0 + 30, "t1": t0 + 30, "count": 1}])
+
+    def test_a_failed_read_of_the_store_is_incomplete_never_an_exception_or_another_state(self):
+        """#106 (A1): a store that cannot be opened or queried, at any step, keeps the target and says its command
+        evidence could not all be read; never an exception, never no coverage or a rebuild; and launches read under
+        a key that could not be read are not told apart from the same launches kept under it."""
+        from unittest import mock
+
+        from voyager.analyzers.incident import kerberos
+        E = ExplicitTargetCommandTest
+        ed, t0 = self.pull([E.launch(10, "runas /user:bob a.exe"), E.explicit(30)])
+        real, calls = sqlite3.connect, []
+
+        def first_fails(*a, **k):
+            calls.append(a)
+            if len(calls) == 1:
+                raise sqlite3.OperationalError("database is locked")
+            return real(*a, **k)
+
+        with mock.patch("sqlite3.connect", first_fails):
+            r = analyze_kerberos(ed)["explicit_targets"][0]
+        self.assertEqual([(c["command"], c["how"]) for c in r["commands"]],
+                         [("runas /user:bob a.exe", QUALIFIED + "the data between the launch and this event could "
+                                                    "not all be read")])
+
+        class Failing:
+            def __init__(self, con, bad):
+                self.con, self.bad = con, bad
+
+            def execute(self, q, *a):
+                if self.bad in q:
+                    raise sqlite3.OperationalError("disk I/O error")
+                return self.con.execute(q, *a)
+
+            def close(self):
+                self.con.close()
+
+        for bad in ("sqlite_master", "PRAGMA table_info(an_win)", "pull_window", "an_cov"):
+            with self.subTest(failing=bad), mock.patch("sqlite3.connect", lambda *a, **k: Failing(real(*a, **k), bad)):
+                cov = kerberos._launch_coverage(ed)
+                self.assertEqual((cov.gap(float("-inf"), t0 + 30, False), cov.qualify(t0 + 10, t0 + 30)),
+                                 (INCOMPLETE, kerberos.Q_INCOMPLETE))
+        self.sql(ed, "DROP TABLE pull_window")
+        cov = kerberos._launch_coverage(ed)
+        self.assertEqual((cov.gap(float("-inf"), t0 + 30, False), cov.qualify(t0 + 10, t0 + 30)),
+                         (INCOMPLETE, kerberos.Q_INCOMPLETE))
 
     def test_a_kept_launch_without_a_command_still_ends_the_earlier_one(self):
         """A reused PID: the later launch, kept without a command line, is the process still running."""

@@ -514,18 +514,25 @@ def _end_of(got, host):
 
 def _command_key(ed):
     """The investigation's key for command fingerprints (an_key, as Analyzer.scoped() uses it), read-only; a random
-    one when there is none (no launch was kept, so no kept fingerprint is under another)."""
+    one when there is none (no launch was kept, so no kept fingerprint is under another); None when the store holds
+    one that cannot be read now (commands are then told apart by their masked form, kept and read alike)."""
     import os
     from voyager import mapper_store
     db = mapper_store.path(ed) if ed is not None else None
     if db is not None and db.is_file():
-        con = sqlite3.connect(f"file:{Path(db).as_posix()}?mode=ro", uri=True)
         try:
-            row = (_rows(con, "SELECT k FROM an_key WHERE id = 1") or [None])[0]
+            con = sqlite3.connect(f"file:{Path(db).as_posix()}?mode=ro", uri=True)
+        except sqlite3.Error:
+            return None
+        try:
+            tables = _rows(con, "SELECT name FROM sqlite_master WHERE type = 'table'")
+            rows = _rows(con, "SELECT k FROM an_key WHERE id = 1") if tables and ("an_key",) in tables else []
         finally:
             con.close()
-        if row:
-            return bytes(row[0])
+        if tables is None or rows is None:
+            return None
+        if rows:
+            return bytes(rows[0][0])
     return os.urandom(32)
 
 
@@ -534,8 +541,12 @@ def _fingerprint(key, command):
     command, trimmed only, under the investigation's key; the same value Analyzer.scoped(con, "command", command)
     keeps. Never shown."""
     import hmac
-    return hmac.new(key, f"command\0{command}".encode("utf-8", "replace"), hashlib.sha256).hexdigest()[:16] if command \
-        else ""
+    if not command:
+        return ""
+    if key is None:                                 # the key could not be read: the masked form, as kept actions say
+        from voyager.analyzers.incident import evidence
+        return f"m:{evidence.mask(command)}"
+    return hmac.new(key, f"command\0{command}".encode("utf-8", "replace"), hashlib.sha256).hexdigest()[:16]
 
 
 def _add_command(row, command, src, t, ref, how, host, ident=None):
@@ -550,9 +561,10 @@ def _add_command(row, command, src, t, ref, how, host, ident=None):
         c.update(source=src, t=t, ref=ref)
 
 
-def _kept_launches(ed, launches):
+def _kept_launches(ed, launches, keyed=True):
     """The process launches and ends the pull kept (the actions store), into `launches` as the stored examples go:
-    a launch's command was masked when it was kept, with the fingerprint of its command as read."""
+    a launch's command was masked when it was kept, with the fingerprint of its command as read (its masked form
+    when the key the fingerprints are under could not be read: keyed False)."""
     from voyager.analyzers.base import Analyzer
     for o in Analyzer().observations(ed, "action", analyzer="actions"):
         b = o["body"]
@@ -564,7 +576,8 @@ def _kept_launches(ed, launches):
         if lau:
             launches.append(f"{lau[0]}|{lau[1]}", [float(o["t"]), lau[2], lau[3], b.get("source") or "",
                                                    bytes(o["ref"]).hex(), lau[4],
-                                                   b.get("command_fp") or (f"m:{lau[3]}" if lau[3] else ""), "launch"])
+                                                   (keyed and b.get("command_fp")) or (f"m:{lau[3]}" if lau[3] else ""),
+                                                   "launch"])
         elif end:
             launches.append(f"{end[0]}|{end[1]}", [float(o["t"]), "", "", b.get("source") or "",
                                                    bytes(o["ref"]).hex(), "", "", "end"])
@@ -652,12 +665,14 @@ def _launch_coverage(ed, read_failed=False):
     except sqlite3.Error:
         return _Coverage(broken=True, store=True)
     try:
-        tables = {r[0] for r in _rows(con, "SELECT name FROM sqlite_master WHERE type = 'table'", [])}
-        if "pull_window" not in tables:
-            return _Coverage(store=True, broken=read_failed)
+        # a failed read (None) is never an empty one: the coverage it would give is unknown, so incomplete
+        tables = _rows(con, "SELECT name FROM sqlite_master WHERE type = 'table'")
+        cols = _rows(con, "PRAGMA table_info(an_win)") if tables is not None else None
+        if cols is None or ("pull_window",) not in tables:
+            return _Coverage(store=True, broken=True)
         # a legacy store (no an_win, or none with ver) was read before the selection was versioned: every window
         # is old; otherwise what an_cov cannot say makes every window incomplete
-        legacy = "ver" not in {r[1] for r in _rows(con, "PRAGMA table_info(an_win)", [])}
+        legacy = "ver" not in {r[1] for r in cols}
         measured = "0" if legacy else ("EXISTS (SELECT 1 FROM an_win a WHERE a.analyzer = 'actions' AND a.run = w.run "
                                        f"AND a.n = w.n AND a.ver = {int(ANALYZER.selection_version)})")
         windows = _rows(con, f"SELECT w.earliest, w.latest, w.run, {measured} FROM pull_window w WHERE w.earliest IS "
@@ -733,17 +748,18 @@ def _link_launches(launches, pending, rows, cov=None):
                 else:
                     _gap(row, why, host, float(t))
                 continue
-            latest = list(starts[lt].values())
-            if len(latest) > 1:
-                reason = f"ambiguous: {len(latest)} launches at the same time"
-            elif sess and latest[0][1] and sess != latest[0][1]:
+            bucket = starts[lt]
+            one = next(iter(bucket.values())) if len(bucket) == 1 else None
+            if one is None:
+                reason = f"ambiguous: {len(bucket)} launches at the same time"
+            elif sess and one[1] and sess != one[1]:
                 reason = "launch in another logon session"
-            elif not _same_image(image, latest[0][5]):
+            elif not _same_image(image, one[5]):
                 reason = "launch of another program"
-            elif not latest[0][2]:
+            elif not one[2]:
                 reason = "launch without a command line"
             else:
-                lt, lsess, cmd, src, ref, _, fp = latest[0]
+                lt, lsess, cmd, src, ref, _, fp = one
                 how = "process launch" if sess and lsess else "process launch, logon session not confirmed"
                 why = cov.qualify(lt, t)
                 if why:
@@ -833,9 +849,10 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
                     raw_struct_counts[struct_key] -= 1
                     continue
             else:
-                # Stable event identity: same record read twice counts once; distinct host or time counts separately.
+                # Stable event identity: same record read twice counts once; distinct host or exact time counts
+                # separately (two records a hundredth of a second apart, across an end, are two)
                 ev_key = hashlib.blake2b(
-                    f"{machine.strip().lower()}|{t_round}|".encode("utf-8", "replace")
+                    f"{machine.strip().lower()}|{t_num!r}|".encode("utf-8", "replace")
                     + raw_s.encode("utf-8", "replace"),
                     digest_size=12,
                 ).digest()
@@ -1064,10 +1081,12 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
                     eid, t, acct, ip, machine, service, src, ep_id, priv_labels,
                     hi=(eid in {"4625", "4740", "4771", "4648"} or enc in WEAK),
                 )
-        kept_failed = False
+        kept_failed = ckey is None
+        if kept_failed:
+            read_errors.append("command fingerprint key read failed")
         if ed is not None and raw_events is None:
             try:
-                _kept_launches(ed, launches)
+                _kept_launches(ed, launches, keyed=ckey is not None)
             except sqlite3.Error as exc:
                 kept_failed = True
                 read_errors.append(f"kept actions read failed ({type(exc).__name__})")
