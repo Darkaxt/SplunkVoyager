@@ -353,8 +353,9 @@ def publish_investigation(gh: GitHub, ps: str, body: str) -> tuple:
     return text, note
 
 
-def post_pending(store, gh: GitHub, pause_s: float = 10, log=None) -> dict:
-    """Post every pending entry with a body, oldest first. Returns {"posted", "failed"}."""
+def post_pending(store, gh: GitHub, pause_s: float = 10, log=None, frozen=None) -> dict:
+    """Post every pending entry with a body, oldest first. Returns {"posted", "failed"}. `frozen(slug)`: whether
+    that investigation is archived; its digest stays pending, unposted, until it is unarchived."""
     log = log or (lambda m: None)
     from voyager import families
     counts, created, known = {"posted": 0, "failed": 0}, False, None
@@ -367,6 +368,10 @@ def post_pending(store, gh: GitHub, pause_s: float = 10, log=None) -> dict:
             waiting += 1
             continue
         ps, number = e["pseudonym"], None
+        if frozen is not None and ps.startswith(INVESTIGATION + "-"):
+            name = store.name_of(ps)
+            if name and frozen(name[1]):
+                continue
         try:
             number = store.issue_of(ps)
             if number is None:
@@ -471,6 +476,13 @@ def add_post_args(ap):
     ap.add_argument("--pause-s", type=float, default=10, help="pause between issue creations")
 
 
+def _archived_cases(a):
+    """Whether an investigation (by its folder name) is archived, under the job's investigations folder."""
+    from voyager import archive
+    root = Path(getattr(a, "inv_root", None) or Path(a.data_dir) / "investigations")
+    return lambda slug: archive.frozen(root / slug) is not None
+
+
 def post_after_job(a, log):
     """Post the outbox when `--post` is given. Never raises: a failed post must not fail the job."""
     if not a.post:
@@ -494,7 +506,7 @@ def post_after_job(a, log):
             with jobrun.locked(lock, timeout=5):
                 store = open_sources(a.data_dir)
                 try:
-                    counts = post_pending(store, gh, a.pause_s, log)
+                    counts = post_pending(store, gh, a.pause_s, log, _archived_cases(a))
                 finally:
                     store.close()
         except TimeoutError:
@@ -510,6 +522,7 @@ def post_after_job(a, log):
 def main(argv=None, log=print):
     ap = argparse.ArgumentParser(description="Post pending source reports to GitHub")
     ap.add_argument("--data-dir", required=True)
+    ap.add_argument("--inv-root", default="", help="the investigations folder (archived cases are not posted)")
     add_post_args(ap)
     a = ap.parse_args(argv)
     a.post = True

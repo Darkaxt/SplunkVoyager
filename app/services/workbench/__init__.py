@@ -24,8 +24,9 @@ from .findings import (FINDINGS_PAGE, FINDINGS_TOP, _findings_cache, _findings_j
     convert_findings, findings_page, findings_rows)
 from .summaries import (_SUMMARIES, _seed_stats, _seed_stats_cache, _suggested_cache, _suggested_sig,
     _summaries_loading, discard_suggested, suggested_entities)
-from .investigations import (bump_workspace_rev, create_investigation, delete_investigation, get_investigation,
-    impact, investigation_etag, investigation_shell, list_investigations, update_investigation, workspace_etag)
+from .investigations import (archive_investigation, bump_workspace_rev, create_investigation, delete_investigation,
+    get_investigation, impact, investigation_etag, investigation_shell, list_investigations, unarchive_investigation,
+    update_investigation, workspace_etag)
 from .jobs import (_alive, _entities_busy, _new_job, _refresh_analysis_steps, _spawn, _watch_runner, delete_job,
     is_app_idle, job_status, jobs_running, prepare_rebuild_job, read_log, start_job, start_rebuild, stop_job)
 from .network import (extend_network, map_export_running, reanalyze_network, search_network_again, start_map_export,
@@ -47,7 +48,7 @@ __all__ = ["core", "findings", "summaries", "investigations", "jobs", "network",
     "_now", "_profiler_dir", "_read", "_refresh_analysis_steps", "_report_is_valid_current", "_report_job",
     "_report_step", "_request_compact_yield", "_rows_cache", "_rows_jobs", "_seed_stats", "_seed_stats_cache",
     "_slug_refresh_lock", "_spawn", "_suggested_cache", "_suggested_sig", "_summaries_loading", "_tail",
-    "_watch_runner", "_write", "analyzers", "beacon_tick", "bump_workspace_rev", "check_job_id", "compact_idle_tick",
+    "_watch_runner", "_write", "analyzers", "archive_investigation", "beacon_tick", "bump_workspace_rev", "check_job_id", "compact_idle_tick",
     "compaction_running", "convert_findings", "create_investigation", "delete_entities", "delete_investigation",
     "delete_job", "digest_tick", "discard_suggested", "entity_outputs", "extend_entities", "extend_info",
     "extend_network", "findings_page", "findings_rows", "get_investigation", "get_investigation_meta", "impact",
@@ -58,4 +59,5 @@ __all__ = ["core", "findings", "summaries", "investigations", "jobs", "network",
     "discard_convert_stage", "sources_data_dir", "start_analyzer", "start_auth", "start_compact", "start_entities", "start_job",
     "start_map_export", "start_network", "start_poster", "start_profiler", "start_rebuild", "start_recreate",
     "start_selective_parser_refresh", "start_store", "start_structure", "stop_job", "storage_info",
+    "unarchive_investigation",
     "suggested_entities", "update_investigation", "workspace_etag"]

@@ -209,6 +209,19 @@ def impact(slug, action, jid=None, values=None, earliest=None, latest=None):
         lines.append("This cannot be undone.")
         return {"title": f"Delete the investigation “{name}”?", "lines": lines, "type": name,
                 "token": name, "label": "Delete investigation"}
+    if action == "archive":
+        from voyager import archive
+        if archive.state(d) is not None:
+            return None
+        running = [j for j in _jobs._active_jobs(d)]
+        lines = ["Its report, workspace, workbook and exports stay open to read.",
+                 "Nothing runs on it while it is archived: no searches, extensions, refreshes, report rewrites or "
+                 "publishing. Unarchive turns that back on; it starts nothing by itself."]
+        if running:
+            lines.insert(0, f"{len(running)} running job(s) are stopped: "
+                         + ", ".join((j.get("title") or j["id"])[:60] for j in running[:5]))
+        return {"title": f"Archive the investigation \u201c{inv.get('name') or slug}\u201d?", "lines": lines,
+                "token": "archive", "label": "Archive"}
     if action in ("delete_job", "stop", "reanalyze"):
         st = _jobs.job_status(d, jid, tail=0)
         title = st.get("title") or jid
@@ -313,6 +326,46 @@ def impact(slug, action, jid=None, values=None, earliest=None, latest=None):
         return {"title": f"Replace the earlier search of {len(hit)} mapped value(s)?", "token": "reset:" + ",".join(sorted(s_["value"] for s_ in hit)),
                 "label": "Replace and search again", "lines": lines}
     raise ValueError(f"unknown action {action}")
+
+
+def archive_investigation(slug, wait=False):
+    """Archive: the flag is written first (from then on nothing starts on the case), then every job of the case is
+    stopped through its own Stop, in the background unless `wait`. Returns the archive record."""
+    from voyager import archive
+    from voyager.analyzers.incident import workspace
+    d = _core.inv_dir(slug)
+    if not (d / "investigation.json").is_file():
+        raise FileNotFoundError(slug)
+    try:
+        version = workspace.report_file_stamp(d / "entities")[0]
+    except OSError:
+        version = None
+    with rebuild.admission(d):              # an admission in flight finishes first; its job is stopped below
+        rec = archive.mark(d, {"at": _now(), "report_version": version})
+    if wait:
+        _stop_archived(slug, d)
+    else:
+        import threading
+        threading.Thread(target=_stop_archived, args=(slug, d), daemon=True, name=f"archive-{slug[:24]}").start()
+    return rec
+
+
+def _stop_archived(slug, d):
+    from app.config import logger
+    for st in list(_jobs._active_jobs(d)):
+        try:
+            _jobs.stop_job(slug, st["id"])
+        except (RuntimeError, ValueError, OSError) as e:      # a cleanup already under way finishes on its own
+            logger.warning("archive of %s: job %s not stopped: %s", slug, st["id"], e)
+
+
+def unarchive_investigation(slug):
+    """Clear the flag; nothing is started (the next open or action decides)."""
+    from voyager import archive
+    d = _core.inv_dir(slug)
+    with rebuild.admission(d):
+        archive.clear(d)
+    return {"status": "ok"}
 
 
 def update_investigation(slug, **kv):

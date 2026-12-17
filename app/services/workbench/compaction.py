@@ -295,13 +295,13 @@ def _compact_job(p, stop_event, log, *, recovery_only=False):
 
 
 def _compact_pass(stop_event, log, *, recovery_only=False):
-    from voyager import storage_compact, updater
+    from voyager import archive, storage_compact, updater
     done = []
     candidates = []
     for p in sorted(_core.INV_ROOT.iterdir()):
         if stop_event is not None and stop_event.is_set():
             return done
-        if not (p.is_dir() and (p / "investigation.json").is_file()):
+        if not (p.is_dir() and (p / "investigation.json").is_file()) or archive.frozen(p) is not None:
             continue
         try:
             with rebuild.result_access(p, "checking storage compaction candidates"):

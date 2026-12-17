@@ -73,7 +73,8 @@ def start_poster():
         raise RuntimeError("pending reports are already being posted")
     d = _profiler_dir()
     d.mkdir(parents=True, exist_ok=True)
-    argv = [PY, "-m", "voyager.sources.github", "--data-dir", str(sources_data_dir()), *post]
+    argv = [PY, "-m", "voyager.sources.github", "--data-dir", str(sources_data_dir()),
+            "--inv-root", str(_core.INV_ROOT), *post]
     jid = _jobs._new_job(d, "poster", "Post pending source reports", [{"name": "Post to GitHub", "argv": argv}],
                    lock="poster")
     _jobs._spawn(d / "jobs" / jid)
@@ -211,7 +212,7 @@ def digest_tick(log=None):
     An investigation with active entity jobs waits. A new report generation is published even when its visible
     stamp is unchanged. The builder commit is provenance, not a reason to run again. Starts the poster when it
     queued something while posting is on. Returns how many entries it queued or refreshed. Never raises."""
-    from voyager import storage_compact
+    from voyager import archive, storage_compact
     from voyager.sources import digest
     from voyager.sources.store import open_sources
     log = log or logger.info
@@ -223,6 +224,8 @@ def digest_tick(log=None):
         try:
             for ed in sorted(_core.INV_ROOT.glob("*/entities")):
                 d = ed.parent
+                if archive.frozen(d) is not None:          # archived: nothing is published for it
+                    continue
                 try:
                     with rebuild.result_access(d, "publishing an investigation digest"):
                         if not (ed / "mapper.db").is_file() or _jobs._entities_busy(d) or storage_compact.is_compaction_locked(d):

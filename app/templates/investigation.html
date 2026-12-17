@@ -11,6 +11,7 @@
         {% if inv.instance %}Splunk <b>{{ inv.instance }}</b> · {% endif %}Time range <span class="mono" id="inv-range">{{ inv.earliest }} → {{ inv.latest }}</span>
         · <a href="#" id="edit-range">change</a>
         {% if inv.notes %} · {{ inv.notes }}{% endif %}
+        <span class="badge" id="inv-archived" {% if not inv.archived %}hidden{% endif %} title="Archived: kept for review; nothing runs on it until Unarchive">Archived {{ (inv.archived.at or '')|replace('T', ' ') if inv.archived else '' }}{% if inv.archived and inv.archived.report_version %} · report v{{ inv.archived.report_version }}{% endif %}</span>
         <span id="inv-storage" role="status"> · Storage: measuring files…</span>
         <button id="inv-storage-details" hidden>Check reclaimable space and parser freshness</button>
         <span id="inv-storage-extra" role="status"></span>
@@ -21,6 +22,7 @@
     <a class="b" id="inv-workbook" href="/inv/{{ inv.slug }}/files/{{ inv.workbook or 'entities/incident_events.xlsx' }}" {% if not inv.workbook %}hidden{% endif %} title="Every row behind the report in one Excel file: findings, events, anomalous windows, logon events, every entity of the mapped values, every network run's findings">Workbook</a>
     <button id="inv-compact" hidden title="Return space: drop duplicate examples and raw files proven covered, keeping every event and the report unchanged. Never converts old network runs">Compact storage</button>
     <button id="inv-convert" hidden title="Convert old (export-era) network runs to the window-by-window store. Uses extra disk while it runs; the export is removed only when the converted results are proven">Convert old network runs…</button>
+    <button id="inv-archive" data-on="{{ '1' if inv.archived else '' }}" title="Archive: keep the report, workspace, workbook and exports open to read, and stop every job, search, refresh and report rewrite of this investigation until Unarchive">{{ 'Unarchive' if inv.archived else 'Archive…' }}</button>
     <button class="danger" id="inv-rebuild">Rebuild investigation…</button>
     <button class="danger" id="inv-delete" title="Stops its jobs and removes all its data">Delete investigation</button></div>
   </div>

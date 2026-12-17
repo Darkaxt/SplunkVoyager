@@ -47,6 +47,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
   }
   const fmt = t => t ? String(t).replace('T', ' ') : '';
   const badge = s => `<span class="badge ${esc(s)}">${esc(s)}</span>`;
+  const archivedText = a => `Archived ${fmt(a.at)}${a.report_version ? ` · report v${a.report_version}` : ''}`;
 
   // ---------------------------------------------------------------- list page
   function listPage() {
@@ -57,9 +58,23 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
           <div style="font-weight:600;font-size:15px">${esc(i.name)}</div>
           <div class="mono muted" style="margin-top:4px">${esc(i.earliest)} → ${esc(i.latest)}${i.instance ? ' · ' + esc(i.instance) : ''}</div>
           <div class="sub" style="margin-top:6px">${i.jobs_total} job${i.jobs_total === 1 ? '' : 's'}${i.jobs_running ? ` · <span style="color:#8cc8f5">${i.jobs_running} running</span>` : ''} · created ${esc(fmt(i.created))}</div>
+          <div class="sub" style="margin-top:6px">${i.archived ? `<span class="badge">${esc(archivedText(i.archived))}</span> ` : ''}<button data-archive="${esc(i.slug)}" data-on="${i.archived ? '1' : ''}">${i.archived ? 'Unarchive' : 'Archive…'}</button></div>
           ${i.notes ? `<div class="sub" style="margin-top:4px">${esc(i.notes)}</div>` : ''}
         </a>`).join('') : '<div class="empty">None yet.</div>';
     }
+    // Archive / Unarchive on a row: the card is a link, so the click stays with the button
+    $('#inv-list').addEventListener('click', async ev => {
+      const b = ev.target.closest('[data-archive]');
+      if (!b) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      b.disabled = true;
+      try {
+        const url = `/api/inv/${encodeURIComponent(b.dataset.archive)}/${b.dataset.on ? 'unarchive' : 'archive'}`;
+        if (await (b.dataset.on ? api(url, {}) : apiC(url, {}))) await load();
+      } catch (e) { notice(e.message); }
+      finally { b.disabled = false; }
+    });
     $('#n-create').onclick = async () => {
       $('#n-err').textContent = '';
       try {
@@ -544,6 +559,15 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
         catch (e) { notice(e.message); btn.disabled = false; }
       };
     }
+    const archiveButton = $('#inv-archive');
+    if (archiveButton) archiveButton.onclick = async () => {
+      archiveButton.disabled = true;
+      try {
+        const on = archiveButton.dataset.on === '1';
+        if (await (on ? api(`${base}/unarchive`, {}) : apiC(`${base}/archive`, {}))) { force = true; refresh(); }
+      } catch (e) { notice(e.message); }
+      finally { archiveButton.disabled = false; }
+    };
     const rebuildButton = $('#inv-rebuild');
     if (rebuildButton) rebuildButton.onclick = async () => {
       if (!window.confirm('Rebuild the whole investigation? Local results will be permanently discarded. Only data still available in Splunk can come back.')) return;
@@ -1334,6 +1358,18 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
         else loadStorage();
       }
       last = inv;
+      // Archived: the badge, the toggle, and the maintenance actions out of the way (the server refuses them too)
+      const arch = inv.archived;
+      if (archiveButton) {
+        archiveButton.dataset.on = arch ? '1' : '';
+        archiveButton.textContent = arch ? 'Unarchive' : 'Archive…';
+      }
+      const archBadge = $('#inv-archived');
+      if (archBadge) {
+        archBadge.hidden = !arch;
+        if (arch) archBadge.textContent = archivedText(arch);
+      }
+      for (const id of ['#inv-rebuild', '#edit-range']) { const el = $(id); if (el) el.hidden = !!arch; }
       renderSuggested(inv, force);
       setHtml($('#em-state'), entityHtml(inv));
       const sel = new Set([...document.querySelectorAll('#nf .sel:checked')].map(c => c.value));

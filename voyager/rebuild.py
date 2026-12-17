@@ -148,6 +148,8 @@ def pending_discard(inv):
 
 
 def require_available(inv, owner=None):
+    from voyager import archive
+    archive.check(inv, owner)               # an archived case starts nothing, whoever asks (its own compaction aside)
     discard = pending_discard(inv)
     if discard and discard != owner:
         raise RuntimeError("Conversion scratch cleanup has priority on this investigation.")

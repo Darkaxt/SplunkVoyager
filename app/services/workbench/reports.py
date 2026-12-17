@@ -126,10 +126,12 @@ def refresh_report(slug, include_creds=True):
     refreshers never spawn duplicate Incident report jobs and different investigations never block each other.
     Distinguishes active, failed/stopped, and successful jobs so failed upgrades recover with bounded retries
     (up to REPORT_AUTO_RETRIES) and never spin in an infinite loop. Returns the job id, or None."""
-    from voyager import cred_seeds
+    from voyager import archive, cred_seeds
     from voyager.analyzers import incident
     from voyager import storage_compact
     d = _core.inv_dir(slug)
+    if archive.frozen(d) is not None:       # archived: the report stays as it was archived
+        return None
     with rebuild.admission(d), _slug_refresh_lock(slug):
         if (d / rebuild.MARK).exists():
             return None
@@ -206,13 +208,14 @@ def refresh_stale_reports(wait=True, stop_event=None, log=None):
     """Regenerate every investigation whose report is older than REPORT_VERSION in the background (local disk only,
     no Splunk queries), one at a time so CPU stays light. Called shortly after startup/auto-update so investigations
     open instantaneously when the analyst connects later."""
+    from voyager import archive
     if not _core.INV_ROOT.is_dir():
         return []
     started = []
     for p in sorted(_core.INV_ROOT.iterdir()):
         if stop_event is not None and stop_event.is_set():
             break
-        if not (p.is_dir() and (p / "investigation.json").is_file()):
+        if not (p.is_dir() and (p / "investigation.json").is_file()) or archive.frozen(p) is not None:
             continue
         slug = p.name
         try:

@@ -492,6 +492,8 @@ def start_rebuild(slug):
     from voyager import jobrun
     d = _core.inv_dir(slug).resolve(strict=True)
     with rebuild.admission(d):
+        from voyager import archive
+        archive.check(d)
         path = d / rebuild.MARK
         if path.exists():
             owner = jobrun.read(path)["job"]

@@ -262,7 +262,7 @@ class Job:
             time.sleep(1)
 
     def run(self, launch_id=None):
-        from voyager import keep_awake, rebuild
+        from voyager import archive, keep_awake, rebuild
         inv = self.dir.parent.parent
         pid = os.getpid()
 
@@ -277,6 +277,10 @@ class Job:
             job = optional(self.path)
             if not owns(job):
                 self.say("Runner did not start: its launch no longer owns the queued job.")
+                return None
+            if archive.frozen(inv, self.dir.name) is not None:      # queued before the case was archived
+                self.say("Not started: the investigation is archived.")
+                self.update(status="stopped", ended=now(), pid=None)
                 return None
             rebuild.require_available(inv, self.dir.name)
             return job
@@ -339,6 +343,10 @@ class Job:
             env["PYTHONPATH"] = os.pathsep.join(p for p in (str(HERE), env.get("PYTHONPATH")) if p)   # python -m voyager.x
             for i in range(d.get("step", 0), len(d["steps"])):
                 st = d["steps"][i]
+                if archive.frozen(inv, self.dir.name) is not None:   # a Stop this runner missed: no further step
+                    self.say(f"Stopped before step {i + 1}: the investigation is archived.")
+                    self.update(status="stopped", ended=now(), pid=None)
+                    return 0
                 if keep_awake.is_enabled():
                     if not held_awake:
                         keep_awake.acquire(display=True)

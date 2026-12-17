@@ -67,3 +67,26 @@ Jobs run detached in `voyager.jobrun`; this package creates, queues, launches, s
   groups). Single seeds started before variants were recorded (`pivot_graph.as_given`) are replayed as given. Window-size
   options absent before 1 Dec only partition the raw pull. A search with no surviving job or saved definition is
   left alone.
+
+## Archive (`voyager/archive.py`)
+
+- One action, Archive / Unarchive, on the investigation toolbar and on each row of the list. Archive asks the usual
+  confirmation (`impact(slug, "archive")`); Unarchive asks nothing.
+- Archive writes `"archived": {"at", "report_version"}` into the case's `investigation.json` first (atomic, under
+  the file's lock and the case's admission), then stops every job of the case through its own Stop
+  (`_stop_archived`, in the background for the route). It never refuses because the case is busy.
+- `archive.frozen(inv)` is the one guard. `rebuild.require_available` calls it, so every admission point refuses with
+  `archive.REFUSED`: queue entry (`_new_job`), launch (`_spawn`), Resume (`start_job`), Rebuild, case writers
+  (`_case_writer`), and the runner's claim at dequeue (a job queued before the archive ends `stopped` without
+  running). The runner also checks it before each step, so a job that missed its Stop starts no further step and
+  its follow-up jobs are refused at admission.
+- The routes refuse every changing request of an archived case before its handler runs (409, `archive.REFUSED`),
+  except Stop, Archive, Unarchive, the workspace exports and deleting the case. Reads (report, workspace, workbook,
+  file links) are served as usual.
+- The background work skips the case on the flag alone: the report refresh (`refresh_report`,
+  `refresh_stale_reports`, the page poll's refresh), the automatic compaction pass, the digest tick and the GitHub
+  poster (`post_pending(frozen=...)`: its digest stays pending until Unarchive). The report is not rewritten on a
+  version bump while archived.
+- Unarchive removes the flag and starts nothing; the next open or action follows the usual rules. The flag is a
+  file, so it holds across restarts and updates. An `investigation.json` that cannot be read at that instant counts
+  as archived (nothing starts on an unreadable flag).

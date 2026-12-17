@@ -1,6 +1,7 @@
 """Investigations GUI: pages and JSON API for the network analysis and entity mapper modules."""
 import json
 import os
+import re
 from contextlib import ExitStack
 from functools import wraps
 
@@ -23,6 +24,29 @@ def _load_user_for_pages():
         g.user = None
         return None
     return load_preferred_user()
+
+
+# what an archived case still takes: its review exports, Stop, Unarchive (and Archive again), deleting it
+_ARCHIVED_OPEN = re.compile(r"archive|unarchive|jobs/[^/]+/stop|workspace/export")
+
+
+@workbench_bp.before_request
+def _archived_case_refuses_changes():
+    """An archived case is read-only: every request that would change it or start work is refused here, server-side,
+    before its handler runs (the services refuse it again at admission)."""
+    if request.method in ("GET", "HEAD", "OPTIONS"):
+        return None
+    m = re.fullmatch(r"/api/inv/([^/]+)(?:/(.*))?", request.path)
+    if not m or (not m[2] and request.method == "DELETE") or _ARCHIVED_OPEN.fullmatch(m[2] or "-"):
+        return None
+    from voyager import archive
+    try:
+        d = wb.core.inv_dir(m[1])
+    except (FileNotFoundError, ValueError):
+        return None
+    if archive.frozen(d) is not None:
+        return _err(archive.REFUSED, 409)
+    return None
 
 
 @workbench_bp.url_value_preprocessor
@@ -459,7 +483,7 @@ def api_investigation(slug):
         # frequent /api/inv/<slug> polls never stall behind SQLite cleanup or report-refresh locks.
         from voyager import cred_seeds
         has_incomplete = any(s.get("status") == "incomplete" for s in (payload.get("entities") or {}).get("seeds") or ())
-        if not payload.get("rebuilding"):
+        if not payload.get("rebuilding") and not payload.get("archived"):
             try:
                 d = wb.core.inv_dir(slug)
                 with wb.rebuild.result_access(d, "checking investigation seed status"):
@@ -489,6 +513,32 @@ def api_network_preview():
         return jsonify({"spl": build_query(d.get("base", ""), d.get("extract", ""), d.get("fields") or {})})
     except ValueError as e:
         return _err(e)
+
+
+@workbench_bp.route("/api/inv/<slug>/archive", methods=["POST"])
+def api_archive(slug):
+    """Archive after the confirmation: frozen at once, its jobs stopped."""
+    body = _json()
+    try:
+        need = _confirm(body, wb.impact(slug, "archive"))
+        if need:
+            return need
+        return jsonify({"status": "archived", "archived": wb.archive_investigation(slug)})
+    except FileNotFoundError:
+        abort(404)
+    except (RuntimeError, ValueError, OSError) as e:
+        return _err(e, 409)
+
+
+@workbench_bp.route("/api/inv/<slug>/unarchive", methods=["POST"])
+def api_unarchive(slug):
+    _json()
+    try:
+        return jsonify(wb.unarchive_investigation(slug))
+    except FileNotFoundError:
+        abort(404)
+    except (RuntimeError, ValueError, OSError) as e:
+        return _err(e, 409)
 
 
 @workbench_bp.route("/api/inv/<slug>/network", methods=["POST"])
