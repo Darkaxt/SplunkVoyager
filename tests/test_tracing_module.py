@@ -701,6 +701,31 @@ class TracingModuleTests(_TracingCase):
                     self.assertEqual(fs[0]["rule"], "tracing.chain")
                     self.assertEqual(fs[0]["outcome"], "success")
 
+    def test_157_incident_collect_preserves_unclear_outcome_all_forms(self):
+        # #157: collect.module_step must keep structured outcome="unclear" across plain, Base64, and URL forms
+        # so answers._is_unconfirmed_attempt sees it as unconfirmed.
+        from voyager.analyzers.incident import collect
+
+        edge = {
+            "time": "2026-03-05T07:04:00.000Z", "level": "INFO", "service": {"name": "edge"}, "message": "done",
+            "trace_id": TRACE_A, "span_id": "0000000000000001", "status": 200, "outcome": "failure",
+        }
+        back = {
+            "time": "2026-03-05T07:04:00.010Z", "level": "INFO", "service": {"name": "backend"}, "message": "done",
+            "trace_id": TRACE_A, "span_id": "0000000000000002", "parent_span_id": "0000000000000001",
+            "status": 200, "outcome": "success",
+        }
+        for form in FORMS:
+            with self.subTest(form=form):
+                self.setUp()
+                self.pull([ev(edge, dt=0, form=form, st="app:edge"),
+                           ev(back, dt=0, form=form, st="app:backend")])
+                _, model, *_ = collect.prepare(self.ed)
+                steps = [s for s in model["steps"] if (s.get("f") or {}).get("rule") == "tracing.chain"]
+                self.assertEqual(len(steps), 1)
+                self.assertEqual(steps[0]["f"].get("outcome"), "unclear")
+                self.assertTrue(incident._is_unconfirmed_attempt(steps[0]))
+
 
 if __name__ == "__main__":
     unittest.main()

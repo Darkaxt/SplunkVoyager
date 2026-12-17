@@ -239,7 +239,7 @@ def module_step(a, f, hit_of=None):
         g["hits"] = sorted({hit_of[x["ref"]] for x in g["records"] if x["ref"] in (hit_of or {})})
     hits = sorted({i for g in proof for i in g["hits"]})
     outcome = f.get("outcome")
-    if not isinstance(outcome, str) or outcome not in ("success", "failure", "attempt", "partial", "unknown"):
+    if not isinstance(outcome, str) or outcome not in ("success", "failure", "attempt", "partial", "unknown", "unclear"):
         outcome = None
     step = {"cat": a.name, "sev": sev, "rule": rule, "title": title, "criterion": f.get("criterion") or "",
             "idx": idx, "st": st, "source": f"{idx} · {st}" if idx and st else (st or f"{a.title or a.name} analysis"),
