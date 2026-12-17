@@ -40,6 +40,7 @@ DEFAULTS = {
     "proxy_url": "",            # http://host:port for GitHub, empty = direct (or the system's proxy variables)
     "proxy_user": "",           # the proxy's own user (Basic authentication), empty = none
     "posting_enabled": False,   # nothing is sent until this is on
+    "publish_status": True,      # only used while posting is enabled and a private repo is configured
     "coverage_target": 70,      # percent of events a real parser should understand before the shared graph
     "profile_refresh_days": 7,  # the profiler skips sourcetypes profiled more recently
     "shape_key_words": "",      # the owner's extra generic key words for the anonymiser
@@ -206,6 +207,8 @@ def save(values):
         s["proxy_user"] = str(values["proxy_user"] or "").strip()
     if "posting_enabled" in values:
         s["posting_enabled"] = bool(values["posting_enabled"])
+    if "publish_status" in values:
+        s["publish_status"] = bool(values["publish_status"])
     if "coverage_target" in values:
         s["coverage_target"] = max(50, min(95, int(values["coverage_target"])))
     if "profile_refresh_days" in values:

@@ -128,6 +128,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       $('#sr-save').onclick = async () => {
         try {
           await api('/api/settings', {source_repo: $('#sr-repo').value, posting_enabled: $('#sr-post').checked,
+            publish_status: $('#sr-status').checked,
             coverage_target: $('#sr-cov').value, profile_refresh_days: $('#sr-days').value,
             shape_key_words: $('#sr-words').value, proxy_url: $('#sr-proxy').value, proxy_user: $('#sr-puser').value});
           srMsg('Saved.');

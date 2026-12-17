@@ -393,6 +393,9 @@ def start_application(open_browser=True):
                 logger.info(f"{q} investigation digest(s) queued")
     threading.Thread(target=beacon, daemon=True, name="beacon").start()
 
+    from app.services.workbench.status import StatusBridge
+    threading.Thread(target=StatusBridge().loop, args=(RESTART,), daemon=True, name="status-bridge").start()
+
     def report_refresher():
         """Proactively regenerate stale investigation reports after startup / auto-update so the analyst never waits
         when opening an investigation later."""

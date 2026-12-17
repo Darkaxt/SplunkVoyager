@@ -347,7 +347,7 @@ class Job:
             if queued() is None:
                 return 1
             d = self.update(status="running", pid=pid, pid_ctime=ctime(pid), started=now(), ended=None, rc=None,
-                            error=None)
+                            error=None, error_class=None)
         if d.get("kind") == "discard":
             from app.services.workbench.compaction import run_discard
             try:
@@ -355,7 +355,7 @@ class Job:
             except (RuntimeError, ValueError, OSError) as exc:
                 error = str(exc) if not isinstance(exc, OSError) else f"Storage access failed (OS error {exc.errno})"
                 self.say(error)
-                self.update(status="failed", rc=1, ended=now(), pid=None, error=error)
+                self.update(status="failed", rc=1, ended=now(), pid=None, error=error, error_class=type(exc).__name__)
                 return 1
             self.say(f"Discarded {freed:,} bytes of conversion scratch.")
             self.update(status="done", step=1, rc=0, ended=now(), pid=None, freed_bytes=freed)
@@ -387,7 +387,7 @@ class Job:
                 except (RuntimeError, ValueError, OSError) as e:
                     self.say(f"Rebuild preparation failed: {e}")
                     message = str(e) if isinstance(e, rebuild.ResultAccessError) else "Rebuild preparation failed; see job log."
-                    self.update(status="failed", rc=1, ended=now(), pid=None, error=message)
+                    self.update(status="failed", rc=1, ended=now(), pid=None, error=message, error_class="RuntimeError")
                     return 1
                 self.update(status="running", waiting_for_results=False, waiting_for_compaction=False)
             env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
@@ -441,7 +441,7 @@ class Job:
                 if rc != 0:
                     self.say(f"Step '{st['name']}' failed (exit {rc}).")
                     self.update(status="failed", rc=rc, ended=now(), pid=None,
-                                error=f"step '{st['name']}' failed (exit {rc})")
+                                error=f"step '{st['name']}' failed (exit {rc})", error_class="CalledProcessError")
                     return rc
             self.say("Done.")
             self.update(status="done", step=len(d["steps"]), rc=0, ended=now(), pid=None)
