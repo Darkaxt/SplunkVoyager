@@ -149,6 +149,21 @@ class UpdaterTest(unittest.TestCase):
             self.assertEqual((t / "inst" / "data" / "keep.txt").read_text(), "user-data")
 
 
+def test_failed_install_is_not_reported_as_available(monkeypatch, tmp_path):
+    from voyager import updater
+    from app.services.workbench.status import _update_line
+    monkeypatch.setattr(updater, "STATE", tmp_path / "state.json")
+    monkeypatch.setattr(updater, "status", dict(updater.status, checked="2026-01-01T10:00:00Z", behind=1, blocked=None))
+    monkeypatch.setattr(updater, "check", lambda fetch: 1)
+    monkeypatch.setattr(updater, "running_version", lambda: {"sha": "abcdef1"})
+    monkeypatch.setitem(updater.status, "install_failed", False)
+    monkeypatch.setattr(updater, "_git", unittest.mock.Mock(side_effect=RuntimeError("private.example.com")))
+    assert not updater.apply(log=lambda _: None, require_signed=False)
+    line = _update_line({"auto_update": "apply"}, updater.status)
+    assert "install failed" in line and "example.com" not in line
+    assert updater.status["error"]
+
+
 def test_failed_diagnostic_state_read_preserves_skipped_commit(monkeypatch, tmp_path):
     from voyager import updater
 
@@ -242,9 +257,10 @@ def test_turning_off_during_final_hold_check_prevents_apply(monkeypatch, tmp_pat
     ("apply", 5, {}, 100, [30], 90, 3600, 90),
     ("apply", 5, {"auto_update": "off"}, 100, [30], 1000, 3600, None),
     ("apply", 5, {}, 100, [30], 1000, 50, 80),
+    ("apply", 7, {}, 400, [30], 1000, None, 330),
     ("apply", 5, {}, 100, [30], 0, 3600, 30),
 ], ids=["off-at-start", "shorter-interval", "compaction-hold", "compaction-finishes", "turn-off-during-hold",
-        "hold-timeout", "no-hold"])
+        "hold-timeout", "bounded-default", "no-hold"])
 def test_background_cadence(monkeypatch, tmp_path, mode, interval, change, limit, expected, busy_until, hold_max,
                             applied):
     from voyager import updater, voyager_settings
@@ -301,7 +317,8 @@ def test_background_cadence(monkeypatch, tmp_path, mode, interval, change, limit
     monkeypatch.setattr(updater, "status", updater.status.copy())
     monkeypatch.setattr(updater, "holding", updater.threading.Event())
     monkeypatch.setattr(updater, "hold_hook", hold)
-    monkeypatch.setattr(updater, "HOLD_MAX", hold_max)
+    if hold_max is not None:
+        monkeypatch.setattr(updater, "HOLD_MAX", hold_max)
     monkeypatch.setattr(updater, "check", check)
     monkeypatch.setattr(updater, "apply", apply)
     monkeypatch.setattr(voyager_settings, "load", lambda: settings.copy())
@@ -317,6 +334,7 @@ def test_background_cadence(monkeypatch, tmp_path, mode, interval, change, limit
     assert saved["last_auto_check"]
     assert bool(saved["next_check"]) == (settings["auto_update"] != "off")
     assert bool(saved.get("hold_reason")) == still_waiting
+    assert bool(updater.status.get("hold_reason")) == still_waiting
 
 
 @pytest.mark.skipif(not shutil.which("node"), reason="needs node")

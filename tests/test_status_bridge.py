@@ -9,6 +9,18 @@ from voyager import updater, voyager_settings
 from voyager.sources.store import open_sources
 
 
+def test_update_wait_and_check_only_are_distinct_fixed_words(monkeypatch):
+    from app.services.workbench.status import _update_line
+    monkeypatch.setattr(updater, "running_version", lambda: {"sha": "abcdef1"})
+    monkeypatch.setattr(voyager_settings, "env", lambda _: "1")
+    pending = {"checked": "2026-01-01T10:00:00Z", "behind": 1, "hold_reason": "private.example.com"}
+    line = _update_line({"auto_update": "apply"}, pending)
+    assert "waiting for compaction" in line and "example.com" not in line
+    assert "check only" in _update_line({"auto_update": "check"}, pending)
+    assert "waiting for compaction" not in _update_line({"auto_update": "check"}, pending)
+    assert "installing" in _update_line({"auto_update": "apply"}, dict(pending, applying=True))
+
+
 class Issues:
     def __init__(self):
         self.repo = "owner/shapes"

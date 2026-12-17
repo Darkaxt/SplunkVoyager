@@ -189,6 +189,19 @@ class CompactJobTests(unittest.TestCase):
         (jd,) = (self.inv / "jobs").iterdir()
         self.assertEqual(wb.job_status(self.inv, jd.name, tail=0)["status"], "stopped")
 
+    def test_detached_archive_does_not_hold_or_receive_an_update_stop(self):
+        jid = wb._new_job(self.inv, "compact", "Compact", [], meta={"by": "Archive", "compact": True})
+        jd = self.inv / "jobs" / jid
+        jobrun.modify(jd / "job.json", lambda j: j.update(status="running", pid=123))
+        updater.holding.set()
+        self.addCleanup(updater.holding.clear)
+        with mock.patch.object(wb.core, "INV_ROOT", self.inv.parent), _runner(True), \
+                mock.patch.object(sc, "is_compaction_locked", return_value=True):
+            self.assertFalse(wb.compaction_running())
+            self.assertFalse((jd / "yield.json").exists())
+            jobrun.modify(jd / "job.json", lambda j: j.update(status="done", pid=None))
+            self.assertTrue(wb.compaction_running())  # unknown lock holder still protected
+
     def test_detached_job_holds_update_and_requests_a_safe_yield(self):
         jid = wb._new_job(self.inv, "compact", "Compact", [], meta={"by": "automatic", "compact": True})
         jd = self.inv / "jobs" / jid

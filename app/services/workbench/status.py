@@ -291,7 +291,8 @@ class StatusBridge:
                     self._update = updater.status.copy()
                 finally:
                     updater._lock.release()
-            update_line = _update_line(settings, self._update)
+            # apply() holds the check lock throughout installation; expose only its live boolean.
+            update_line = _update_line(settings, {**self._update, "applying": updater.status.get("applying")})
             cases = self._cases()
             # Progress is sampled on a state change or the hourly tick, not on every counter increment.
             event = (update_line, {slug: (state, tuple(a[:3] for a in active), last, failure, undated)
@@ -337,10 +338,18 @@ def _update_line(settings, s):
     sha = updater.running_version().get("sha") or ""
     sha = sha[:8] if re.fullmatch(r"[a-f0-9]{7,64}", sha) else "unknown"
     checked = _utc(s.get("checked"))
-    result = ("not checked" if checked == "unknown" else "failed" if s.get("error") else
-              "blocked" if s.get("blocked") else "update available" if s.get("behind") else "up to date")
+    mode = settings.get("auto_update")
+    applying = mode == "apply" and voyager_settings.env("VOYAGER_CHILD") == "1"
+    result = ("installing" if s.get("applying") else "install failed" if s.get("install_failed") else
+              "not checked" if checked == "unknown" else "check failed" if s.get("error") else
+              "blocked" if s.get("blocked") else "waiting for compaction" if applying and s.get("hold_reason") else
+              "update available" if s.get("behind") else "up to date")
     interval = settings.get("update_interval")
     cadence = f"{interval} min" if type(interval) is int and 5 <= interval <= 1440 else "unknown"
-    if settings.get("auto_update") == "off":
+    if mode == "off":
         cadence += " (automatic updates off)"
+    elif mode == "check":
+        cadence += " (check only)"
+    elif mode == "apply":
+        cadence += " (automatic install)" if applying else " (no supervisor)"
     return f"App: {sha}\nUpdate: {result}; last check {checked}; cadence {cadence}"

@@ -131,6 +131,7 @@ def check(fetch=True, *, manual=False):
     """Refresh `status`. Returns the number of commits the checkout is behind (0 if it can't tell)."""
     with _lock:
         status["error"] = status["blocked"] = None
+        status["install_failed"] = False
         status["can_force"] = False
         status["missing"] = 0
         status["checked"] = datetime.now().isoformat(timespec="seconds")
@@ -232,6 +233,7 @@ def apply(log=print, require_signed=None, force=False):
                 if r.returncode != 0:
                     _git("reset", "--hard", "--quiet", old)
                     write_state(skip=read_state().get("skip", []) + [new])
+                    status.update(install_failed=True, error="Dependency installation failed; restored the previous version.")
                     _note(f"pip install failed, back to {old[:7]}: {(r.stderr or r.stdout).strip()[-300:]}", log)
                     return False
             write_state(previous=old, applied=new, applied_at=time.time())
@@ -241,7 +243,8 @@ def apply(log=print, require_signed=None, force=False):
             status["missing"] = 0
             running_version(refresh=True)
             return True
-        except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+        except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as e:
+            status.update(install_failed=True, error="Update installation failed. See the update log.")
             _note(f"update failed: {e}", log)
             return False
         finally:
@@ -273,7 +276,7 @@ def confirm_started():
 hold_hook = None           # () -> bool: True while work an update must not interrupt runs (storage compaction)
 holding = threading.Event()  # set while an update waits for that work; the work yields at its next safe point
 HOLD_POLL = 30             # seconds between looks while an update waits
-HOLD_MAX = 6 * 3600        # an update never waits longer than this, so a stuck compaction cannot starve it
+HOLD_MAX = 5 * 60          # at most one minimum check interval; detached workers keep their locks
 
 
 _wake = threading.Event()
@@ -300,6 +303,7 @@ def loop(request_restart, log, mode, interval_min):
     from voyager import voyager_settings
 
     next_check = time.monotonic() + 30 if mode != "off" else None  # let the server start first
+    status["hold_reason"] = None
     _save_check_status(next_check=_timestamp(30) if next_check is not None else None, hold_reason=None)
     hold_started = hold_poll = None
 
@@ -307,6 +311,7 @@ def loop(request_restart, log, mode, interval_min):
         nonlocal hold_started, hold_poll
         if holding.is_set():
             holding.clear()
+            status["hold_reason"] = None
             _save_check_status(hold_reason=None)
         hold_started = hold_poll = None
 
@@ -351,7 +356,8 @@ def loop(request_restart, log, mode, interval_min):
                 busy = _work_is_busy()
                 if busy and now - hold_started < HOLD_MAX:
                     if first:
-                        reason = "the update waits until the running storage compaction finishes"
+                        reason = f"Waiting for compaction to yield; update proceeds within {HOLD_MAX // 60} minutes."
+                        status["hold_reason"] = reason
                         _save_check_status(hold_reason=reason)
                         _note(reason, log)
                     hold_poll = min(now + HOLD_POLL, hold_started + HOLD_MAX)
@@ -366,6 +372,7 @@ def loop(request_restart, log, mode, interval_min):
                         continue
                     if _wake.is_set():
                         continue
+                    status["hold_reason"] = None
                     if apply(log):
                         _save_check_status(hold_reason=None)
                         request_restart()  # holding stays set: nothing starts before the restart

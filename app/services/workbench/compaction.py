@@ -272,20 +272,29 @@ def _request_compact_yield(jd, reason):
 
 
 def compaction_running():
-    """Updates wait for active compaction, including a job detached by an app restart."""
+    """Give automatic work its first unit. Owner-started workers survive the server restart:
+    neither stop them for an update nor wait for a whole archive or manual conversion."""
     from voyager import jobrun, storage_compact, updater
     running = _COMPACT_PASS.is_set() or _COMPACT_LOCK.locked()
     if _core.INV_ROOT.is_dir():
         for p in _core.INV_ROOT.iterdir():
             if not (p / "investigation.json").is_file():
                 continue
+            detached = False
             for jd in (p / "jobs").glob("compact-*"):
                 job = jobrun.optional(jd / "job.json")
                 if job.get("kind") == "compact" and jobrun.active(job, jd.name):
+                    if (job.get("meta") or {}).get("by") in ("Archive", "Compact"):
+                        if job.get("status") == "running":
+                            detached = True
+                        else:
+                            running = True  # allow launch to settle, never request a stop
+                        continue
                     running = True
                     if updater.holding.is_set():
                         _request_compact_yield(jd, storage_compact.UPDATE_YIELD_REASON)
-            running = running or storage_compact.is_compaction_locked(p)
+            probe = storage_compact.is_compaction_locked_in_process if detached else storage_compact.is_compaction_locked
+            running = running or probe(p)
     return running
 
 
