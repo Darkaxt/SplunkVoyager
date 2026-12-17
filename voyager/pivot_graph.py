@@ -1980,26 +1980,36 @@ def _json_user_option_spans(text):
     return out, occs
 
 
-def _merge_user_option_spans(json_spans, token_spans, legacy_spans=(), recognized_occs=()):
-    """Forward O(N log N) merge: JSON spans take precedence over overlapping token spans; then legacy 3a47dbe
-    spans are added ONLY for occurrences not recognised by the tokeniser (by option start against recognized_occs)
-    and never winning any overlap against primary spans."""
-    # 1) Primary merge: JSON strictly precedes overlapping token spans
+def _merge_user_option_spans(json_spans, token_spans, legacy_spans=(), recognized_occs=(), json_occs=()):
+    """Forward O(N log N) merge: JSON-recognised occurrences (masked OR exempted) take precedence over overlapping
+    token spans; then legacy 3a47dbe spans are added ONLY for occurrences not recognised by the tokeniser (by option
+    start against recognized_occs) and never winning any overlap against primary spans."""
+    # 1) Primary merge: JSON spans and JSON-recognised occurrences (including exemptions) precede overlapping token spans
     kept_json = []
     if json_spans:
         for item in sorted(json_spans, key=lambda x: (x[0], x[1])):
             if not kept_json or item[0] >= kept_json[-1][1]:
                 kept_json.append(item)
+    j_cov_raw = list(json_occs)
+    for item in kept_json:
+        j_cov_raw.append((item[0], item[1]))
+    j_cov = []
+    if j_cov_raw:
+        for a, b in sorted(j_cov_raw, key=lambda x: (x[0], x[1])):
+            if not j_cov or a > j_cov[-1][1]:
+                j_cov.append([a, b])
+            elif b > j_cov[-1][1]:
+                j_cov[-1][1] = b
     kept_tok = []
     if token_spans:
-        j, nj = 0, len(kept_json)
+        j, nj = 0, len(j_cov)
         for item in sorted(token_spans, key=lambda x: (x[0], x[1])):
             a, b = item[0], item[1]
             if kept_tok and a < kept_tok[-1][1]:
                 continue
-            while j < nj and kept_json[j][1] <= a:
+            while j < nj and j_cov[j][1] <= a:
                 j += 1
-            if j < nj and kept_json[j][0] < b:
+            if j < nj and j_cov[j][0] < b:
                 continue
             kept_tok.append(item)
     if not kept_json:
@@ -2087,7 +2097,7 @@ def user_option_spans(text):
     json_spans, json_occs = _json_user_option_spans(text) if '"' in text else ([], [])
     token_spans, token_occs = _scan_user_options_recursive(text, depth=0)
     legacy_spans = _legacy_user_option_spans(text)
-    return _merge_user_option_spans(json_spans, token_spans, legacy_spans, json_occs + token_occs)
+    return _merge_user_option_spans(json_spans, token_spans, legacy_spans, json_occs + token_occs, json_occs)
 
 
 def mask_user_options(text, mark):

@@ -1426,6 +1426,48 @@ class LinuxModuleTests(_LinuxCase):
                     self.assertNotIn(marker, non_k, f"{marker} leaked in md ({form})")
                     self.assertNotIn(marker, xml_all, f"{marker} leaked in XLSX XML ({form})")
 
+    def test_issue_94_json_argv_exempt_values_spaced_and_compact_unchanged_and_idempotent(self):
+        from voyager import pivot_graph
+        from voyager.analyzers.incident import creds as cr, evidence as ev_mask
+
+        exempt_arrays = (
+            (["example", "-u", "1000:1000"], True),
+            (["example", "-u", "alice:****"], True),
+            (["example", "-u", "alice:REDACTED"], True),
+            (["example", "--user=1000:1000"], False),
+            (["example", "--user=alice:****"], True),
+        )
+        for arr, check_ev_mask in exempt_arrays:
+            for seps in ((", ", ": "), (",", ":")):
+                raw = json.dumps(arr, separators=seps)
+                with self.subTest(raw=raw):
+                    self.assertEqual(cr.collect(raw), [], f"spurious candidate for {raw}")
+                    self.assertEqual(pivot_graph.user_option_spans(raw), [], f"spurious spans for {raw}")
+                    r1 = pivot_graph.redact(raw)
+                    self.assertEqual(r1, raw)
+                    self.assertEqual(json.loads(r1), arr)
+                    self.assertEqual(pivot_graph.redact(r1), r1)
+                    if check_ev_mask:
+                        m1 = ev_mask.mask(raw)
+                        self.assertEqual(m1, raw)
+                        self.assertEqual(json.loads(m1), arr)
+                        self.assertEqual(ev_mask.mask(m1), m1)
+
+        # Masking a real secret in default-spaced and compact JSON argv stays valid JSON and is idempotent on pass 2
+        for seps in ((", ", ": "), (",", ":")):
+            raw_sec = json.dumps(["example", "-u", "alice:MarkerF"], separators=seps)
+            with self.subTest(idempotent_secret=raw_sec):
+                m1 = ev_mask.mask(raw_sec)
+                self.assertNotIn("MarkerF", m1)
+                self.assertEqual(json.loads(m1), ["example", "-u", "alice:****"])
+                self.assertEqual(ev_mask.mask(m1), m1)
+                self.assertEqual(cr.collect(m1), [])
+                r1 = pivot_graph.redact(raw_sec)
+                self.assertNotIn("MarkerF", r1)
+                self.assertEqual(json.loads(r1), ["example", "-u", "alice:REDACTED"])
+                self.assertEqual(pivot_graph.redact(r1), r1)
+                self.assertEqual(cr.collect(r1), [])
+
 
 if __name__ == "__main__":
     unittest.main()
