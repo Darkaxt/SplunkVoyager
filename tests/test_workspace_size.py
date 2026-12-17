@@ -5,6 +5,7 @@ from contextlib import closing
 
 import pytest
 
+from voyager import published
 from voyager.analyzers import incident
 from voyager.analyzers.incident import workspace
 from voyager.analyzers.incident.workspace import store
@@ -33,7 +34,7 @@ def test_large_report_finishes_with_proof_and_workbook(tmp_path, monkeypatch):
     assert bundle["snap"] == workspace.read(ed)
     assert bundle["creds"] == workspace.read_creds(ed)
     assert bundle["report"] == workspace.read_report(ed) == incident.body_of(
-        (ed / "incident_report.html").read_text(encoding="utf-8"))
+        published.path(ed, "incident_report.html").read_text(encoding="utf-8"))
 
     # The proof-free fallback must also handle an oversized report without claiming the old proof.
     from voyager.analyzers.incident import behaviour
