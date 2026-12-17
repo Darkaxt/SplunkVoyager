@@ -1,6 +1,9 @@
 import json
 from types import SimpleNamespace
 
+import pytest
+import requests
+
 from app.services.workbench import core, jobs
 from voyager import updater, voyager_settings
 from voyager.sources.store import open_sources
@@ -9,32 +12,37 @@ from voyager.sources.store import open_sources
 class Issues:
     def __init__(self):
         self.repo = "owner/shapes"
+        self.base = "https://example.com"
+        self.title = ""
         self.body = ""
         self.writes = []
         self.private = True
         self.fail = False
 
-    def repo_info(self):
-        return {"id": 71, "private": self.private}
+    def repo_info(self, *, strict=False):
+        return {"id": 71, "full_name": self.repo, "private": self.private}
 
-    def issue_numbers(self):
-        return {self.body.split("<!-- splunktego:")[1].split()[0]: 12} if self.body else {}
+    def issues(self, *, strict=False):
+        return [self.issue_info(12, strict=strict)] if self.body else []
 
-    def issue_info(self, number):
+    def issue_info(self, number, *, strict=False):
         assert number == 12
-        return {"number": number, "body": self.body}
+        return {"number": number, "title": self.title, "body": self.body,
+                "repository_url": f"{self.base}/repos/{self.repo}"}
 
-    def create_issue(self, title, body):
+    def create_issue_info(self, title, body, *, strict=False):
         if self.fail:
             raise ConnectionError("https://example.com/private")
+        self.title = title
         self.body = body
         self.writes.append(("create", 12))
-        return 12
+        return self.issue_info(12, strict=strict)
 
-    def edit_issue(self, number, body):
+    def edit_issue(self, number, body, *, strict=False):
         assert number == 12
         self.body = body
         self.writes.append(("edit", number))
+        return self.issue_info(number, strict=strict)
 
 
 def test_status_is_sanitised_and_one_issue_is_edited_in_place(tmp_path, monkeypatch):
@@ -124,3 +132,147 @@ def test_status_fails_closed_and_logs_only_the_exception_class(tmp_path, monkeyp
     bridge.tick(gh=gh, now=3702, log=messages.append)
     assert gh.writes == [] and any("ConnectionError" in msg for msg in messages)
     assert all("example.com" not in msg for msg in messages)
+
+
+class OfflineIssues(requests.adapters.BaseAdapter):
+    repo_url = "https://example.com/repos/owner/shapes"
+
+    def __init__(self):
+        self.rows = {}
+        self.requests = []
+        self.private = True
+        self.flip_on_list = False
+        self.redirect = False
+
+    def issue(self, number, title, body):
+        return {"number": number, "title": title, "body": body, "repository_url": self.repo_url}
+
+    def send(self, request, **kwargs):
+        url, method = request.url.split("?", 1)[0], request.method
+        self.requests.append((method, url))
+        response = requests.Response()
+        response.request = request
+        response.url = request.url
+        response.status_code = 200
+        if url == self.repo_url:
+            data = {"id": 71, "full_name": "owner/shapes", "private": self.private}
+        elif url == self.repo_url + "/issues" and method == "GET":
+            data = list(self.rows.values())
+            if self.flip_on_list:
+                self.private = False
+        elif url == self.repo_url + "/issues" and method == "POST":
+            data = self.issue(12, **json.loads(request.body))
+            self.rows[12] = data
+        elif self.redirect and url == self.repo_url + "/issues/12":
+            response.status_code = 307
+            response.headers["Location"] = "https://example.com/repos/owner/other/issues/12"
+            data = {}
+        elif url.endswith("/issues/12") or url.endswith("/issues/7"):
+            data = self.rows[int(url.rsplit("/", 1)[1])]
+            if method == "PATCH":
+                data.update(json.loads(request.body))
+        else:
+            raise AssertionError((method, url))
+        response._content = json.dumps(data).encode()
+        return response
+
+    def close(self):
+        pass
+
+
+@pytest.fixture
+def offline(tmp_path, monkeypatch):
+    from app.services.workbench.status import StatusBridge
+    from voyager.sources.github import GitHub
+
+    root = tmp_path / "investigations"
+    monkeypatch.setattr(core, "INV_ROOT", root)
+    monkeypatch.setattr(updater, "running_version", lambda: {"sha": "abcdef123456"})
+    monkeypatch.setattr(updater, "status", {})
+    monkeypatch.setattr(voyager_settings, "SETTINGS_PATH", tmp_path / "settings.json")
+    voyager_settings.save({"source_repo": "owner/shapes", "posting_enabled": True})
+    store = open_sources(tmp_path)
+    try:
+        marker = f'<!-- splunktego:{store.pseudonym("status", "installation")} -->'
+    finally:
+        store.close()
+    gh = GitHub("owner/shapes", "fixture", base="https://example.com")
+    transport = OfflineIssues()
+    gh.s.mount("https://", transport)
+    return StatusBridge(), gh, transport, marker, root
+
+
+@pytest.mark.parametrize("title,prefix", [("Feedback", ""), ("Splunktego status", "Feedback\n")])
+def test_discovery_ignores_copied_marker(offline, title, prefix):
+    bridge, gh, transport, marker, _ = offline
+    body = f"{prefix}{marker}\nUnrelated text"
+    transport.rows[7] = transport.issue(7, title, body)
+    bridge.tick(gh=gh, now=100)
+    assert transport.rows[7]["body"] == body
+    assert transport.rows[12]["body"].splitlines()[0] == marker
+
+
+@pytest.mark.parametrize("mismatch", ["redirect", "repository", "number"])
+def test_cached_issue_cannot_redirect_or_change_identity(offline, mismatch):
+    bridge, gh, transport, _, _ = offline
+    bridge.tick(gh=gh, now=100)
+    transport.requests.clear()
+    if mismatch == "redirect":
+        transport.redirect = True
+    elif mismatch == "repository":
+        transport.rows[12]["repository_url"] = "https://example.com/repos/owner/other"
+    else:
+        transport.rows[12]["number"] = 7
+    updater.status.update(checked="2026-12-17T10:00:00Z")
+    bridge.tick(gh=gh, now=130)
+    assert all("/other/" not in url and method not in {"PATCH", "POST"} for method, url in transport.requests)
+
+
+def test_creation_rechecks_privacy_after_discovery(offline):
+    bridge, gh, transport, _, _ = offline
+    transport.flip_on_list = True
+    bridge.tick(gh=gh, now=100)
+    assert "/issues" in transport.requests[1][1]
+    assert all(method != "POST" for method, _ in transport.requests)
+
+
+def _record_job(root, name, **record):
+    case = root / "case"
+    path = case / "jobs" / name / "job.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    (case / "investigation.json").write_text("{}")
+    path.write_text(json.dumps(record))
+    return path.parent
+
+
+def test_compaction_uses_jobs_outcome_and_never_guesses_error_class(offline):
+    bridge, gh, transport, _, root = offline
+    compact = _record_job(root, "compact-2", kind="compact", status="failed", rc=1, ended="2026-12-17T10:00:00Z")
+    bridge.tick(gh=gh, now=100)
+    assert "Last job: failed" in transport.rows[12]["body"]
+    assert "Last failure class" not in transport.rows[12]["body"]
+    (compact / "outcome.json").write_text('{"status":"stopped"}')
+    bridge.tick(gh=gh, now=3701)
+    body = transport.rows[12]["body"]
+    assert "Last job: stopped" in body
+    assert "Last failure class" not in body
+
+
+def test_vanished_runner_without_end_supersedes_older_success(offline, monkeypatch):
+    bridge, gh, transport, _, root = offline
+    _record_job(root, "network-1", kind="network", status="done", ended="2026-12-17T09:00:00Z")
+    _record_job(root, "network-2", kind="network", status="running", started="2026-12-17T10:00:00Z", pid=1)
+    monkeypatch.setattr(jobs, "_shown_alive", lambda *_: True)
+    bridge.tick(gh=gh, now=1797501660)
+    assert "Last job: ok" in transport.rows[12]["body"]
+    monkeypatch.setattr(jobs, "_shown_alive", lambda *_: False)
+    bridge.tick(gh=gh, now=1797501690)
+    assert "Last job: failed; end unknown" in transport.rows[12]["body"]
+
+
+def test_cache_does_not_retain_completed_job_arguments(offline):
+    bridge, gh, _, _, root = offline
+    _record_job(root, "entities-1", kind="entities", status="done", ended="2026-12-17T09:00:00Z",
+                steps=[{"argv": ["private-large-argument" * 512]}])
+    bridge.tick(gh=gh, now=100)
+    assert "private-large-argument" not in repr(bridge._records)

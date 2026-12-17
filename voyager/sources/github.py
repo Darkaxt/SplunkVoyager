@@ -63,7 +63,9 @@ class GitHub:
             self.s.proxies = {"http": p, "https": p}
             self.s.trust_env = False                       # the configured proxy, not the environment's
 
-    def _call(self, method, path, **kw):
+    def _call(self, method, path, *, strict=False, **kw):
+        if strict:
+            kw["allow_redirects"] = False
         for _ in range(4):
             try:
                 r = self.s.request(method, self.base + path, timeout=TIMEOUT_S, **kw)
@@ -82,6 +84,8 @@ class GitHub:
                         raise PostError(f"rate limited: GitHub asks to wait {wait} s", stop=True, status=r.status_code)
                     self.sleep(wait)
                     continue
+            if strict and not 200 <= r.status_code < 300 and r.status_code < 400:
+                raise PostError("unexpected GitHub response", status=r.status_code)
             if r.status_code >= 400:
                 raise self._error(r.status_code, self._reason(r))
             try:
@@ -131,33 +135,39 @@ class GitHub:
                 407: PostError("proxy credentials rejected", stop=True, status=407)}.get(
             status, PostError(f"GitHub error {status}", status=status))
 
-    def repo_info(self):
-        return self._call("GET", f"/repos/{self.repo}")
+    def repo_info(self, *, strict=False):
+        return self._call("GET", f"/repos/{self.repo}", strict=strict)
+
+    def issues(self, *, strict=False):
+        for page in range(1, sys.maxsize):
+            rows = self._call("GET", f"/repos/{self.repo}/issues", strict=strict, params={
+                "state": "all", "sort": "created", "direction": "asc", "per_page": PAGE, "page": page})
+            if strict and not isinstance(rows, list):
+                raise PostError("invalid GitHub issue listing")
+            rows = rows or []
+            yield from (row for row in rows if isinstance(row, dict) and "pull_request" not in row)
+            if len(rows) < PAGE:
+                return
 
     def issue_numbers(self) -> dict:
-        """Pseudonym -> number of its oldest issue, open or closed, by listing the repository's issues. Not the
-        search API: it answers 422 to a token that may read the repository but not search it (shapes issue 1)."""
-        found, page = {}, 1
-        while True:
-            rows = self._call("GET", f"/repos/{self.repo}/issues", params={
-                "state": "all", "sort": "created", "direction": "asc", "per_page": PAGE, "page": page}) or []
-            for it in rows:
-                if not isinstance(it, dict) or "pull_request" in it:
-                    continue
-                for ps in _MARKER.findall(it.get("body") or ""):
-                    found.setdefault(ps, int(it["number"]))
-            if len(rows) < PAGE:
-                return found
-            page += 1
+        """Pseudonym -> number of its oldest issue, open or closed. The search API needs additional access."""
+        found = {}
+        for it in self.issues():
+            for ps in _MARKER.findall(it.get("body") or ""):
+                found.setdefault(ps, int(it["number"]))
+        return found
+
+    def create_issue_info(self, title: str, body: str, *, strict=False):
+        return self._call("POST", f"/repos/{self.repo}/issues", strict=strict, json={"title": title, "body": body})
 
     def create_issue(self, title: str, body: str) -> int:
-        return int(self._call("POST", f"/repos/{self.repo}/issues", json={"title": title, "body": body})["number"])
+        return int(self.create_issue_info(title, body)["number"])
 
-    def edit_issue(self, number: int, body: str):
-        self._call("PATCH", f"/repos/{self.repo}/issues/{int(number)}", json={"body": body})
+    def edit_issue(self, number: int, body: str, *, strict=False):
+        return self._call("PATCH", f"/repos/{self.repo}/issues/{int(number)}", strict=strict, json={"body": body})
 
-    def issue_info(self, number: int) -> dict:
-        return self._call("GET", f"/repos/{self.repo}/issues/{int(number)}") or {}
+    def issue_info(self, number: int, *, strict=False) -> dict:
+        return self._call("GET", f"/repos/{self.repo}/issues/{int(number)}", strict=strict) or {}
 
     def labels(self, number: int) -> list:
         return [str(x.get("name")) for x in self.issue_info(number).get("labels") or [] if isinstance(x, dict)]

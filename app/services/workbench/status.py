@@ -14,6 +14,7 @@ from voyager.sources.store import open_sources
 from . import core, investigations, jobs, sources
 
 INTERVAL = 3600  # same as the beacon; progress/storage alone do not trigger intermediate writes
+TITLE = "Splunktego status"
 BUSY = {"queued", "waiting", "running"}
 OUTCOME = {"done": "ok", "failed": "failed", "stopped": "stopped", "interrupted": "failed"}
 KINDS = {"entities", "network", "reanalysis", "compact", "discard", "rebuild", "structure"}
@@ -34,11 +35,20 @@ def _job_fields(record):
     state = record.get("status")
     kind = record.get("kind")
     failure = record.get("error_class")
-    if failure not in ERROR_CLASSES:
-        failure = ("InterruptedError" if state == "interrupted" else
-                   "CalledProcessError" if record.get("rc") else "unknown")
     return (kind if kind in KINDS else "job", state, _utc(record.get("started")),
-            _utc(record.get("ended")), failure)
+            _utc(record.get("ended")), failure if failure in ERROR_CLASSES else None)
+
+
+def _status_fields(raw):
+    """Keep only status fields; active jobs also need runner identity and manifest references for live progress."""
+    keys = ("kind", "status", "started", "ended", "error_class", "created", "queued_at")
+    record = {key: raw[key] for key in keys if key in raw}
+    if raw.get("status") in BUSY:
+        live = ("pid", "pid_ctime", "runner", "runner_ctime", "runner_worker", "runner_worker_ctime",
+                "step", "step_started", "waiting_for_results", "waiting_for_compaction")
+        record.update((key, raw[key]) for key in live if key in raw)
+        record["steps"] = [{"name": "", "progress": step.get("progress", [])} for step in raw.get("steps", [])]
+    return record
 
 
 def _counts(progress):
@@ -79,9 +89,10 @@ class StatusBridge:
         self._storage = "Storage: unknown"
         self._update = {}
         self._records = {}
+        self._unfinished_end = {}
 
-    def _cases(self):
-        cases, records = {}, {}
+    def _cases(self, now):
+        cases, records, unfinished_end = {}, {}, {}
         for meta in core.INV_ROOT.glob("*/investigation.json"):
             case = meta.parent
             rec = archive.frozen(case)
@@ -93,14 +104,18 @@ class StatusBridge:
                     continue
                 stamp = (st.st_mtime_ns, st.st_size)
                 cached = self._records.get(path)
-                raw = cached[1] if cached is not None and cached[0] == stamp else core._read(path, {})
-                if not raw:
-                    continue
+                if cached is not None and cached[0] == stamp:
+                    raw = cached[1]
+                else:
+                    parsed = core._read(path, {})
+                    if not parsed:
+                        continue
+                    raw = _status_fields(parsed)
                 records[path] = (stamp, raw)
-                if raw.get("status") in BUSY:
-                    # Liveness and progress can change even when the runner hasn't rewritten job.json.
+                if raw.get("status") in BUSY or raw.get("kind") == "compact":
+                    # Liveness, progress and Compact's separate outcome may change without a job.json rewrite.
                     current = jobs.job_status(case, path.parent.name, tail=0, record=raw)
-                    fields = _job_fields(current)
+                    fields = _job_fields({**current, "error_class": raw.get("error_class")})
                     kind, status, start, _, _ = fields
                     if status in BUSY:
                         step = _counts(current.get("stage")) or _counts(current.get("progress"))
@@ -112,8 +127,14 @@ class StatusBridge:
                 kind, status, _, end, error = fields
                 if rec and rec.get("job") == path.parent.name:
                     archive_job = status
-                if status in OUTCOME and end != "unknown":
-                    candidate = (end, path.parent.name, OUTCOME[status])
+                if status in OUTCOME:
+                    rank = end
+                    if end == "unknown":
+                        key = (path, stamp)
+                        # Use observed disappearance for ordering only; the true end time is not known.
+                        rank = unfinished_end[key] = self._unfinished_end.get(
+                            key, _utc(now if raw.get("status") in BUSY else st.st_mtime))
+                    candidate = (rank, path.parent.name, OUTCOME[status], end)
                     if latest is None or candidate > latest:
                         latest = candidate
                     if OUTCOME[status] == "failed" and (failure is None or candidate > failure[0]):
@@ -125,50 +146,67 @@ class StatusBridge:
             else:
                 state = "waiting" if active and not any(a[1] == "running" for a in active) else "active"
             cases[case.name] = (state, sorted(active), latest, failure)
-        self._records = records
+        self._records, self._unfinished_end = records, unfinished_end
         return cases
 
     def _render(self, store, update_line, cases):
         # The store's installation-specific pseudonym key distinguishes different installs in the same repository.
         marker = store.pseudonym("status", "installation")
-        lines = [f"<!-- splunktego:{marker} -->", "# Splunktego status", update_line, self._storage]
+        lines = [f"<!-- splunktego:{marker} -->", f"# {TITLE}", update_line, self._storage]
         named = sorted((store.pseudonym("investigation", slug), fields) for slug, fields in cases.items())
         for ps, (state, active, last, failure) in named:
             lines.append(f"\n## {ps}: {state}")
             for kind, status, start, progress in active:
                 lines.append(f"- {kind}: {status}; start {start}{progress}")
             if last:
-                lines.append(f"- Last job: {last[2]}; end {last[0]}")
-            if failure:
+                lines.append(f"- Last job: {last[2]}; end {last[3]}")
+            if failure and failure[1]:
                 lines.append(f"- Last failure class: {failure[1]}")
         return marker, "\n".join(lines)
 
     def _send(self, gh, repo, marker, content, now):
-        if gh.repo_info().get("private") is not True:
-            raise github.PostError("private repository required")
+        expected = f"{gh.base}/repos/{repo}".lower()
+        first_line = f"<!-- splunktego:{marker} -->"
+
+        def matches(row):
+            body = row.get("body")
+            return (row.get("title") == TITLE and isinstance(body, str)
+                    and body.partition("\n")[0].removesuffix("\r") == first_line)
+
+        def issue_number(row):
+            number = row.get("number")
+            if (not matches(row) or "pull_request" in row or type(number) is not int or number <= 0
+                    or str(row.get("repository_url", "")).lower() != expected):
+                raise github.PostError("status issue identity mismatch")
+            return number
+
+        def private_repo():
+            info = gh.repo_info(strict=True) or {}
+            repo_id = info.get("id")
+            if (info.get("private") is not True or str(info.get("full_name", "")).lower() != repo.lower()
+                    or type(repo_id) is not int or repo_id <= 0):
+                raise github.PostError("private repository required")
+            return repo_id
+
+        repo_id = private_repo()
         if self._issue is None:
-            self._issue = gh.issue_numbers().get(marker)
+            self._issue = next((issue_number(row) for row in gh.issues(strict=True) if matches(row)), None)
         if self._issue is not None:
-            try:
-                previous = gh.issue_info(self._issue).get("body") or ""
-            except github.PostError as e:
-                if e.status != 404:
-                    raise
-                previous = ""
-            if f"<!-- splunktego:{marker} -->" not in previous.splitlines():
-                self._issue = None
-                raise github.PostError("status issue marker missing")
-            if _hash(_without_stamp(previous)) == _hash(content):
+            row = gh.issue_info(self._issue, strict=True)
+            if issue_number(row) != self._issue:
+                raise github.PostError("status issue number mismatch")
+            if _hash(_without_stamp(row["body"])) == _hash(content):
                 return self._issue
-        # A settings change during discovery/preflight takes effect before any write. A request already in flight
-        # cannot safely be cancelled or replayed.
+        body = f"{content}\n\nAs of: {_utc(now)}\n"
+        # Discovery can take multiple requests; recheck privacy immediately before the final settings/read-write edge.
+        if private_repo() != repo_id:
+            raise github.PostError("status repository identity changed")
         if _enabled(voyager_settings.load()) != repo:
             return None
-        body = f"{content}\n\nAs of: {_utc(now)}\n"
         if self._issue is None:
-            self._issue = gh.create_issue("Splunktego status", body)
-        else:
-            gh.edit_issue(self._issue, body)
+            self._issue = issue_number(gh.create_issue_info(TITLE, body, strict=True) or {})
+        elif issue_number(gh.edit_issue(self._issue, body, strict=True) or {}) != self._issue:
+            raise github.PostError("status issue number mismatch")
         return self._issue
 
     def tick(self, *, gh=None, now=None, log=None):
@@ -193,7 +231,7 @@ class StatusBridge:
                 finally:
                     updater._lock.release()
             update_line = _update_line(settings, self._update)
-            cases = self._cases()
+            cases = self._cases(now)
             # Progress is sampled on a state change or the hourly tick, not on every counter increment.
             event = (update_line, {slug: (state, tuple(a[:3] for a in active), last, failure)
                                    for slug, (state, active, last, failure) in cases.items()})
@@ -221,6 +259,7 @@ class StatusBridge:
                 self._event, self._hash = event, digest
                 return self._issue
         except Exception as e:  # noqa: BLE001 - publisher failure never escapes, and text can contain secrets
+            self._issue = None
             self._retry_at = now + INTERVAL
             log(f"Status not sent ({type(e).__name__})")
         finally:
