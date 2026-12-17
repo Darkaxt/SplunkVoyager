@@ -57,9 +57,16 @@ OBS_TABLES = ("""CREATE TABLE IF NOT EXISTS an_obs(
               """CREATE TABLE IF NOT EXISTS an_short(
     analyzer TEXT NOT NULL, run TEXT NOT NULL, n INTEGER NOT NULL, held INTEGER NOT NULL, got INTEGER NOT NULL,
     PRIMARY KEY (analyzer, run, n)) WITHOUT ROWID""",
+              # what a window read again (a top-up) could not confirm of what it held (#148, #149): "short" (fewer
+              # records than it held), "multiplicity" (held observations not found again: other records, not
+              # always fewer), "failed" (the module failed in the top-up; n = 0: the whole run). held/got: the
+              # counts compared, when there are counts. What was held is always kept; these say so in coverage
+              """CREATE TABLE IF NOT EXISTS an_gap(
+    analyzer TEXT NOT NULL, run TEXT NOT NULL, n INTEGER NOT NULL, kind TEXT NOT NULL, held INTEGER, got INTEGER,
+    PRIMARY KEY (analyzer, run, n, kind)) WITHOUT ROWID""",
               # the investigation's key for scoped references (scoped()): random, made once, never leaves mapper.db
               "CREATE TABLE IF NOT EXISTS an_key(id INTEGER PRIMARY KEY CHECK (id = 1), k BLOB NOT NULL)")
-MODULE_TABLES = ("an_obs", "an_cov", "an_win", "an_wcov", "an_short")       # rows per run; an_evidence goes with the last citation
+MODULE_TABLES = ("an_obs", "an_cov", "an_win", "an_wcov", "an_short", "an_gap")       # rows per run; an_evidence goes with the last citation
 UNREAD = {"error": "a family failed on it", "oversized": "too large to decode",
           "not_read": "in a format no family reads",     # not_read: only for a module whose unread_hint it matched
           # observe() said so of its own record

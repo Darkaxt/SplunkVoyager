@@ -410,10 +410,14 @@ class _Sink(WindowSink):
 
     def _window_share(self, con, run, w, a):
         """One typed module's rows of the window `w` that it measured before (read again: a top-up, a newer
-        selection) are replaced by this reading, never added to it: its observations in the window's time and its
-        share of the counts. A reading with fewer records than the window held (events aged out of the index) drops
-        only what it found again, so nothing held is lost. A store from before the per-window shares (an_wcov) has
-        the pull's counts unsplit: the first window read again takes the whole unsplit remainder."""
+        selection) are merged with this reading, never added twice and never lost (#148): each observation (its
+        kind, event, references, citation and body) is kept as often as the most either reading had it, so what the
+        reading found again is not doubled, an event seen only now is kept, and what was held stays even when it was
+        not found again. Its share of the counts is replaced only when the reading matched what was held without a
+        loss (every held observation found again, no fewer records, nothing unread, the window's time its own);
+        otherwise each count keeps the larger of the two. What the reading did not confirm is a gap (an_gap: "short",
+        "multiplicity"). A store from before the per-window shares (an_wcov) has the pull's counts unsplit: the
+        first window read again takes the whole unsplit remainder as what it held."""
         n = int(w["n"])
         snap = {k[1:]: c for k, c in self._cov_snap.items() if k[0] == a.name}
         cur = {(f, et, v): c for f, et, v, c in con.execute(
@@ -424,8 +428,7 @@ class _Sink(WindowSink):
         if con.execute("SELECT 1 FROM an_win WHERE analyzer = ? AND run = ? AND n = ?", (a.name, run, n)).fetchone():
             rows = con.execute("SELECT family, event_type, view, cnt FROM an_wcov WHERE analyzer = ? AND run = ? "
                                "AND n = ?", (a.name, run, n)).fetchall()
-            split = bool(rows)
-            if split:
+            if rows:
                 old = {(f, et, v): c for f, et, v, c in rows if v}
             else:
                 done = Counter()
@@ -435,12 +438,24 @@ class _Sink(WindowSink):
                 old = {k: c - done[k] for k, c in snap.items() if c - done[k] > 0}
             held = con.execute("SELECT records FROM pull_window WHERE run = ? AND n = ?", (run, n)).fetchone()
             short = held is not None and held[0] is not None and getattr(self, "records", held[0]) < held[0]
+            had, found = self._merge(con, run, w, a)
+            gaps = []
             if short:
+                gaps.append(("short", int(held[0]), int(self.records)))
+            if found < had:
+                gaps.append(("multiplicity", had, found))
+            con.execute("DELETE FROM an_gap WHERE analyzer = ? AND run = ? AND n = ? AND kind IN ('short', "
+                        "'multiplicity')", (a.name, run, n))
+            con.executemany("INSERT INTO an_gap VALUES (?,?,?,?,?,?)", [(a.name, run, n, *g) for g in gaps])
+            if short:           # read by coverage until the gaps are (A2); kept for stores read by older code
                 con.execute("INSERT OR REPLACE INTO an_short VALUES (?,?,?,?,?)",
                             (a.name, run, n, int(held[0]), int(self.records)))
             else:
                 con.execute("DELETE FROM an_short WHERE analyzer = ? AND run = ? AND n = ?", (a.name, run, n))
-            if short and split:
+            unread = any(k[2] in _analyzers.base.UNREAD for k in new)
+            shared = con.execute("SELECT 1 FROM pull_window WHERE run = ? AND n != ? AND earliest < ? AND latest > ?",
+                                 (run, n, w["latest"], w["earliest"])).fetchone() is not None
+            if gaps or unread or shared:
                 final = {k: max(old.get(k, 0), new.get(k, 0)) for k in set(old) | set(new)}
             con.executemany("UPDATE an_cov SET n = n + ? WHERE analyzer = ? AND run = ? AND family = ? AND "
                             "event_type = ? AND view = ?",
@@ -448,21 +463,42 @@ class _Sink(WindowSink):
                              for k in set(old) | set(new) if final.get(k, 0) - old.get(k, 0) - new.get(k, 0)])
             con.execute("DELETE FROM an_cov WHERE analyzer = ? AND run = ? AND n <= 0 AND view != 'failed'",
                         (a.name, run))
-            same = ("" if not short else
-                    " AND EXISTS (SELECT 1 FROM an_obs x WHERE x.rowid > ? AND x.analyzer = an_obs.analyzer AND "
-                    "x.run = an_obs.run AND x.kind = an_obs.kind AND x.eid = an_obs.eid AND x.ref IS an_obs.ref AND "
-                    "x.view IS an_obs.view AND x.principal IS an_obs.principal AND x.session IS an_obs.session AND "
-                    "x.request IS an_obs.request AND x.object IS an_obs.object AND x.cites = an_obs.cites AND "
-                    "x.body IS an_obs.body)")
-            where = ("analyzer = ? AND run = ? AND rowid <= ? AND t >= ? AND t < ?" + same)
-            args = (a.name, run, self._obs_mark, w["earliest"], w["latest"]) + ((self._obs_mark,) if short else ())
-            cited = [e for (e,) in con.execute("SELECT DISTINCT eid FROM an_obs WHERE cites = 1 AND " + where, args)]
-            con.execute("DELETE FROM an_obs WHERE " + where, args)
-            con.executemany("DELETE FROM an_evidence WHERE eid = ? AND NOT EXISTS (SELECT 1 FROM an_obs WHERE eid = ? "
-                            "AND cites = 1)", [(e, e) for e in cited])
         con.execute("DELETE FROM an_wcov WHERE analyzer = ? AND run = ? AND n = ?", (a.name, run, n))
         con.executemany("INSERT INTO an_wcov VALUES (?,?,?,?,?,?,?)",
                         [(a.name, run, n, "", "", "", 0)] + [(a.name, run, n, *k, c) for k, c in final.items() if c])
+
+    _IDENT = "kind, eid, ref, view, principal, session, request, object, cites, body"
+
+    def _merge(self, con, run, w, a):
+        """#148: the module's observations of the window `w` it held (kept before this window's mark, in its time)
+        and the ones this reading kept (after the mark), compared by identity on disk (temp tables, one window at a
+        time): each identity is kept as often as the most either reading had it, so the reading's own copies of
+        what was held go and nothing held does. Returns (held observations, how many of them were found again)."""
+        ident = self._IDENT
+        on = " AND ".join(["h.eid = x.eid", "h.kind = x.kind", "h.cites = x.cites"]
+                          + [f"h.{c} IS x.{c}" for c in ("ref", "view", "principal", "session", "request", "object",
+                                                        "body")])
+        for t in ("topup_held", "topup_got"):
+            con.execute(f"CREATE TEMP TABLE IF NOT EXISTS {t} (kind TEXT, eid BLOB, ref BLOB, view TEXT, "
+                        f"principal TEXT, session TEXT, request TEXT, object TEXT, cites INTEGER, body TEXT, "
+                        f"n INTEGER)")
+            con.execute(f"CREATE INDEX IF NOT EXISTS temp.{t}_eid ON {t} (eid, kind)")
+            con.execute(f"DELETE FROM temp.{t}")
+        mark = self._obs_mark or 0
+        con.execute(f"INSERT INTO temp.topup_held SELECT {ident}, count(*) FROM an_obs WHERE analyzer = ? AND run = ? "
+                    f"AND rowid <= ? AND t >= ? AND t < ? GROUP BY {ident}",
+                    (a.name, run, mark, w["earliest"], w["latest"]))
+        con.execute(f"INSERT INTO temp.topup_got SELECT {ident}, count(*) FROM an_obs WHERE rowid > ? AND "
+                    f"+analyzer = ? AND +run = ? GROUP BY {ident}", (mark, a.name, run))
+        had, found = con.execute(f"SELECT coalesce(sum(h.n), 0), coalesce(sum(min(h.n, coalesce(x.n, 0))), 0) "
+                                 f"FROM temp.topup_held h LEFT JOIN temp.topup_got x ON {on}").fetchone()
+        con.execute(f"DELETE FROM an_obs WHERE rowid IN (SELECT x.rid FROM (SELECT rowid AS rid, {ident}, "
+                    f"row_number() OVER (PARTITION BY {ident} ORDER BY rowid) AS k FROM an_obs WHERE rowid > ? AND "
+                    f"+analyzer = ? AND +run = ?) x JOIN temp.topup_held h ON {on} WHERE x.k <= h.n)",
+                    (mark, a.name, run))
+        con.execute("DELETE FROM temp.topup_held")
+        con.execute("DELETE FROM temp.topup_got")
+        return int(had), int(found)
 
     def kept_records(self, w, records):
         """A window read again with fewer records than it held keeps the count it held (what its rows still are)."""
@@ -970,6 +1006,7 @@ class TopUpSink(RawSink):
         self._dispatch()
         self.tags, self.alone = {}, False
         self.key, self.owner = "", None
+        self.failed_now = set()                  # modules that failed in this replay: a gap of their run (#148)
 
     def replay(self, key, owner):
         self.key = str(key)
@@ -1003,12 +1040,49 @@ class TopUpSink(RawSink):
         held = self.con.execute("SELECT records FROM pull_window WHERE run = ? AND n = ?",
                                 (self.run, int(own["n"]))).fetchone()
         self.on_commit(own)
+        self._gaps()
         self.con.execute("INSERT OR REPLACE INTO topup_window VALUES (?,?,?,?,?,?,?)",
                          (self.run, self.key, int(w["n"]), int(own["n"]), held[0] if held else None, int(records),
                           datetime.now().isoformat(timespec="seconds")))
         self.con.execute("COMMIT")
         self.window = None
         self.on_committed(own)
+
+    def _gaps(self):
+        """In the window's transaction: a module that failed in this replay is a gap of its run (n = 0); one that
+        has measured every window of the run at its current selection has none left."""
+        con = self.con
+        con.executemany("INSERT OR IGNORE INTO an_gap VALUES (?,?,0,'failed',NULL,NULL)",
+                        [(a, self.run) for a in sorted(self.failed_now)])
+        for a in self.typed:
+            if a.name not in self.failed_now and not con.execute(
+                    "SELECT 1 FROM pull_window p WHERE p.run = ? AND NOT EXISTS (SELECT 1 FROM an_win x WHERE "
+                    "x.analyzer = ? AND x.run = p.run AND x.n = p.n AND x.ver = ?)",
+                    (self.run, a.name, int(getattr(a, "selection_version", 1)))).fetchone():
+                con.execute("DELETE FROM an_gap WHERE analyzer = ? AND run = ? AND n = 0 AND kind = 'failed'",
+                            (a.name, self.run))
+
+    def _fail(self, a, hook, e):
+        """#148: a module failing in a top-up leaves the replay and takes back only what it kept in this window's
+        reading: what every window held stays, with no failure marker (the pull's own reading stands); its run has
+        a "failed" gap instead, written with the next window's commit (_gaps). The first ingest's _fail is
+        unchanged."""
+        sys.stderr.write(f"analyzer {a.name}: {hook} failed in a top-up ({type(e).__name__}: {e}); "
+                         f"what it held is kept, this reading of it is not\n")
+        self.analyzers = [b for b in self.analyzers if b is not a]
+        self.legacy = [b for b in self.legacy if b is not a]
+        self.typed = [b for b in self.typed if b is not a]
+        self.cov = Counter({k: n for k, n in self.cov.items() if k[0] != a.name})
+        self.failed_now.add(a.name)
+        mark = getattr(self, "_obs_mark", None)
+        if mark is None or not self.con.in_transaction:
+            return
+        con = self.con
+        cited = [x for (x,) in con.execute("SELECT DISTINCT eid FROM an_obs WHERE rowid > ? AND +analyzer = ? AND "
+                                           "+run = ? AND cites = 1", (mark, a.name, self.run))]
+        con.execute("DELETE FROM an_obs WHERE rowid > ? AND +analyzer = ? AND +run = ?", (mark, a.name, self.run))
+        con.executemany("DELETE FROM an_evidence WHERE eid = ? AND NOT EXISTS (SELECT 1 FROM an_obs WHERE eid = ? "
+                        "AND cites = 1)", [(x, x) for x in cited])
 
 
 def topup_sink(cdir, folder, meta, names, case=None):

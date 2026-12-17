@@ -170,6 +170,108 @@ class TopUpSinkTest(_Store):
         self.assertEqual(self.kept(), ["alice", "bob"])
 
 
+class Twice(Typed):
+    """Two observations of one kind from one event (one envelope, two children, the same event id)."""
+    def __init__(self, same=False, **kw):
+        super().__init__(**kw)
+        self.same = same
+
+    def observe(self, con, run, r):
+        for child in (0, 1):
+            self.keep(con, run, r, "seen", {"child": 0 if self.same else child,
+                                            "user": r["fields"].get("target_account")}, cite=True)
+        return True
+
+
+class TopUpAdditive(TopUpSinkTest):
+    """#148: a top-up adds to what each window held, observation by observation (kind, event, references, body),
+    as often as the most either reading had it: what it read again replaces nothing it did not find, an event seen
+    only now is kept, and what was held but not found again is a gap, even when the totals match."""
+
+    def obs(self):
+        return self.q("SELECT kind, body FROM an_obs ORDER BY t, body")
+
+    def gaps(self):
+        return self.q("SELECT analyzer, n, kind, held, got FROM an_gap ORDER BY analyzer, n, kind")
+
+    def test_another_set_of_the_same_size_keeps_what_was_held(self):
+        a, b, c = logon("alice", T0), logon("bob", T0 + 60), logon("carol", T0 + 120)
+        with self.install(self.typed):
+            self.window(W1, [a, b])
+        with self.install(self.typed), mock.patch.object(Typed, "selection_version", 2):
+            self.topup(W1, [b, c], ["typed_t"])
+        self.assertEqual(self.kept(), ["alice", "bob", "carol"])
+        self.assertEqual(self.gaps(), [("typed_t", 1, "multiplicity", 2, 1)])
+        self.assertEqual(self.q("SELECT count(*) FROM an_evidence"), [(3,)])
+
+    def test_an_occurrence_held_and_not_found_again_is_kept(self):
+        a, b = logon("alice", T0), logon("bob", T0 + 60)
+        with self.install(self.typed):
+            self.window(W1, [a, a, b])
+        with self.install(self.typed), mock.patch.object(Typed, "selection_version", 2):
+            self.topup(W1, [a, b], ["typed_t"])
+        self.assertEqual(self.kept(), ["alice", "alice", "bob"])
+        self.assertEqual(self.gaps(), [("typed_t", 1, "multiplicity", 3, 2), ("typed_t", 1, "short", 3, 2)])
+
+    def x(self, sql):
+        con = sqlite3.connect(self.ed / "mapper.db")
+        with con:
+            con.execute(sql)
+        con.close()
+
+    def identical(self, same):
+        a, b = logon("alice", T0), logon("bob", T0 + 60)
+        twice = Twice(same=same)
+        with self.install(twice):
+            self.window(W1, [a, a, b])
+            held = self.obs()
+        with self.install(twice), mock.patch.object(Typed, "selection_version", 2):
+            self.assertTrue(self.topup(W1, [a, a, b], ["typed_t"]))
+        self.assertEqual(len(held), 6)
+        self.assertEqual(self.obs(), held)
+        self.assertEqual(self.gaps(), [])
+
+    def test_an_identical_reading_is_no_gap_and_doubles_nothing(self):
+        self.identical(False)
+
+    def test_identical_children_of_one_event_are_no_gap_either(self):
+        self.identical(True)
+
+    def test_an_event_seen_only_now_is_kept_with_its_proof(self):
+        a, d = logon("alice", T0), logon("dave", T0 + 300)
+        with self.install(self.typed):
+            self.window(W1, [a])
+        with self.install(self.typed), mock.patch.object(Typed, "selection_version", 2):
+            self.topup(W1, [a, d], ["typed_t"])
+        self.assertEqual(self.kept(), ["alice", "dave"])
+        self.assertEqual(self.gaps(), [])
+        self.assertEqual(self.q("SELECT count(*) FROM an_evidence WHERE t = ?", T0 + 300), [(1,)])
+
+    def test_a_module_failing_in_a_top_up_keeps_everything_it_held(self):
+        with self.install(self.typed):
+            self.window(W1, [logon("alice", T0), logon("bob", T0 + 60)])
+            self.window(W2, [logon("carol", T0 + 4000)])
+        held = (self.q("SELECT * FROM an_obs ORDER BY rowid"), self.q("SELECT * FROM an_evidence ORDER BY eid"),
+                self.q("SELECT * FROM an_cov ORDER BY family, event_type, view"))
+        failing = Typed(fail_at=2)
+        with self.install(failing), mock.patch.object(Typed, "selection_version", 2):
+            self.topup(W1, [logon("alice", T0), logon("bob", T0 + 60), logon("erin", T0 + 90)], ["typed_t"])
+        self.assertEqual((self.q("SELECT * FROM an_obs ORDER BY rowid"), self.q("SELECT * FROM an_evidence ORDER BY eid"),
+                          self.q("SELECT * FROM an_cov ORDER BY family, event_type, view")), held)
+        self.assertEqual(self.q("SELECT n, ver FROM an_win ORDER BY n"), [(1, 1), (2, 1)])   # not measured anew
+        self.assertEqual(self.gaps(), [("typed_t", 0, "failed", None, None)])
+
+    def test_a_window_held_by_a_store_without_shares_never_loses_its_counts(self):
+        a, b = logon("alice", T0), logon("bob", T0 + 60)
+        with self.install(self.typed):
+            self.window(W1, [a, b])
+        self.x("DELETE FROM an_wcov")
+        with self.install(self.typed), mock.patch.object(Typed, "selection_version", 2):
+            self.topup(W1, [b], ["typed_t"], records=2)
+        self.assertEqual(self.seen(), 2)
+        self.assertEqual(self.kept(), ["alice", "bob"])
+
+
 class _Group(_Store):
     """A pull of a group search (groups/<gid>/raw/<pull>): what a top-up reads again."""
     def setUp(self):
