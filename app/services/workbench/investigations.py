@@ -728,8 +728,10 @@ def investigation_etag(slug):
                 _stat_into(h, jd / name)
         status = job.get("status")
         if status in ("running", "waiting", "queued"):
-            pid = (job.get("runner_worker") or job.get("runner")) if status == "queued" else job.get("pid")
-            h.update(f"alive|{jid}|{bool(_jobs._alive(pid, jid))}\n".encode())
+            rk = ("runner_worker" if job.get("runner_worker") else "runner") if status == "queued" else "pid"
+            # the shown status's own rule (jobs._shown_alive), so the page's cache key changes when it does
+            alive = _jobs._shown_alive(job.get(rk), jid, job.get(rk + "_ctime"))
+            h.update(f"alive|{jid}|{bool(alive)}\n".encode())
         if status in ("running", "interrupted", "stopped", "waiting") and job.get("steps"):
             st = job["steps"][min(job.get("step", 0), len(job["steps"]) - 1)]
             for g in st.get("progress", []):

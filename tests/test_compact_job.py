@@ -6,13 +6,21 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from unittest import mock
 
 from app.services import workbench as wb
 from tests.test_compact_recovery import _kind_ex_rows, _make_inv
 from voyager import jobrun, storage_compact as sc, updater
+
+
+@contextmanager
+def _runner(alive):
+    """The job's recorded runner is (or is not) running: both the process check and the launch's own rule
+    (jobrun.launch_state, which the shown status uses alone)."""
+    with mock.patch.object(jobrun, "job_process", return_value=alive),             mock.patch.object(jobrun, "launch_state", return_value="ours" if alive else "gone"):
+        yield
 
 
 class CompactJobTests(unittest.TestCase):
@@ -120,7 +128,7 @@ class CompactJobTests(unittest.TestCase):
         jd = self.inv / "jobs" / jid
         jobrun.modify(jd / "job.json", lambda j: j.update(status="running", pid=123))
         slug = self.inv.name
-        with mock.patch.object(wb.core, "inv_dir", return_value=self.inv), mock.patch.object(jobrun, "job_process", return_value=True):
+        with mock.patch.object(wb.core, "inv_dir", return_value=self.inv), _runner(True):
             info = wb.storage_info(slug, summary=True)
             self.assertEqual(info.get("stop_compact"), jid)
             stamp = info["conversion_runs"][0]["discard_preview"]["stamp"]
@@ -167,7 +175,7 @@ class CompactJobTests(unittest.TestCase):
             jobrun.modify(jd / "job.json", lambda j: j.update(status="done", pid=None, rc=0))
 
         with mock.patch.object(wb.core, "INV_ROOT", self.inv.parent), mock.patch.object(wb.jobs, "_spawn", side_effect=spawn), \
-                mock.patch.object(jobrun, "job_process", return_value=True), \
+                _runner(True), \
                 mock.patch.object(sc, "inspect_investigation", return_value={"needs_compaction": True}):
             (result,) = wb.compact_idle_tick(threading.Event())
         self.assertIn("report check before pruning", seen)
@@ -187,7 +195,7 @@ class CompactJobTests(unittest.TestCase):
         jobrun.modify(jd / "job.json", lambda j: j.update(status="running", pid=123))
         updater.holding.set()
         self.addCleanup(updater.holding.clear)
-        with mock.patch.object(wb.core, "INV_ROOT", self.inv.parent), mock.patch.object(jobrun, "job_process", return_value=True):
+        with mock.patch.object(wb.core, "INV_ROOT", self.inv.parent), _runner(True):
             self.assertTrue(wb.compaction_running())
         self.assertEqual(jobrun.read(jd / "yield.json"), {"reason": "an update is waiting"})
 
@@ -225,7 +233,7 @@ class CompactJobTests(unittest.TestCase):
         stop.is_set.return_value = False
         stop.wait.side_effect = wait
         with mock.patch.object(wb.core, "INV_ROOT", self.inv.parent), mock.patch.object(wb.jobs, "_spawn", side_effect=spawn), \
-                mock.patch.object(jobrun, "job_process", return_value=True), \
+                _runner(True), \
                 mock.patch.object(sc, "inspect_investigation", side_effect=inspect):
             (result,) = wb.compact_idle_tick(stop)
         self.assertEqual(result["rounds"], 1, result)
@@ -274,7 +282,7 @@ class CompactJobTests(unittest.TestCase):
         owner = self._interrupt_compact()
         slug = self.inv.name
         with mock.patch.object(wb.core, "INV_ROOT", self.inv.parent), mock.patch.object(wb.core, "inv_dir", return_value=self.inv), \
-                mock.patch.object(jobrun, "job_process", return_value=False), mock.patch.object(wb.jobs, "_spawn") as spawn:
+                _runner(False), mock.patch.object(wb.jobs, "_spawn") as spawn:
             resumed = wb.start_job(slug, owner.name)
             self.assertNotEqual(resumed, owner.name)
             spawn.assert_called_once_with(self.inv / "jobs" / resumed)
@@ -308,7 +316,7 @@ class CompactJobTests(unittest.TestCase):
     def test_interrupted_job_is_visible_and_next_job_recovers_its_undo(self):
         before = _kind_ex_rows(self.inv)
         jd = self._interrupt_compact()
-        with mock.patch.object(jobrun, "job_process", return_value=False):
+        with _runner(False):
             self.assertEqual(wb.job_status(self.inv, jd.name, tail=0)["status"], "interrupted")
             self.assertEqual(_kind_ex_rows(self.inv), 8)
             with mock.patch.object(wb.core, "inv_dir", return_value=self.inv):

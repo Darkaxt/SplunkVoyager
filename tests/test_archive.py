@@ -841,6 +841,36 @@ def test_jobs_show_a_live_runner_that_cannot_be_identified_as_running(root):
         proc.kill()
 
 
+def test_a_runner_with_a_stale_start_time_reads_the_same_in_every_view(root):
+    """#137: a readable process with the job's id but another start time is not this launch: Jobs, the busy check
+    and the archive's live set all say so."""
+    import psutil
+    a = make_case(root, "case-a")
+    jid = "entities-20260101-000000"
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", "jobrun", jid])
+    try:
+        stale = psutil.Process(proc.pid).create_time() - 10
+        add_job(a, jid, "running", pid=proc.pid, pid_ctime=stale)
+        assert wb.jobs._live_jobs(a) == []
+        assert wb.job_status(a, jid, tail=0)["status"] == "interrupted"
+        assert wb.jobs._busy_reason(a) == ""
+    finally:
+        proc.kill()
+
+
+def test_a_confirmed_stop_whose_runner_ended_first_shows_stopped(root):
+    """#137: the user's Stop marker is there and the runner exited before recording an outcome: stopped, as the
+    archive flag says, never interrupted (and nothing is launched again)."""
+    from app.services.workbench import compaction
+    a = make_case(root, "case-a")
+    jd = add_job(a, "compact-20260101-000000", "running", pid=None)
+    jobrun.write(jd / "yield.json", {"reason": compaction.USER_STOP_REASON})
+    assert wb.job_status(a, jd.name, tail=0)["status"] == "stopped"
+    other = add_job(a, "entities-20260101-000001", "running", pid=None)
+    assert wb.job_status(a, other.name, tail=0)["status"] == "interrupted"
+    assert not wb.jobs._spawn.called
+
+
 def test_the_archive_confirmation_names_the_compaction(root):
     make_case(root, "case-a")
     text = " ".join(wb.investigations.impact("case-a", "archive")["lines"]).lower()

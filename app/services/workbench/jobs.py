@@ -345,9 +345,17 @@ def _alive(pid, jid=None):
 
 
 def _shown_alive(pid, jid, started=None):
-    """For the shown status: a runner that cannot be identified (its inspection refused) is not shown interrupted;
-    the same rule as the archive's (jobrun.launch_state)."""
-    return _alive(pid, jid) or (bool(pid) and jobrun.launch_state(pid, jid, started) != "gone")
+    """For the shown status: the archive's rule alone (jobrun.launch_state), so Jobs, the busy check and the
+    archive's live set agree: a runner that cannot be identified is not shown interrupted, and a process whose start
+    time differs from the one recorded at the launch is not this launch."""
+    return bool(pid) and jobrun.launch_state(pid, jid, started) != "gone"
+
+
+def _ended(jd):
+    """The status of a job whose runner is gone without an outcome: stopped when the user's Stop was confirmed (its
+    marker), interrupted otherwise (Resume continues at its step)."""
+    stop = (_read(jd / "yield.json", {}) or {}).get("reason") == _compaction.USER_STOP_REASON
+    return "stopped" if stop else "interrupted"
 
 
 def _progress(job):
@@ -399,10 +407,11 @@ def job_status(d, jid, tail=40):
     rk = "runner_worker" if job.get("runner_worker") else "runner"
     runner = job.get(rk)
     if job.get("status") in ("running", "waiting") and not _shown_alive(job.get("pid"), jid, job.get("pid_ctime")):
-        job["status"] = "interrupted"     # the runner died (reboot, killed): Resume continues at this step
+        job["status"] = _ended(jd)        # the runner died (reboot, killed): Resume continues at this step
     elif job.get("status") == "queued" and runner and not _shown_alive(runner, jid, job.get(rk + "_ctime")):
-        job["status"] = "interrupted"     # its runner ended before it started the job
-        job["error"] = job.get("error") or "The runner ended before starting the job; see the job log."
+        job["status"] = _ended(jd)        # its runner ended before it started the job
+        if job["status"] == "interrupted":
+            job["error"] = job.get("error") or "The runner ended before starting the job; see the job log."
     elif job.get("status") == "queued" and not runner and _age_s(job.get("queued_at")
                                                                   or job.get("created")) > QUEUED_GRACE_S:
         # every job is spawned as it is queued: no runner minutes later (a job queued before Release 6.1, or a

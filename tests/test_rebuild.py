@@ -529,6 +529,7 @@ def test_rebuild_runner_waits_visibly_and_proceeds_on_release(tmp_path, monkeypa
     monkeypatch.setattr(keep_awake, "is_enabled", lambda: False)
     monkeypatch.setattr(jobrun.signal, "signal", mock.Mock())
     monkeypatch.setattr(jobrun, "job_process", lambda pid, _: pid == os.getpid())
+    monkeypatch.setattr(jobrun, "launch_state", lambda pid, _, started=None: "ours" if pid == os.getpid() else "gone")
     launch = mock.Mock()
     launch.return_value.wait.return_value = 0
     monkeypatch.setattr(jobrun.subprocess, "Popen", launch)

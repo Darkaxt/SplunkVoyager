@@ -62,7 +62,7 @@ class PollingEtagTest(unittest.TestCase):
     def setUp(self):
         self.wb._findings_cache.clear()
         self.wb._findings_jobs.clear()
-        patcher = mock.patch.object(self.wb.jobs, "_alive", return_value=True)
+        patcher = mock.patch.object(self.wb.jobs, "_shown_alive", return_value=True)
         self.alive = patcher.start()
         self.addCleanup(patcher.stop)
 

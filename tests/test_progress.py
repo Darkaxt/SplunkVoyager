@@ -141,7 +141,7 @@ class WorkbenchStageTest(unittest.TestCase):
         jobrun.write(self.jd / "job.json", {"id": "network-9", "kind": "network", "title": "t", "status": "running",
                                             "pid": 4242, "step": 0, "step_started": time.time() - 125,
                                             "steps": [{"name": "Splunk stream and analysis", "argv": []}]})
-        alive = unittest.mock.patch.object(self.wb.jobs, "_alive", return_value=True)
+        alive = unittest.mock.patch.object(self.wb.jobs, "_shown_alive", return_value=True)
         alive.start()
         self.addCleanup(alive.stop)
 
