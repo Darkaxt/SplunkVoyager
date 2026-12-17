@@ -108,6 +108,9 @@ Jobs run detached in `voyager.jobrun`; this package creates, queues, launches, s
   `refresh_stale_reports`, the page poll's refresh), the automatic compaction pass, the digest tick and the GitHub
   poster (`post_pending(frozen=...)`: its digest stays pending until Unarchive). The report is not rewritten on a
   version bump while archived.
+- The scoped refresh writes nothing on an archived case: no rebuild need or check mark (`report_scope.flag_rebuild`,
+  `save_rebuilds`, the scope's `report_check.json`), and a report run reaching the publish refuses before its
+  generation folder and again before the pointer moves (`published.begin` / `commit`).
 - Unarchive removes the flag and starts nothing; the next open or action follows the usual rules. The flag is a
   file, so it holds across restarts and updates.
 - Every writer of `investigation.json` (create, edit, the backfill's start time, the archive) and every archive read

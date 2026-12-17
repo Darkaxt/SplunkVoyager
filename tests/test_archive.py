@@ -500,6 +500,53 @@ def test_the_published_report_stays_readable_past_a_stopped_rebuild_checkpoint(r
     assert wb.get_investigation("case-a")["report"] == "entities/incident_report.html"
 
 
+def _archived(root, slug):
+    from voyager import archive
+    d = make_case(root, slug)
+    (d / "entities").mkdir()
+    archive.mark(d, {"at": "2026-01-01T00:00:00", "report_version": None, "token": "t-" + slug})
+    return d
+
+
+def test_an_archived_case_records_no_rebuild_need_nor_check_mark(root):
+    """Scoped refresh on Archive: the store-driven rebuild flag and the scope's marks write nothing while archived."""
+    from voyager import report_scope
+    table = {9001: {"families": {"windows"}, "rebuild": True, "module": "the example module"}}
+    none = {"families": set(), "unread": False, "network": False}
+    with mock.patch.object(report_scope, "mapped_by", return_value=1), \
+            mock.patch.object(report_scope, "_due", return_value=9001), \
+            mock.patch.object(report_scope, "state", return_value="fp"), \
+            mock.patch.object(report_scope, "span", return_value=none), \
+            mock.patch.object(report_scope, "facts", return_value=none):
+        live = make_case(root, "case-live")
+        (live / "entities").mkdir()
+        report_scope.flag_rebuild(live, 9001, table)                 # the same calls write on a live case
+        assert report_scope.skips(live, 9000, 9001, table) is True
+        assert {f.name for f in (live / "entities").iterdir()} == {
+            report_scope.REBUILDS, report_scope.REBUILD_MARK, report_scope.MARKER}
+        a = _archived(root, "case-a")
+        report_scope.flag_rebuild(a, 9001, table)
+        assert report_scope.skips(a, 9000, 9001, table) is True      # read as usual, never marked
+        report_scope.save_rebuilds(a, {"9001": {"version": 9001, "job": None, "state": "needed"}})
+    assert list((a / "entities").iterdir()) == []
+
+
+def test_an_archived_case_publishes_no_report_generation(root):
+    """Scoped refresh on Archive: a report run that reaches the publish of an archived case changes nothing."""
+    from voyager import published
+    a = _archived(root, "case-a")
+    ed = a / "entities"
+    with pytest.raises(RuntimeError):
+        published.begin(ed)
+    assert list(ed.iterdir()) == []
+    g = ed / published.DIR / "g20260101000000-0000abcd"
+    g.mkdir(parents=True)                       # a run that began before the archive
+    (g / "incident_report.html").write_text("<html></html>", encoding="utf-8")
+    with pytest.raises(RuntimeError):
+        published.commit(ed, g)
+    assert not (ed / published.DIR / published.POINTER).exists()
+
+
 def test_a_confirmed_delete_removes_an_archived_case(root):
     a = make_case(root, "case-a")
     with mock.patch.object(wb.investigations, "_after_archive"):

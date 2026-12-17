@@ -8,7 +8,7 @@ import time
 
 from voyager import voyager_settings
 from voyager import common, published, rebuild
-from .core import _case_writer, _keepalive, _keepalive_url, _now, _read, _requests_path, _write, slugify
+from .core import _keepalive, _keepalive_url, _now, _read, _requests_path, _write, slugify
 from . import core as _core, entities as _entities, findings as _findings, jobs as _jobs, summaries as _summaries
 
 

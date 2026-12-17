@@ -190,7 +190,15 @@ def record_rebuild(d, version, job, state="queued"):
     save_rebuilds(d, rec)
 
 
+def _frozen(d):
+    """An archived case (or one whose flag cannot be read) keeps its records and marks as they were archived."""
+    from voyager import archive
+    return archive.frozen(d) is not None
+
+
 def save_rebuilds(d, rec):
+    if _frozen(d):
+        return
     common.write_json_atomic(Path(d) / "entities" / REBUILDS, rec)
 
 
@@ -218,8 +226,10 @@ def mapped_by(d):
 def flag_rebuild(d, current, table):
     """Record that this case needs the rebuild of the latest version after the one that mapped its records whose
     module needs one, once (state "needed"). Decided from the store, never from the report file, which may be
-    missing, cut short or already rewritten (#111). Never raises."""
+    missing, cut short or already rewritten (#111). Nothing on an archived case. Never raises."""
     try:
+        if _frozen(d):
+            return
         scopes = [s for v, s in table.items() if isinstance(v, int) and v <= current and valid(s) and s.get("rebuild")]
         if not scopes:
             return
@@ -286,7 +296,8 @@ def skips(d, stored, current, table):
         if got["families"] & scope["families"] or (got["unread"] and scope["unread"]) \
                 or (got["network"] and scope["network"]):
             return False
-        common.write_json_atomic(mark_path, {"checked": current, "from": stored, "state": fp})
+        if not _frozen(d):                          # an archived case is read as usual, never marked
+            common.write_json_atomic(mark_path, {"checked": current, "from": stored, "state": fp})
         return True
     except (OSError, ValueError, TypeError):
         return False

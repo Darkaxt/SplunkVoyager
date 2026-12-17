@@ -85,9 +85,18 @@ def new_name():
     return f"g{time.strftime('%Y%m%d%H%M%S')}-{secrets.token_hex(4)}"
 
 
+def _refuse_archived(ed):
+    """A report run on a case archived (flag positively read, as a running job stops) publishes nothing."""
+    from voyager import archive
+    if archive.archived(Path(ed).parent) is not None:
+        raise RuntimeError(archive.REFUSED)
+
+
 def begin(ed):
     """A fresh generation folder for one report run. Refused before anything changes when entities/report is not a
-    plain folder or the name is already taken (a folder this run did not make is never written into)."""
+    plain folder or the name is already taken (a folder this run did not make is never written into), or when the
+    case is archived."""
+    _refuse_archived(ed)
     d = Path(ed) / DIR
     if os.path.lexists(d) and not _plain_dir(d):
         raise RuntimeError("Cannot write the report: entities/report is not a plain folder; nothing was changed")
@@ -101,7 +110,9 @@ def begin(ed):
 
 
 def commit(ed, g):
-    """Publish generation `g`: the pointer moves in one replace; then the set it replaced is cleared."""
+    """Publish generation `g`: the pointer moves in one replace; then the set it replaced is cleared. Never on a case
+    archived meanwhile: its unpublished generation is swept by the next run after Unarchive."""
+    _refuse_archived(ed)
     common.write_json_atomic(Path(ed) / DIR / POINTER, {"gen": Path(g).name})
     _clear_flat(ed)
     sweep(ed, keep=g)                               # kept whatever the pointer reads back as now
