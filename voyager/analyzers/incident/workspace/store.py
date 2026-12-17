@@ -1,10 +1,12 @@
 """The workspace store in mapper.db: save, the read-only readers, report and workbook stamps, marks."""
+import io
 import json
 import os
 import re
 import sqlite3
 import time
 import uuid
+import zlib
 from pathlib import Path
 
 from voyager.analyzers.incident.workspace.assemble import snapshot
@@ -42,6 +44,71 @@ def _connect_ro(ed, timeout=5.0):
     if not p.is_file():
         return None
     return sqlite3.connect(f"file:{p.resolve().as_posix()}?mode=ro", uri=True, timeout=timeout)
+
+
+def _parts(value, size):
+    """Bound the serialization buffer even for one long string. JSON is ASCII; HTML is already rendered."""
+    if isinstance(value, str):
+        for start in range(0, len(value), size):
+            yield value[start:start + size]
+        return
+    buf, n = [], 0
+    for token in json.JSONEncoder(separators=(",", ":")).iterencode(value):
+        if n + len(token) > size and buf:
+            yield "".join(buf)
+            buf, n = [], 0
+        if len(token) > size:
+            yield from _parts(token, size)
+            continue
+        buf.append(token)
+        n += len(token)
+    if buf:
+        yield "".join(buf)
+
+
+def _put_value(con, key, value):
+    """Inside the generation transaction. Keep small values as legacy TEXT. Larger ones get numbered,
+    individually compressed rows and a BLOB header (never confused with a literal HTML or JSON string)."""
+    # SQLite limits both the binding and the complete row. Allow for UTF-8, row headers and zlib overhead.
+    size = min(1 << 20, con.getlimit(sqlite3.SQLITE_LIMIT_LENGTH) // 5)
+    con.execute("DELETE FROM ws_snapshot WHERE k GLOB ?", (key + ":*",))
+    parts = _parts(value, size)
+    first = next(parts, "")
+    second = next(parts, None)
+    total = len(first)
+    header = first
+    if second is not None:
+        from itertools import chain
+        total = i = 0
+        for part in chain((first, second), parts):
+            i += 1
+            con.execute("INSERT INTO ws_snapshot VALUES (?, ?)",
+                        (f"{key}:{i:012d}", zlib.compress(part.encode("utf-8"), 1)))
+            total += len(part)
+        header = f"z1:{i}".encode("ascii")
+    con.execute("INSERT OR REPLACE INTO ws_snapshot VALUES (?, ?)", (key, header))
+    return total
+
+
+def _value(con, key):
+    """Read the header and its parts in the caller's single read transaction; never return a partial value."""
+    row = con.execute("SELECT v FROM ws_snapshot WHERE k = ?", (key,)).fetchone()
+    if row is None:
+        return None
+    header = row[0]
+    if not isinstance(header, bytes) or not header.startswith(b"z1:"):
+        return header
+    count = int(header[3:])
+    buf = io.StringIO()
+    n = 0
+    for n, (k, part) in enumerate(con.execute("SELECT k, v FROM ws_snapshot WHERE k GLOB ? ORDER BY k",
+                                            (key + ":*",)), 1):
+        if k != f"{key}:{n:012d}":
+            raise sqlite3.DatabaseError(f"Missing workspace part for {key}")
+        buf.write(zlib.decompress(part).decode("utf-8"))
+    if n != count or not n:
+        raise sqlite3.DatabaseError(f"Incomplete workspace value for {key}")
+    return buf.getvalue()
 
 
 def save(ed, res, model, report_html=None, title=None, log=None, *, auth_projection=None):
@@ -96,22 +163,28 @@ def save(ed, res, model, report_html=None, title=None, log=None, *, auth_project
     snap["generation"] = gen
     assess_for_creds = {"by_ref": {c["ref"]: c for c in ((raw_snap.get("assessment") or {}).get("credentials") or [])}}
     creds_clear = creds_payload(model, res, assessment=assess_for_creds)
+    del raw_snap
     render = report_html if callable(report_html) else (lambda: report_html)
     body = render()
 
-    def put(con, snap_json, proof):
-        rows = [("snapshot", snap_json), ("creds_clear", json.dumps(creds_clear)), ("generation", gen)]
+    def put(con, proof):
+        size = _put_value(con, "snapshot", snap)
+        _put_value(con, "creds_clear", creds_clear)
         if body is not None:
-            rows.append(("report_html", body))
+            _put_value(con, "report_html", body)
+        else:
+            con.execute("DELETE FROM ws_snapshot WHERE k = 'report_html' OR k GLOB 'report_html:*'")
+        rows = [("generation", gen)]
         if proof:
             rows.append(("proof_generation", gen))
         con.executemany("INSERT OR REPLACE INTO ws_snapshot VALUES (?, ?)", rows)
+        return size
 
     # Persist the EXACT unified `temporal.build_temporal_model` + Stage D `behaviour` results on write path ONLY,
     # with the snapshot they prove. Never swallow persistence errors silently: coverage -> "Not fully checked".
     from voyager.analyzers.incident import behaviour as _beh, temporal
-    snap_json = json.dumps(snap)
-    persist_err = None
+    saved_size = None
+    writing_snapshot = False
     con = _connect(ed, create=True)
     try:
         try:
@@ -124,13 +197,15 @@ def save(ed, res, model, report_html=None, title=None, log=None, *, auth_project
                 beh_full = ev_holder.get("behaviour")
                 if isinstance(beh_full, dict):
                     _beh.write_behaviour(con, beh_full)
-                put(con, snap_json, True)
+                writing_snapshot = True
+                saved_size = put(con, True)
         except Exception as exc:
-            persist_err = exc
+            if writing_snapshot:
+                raise  # A snapshot or commit failure is not a proof failure. Keep the previous generation.
             plog.emit(f"Workspace: temporal evidence persistence failed ({type(exc).__name__}: {exc})")
     finally:
         con.close()
-    if persist_err is not None:
+    if saved_size is None:
         from voyager.analyzers.incident import coverage as _cov
         prev_te = (snap.get("coverage") or {}).get("temporal_evidence") or {}
         prev_reason = str(prev_te.get("reason") or "").strip()
@@ -169,15 +244,14 @@ def save(ed, res, model, report_html=None, title=None, log=None, *, auth_project
             })
         snap["answers"] = ans_list
         snap["scope"] = [{"label": k, "text": v} for k, v in _inc.scope(res, model)] if isinstance(res, dict) else snap.get("scope", [])
-        snap_json = json.dumps(snap)
         body = render()                             # the report says the proof could not be stored
         con2 = _connect(ed, create=True)            # the snapshot alone; its proof stays another generation's
         try:
             with con2:
-                put(con2, snap_json, False)
+                saved_size = put(con2, False)
         finally:
             con2.close()
-    plog.emit(f"Workspace: saved snapshot ({len(snap_json):,} bytes) in {plog.elapsed(t_save)}")
+    plog.emit(f"Workspace: saved snapshot ({saved_size:,} bytes) in {plog.elapsed(t_save)}")
     return gen, snap
 
 
@@ -190,7 +264,8 @@ def read(ed, timeout=5.0):
         return None
     try:
         try:
-            row = con.execute("SELECT v FROM ws_snapshot WHERE k = 'snapshot'").fetchone()
+            con.execute("BEGIN")
+            value = _value(con, "snapshot")
         except sqlite3.OperationalError as e:
             if "no such table" in str(e).lower():
                 return None
@@ -204,9 +279,9 @@ def read(ed, timeout=5.0):
                 raise
     finally:
         con.close()
-    if row is None:
+    if value is None:
         return None
-    snap = json.loads(row[0])
+    snap = json.loads(value)
     for e in snap["episodes"]:
         e["marked"] = e["key"] in marked
     return snap
@@ -221,14 +296,15 @@ def read_creds(ed, timeout=5.0):
         return []
     try:
         try:
-            row = con.execute("SELECT v FROM ws_snapshot WHERE k = 'creds_clear'").fetchone()
+            con.execute("BEGIN")
+            value = _value(con, "creds_clear")
         except sqlite3.OperationalError as e:
             if "no such table" in str(e).lower():
                 return []
             raise
     finally:
         con.close()
-    return json.loads(row[0]) if row else []
+    return json.loads(value) if value is not None else []
 
 
 def read_bundle(ed, timeout=5.0):
@@ -243,8 +319,12 @@ def read_bundle(ed, timeout=5.0):
     try:
         con.execute("BEGIN")
         try:
-            kv = dict(con.execute("SELECT k, v FROM ws_snapshot WHERE k IN ('snapshot', 'report_html', 'creds_clear', "
-                                  "'generation', 'proof_generation', 'workbook_generation')"))
+            kv = dict(con.execute("SELECT k, v FROM ws_snapshot WHERE k IN "
+                                  "('generation', 'proof_generation', 'workbook_generation')"))
+            for key in ("snapshot", "report_html", "creds_clear"):
+                value = _value(con, key)
+                if value is not None:
+                    kv[key] = value
         except sqlite3.OperationalError as e:
             if "no such table" in str(e).lower():
                 return None
@@ -260,7 +340,7 @@ def read_bundle(ed, timeout=5.0):
         con.close()
     if "snapshot" not in kv:
         return None
-    snap = json.loads(kv["snapshot"])
+    snap = json.loads(kv.pop("snapshot"))
     for e in snap["episodes"]:
         e["marked"] = e["key"] in marked
     gen = kv.get("generation")
@@ -347,14 +427,14 @@ def read_report(ed, timeout=5.0):
         return None
     try:
         try:
-            row = con.execute("SELECT v FROM ws_snapshot WHERE k = 'report_html'").fetchone()
+            con.execute("BEGIN")
+            return _value(con, "report_html")
         except sqlite3.OperationalError as e:
             if "no such table" in str(e).lower():
                 return None
             raise
     finally:
         con.close()
-    return row[0] if row else None
 
 
 def clear(ed):
