@@ -81,7 +81,20 @@ def test_status_is_sanitised_and_one_issue_is_edited_in_place(tmp_path, monkeypa
     assert "network: running; start 2026-12-17T10:01:00Z; progress 2/8" in sample
     assert "rebuild: queued" in sample
     assert "private stage" not in sample and "Private step" not in sample
-    bridge.tick(gh=gh, now=1797501605)
+    reads = []
+
+    def spy(read):
+        def tracked(path, *args):
+            if path.name == "job.json":
+                reads.append(path)
+            return read(path, *args)
+        return tracked
+
+    with monkeypatch.context() as m:
+        m.setattr(core, "_read", spy(core._read))
+        m.setattr(jobs, "_read", spy(jobs._read))
+        bridge.tick(gh=gh, now=1797501605)
+    assert reads == []
     StatusBridge().tick(gh=gh, now=1797501610)
     assert gh.writes == [("create", 12)]
     (case / "investigation.json").write_text(json.dumps({"archived": {"at": "2026-12-17", "token": "test"}}))

@@ -401,9 +401,10 @@ def _searches_splunk(argv):
     return "voyager.rebuild" in argv or "--base" in (argv[:argv.index("--")] if "--" in argv else argv)
 
 
-def job_status(d, jid, tail=40):
+def job_status(d, jid, tail=40, *, record=None):
     jd = Path(d) / "jobs" / jid
-    job = _read(jd / "job.json", {}) or {"id": jid, "kind": "?", "title": jid, "status": "missing", "steps": []}
+    job = dict(record) if record is not None else _read(jd / "job.json", {})
+    job = job or {"id": jid, "kind": "?", "title": jid, "status": "missing", "steps": []}
     rk = "runner_worker" if job.get("runner_worker") else "runner"
     runner = job.get(rk)
     if job.get("status") in ("running", "waiting") and not _shown_alive(job.get("pid"), jid, job.get("pid_ctime")):

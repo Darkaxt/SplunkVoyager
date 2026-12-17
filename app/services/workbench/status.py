@@ -78,10 +78,10 @@ class StatusBridge:
         self._retry_at = 0
         self._storage = "Storage: unknown"
         self._update = {}
-        self._terminal = {}
+        self._records = {}
 
     def _cases(self):
-        cases, terminal = {}, {}
+        cases, records = {}, {}
         for meta in core.INV_ROOT.glob("*/investigation.json"):
             case = meta.parent
             rec = archive.frozen(case)
@@ -91,25 +91,24 @@ class StatusBridge:
                     st = path.stat()
                 except FileNotFoundError:
                     continue
-                key = (path, st.st_mtime_ns, st.st_size)
-                fields = self._terminal.get(key)
-                if fields is None:
-                    raw = core._read(path, {})
-                    if not raw:
-                        continue
-                    if raw.get("status") in BUSY:
-                        current = jobs.job_status(case, path.parent.name, tail=0)
-                        fields = _job_fields(current)
-                        kind, status, start, _, _ = fields
-                        if status in BUSY:
-                            step = _counts(current.get("stage")) or _counts(current.get("progress"))
-                            if not step and current.get("steps"):
-                                step = _counts({"done": current.get("step"), "total": len(current["steps"])})
-                            active.append((kind, status, start, step))
-                    else:
-                        fields = terminal[key] = _job_fields(raw)
+                stamp = (st.st_mtime_ns, st.st_size)
+                cached = self._records.get(path)
+                raw = cached[1] if cached is not None and cached[0] == stamp else core._read(path, {})
+                if not raw:
+                    continue
+                records[path] = (stamp, raw)
+                if raw.get("status") in BUSY:
+                    # Liveness and progress can change even when the runner hasn't rewritten job.json.
+                    current = jobs.job_status(case, path.parent.name, tail=0, record=raw)
+                    fields = _job_fields(current)
+                    kind, status, start, _, _ = fields
+                    if status in BUSY:
+                        step = _counts(current.get("stage")) or _counts(current.get("progress"))
+                        if not step and current.get("steps"):
+                            step = _counts({"done": current.get("step"), "total": len(current["steps"])})
+                        active.append((kind, status, start, step))
                 else:
-                    terminal[key] = fields
+                    fields = _job_fields(raw)
                 kind, status, _, end, error = fields
                 if rec and rec.get("job") == path.parent.name:
                     archive_job = status
@@ -126,7 +125,7 @@ class StatusBridge:
             else:
                 state = "waiting" if active and not any(a[1] == "running" for a in active) else "active"
             cases[case.name] = (state, sorted(active), latest, failure)
-        self._terminal = terminal
+        self._records = records
         return cases
 
     def _render(self, store, update_line, cases):
@@ -231,7 +230,7 @@ class StatusBridge:
     def loop(self, stop):
         while not stop.is_set():
             self.tick()
-            stop.wait(5)
+            stop.wait(30)
 
 
 def _update_line(settings, s):
