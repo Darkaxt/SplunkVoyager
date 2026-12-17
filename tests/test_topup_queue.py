@@ -54,7 +54,9 @@ def case(root, slug="case-a", searched=LAB["base"]):
     r, _ = root
     d = r / slug
     (d / "jobs").mkdir(parents=True)
-    (d / "entities").mkdir()
+    raw = d / "entities/groups/g1/raw/a"
+    raw.mkdir(parents=True)
+    jobrun.write(raw / "manifest.json", {"app": "search"})
     jobrun.write(d / "investigation.json", {"slug": slug, "name": slug, "instance": "lab", "earliest": "-7d",
                                             "latest": "now", "created": "2026-01-01T00:00:00", "version": 1})
     jobrun.write(d / "entities" / "case.json", {"seeds": [{"slug": "01_k", "value": "alice"}], "groups": {}})

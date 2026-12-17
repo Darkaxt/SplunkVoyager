@@ -1029,6 +1029,10 @@ def _run(args, sp, sink=None):
                 w["attempts"] += 1
                 w["state"], w["marker"] = "submitting", uuid.uuid4().hex
                 man.save()
+                # A replay can lose admission while waiting for a slot, sign-in or a retry.
+                # Refusal is terminal, not a RuntimeError from the service to back off and retry.
+                if before_submit := getattr(sink, "before_submit", None):
+                    before_submit()
                 try:
                     w["sid"] = sp.create(app, real_query, w["earliest"], w["latest"], args.job_ttl,
                                          level=d.get("search_level", "fast"), marker=w["marker"])

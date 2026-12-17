@@ -9,6 +9,7 @@ import re
 import sqlite3
 import sys
 from collections import Counter
+from contextlib import nullcontext
 
 from voyager import analyzers as _analyzers
 from voyager import topup
@@ -54,7 +55,7 @@ class TopUpSink(RawSink):
         self._dispatch()
         self.hook_failed = hook
 
-    def unit(self, windows, still=None, pin=None):
+    def unit(self, windows, still=None, pin=None, boundary=nullcontext):
         """("committed", None) or ("not updated", why). `windows`: [(window {n, earliest, latest}, row batches)],
         every committed window of the pull. A rollback writes the pull's gap (an_gap) in a transaction of its own;
         an exception (a crash, a Stop) rolls back and writes nothing."""
@@ -68,7 +69,8 @@ class TopUpSink(RawSink):
             why = self._read(a, list(windows), still, pin)
             if why is None:
                 topup.bump(con)
-                con.execute("COMMIT")
+                with boundary():
+                    con.execute("COMMIT")
                 return "committed", None
             con.execute("ROLLBACK")
         except BaseException:
@@ -168,7 +170,7 @@ class TopUpSink(RawSink):
                 con.execute(f"DROP TABLE IF EXISTS temp.{t}")
 
 
-def write_gap(con, names, run, reason):
+def write_gap(con, names, run, reason, boundary=nullcontext):
     """The pull `run` is not updated for the modules `names`, and why (an_gap), in a transaction of its own; a new
     gap, or one whose reason changed, is one more top-up revision (an identical one is not)."""
     from datetime import datetime
@@ -182,7 +184,8 @@ def write_gap(con, names, run, reason):
                         [(n, run, str(reason), at) for n in names])
         if any(old.get(n) != str(reason) for n in names):
             topup.bump(con)
-        con.execute("COMMIT")
+        with boundary():
+            con.execute("COMMIT")
     except BaseException:
         if con.in_transaction:
             con.execute("ROLLBACK")
@@ -195,13 +198,13 @@ def _connect(cdir):
     return con
 
 
-def topup_gap(cdir, folder, names, reason):
+def topup_gap(cdir, folder, names, reason, boundary=nullcontext):
     """write_gap for a pull no unit could read (its search or windows changed): nothing else is written. A store
     that cannot record it fails the attempt (StoreFailed): it is never a success."""
     try:
         con = _connect(cdir)
         try:
-            write_gap(con, names, run_of(cdir, folder), reason)
+            write_gap(con, names, run_of(cdir, folder), reason, boundary)
         finally:
             con.close()
     except sqlite3.Error as e:
@@ -227,7 +230,7 @@ def pull_windows(cdir, run):
         con.close()
 
 
-def topup_unit(cdir, folder, meta, name, windows, still=None, pin=None):
+def topup_unit(cdir, folder, meta, name, windows, still=None, pin=None, boundary=nullcontext):
     """One top-up unit: the pull `folder` read again for the module `name` (TopUpSink.unit). A unit that cannot be
     opened, or rolls back, is its pull's gap (an_gap) with why; the held data stays."""
     try:
@@ -236,9 +239,9 @@ def topup_unit(cdir, folder, meta, name, windows, still=None, pin=None):
         status, why = "not updated", f"could not be opened: {type(e).__name__}: {e}"
     else:
         try:
-            status, why = s.unit(windows, still, pin)
+            status, why = s.unit(windows, still, pin, boundary)
         finally:
             s.close()
     if why is not None and why != FAILED_BEFORE:
-        topup_gap(cdir, folder, [name], why)
+        topup_gap(cdir, folder, [name], why, boundary)
     return status, why

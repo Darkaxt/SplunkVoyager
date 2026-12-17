@@ -295,6 +295,24 @@ class ReplayTest(_Group):
         self.assertEqual(self.checked, ["search"])                  # the pull's own app, argv left it out
         self.assertEqual(self.exports[0]["app"], "search")
 
+    def test_review_f2_stop_before_second_create(self):
+        from voyager import pivot_graph as pg, splunk_export as se, topup_replay as tr
+        self.held_pull()
+        sp = FakeSplunk([])
+        create = sp.create
+        att = self.attempt(["typed_t"], halt=lambda: "stopped" if topup.stopped(att.record.path.parent) else None)
+
+        def stop(*args, **kw):
+            sid = create(*args, **kw)
+            topup.mark_stop(att.record.path.parent)
+            return sid
+        sp.create = stop
+        args = argparse.Namespace(case=str(self.ed), dry_run=False, max_jobs=2, poll=1)
+        with mock.patch.object(pg, "exporter", return_value=(se, sp)), mock.patch.object(se, "keep_awake"), \
+                mock.patch.object(se.time, "sleep"), self.assertRaises(topup.Stopped):
+            tr.pull(args, att, Q, self.folder, str(W1["earliest"]), str(W2["latest"]), [], META)
+        self.assertEqual(sp.created, [("raw", "search")])
+
     def test_r5_1_the_real_exporter_reads_a_fresh_attempts_windows(self):
         """Audit r4 #1: topup_replay.pull through the real pull.run_pull and splunk_export.run (only Splunk's HTTP
         is faked): a fresh attempt's sink holds no window done, every window is exported once and read."""
@@ -527,7 +545,9 @@ def case(root, slug="case-a"):
     r, _ = root
     d = r / slug
     (d / "jobs").mkdir(parents=True)
-    (d / "entities").mkdir()
+    raw = d / "entities/groups/g1/raw/a"
+    raw.mkdir(parents=True)
+    jobrun.write(raw / "manifest.json", {"app": "search"})
     jobrun.write(d / "investigation.json", {"slug": slug, "name": slug, "instance": "lab", "earliest": "-7d",
                                             "latest": "now", "created": "2026-01-01T00:00:00", "version": 1})
     jobrun.write(d / "entities" / "case.json", {"seeds": [{"slug": "01_k", "value": "alice"}], "groups": {}})
@@ -1096,3 +1116,81 @@ def test_d7_size_against_main():
     for f in ("voyager/topup.py", "voyager/topup_replay.py", "voyager/topup_unit.py", "app/static/js/topup.js"):
         p = ROOT / f
         assert p.stat().st_size <= 49152 and len(p.read_text(encoding="utf-8").splitlines()) <= 1000, f
+
+
+@pytest.mark.parametrize("when", ["create", "batch", "gap", "stop"])
+def test_review_f1_no_commits_after_archive_or_stop(tmp_path, monkeypatch, when):
+    from voyager import archive, topup_replay as tr
+    d, ed, sp = _stored(tmp_path, monkeypatch)
+    plan = topup.plan(ed, ["actions"])
+    jid = reports.queue_topup(d)
+    create, batches, bump = sp.create, tr.batches, topup.bump
+
+    def freeze():
+        archive.mark(d, {"at": "2026-01-02T00:00:00", "token": "test"})
+
+    def submit(*args, **kw):
+        sid = create(*args, **kw)
+        freeze()
+        return sid
+
+    def consume(path):
+        yield from batches(path)
+        if when == "stop":
+            topup.mark_stop(topup.home(d, jid))
+        else:
+            freeze()
+
+    def revision(con):
+        bump(con)
+        freeze()
+
+    if when == "create":
+        monkeypatch.setattr(sp, "create", submit)
+    elif when == "gap":
+        (ed / "groups/g1/stage1/manifest.json").unlink()
+        monkeypatch.setattr(topup, "bump", revision)
+    else:
+        monkeypatch.setattr(tr, "batches", consume)
+    assert _run_topup(d, jid) == 0
+    assert topup.revision(ed) == 0 and topup.plan(ed, ["actions"]) == plan
+    rec = rec_of(d, jid).data
+    assert rec["outcome"] == ("stopped" if when == "stop" else "archived")
+    if when in ("batch", "create"):
+        (pull,) = rec["pulls"].values()
+        assert pull["done"] == int(when == "batch")
+        folder = Path(pull["dir"])
+        assert folder.is_dir()
+        archive.clear(d)
+        reports.topups_cleanup(d)
+        assert not folder.exists()
+
+
+def test_review_f2_reauth_lost_scope_refuses_before_retry(tmp_path, monkeypatch):
+    from voyager import splunk_export as se
+    d, ed, sp = _stored(tmp_path, monkeypatch)
+    jid = reports.queue_topup(d)
+    sp.create = mock.Mock(side_effect=[se.AuthError("expired"), "unexpected"])
+    sp.reauth_wait = lambda why: monkeypatch.setattr(topup, "wanted", lambda *a: False)
+    assert _run_topup(d, jid) == 2
+    assert sp.create.call_count == 1 and topup.revision(ed) == 0
+
+
+def test_review_f3_missing_manifest_app_never_promises_a_fetch(tmp_path, monkeypatch):
+    d, ed, sp = _stored(tmp_path, monkeypatch)
+    path = ed / next(iter(topup.plan(ed, ["actions"]))) / "manifest.json"
+    m = jobrun.read(path)
+    del m["app"]
+    jobrun.write(path, m)
+    (st,) = reports.topup_state(d)
+    assert st["state"] == "ineligible" and "app" in st["reason"]
+    assert reports.queue_topup(d) is None and not sp.created
+
+
+def test_review_parity_counts_gaps_and_revision():
+    from contextlib import closing
+    from voyager.storage_compact import parity
+    with closing(sqlite3.connect(":memory:")) as con:
+        con.execute("CREATE TABLE an_gap(reason TEXT)")
+        topup.bump(con)
+        assert parity._invariant_counts(con, {"an_gap", "topup_rev"}) == {"an_gap": 0, "topup_rev": 1}

@@ -12,9 +12,10 @@ import os
 import sys
 import time
 import uuid
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
-from voyager import topup
+from voyager import archive, topup
 
 
 # ---------------------------------------------------------------------------------------------- the replay
@@ -23,7 +24,10 @@ class ReplayFiles:
     .jsonl, through a .part file replaced whole at the window's end), outside SQLite. `owner` maps the bounds of
     each pull window exported to its number in the pull; `on_commit()` is told of every window durably written."""
 
-    def __init__(self, rdir, owner, on_commit=None):
+    def __init__(self, rdir, owner, on_commit=None, *, before_submit=None, attempt=None):
+        self.before_submit = before_submit
+        self.attempt = attempt
+        self.boundary = attempt.boundary if attempt else nullcontext
         self.dir = Path(rdir)
         self.owner = {(float(e), float(lt)): int(n) for (e, lt), n in owner.items()}
         self.on_commit = on_commit
@@ -38,6 +42,8 @@ class ReplayFiles:
         return got[0] if got else None
 
     def begin(self, w):
+        if self.attempt:
+            self.attempt.ready()
         key = (float(w["earliest"]), float(w["latest"]))
         if key not in self.owner:
             raise ValueError(f"window {w.get('n')} is none of the pull's windows")
@@ -47,6 +53,8 @@ class ReplayFiles:
         self.fh = open(self.part, "w", encoding="utf-8", newline="\n")
 
     def rows(self, rows):
+        if self.attempt:
+            self.attempt.ready()
         for r in rows or ():
             self.fh.write(json.dumps(r, separators=(",", ":"), ensure_ascii=False) + "\n")
 
@@ -56,14 +64,15 @@ class ReplayFiles:
         self.fh.close()
         self.fh = None
         pulln = self.owner[(float(w["earliest"]), float(w["latest"]))]
-        os.replace(self.part, self.dir / f"r{int(w['n'])}-w{pulln}.jsonl")
+        with self.boundary():
+            os.replace(self.part, self.dir / f"r{int(w['n'])}-w{pulln}.jsonl")
         self.part = None
         if self.on_commit is not None:
             self.on_commit()
 
     def abort(self, w=None):
         self.close()
-        if self.part is not None:
+        if self.part is not None and (not self.attempt or archive.frozen(self.attempt.ed.parent) is None):
             try:
                 self.part.unlink()
             except FileNotFoundError:
@@ -142,6 +151,17 @@ class Attempt:
             raise topup.Stopped(why)
         self.guard()
 
+    @contextmanager
+    def boundary(self):
+        """Only the final rename or SQL commit holds the flag lock. Never re-enter it via halt()."""
+        jd = self.record.path.parent
+        with archive.held(self.ed.parent) as frozen:
+            if topup.stopped(jd):
+                raise topup.Stopped("stopped by the owner")
+            if frozen is not None or (jd / "cancel").exists():
+                raise topup.Stopped("the investigation was archived")
+            yield
+
     def _rederive(self, run, names):
         keep = []
         for n in names:
@@ -162,10 +182,15 @@ def _export(args, query, rdir, earliest, latest, windows, masks, sink, app, read
     if not ready():
         return None
     Path(rdir).mkdir(parents=True, exist_ok=True)
-    return _pull.run_pull((se, sp), query, rdir, earliest, latest, sink, chunk=None, windows=windows,
-                          max_jobs=args.max_jobs, app=app, poll=int(args.poll or 15),
-                          masks=[v for sec in masks for _, v in pg.variants(sec)], search_level="fast",
-                          retry_failed=True)
+    try:
+        return _pull.run_pull((se, sp), query, rdir, earliest, latest, sink, chunk=None, windows=windows,
+                              max_jobs=args.max_jobs, app=app, poll=int(args.poll or 15),
+                              masks=[v for sec in masks for _, v in pg.variants(sec)], search_level="fast",
+                              retry_failed=True)
+    except (topup.Refused, topup.Stopped):
+        for sid in sink.attempt.record._live(rdir):
+            se.cancel_quietly(sp, sid)
+        raise
 
 
 def _valid(args, q, out, run):
@@ -193,7 +218,7 @@ def pull(args, top, q, out, earliest, latest, masks, meta):
     """One finished raw pull of a group search read again for the attempt's modules (run_group's top-up hook):
     the stop reason and the modules still wanted asked again, the pull checked, its app checked (a reason refuses,
     raised), its committed windows exported once into the attempt's own folder, then read locally once per module
-    (topup_unit), and the folder removed after its last unit, whatever happened. Returns the export's exit code."""
+    (topup_unit), and the folder removed after its last unit unless archived. Returns the export's exit code."""
     from voyager import mapper_store as ms
     from voyager import exportfiles, topup_unit
     out, rec = Path(out), top.record
@@ -211,13 +236,13 @@ def pull(args, top, q, out, earliest, latest, masks, meta):
     if why:
         print(f"         top-up: {why}; what the pull holds is kept")
         if not getattr(args, "dry_run", False):
-            topup_unit.topup_gap(args.case, out, names, why)
+            topup_unit.topup_gap(args.case, out, names, why, top.boundary)
             for n in names:
                 rec.unit(run, n, f"not updated: {why}")
         return 0
     held, app, pin = got
-    if not app:
-        raise topup.Refused("its search's Splunk app is not recorded")
+    if why := topup.app_error(app):
+        raise topup.Refused(why)
 
     def ready():
         # Authentication may have waited while the owner stopped, archived or changed settings.
@@ -230,13 +255,19 @@ def pull(args, top, q, out, earliest, latest, masks, meta):
             raise topup.Refused(why or "the pull changed before export")
         return True
 
+    def before_submit():
+        if not ready():
+            raise topup.Refused("the pull no longer needs this update")
+        top.ready()  # Stop or Archive may have arrived during the scope check
+
     if getattr(args, "dry_run", False):
         ready()
         return 0
     rdir = out / exportfiles.REPLAY_DIR / top.attempt
     rec.pull(run, rdir, held)
     try:
-        files = ReplayFiles(rdir, {b: n for n, b in held.items()}, on_commit=lambda: rec.window(run))
+        files = ReplayFiles(rdir, {b: n for n, b in held.items()}, on_commit=lambda: rec.window(run),
+                            before_submit=before_submit, attempt=top)
         print(f"         top-up for {', '.join(names)}: {len(held)} window(s) read again")
         try:
             rc = _export(args, q, rdir, earliest, latest, sorted(held.values()), masks, files, app, ready)
@@ -261,13 +292,15 @@ def pull(args, top, q, out, earliest, latest, masks, meta):
             top.ready()
             wins = [({"n": n, "earliest": e, "latest": lt}, batches(files.file(n)))
                     for n, (e, lt) in sorted(held.items())]
-            status, why = topup_unit.topup_unit(args.case, out, meta, name, wins, still=still, pin=pin)
+            status, why = topup_unit.topup_unit(args.case, out, meta, name, wins, still=still, pin=pin,
+                                                boundary=top.boundary)
             said = status if why is None else f"{status}: {why}"
             rec.unit(run, name, said)
             print(f"         top-up {name}: {said}")
         return 0
     finally:
-        rec.drop(run)
+        if archive.frozen(top.ed.parent) is None:
+            rec.drop(run)
 
 
 def cleanup(jd):
@@ -358,7 +391,7 @@ def _attempt(args, d, ed, rec, halt):
             missing = att.rederive(run, att.plan[run])
             if missing:
                 why = "not read: the group search did not reach this pull"
-                topup_unit.topup_gap(ed, ed / run, missing, why)
+                topup_unit.topup_gap(ed, ed / run, missing, why, att.boundary)
                 for name in missing:
                     rec.unit(run, name, "not updated: " + why)
     units = [u for p in rec.data["pulls"].values() for u in (p.get("units") or {}).values()]
@@ -368,7 +401,6 @@ def _attempt(args, d, ed, rec, halt):
 def run(args):
     """The top-up job's one step (pivot_graph topup): the exit code (0 done, stopped or archived; 1 failed; 2
     refused)."""
-    from voyager import archive
     ed = Path(args.case)
     d, jid = ed.parent, args.job
     jd = topup.home(d, jid)

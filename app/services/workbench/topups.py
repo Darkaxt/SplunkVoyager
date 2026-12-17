@@ -103,7 +103,7 @@ def topup_state(d):
                 st.update(state="ineligible", reason="the investigation is archived")
             else:
                 argv = topup.transport(d)
-                why = topup.check_instance(d, argv) if argv else "its Splunk instance is no longer in Settings"
+                why = topup.preview(d, argv, todo) if argv else "its Splunk instance is no longer in Settings"
                 st.update(state="ineligible" if why else "eligible", reason=why)
         elif any(left.values()):
             st.update(state="gaps", left=left, reasons=topup.reasons(ed, [name]))

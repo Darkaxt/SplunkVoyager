@@ -279,6 +279,37 @@ def check_instance(d, argv, app=None):
     return None
 
 
+def app_error(app):
+    if not isinstance(app, str) or not app.strip():
+        return "its search's Splunk app is not recorded"
+    return None
+
+
+def preview(d, argv, runs):
+    """Check every planned pull's effective app without authenticating or reopening the store."""
+    from voyager import common
+    why = check_instance(d, argv)
+    if why:
+        return why
+    checked = set()
+    root = (Path(d) / "entities").resolve()
+    for run in runs:
+        try:
+            path = (root / run / "manifest.json").resolve()
+            if not path.is_relative_to(root):
+                return "its search's manifest is outside the case"
+            app = common.read_json(path, {}).get("app")
+        except (OSError, ValueError, AttributeError):
+            return "its search's manifest cannot be read"
+        if isinstance(app, str) and app in checked:
+            continue
+        why = app_error(app) or check_instance(d, argv, app)
+        if why:
+            return why
+        checked.add(app)
+    return None
+
+
 def applicability(d, name):
     """(applicable, needs measurement). Current stamps do not imply every input was readable."""
     from voyager import report_scope
@@ -395,6 +426,9 @@ class Record:
                         or not expected.resolve().is_relative_to(self.path.parents[2].resolve())
                         or (self.data.get("attempt") and folder.name != self.data["attempt"])):
                     raise ValueError("not this attempt's replay")
+                from voyager import archive
+                if archive.frozen(self.path.parents[3]) is not None:
+                    return  # the locator stays in the case until cleanup after Unarchive
             shutil.rmtree(folder, ignore_errors=True)
             if folder.exists():
                 return  # retry under the attempt lock after exit; never forget a remaining file
