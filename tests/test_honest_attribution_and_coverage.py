@@ -939,7 +939,7 @@ class StreamingCoverageAndHonestReportingTests(unittest.TestCase):
 
         # (c) Positive control: genuine later host process-creation record on H (same account/host/session) -> verified!
         s_proc = _step(
-            _finding("f_proc", "unix.sudo", "os · audit", 1200, 1200, sev="high",
+            _finding("f_proc", "win.process", "win · sec", 1200, 1200, sev="high",
                      title="Process execution", event_id="4688", accounts=["acct_a"]),
             "execution", ents=[("account", "acct_a"), ("host", "web01.example")],
             hosts=["web01.example"], hits={2},
@@ -948,6 +948,19 @@ class StreamingCoverageAndHonestReportingTests(unittest.TestCase):
         self.assertTrue(incident.entry_assessment(ep_proc)["verified"],
                         "genuine later host process record on H must verify entry!")
         self.assertIn("probable entry", incident.how_it_started(ep_proc).lower())
+
+        # (c2) Negative control: bare legacy unix.sudo (approval only, not proven execution) -> NOT verified!
+        s_sudo = _step(
+            _finding("f_sudo", "unix.sudo", "os · audit", 1200, 1200, sev="high",
+                     title="Sudo command requested", accounts=["acct_a"]),
+            "execution", ents=[("account", "acct_a"), ("host", "web01.example")],
+            hosts=["web01.example"], hits={2},
+        )
+        ep_sudo = _build([_mech(), s_sudo])
+        self.assertFalse(incident.entry_assessment(ep_sudo)["verified"],
+                         "bare unix.sudo approval without observed process execution must NOT verify entry!")
+        self.assertIn("suspected", incident.how_it_started(ep_sudo).lower())
+        self.assertNotIn("probable entry", incident.how_it_started(ep_sudo).lower())
 
         # (d) web.cmd whose evidence is ALL "run as a process" on H -> verified!
         s_ran = _step(
