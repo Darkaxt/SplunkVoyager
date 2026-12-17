@@ -28,6 +28,10 @@ class ReplayFiles:
         self.on_commit = on_commit
         self.fh = self.part = None
 
+    def done(self, n):
+        """The exporter's resume question: none of a fresh attempt's windows is done before it exports it."""
+        return False
+
     def file(self, pulln):
         got = sorted(self.dir.glob(f"r*-w{int(pulln)}.jsonl"))
         return got[0] if got else None
@@ -85,13 +89,26 @@ def batches(path, size=500):
         yield batch
 
 
+def _done(windows):
+    """{n: (earliest, latest)} of a manifest's done windows; None when a window id is done twice (never collapsed
+    into one) or a window cannot be read."""
+    try:
+        got = [(int(w["n"]), (float(w["earliest"]), float(w["latest"]))) for w in windows or ()
+               if w.get("state") == "done"]
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+    done = dict(got)
+    return done if len(done) == len(got) else None
+
+
 def _pull_state(out):
     """(done windows {n: (earliest, latest)}, query hash, node.json text) of a pull, None when unreadable."""
     out = Path(out)
     try:
         m = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
-        done = {int(w["n"]): (float(w["earliest"]), float(w["latest"])) for w in m.get("windows") or []
-                if w.get("state") == "done"}
+        done = _done(m.get("windows"))
+        if done is None:
+            return None
         return done, m.get("query_sha256"), (out / "node.json").read_text(encoding="utf-8")
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
@@ -154,11 +171,7 @@ def _valid(args, q, out, run):
     if man.data.get("query_sha256") != splunk_export.query_hash(q):
         return None, "not read: the pull's search changed since it was made"
     held = topup_unit.pull_windows(args.case, run)
-    try:
-        done = {int(w["n"]): (float(w["earliest"]), float(w["latest"])) for w in man.data.get("windows") or []
-                if w.get("state") == "done"}
-    except (KeyError, TypeError, ValueError):
-        done = None
+    done = _done(man.data.get("windows"))
     if not held or done != held or len(set(held.values())) != len(held):
         return None, "not read: the pull's windows and its records disagree"
     return (held, man.data.get("app")), None

@@ -249,6 +249,79 @@ class ReplayTest(_Group):
         self.assertEqual(self.checked, ["search"])                  # the pull's own app, argv left it out
         self.assertEqual(self.exports[0]["app"], "search")
 
+    def test_r5_1_the_real_exporter_reads_a_fresh_attempts_windows(self):
+        """Audit r4 #1: topup_replay.pull through the real pull.run_pull and splunk_export.run (only Splunk's HTTP
+        is faked): a fresh attempt's sink holds no window done, every window is exported once and read."""
+        from voyager import pivot_graph as pg
+        from voyager import splunk_export as se
+        from voyager import topup_replay
+        self.held_pull()
+        ev = {(W1["earliest"], W1["latest"]): [logon("alice", T0)],
+              (W2["earliest"], W2["latest"]): [logon("carol", T0 + 4000)]}
+
+        class Page:
+            def __init__(self, rows):
+                self.rows = rows
+
+            def json(self):
+                return {"results": self.rows}
+
+        class Splunk:                                   # Splunk's REST answers, in memory
+            def __init__(self):
+                self.jobs, self.created = {}, []
+
+            def create(self, app, query, earliest, latest, ttl, max_time=0, level="fast", marker=None):
+                sid = f"replay-{len(self.jobs) + 1}"
+                self.jobs[sid] = {"marker": marker, "rows": ev.get((float(earliest), float(latest)), [])}
+                self.created.append((app, float(earliest), float(latest)))
+                return sid
+
+            def job(self, sid):
+                n = len(self.jobs[sid]["rows"])
+                return {"isDone": True, "dispatchState": "DONE", "resultCount": n, "eventCount": n,
+                        "messages": []}
+
+            def control(self, sid, action, **extra):
+                return True, ""
+
+            def find_jobs(self, marker):
+                return [s for s, j in self.jobs.items() if j["marker"] == marker]
+
+            def results_page(self, sid, app, offset, n, fmt, endpoint):
+                return Page(self.jobs[sid]["rows"][offset:offset + n])
+
+        sp = Splunk()
+        args = argparse.Namespace(case=str(self.ed), dry_run=False, max_jobs=1, app=None, poll=1)
+        att = self.attempt(["typed_t"])
+        with self.install(self.typed), mock.patch.object(Typed, "selection_version", 2), \
+                mock.patch.object(pg, "exporter", return_value=(se, sp)), \
+                mock.patch.object(se, "keep_awake", lambda on: None), \
+                mock.patch.object(se.time, "sleep", lambda s: None):
+            rc = topup_replay.pull(args, att, Q, self.folder, str(W1["earliest"]), str(W2["latest"]), [],
+                                   {"index": "main", "sourcetype": "corp:sec"})
+        self.assertEqual(rc, 0)
+        self.assertEqual(sorted(sp.created), sorted([("search", float(W1["earliest"]), float(W1["latest"])),
+                                                     ("search", float(W2["earliest"]), float(W2["latest"]))]))
+        p = att.record.data["pulls"][self.rid]
+        self.assertEqual((p["done"], p["units"]), (2, {"typed_t": "committed"}))
+        self.assertFalse((self.folder / ".topup").exists())
+        self.assertEqual(self.q("SELECT DISTINCT ver FROM an_win WHERE analyzer = 'typed_t'"), [(2,)])
+
+    def test_r5_2_a_manifest_with_a_done_window_twice_is_not_read(self):
+        """Audit r4 #2: duplicate done window ids (conflicting bounds, or the same twice) are never collapsed into
+        one: the pull is not read, nothing is exported, its gap says why."""
+        from voyager import topup_replay
+        self.held_pull()
+        m = json.loads((self.folder / "manifest.json").read_text())
+        for extra in ({**m["windows"][1], "earliest": W2["earliest"] + 60}, dict(m["windows"][1])):
+            with self.subTest(extra=extra["earliest"]):
+                data = {**m, "windows": m["windows"] + [extra]}
+                (self.folder / "manifest.json").write_text(json.dumps(data))
+                got, why = topup_replay._valid(argparse.Namespace(case=str(self.ed)), Q, self.folder, self.rid)
+                self.assertIsNone(got)
+                self.assertIn("disagree", why)
+                self.assertFalse(topup_replay.still_of(self.folder)())       # an unreadable pull is never "still"
+
     def test_d3_a_stop_before_the_export_or_a_dropped_module_searches_nothing(self):
         self.held_pull()
         with self.install(self.typed), mock.patch.object(Typed, "selection_version", 2):
