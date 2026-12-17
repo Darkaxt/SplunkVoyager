@@ -1162,6 +1162,21 @@ def _part_rows(folder):
                 yield row
 
 
+def _already_streamed(sink, folder):
+    """A complete file-less export matches the ledger: leftover parts are not another copy to ingest."""
+    held = {n: (e, lt, r) for n, e, lt, r in sink.con.execute(
+        'SELECT n, earliest, latest, records FROM pull_window WHERE run=?', (sink.run,))}
+    if not held or min(held) <= 0:
+        return False
+    try:
+        windows = json.loads((folder / 'manifest.json').read_text(encoding='utf-8'))['windows']
+        done = {w['n']: (w['earliest'], w['latest'], w['records']) for w in windows
+                if w['state'] == 'done' and w['file'] is None}
+        return len(windows) == len(done) and done == held
+    except (OSError, KeyError, TypeError, ValueError):
+        return False
+
+
 def ingest_legacy(cdir, log=None, *, after_import=None):
     """Pre-4.3 raw pulls (part files) go through the same sink once, in windows of LEGACY_CHUNK events (n -1, -2,
     ... in part order, so a read stopped part way resumes after the windows it committed), then an empty window 0
@@ -1186,7 +1201,7 @@ def ingest_legacy(cdir, log=None, *, after_import=None):
         _LAST_PART_COUNTS.update({"good": 0, "bad": 0})
         sink = RawSink(cdir, f, meta, case)
         try:
-            if sink.done(0):
+            if sink.done(0) or _already_streamed(sink, f):
                 continue
             if log:
                 log(f"Reading the earlier version's pull {sink.run}")

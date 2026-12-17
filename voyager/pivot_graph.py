@@ -1405,7 +1405,21 @@ def _legacy_group_search(args, case, g, members, stage1):
     return o
 
 
+def group_query(idx, st, terms, take):
+    marks_ = [f'if(searchmatch({eval_str(terms[i])}),"{i}",null())' for i in take]
+    # mvappend() refuses a single argument: one value is tagged with its if() alone
+    tag = marks_[0] if len(marks_) == 1 else "mvappend(" + ", ".join(marks_) + ")"
+    return (f"index={spl_quote(idx)} sourcetype={spl_quote(st)} "
+          + ("(" + " OR ".join(terms[i] for i in take) + ")")
+          + f" | eval voyager_seeds={tag}"
+          + " | fields _time _raw index sourcetype host voyager_seeds"
+          + " | fields - _bkt _cd _si _serial _indextime _sourcetype _subsecond")
+
+
 def run_group(args, gid):
+    if getattr(args, "topup", None):
+        from voyager import topup_replay
+        return topup_replay.group(args, gid)
     progress.stage(f"Searching group {gid}")
     case = case_load(args.case)
     g = case["groups"][gid]
@@ -1433,10 +1447,6 @@ def run_group(args, gid):
     base = o["base_search"] or "index=*"
     q1 = f"{base} {any_terms} | eval {marks} | bin _time span=1h | stats count {sums} by index sourcetype _time"
     st1 = _manifest_state(gdir / "stage1", q1)
-    top = getattr(args, "topup", None)
-    if top and st1 != "done":
-        print("  -> top-up: this group's stage 1 is unfinished; its own search reads every module")
-        return 0
     if st1 == "done":
         rc = 0
         print("  -> stage 1 already complete for this group; reusing existing counts.")
@@ -1483,20 +1493,9 @@ def run_group(args, gid):
         rngs = [(a, b) for a, b, _ in clipped]
         print(f"         {len(rngs)} window(s) for about {sum(n for _, _, n in clipped):,} events "
               f"({len(active_ranges(bins, o['gap_hours']))} burst(s) of activity)")
-        marks_ = [f'if(searchmatch({eval_str(terms[i])}),"{i}",null())' for i in take]
-        # mvappend() refuses a single argument: one value is tagged with its if() alone
-        tag = marks_[0] if len(marks_) == 1 else "mvappend(" + ", ".join(marks_) + ")"
-        q2 = (f"index={spl_quote(idx)} sourcetype={spl_quote(st)} "
-              + ("(" + " OR ".join(terms[i] for i in take) + ")")
-              + f" | eval voyager_seeds={tag}"
-              + " | fields _time _raw index sourcetype host voyager_seeds"
-              + " | fields - _bkt _cd _si _serial _indextime _sourcetype _subsecond")
+        q2 = group_query(idx, st, terms, take)
         out = gdir / "raw" / slug(f"{idx}__{st}", 90)
         meta = {"index": idx, "sourcetype": st, "seeds": [str(i) for i in take]}
-        if top:
-            from voyager import topup_replay
-            failed += bool(topup_replay.pull(args, top, q2, out, str(o["earliest"]), str(o["latest"]), masks, meta))
-            continue
         st2 = _manifest_state(out, q2)
         if st2 == "done" and (out / "node.json").is_file():
             print(f"         already complete; keeping existing pull.")
@@ -1511,8 +1510,6 @@ def run_group(args, gid):
             print(f"  !! raw pull for {idx}/{st} did not finish (exit {rc}); rerun to resume")
         else:
             (out / "node.json").write_text(json.dumps(meta), encoding="utf-8")
-    if top:                             # a top-up changes no search: its seeds' bounds stay as they are
-        return 1 if failed else 0
     if not failed:
         case = case_load(args.case)
         for sd in case["seeds"]:

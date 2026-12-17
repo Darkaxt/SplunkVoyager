@@ -15,7 +15,7 @@ import uuid
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
-from voyager import archive, topup
+from voyager import archive, topup, topup_legacy as legacy
 
 
 # ---------------------------------------------------------------------------------------------- the replay
@@ -104,21 +104,25 @@ def _done(windows):
     try:
         got = [(int(w["n"]), (float(w["earliest"]), float(w["latest"]))) for w in windows or ()
                if w.get("state") == "done"]
-    except (KeyError, TypeError, ValueError, AttributeError):
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
         return None
     done = dict(got)
     return done if len(done) == len(got) else None
 
 
 def _pull_state(out):
-    """(done windows {n: (earliest, latest)}, query hash, node.json text) of a pull, None when unreadable."""
+    """(done windows, manifest, optional node, part signatures) of a pull, None when unreadable."""
     out = Path(out)
     try:
         m = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
         done = _done(m.get("windows"))
         if done is None:
             return None
-        return done, m.get("query_sha256"), m.get("app"), (out / "node.json").read_text(encoding="utf-8")
+        from voyager import mapper_store as ms, splunk_export
+        if (out / 'manifest.json.tmp').is_file() and splunk_export.Manifest(out).load() != m:
+            return None
+        node = out / "node.json"
+        return done, m, node.read_text(encoding="utf-8") if node.exists() else None, ms.parts_signature(out)
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
 
@@ -194,26 +198,35 @@ def _export(args, query, rdir, earliest, latest, windows, masks, sink, app, read
 
 def _valid(args, q, out, run):
     """(held windows, the pull's app) of a pull a top-up may read, or (None, why) when it may not."""
-    from voyager import mapper_store as ms
     from voyager import splunk_export, topup_unit
-    if not (out / "node.json").is_file() or ms.legacy_parts(out):
-        return None, "not read: the pull is unfinished or holds an earlier version's files"
-    man = splunk_export.Manifest(out)
     try:
-        man.load()
+        data = json.loads((out / 'manifest.json').read_text(encoding='utf-8'))
+        if not isinstance(data, dict) or splunk_export.Manifest(out).load() != data:
+            return None, legacy.MANIFEST
     except (OSError, ValueError):
         return None, "not read: the pull's manifest cannot be read"
-    if man.data.get("query_sha256") != splunk_export.query_hash(q):
+    if data.get("query_sha256") != splunk_export.query_hash(q):
         return None, "not read: the pull's search changed since it was made"
     pin = topup_unit.pull_windows(args.case, run)
     held = {n: (e, lt) for n, (e, lt, _) in pin.items()}
-    done = _done(man.data.get("windows"))
-    if not held or done != held or len(set(held.values())) != len(held):
+    done = _done(data.get("windows"))
+    proof = None
+    if done and (len(set(done.values())) != len(done) or any(
+            not e.is_integer() or not lt.is_integer() or e >= lt for e, lt in done.values())):
+        return None, legacy.BOUNDS
+    if pin and any(n <= 0 and e is None for n, (e, _, _) in pin.items()):
+        if not done:
+            return None, legacy.BOUNDS
+        proof, why = legacy.prove_import(args.case, out, run, pin, data['windows'], done)
+        if why:
+            return None, why
+        held = done
+    if not held or done != held:
         return None, "not read: the pull's windows and its records disagree"
-    return (held, man.data.get("app"), pin), None
+    return (held, data.get("app"), pin, proof), None
 
 
-def pull(args, top, q, out, earliest, latest, masks, meta):
+def pull(args, top, q, out, earliest=None, latest=None, masks=None, meta=None):
     """One finished raw pull of a group search read again for the attempt's modules (run_group's top-up hook):
     the stop reason and the modules still wanted asked again, the pull checked, its app checked (a reason refuses,
     raised), its committed windows exported once into the attempt's own folder, then read locally once per module
@@ -231,7 +244,22 @@ def pull(args, top, q, out, earliest, latest, masks, meta):
     if not names:
         return 0
     still = still_of(out)
-    got, why = _valid(args, q, out, run)
+    recovery = {n: key for n in names if (key := topup.recovery(top.ed, n).get(run))}
+    if not getattr(args, 'dry_run', False):
+        rec.data['pulls'][run] = {'missing_node': not (out / 'node.json').is_file(),
+                                  'legacy': ms.legacy_parts(out) or any(n <= 0 for n in topup_unit.pull_windows(top.ed, run)),
+                                  'recovery': recovery}
+        rec.save()
+    original = q is None
+    why = None
+    if original:
+        source, why = legacy.original(top.ed, run)
+        if source:
+            q, masks, meta = source
+    if not why:
+        got, why = _valid(args, q, out, run)
+        if original and why == "not read: the pull's windows and its records disagree":
+            why = legacy.BOUNDS
     if why:
         print(f"         top-up: {why}; what the pull holds is kept")
         if not getattr(args, "dry_run", False):
@@ -239,7 +267,13 @@ def pull(args, top, q, out, earliest, latest, masks, meta):
             for n in names:
                 rec.unit(run, n, f"not updated: {why}")
         return 0
-    held, app, pin = got
+    held, app, pin, proof = got
+    if original:
+        earliest, latest = str(min(e for e, _ in held.values())), str(max(lt for _, lt in held.values()))
+        unchanged = still
+
+        def still():
+            return unchanged() and legacy.original(top.ed, run, meta)[0] == source
     if why := topup.app_error(app):
         raise topup.Refused(why)
 
@@ -250,7 +284,12 @@ def pull(args, top, q, out, earliest, latest, masks, meta):
         if not names:
             return False
         why = top.check(app)
-        if why or not still():
+        if proof:
+            from contextlib import closing
+            with closing(topup._open(top.ed)) as con:
+                if legacy.imported(con, run) != proof[0]:
+                    raise topup.Refused('the legacy import changed before export')
+        if why or not still() or topup_unit.pull_windows(args.case, run) != pin:
             raise topup.Refused(why or "the pull changed before export")
         return True
 
@@ -292,7 +331,7 @@ def pull(args, top, q, out, earliest, latest, masks, meta):
             wins = [({"n": n, "earliest": e, "latest": lt}, batches(files.file(n)))
                     for n, (e, lt) in sorted(held.items())]
             status, why = topup_unit.topup_unit(args.case, out, meta, name, wins, still=still, pin=pin,
-                                                boundary=top.boundary)
+                                                boundary=top.boundary, legacy=proof)
             said = status if why is None else f"{status}: {why}"
             rec.unit(run, name, said)
             print(f"         top-up {name}: {said}")
@@ -366,9 +405,22 @@ def _report(d):
         print(f"  !! the report was not written ({e}); the next refresh writes it", file=sys.stderr)
 
 
+def group(args, gid):
+    """Plan from committed raw pulls; stage 1 may be gone, filtered differently, or never imported."""
+    att = args.topup
+    for run in att.plan:
+        if run.split('/')[1] != gid:
+            continue
+        out = att.ed / run
+        if out.resolve().relative_to(att.ed.resolve()).as_posix() != run:
+            raise topup.Refused('the pull is outside its original location')
+        if pull(args, att, None, out):
+            return 1
+    return 0
+
+
 def _attempt(args, d, ed, rec, halt):
     """Admission, then the case's group searches, under the locks; the outcome and the exit code."""
-    from voyager import common
     from voyager import pivot_graph as pg
     names = [n.strip() for n in (args.analyzers or "").split(",") if n.strip()]
     if names != rec.data.get("names"):
@@ -378,21 +430,12 @@ def _attempt(args, d, ed, rec, halt):
         print("Nothing to read again.")
         return "ok", "nothing to read", 0
     args.topup = att
-    groups = (common.read_json(ed / "case.json", {}) or {}).get("groups") or {}
-    gids = sorted({r.split("/")[1] for r in att.plan if r.count("/") >= 3} & set(groups))
+    gids = sorted({r.split("/")[1] for r in att.plan})
     failed = sum(pg.run_group(args, gid) for gid in gids)
     if failed:
         return "failed", f"{failed} group search(es) did not finish their top-up", 1
-    if not args.dry_run:
-        from voyager import topup_unit
-        for run in sorted(att.plan.keys() - att.seen):
-            att.ready()
-            missing = att.rederive(run, att.plan[run])
-            if missing:
-                why = "not read: the group search did not reach this pull"
-                topup_unit.topup_gap(ed, ed / run, missing, why, att.boundary)
-                for name in missing:
-                    rec.unit(run, name, "not updated: " + why)
+    if att.plan.keys() - att.seen:
+        raise topup.Refused('a planned pull was not visited')
     units = [u for p in rec.data["pulls"].values() for u in (p.get("units") or {}).values()]
     return ("partial" if any(str(u).startswith("not updated") for u in units) else "ok"), None, 0
 

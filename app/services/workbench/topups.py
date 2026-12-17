@@ -55,7 +55,15 @@ def _latch(attempts, name, rev):
             why, owner = "stopped by the owner", home.name
         elif out in ("refused", "failed"):
             why, owner = rec.get("reason") or out, home.name
-        elif out in ("ok", "partial"):
+        elif any((p.get('recovery') or {}).get(name) for p in (rec.get('pulls') or {}).values()):
+            # An interrupted retry must not replay the same skip, even if other pulls made progress.
+            pending = topup.recovery(home.parent.parent, name)
+            if any(run in pending and (p.get('recovery') or {}).get(name) == pending[run]
+                   for run, p in rec['pulls'].items()):
+                why, owner = 'the recovery was interrupted', home.name
+            elif out in ('ok', 'partial'):
+                deaths = 0
+        elif out in ('ok', 'partial'):
             deaths = 0
         elif out is None and not (home / "cancel").exists() and rec.get("rev0", rev) == rev:
             deaths += 1
@@ -106,7 +114,10 @@ def topup_state(d):
                 why = topup.preview(d, argv, todo) if argv else "its Splunk instance is no longer in Settings"
                 st.update(state="ineligible" if why else "eligible", reason=why)
         elif any(left.values()):
+            from voyager.topup_legacy import WORDS
             st.update(state="gaps", left=left, reasons=topup.reasons(ed, [name]))
+            if WORDS.keys() & st['reasons'].keys():
+                st['research'] = True
         else:
             continue
         out.append(st)

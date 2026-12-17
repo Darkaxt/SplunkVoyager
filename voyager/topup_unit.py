@@ -55,7 +55,7 @@ class TopUpSink(RawSink):
         self._dispatch()
         self.hook_failed = hook
 
-    def unit(self, windows, still=None, pin=None, boundary=nullcontext):
+    def unit(self, windows, still=None, pin=None, boundary=nullcontext, legacy=None):
         """("committed", None) or ("not updated", why). `windows`: [(window {n, earliest, latest}, row batches)],
         every committed window of the pull. A rollback writes the pull's gap (an_gap) in a transaction of its own;
         an exception (a crash, a Stop) rolls back and writes nothing."""
@@ -66,7 +66,7 @@ class TopUpSink(RawSink):
         a, con = self.typed[0], self.con
         con.execute("BEGIN IMMEDIATE")
         try:
-            why = self._read(a, list(windows), still, pin)
+            why = self._read(a, list(windows), still, pin, legacy)
             if why is None:
                 topup.bump(con)
                 with boundary():
@@ -79,11 +79,17 @@ class TopUpSink(RawSink):
             raise
         return "not updated", why
 
-    def _read(self, a, windows, still, pin):
+    def _read(self, a, windows, still, pin, legacy):
         con, run = self.con, self.run
         held = _held(con, run)
         if pin is not None and held != pin:
             return CHANGED
+        ledger = held
+        if legacy:
+            from voyager.topup_legacy import imported
+            proof, held = legacy
+            if imported(con, run) != proof:
+                return CHANGED
         got = {int(w["n"]): (float(w["earliest"]), float(w["latest"])) for w, _ in windows}
         if len(got) != len(windows) or set(got) != set(held) or any(
                 None in held[n][:2] or (float(held[n][0]), float(held[n][1])) != b for n, b in got.items()):
@@ -105,7 +111,7 @@ class TopUpSink(RawSink):
                 unknown += 1
             elif count < int(records):
                 short += 1
-        if _held(con, run) != held or (still is not None and not still()):      # D5: at the swap, in the transaction
+        if _held(con, run) != ledger or (still is not None and not still()):      # D5: at the swap, in the transaction
             return CHANGED
         if self.hook_failed:
             return "it failed while reading them again"
@@ -126,6 +132,11 @@ class TopUpSink(RawSink):
         con.execute("DELETE FROM an_cov WHERE analyzer = ? AND run = ? AND view != 'failed'", (a.name, run))
         con.executemany("INSERT INTO an_cov VALUES (?,?,?,?,?,?)",
                         [(a.name, run, *k, n) for k, n in sorted(new.items()) if n > 0])
+        if legacy:
+            # The complete replay covers all imported chunks. Never leave manifest IDs in the store's stamps.
+            con.execute("DELETE FROM an_win WHERE analyzer=? AND run=?", (a.name, run))
+            con.executemany("INSERT INTO an_win(analyzer, run, n, ver) VALUES (?,?,?,?)",
+                            [(a.name, run, n, int(getattr(a, 'selection_version', 1))) for n in ledger])
         con.execute("DELETE FROM an_gap WHERE analyzer = ? AND run = ?", (a.name, run))
         return None
 
@@ -230,7 +241,7 @@ def pull_windows(cdir, run):
         con.close()
 
 
-def topup_unit(cdir, folder, meta, name, windows, still=None, pin=None, boundary=nullcontext):
+def topup_unit(cdir, folder, meta, name, windows, still=None, pin=None, boundary=nullcontext, legacy=None):
     """One top-up unit: the pull `folder` read again for the module `name` (TopUpSink.unit). A unit that cannot be
     opened, or rolls back, is its pull's gap (an_gap) with why; the held data stays."""
     try:
@@ -239,7 +250,7 @@ def topup_unit(cdir, folder, meta, name, windows, still=None, pin=None, boundary
         status, why = "not updated", f"could not be opened: {type(e).__name__}: {e}"
     else:
         try:
-            status, why = s.unit(windows, still, pin, boundary)
+            status, why = s.unit(windows, still, pin, boundary, legacy)
         finally:
             s.close()
     if why is not None and why != FAILED_BEFORE:

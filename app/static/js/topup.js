@@ -42,7 +42,8 @@
     ineligible: (m, s) => `The update for ${m} cannot run${why(s)}. The current report is kept.`,
     unknown: (m, s) => `The update for ${m} cannot be checked${why(s)}.`,
     gaps: (m, s) => `The update for ${m} finished with gaps: ${gaps(s)}. `
-      + 'What was held is kept; the report says where it is incomplete.',
+      + 'What was held is kept; the report says where it is incomplete.'
+      + (s.research ? ' To replace an affected entity’s records, use its ↻ Discard and search again… action.' : ''),
   };
 
   const known = (states) => (Array.isArray(states) ? states : []).filter((s) => s && BADGE[s.state]);

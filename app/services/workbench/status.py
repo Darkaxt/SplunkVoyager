@@ -49,6 +49,13 @@ def _status_fields(raw):
     keys = ("kind", "status", "started", "ended", "error_class", "created", "queued_at")
     record = {key: raw[key] for key in keys if key in raw}
     if raw.get("status") in BUSY:
+        if raw.get('kind') == 'entities':
+            meta = raw.get('meta') if isinstance(raw.get('meta'), dict) else {}
+            steps = raw.get('steps') or []
+            argv = (steps[0].get('argv') or []) if steps else []
+            record['subtype'] = ('top-up' if meta.get('topup') else 'account expansion' if meta.get('account_scope')
+                                 else 'report' if len(steps) == 1 and (meta.get('report') or 'voyager.analyzers.run' in argv)
+                                 else 'search' if 'voyager.pivot_graph' in argv else 'other')
         live = ("pid", "pid_ctime", "runner", "runner_ctime", "runner_worker", "runner_worker_ctime",
                 "step", "step_started", "waiting_for_results", "waiting_for_compaction")
         record.update((key, raw[key]) for key in live if key in raw)
@@ -84,6 +91,10 @@ def _no_rate_limit_sleep(_seconds):
 
 def _reason(text):
     # Never relay search text, paths, exception details, or even a substring of the stored reason.
+    from voyager.topup_legacy import WORDS
+    reason = str(text).removeprefix('not updated: ')
+    if reason in WORDS:
+        return WORDS[reason]
     for match, word in (("fewer records", "short"), ("not found again", "missing"), ("unread inputs", "unread"),
                         ("not known", "count"), ("windows", "windows"), ("manifest", "manifest"),
                         ("search changed", "changed"), ("did not reach", "unreached"), ("unfinished", "unfinished"),
@@ -113,11 +124,15 @@ def _topup_lines(case):
             if outcome not in ("ok", "partial", "refused", "failed", "stopped", "archived"):
                 outcome = "unknown"  # no terminal record does not imply a live job
             planned = fetched = gapped = "unknown"
+            missing = legacy = 'unknown'
             reasons = set()
             modules, pulls = rec.get("modules"), rec.get("pulls")
             if isinstance(modules, dict) and isinstance(pulls, dict) and isinstance(rec.get("plan"), dict):
                 runs = [run for run, names in modules.items() if name in names]
                 planned = len(runs)
+                if runs and all(type(pulls.get(r, {}).get(k)) is bool for r in runs for k in ('missing_node', 'legacy')):
+                    missing = sum(pulls[r]['missing_node'] for r in runs)
+                    legacy = sum(pulls[r]['legacy'] for r in runs)
                 fetched = gapped = 0
                 for run in runs:
                     p = pulls.get(run, {})
@@ -129,7 +144,8 @@ def _topup_lines(case):
             if outcome in ("refused", "failed") or not reasons:
                 reasons.add(_reason(rec.get("reason")))
             lines.append(f"- Top-up {name}: {outcome}; planned {planned}; fetched {fetched}; gapped {gapped}; "
-                         f"reason {','.join(sorted(reasons))}; topup_rev {rev if type(rev) is int else 'unknown'}")
+                         f"reason {','.join(sorted(reasons))}; topup_rev {rev if type(rev) is int else 'unknown'}"
+                         f"; missing-node {missing}; legacy {legacy}")
         return lines
     except (OSError, ValueError, TypeError, AttributeError):
         return ["- Top-up: unknown"]
@@ -179,6 +195,8 @@ class StatusBridge:
                         step = _counts(current.get("stage")) or _counts(current.get("progress"))
                         if not step and current.get("steps"):
                             step = _counts({"done": current.get("step"), "total": len(current["steps"])})
+                        if raw.get('subtype'):
+                            step += '; subtype ' + raw['subtype']
                         active.append((kind, status, start, step))
                 else:
                     fields = _job_fields(raw)

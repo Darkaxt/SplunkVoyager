@@ -1005,10 +1005,12 @@ def test_highest_value_admit_commit_crash_local_publication_no_second_export(tmp
 
 
 def test_a3_177_a_planned_pull_its_group_search_did_not_reach_is_a_gap_not_a_success(tmp_path, monkeypatch):
-    """Stage 1 missing: the real top-up command searches nothing, and the pull it planned is a named gap (partial),
+    """Stage 1 and raw proof missing: the real top-up command searches nothing, and the pull it planned is a named gap (partial),
     never a success that is eligible and queued again."""
     d, ed, sp = _stored(tmp_path, monkeypatch)
     (ed / "groups" / "g1" / "stage1" / "manifest.json").unlink()
+    path = ed / next(iter(topup.plan(ed, ["actions"]))) / "manifest.json"
+    jobrun.write(path, {**jobrun.read(path), "query_sha256": None})
     jid = reports.queue_topup(d)
     assert _run_topup(d, jid) == 0
     assert sp.created == []
@@ -1149,7 +1151,8 @@ def test_review_f1_no_commits_after_archive_or_stop(tmp_path, monkeypatch, when)
     if when == "create":
         monkeypatch.setattr(sp, "create", submit)
     elif when == "gap":
-        (ed / "groups/g1/stage1/manifest.json").unlink()
+        path = ed / next(iter(plan)) / "manifest.json"
+        jobrun.write(path, {**jobrun.read(path), "query_sha256": None})
         monkeypatch.setattr(topup, "bump", revision)
     else:
         monkeypatch.setattr(tr, "batches", consume)

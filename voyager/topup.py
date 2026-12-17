@@ -74,10 +74,27 @@ def _committed_raw(con):
     return {(r, int(n)) for r, n in _rows(con, "SELECT run, n FROM pull_window") if _group_raw(r)}
 
 
+# Only add a reason here when a new implementation can actually handle it. Unrelated commits do not retry.
+RECOVERY = {"not read: the pull is unfinished or holds an earlier version's files": 1,
+            "not read: the group search did not reach this pull": 1}
+
+
+def recovery(ed, name):
+    """Stable identity of each recoverable skip for this code revision, independent of job history."""
+    con = _open(ed)
+    if con is None:
+        return {}
+    try:
+        return {r: [reason, RECOVERY[reason], at] for r, reason, at in _rows(
+            con, 'SELECT run, reason, at FROM an_gap WHERE analyzer=?', (name,)) if reason in RECOVERY}
+    finally:
+        con.close()
+
+
 def plan(ed, names):
     """{run: [module, ...]}: the pulls of group searches (groups/<gid>/raw/<pull>) with a committed window a named
     module did not measure under its current selection, and those modules: the pull is the unit, its current
-    windows read again with it. A pull the module failed in or could not update (an_gap) is not planned again (left
+    windows read again with it. A pull the module failed in or could not update (an_gap) is not planned again except for RECOVERY (left
     counts it); single-value searches (seeds/) and pulls without window records are never a top-up's. An unavailable
     module plans nothing (unknown, never done: left says so)."""
     con = _open(ed)
@@ -94,7 +111,8 @@ def plan(ed, names):
             cur = int(getattr(a, "selection_version", 1))
             ver = _versions(con, a.name)
             failed, gaps = _state(con, a.name)
-            for r in {r for r, n in windows if r not in failed and r not in gaps and ver.get((r, n)) != cur}:
+            for r in {r for r, n in windows if r not in failed and (r not in gaps or gaps[r] in RECOVERY)
+                      and ver.get((r, n)) != cur}:
                 out.setdefault(r, set()).add(a.name)
     finally:
         con.close()
@@ -303,7 +321,7 @@ def preview(d, argv, runs):
     why = check_instance(d, argv)
     if why:
         return why
-    checked = set()
+    checked, missing = set(), None
     root = (Path(d) / "entities").resolve()
     for run in runs:
         try:
@@ -312,14 +330,18 @@ def preview(d, argv, runs):
                 return "its search's manifest is outside the case"
             app = common.read_json(path, {}).get("app")
         except (OSError, ValueError, AttributeError):
-            return "its search's manifest cannot be read"
+            missing = "its search's manifest cannot be read"
+            continue
         if isinstance(app, str) and app in checked:
             continue
-        why = app_error(app) or check_instance(d, argv, app)
+        if app_error(app):
+            missing = app_error(app)
+            continue
+        why = check_instance(d, argv, app)
         if why:
             return why
         checked.add(app)
-    return None
+    return None if checked else missing
 
 
 def _missing_launch_input(ed, a, *, require_target):
@@ -431,7 +453,7 @@ class Record:
         os.replace(tmp, self.path)
 
     def pull(self, run, rdir, wins):
-        self.data["pulls"][run] = {"dir": str(rdir), "windows": len(wins), "done": 0, "exported": False, "units": {}}
+        self.data["pulls"].setdefault(run, {}).update(dir=str(rdir), windows=len(wins), done=0, exported=False, units={})
         self.save()
 
     def window(self, run):

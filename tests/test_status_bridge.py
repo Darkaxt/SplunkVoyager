@@ -369,14 +369,26 @@ def test_bridge_topup_attempt_counts_are_module_specific_and_fixed_words(offline
     rec.save(names=["actions", "private-alice"], queued=10, outcome="partial", reason="example.com",
              modules={"private-a": ["actions"], "private-b": ["actions"], "private-c": ["private-alice"]},
              plan={"private-a": 2, "private-b": 1, "private-c": 1},
-             pulls={"private-a": {"exported": True, "units": {"actions": "committed"}},
-                    "private-b": {"units": {"actions": "not updated: the pull's windows changed example.com"}},
+             pulls={"private-a": {"missing_node": True, "legacy": True, "exported": True, "units": {"actions": "committed"}},
+                    "private-b": {"missing_node": False, "legacy": True, "units": {"actions": "not updated: the pull's windows changed example.com"}},
                     "private-c": {"exported": True}})
     (case / "investigation.json").write_text("{}")
     gh = Issues()
     bridge.tick(gh=gh, now=1797501600)
     assert "Top-up actions: partial; planned 2; fetched 1; gapped 1; reason windows; topup_rev 0" in gh.body
+    assert "missing-node 1; legacy 2" in gh.body
     assert "private-" not in gh.body and "example.com" not in gh.body
     rec.save(outcome="refused", reason="its searches used another Splunk app", modules=None, plan=None, pulls={})
     bridge.tick(gh=gh, now=1797505200)
     assert "Top-up actions: refused; planned unknown; fetched unknown; gapped unknown; reason app" in gh.body
+
+
+def test_entity_job_subtype_never_relays_metadata(offline, monkeypatch):
+    bridge, gh, transport, _, root = offline
+    monkeypatch.setattr(jobs, '_shown_alive', lambda *_: True)
+    for key in ('topup', 'account_scope', 'report'):
+        _record_job(root, key, kind='entities', status='running', pid=1, steps=[{}], meta={key: 'private-alice'})
+    bridge.tick(gh=gh, now=1797501600)
+    body = transport.rows[12]['body']
+    assert all('subtype ' + s in body for s in ('top-up', 'account expansion', 'report'))
+    assert 'private-alice' not in body
