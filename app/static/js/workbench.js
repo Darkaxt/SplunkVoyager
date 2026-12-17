@@ -1271,7 +1271,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
         if (!detail || selecting(detail)) continue;
         const o = j.outcome;
         const parts = [j.meta?.by === 'automatic' ? 'Automatic' : 'Manual'];
-        if (j.stop_requested) parts.push('Stop requested. Committed work must finish verification; an older worker may finish its current step.');
+        if (j.stop_requested) parts.push('Stop requested. Checking for an unresponsive storage worker.');
         else if (j.yield_reason) parts.push(`Stopping at a safe point: ${j.yield_reason}`);
         if (j.recovered || o?.recovered) parts.push('Interrupted round recovered');
         if (o) {

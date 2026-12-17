@@ -257,6 +257,11 @@ def compact_idle_tick(stop_event=None, log=None, *, recovery_only=False):
     if not _core.INV_ROOT.is_dir():
         return []
     from voyager import updater
+    from . import compact_stop
+    # A worker can outlive an app update, including one requested while Stop was pending.
+    for marker in _core.INV_ROOT.glob("*/jobs/compact-*/yield.json"):
+        if (marker.parents[2] / "investigation.json").is_file():
+            compact_stop.schedule(marker.parent)
     _COMPACT_PASS.set()
     try:
         if updater.holding.is_set():        # an update already waits: it goes first, this pass comes after it

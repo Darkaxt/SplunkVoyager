@@ -84,6 +84,10 @@ patch the package only for names the workbench calls through it (`inspect_invest
   run alone no longer sets `needs_compaction`.
 - A user's Stop sticks: automatic passes skip a case whose newest non-recovery Compact job carries the yield
   "stopped by you", until a Compact is started by hand. Recovery still runs.
+  Stop gives the worker two seconds to cooperate. The server also picks up outstanding requests after
+  restart, even with automatic compaction off. Only the matching launch's storage child with the case
+  lock open can be interrupted. The server never removes locks or undo files. Recovery, an ongoing
+  install or a database rewrite can delay exit; Jobs shows the blocker. Update yields do not escalate.
 - `network_stream.convert_scratch(nd, verify_source=True)` is the shared, read-only verdict on a pre-install stage:
   (owned files, unknown entries). It refuses when there is a record or `.convert-old`, a link, or (verify_source) a
   marker that doesn't match the intact export. `storage_compact.discard_convert_stage` deletes only owned files,

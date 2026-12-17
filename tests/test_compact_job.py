@@ -4,6 +4,7 @@ import os
 import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import closing
 from pathlib import Path
@@ -20,6 +21,55 @@ class CompactJobTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.inv = _make_inv(Path(temp.name), "corp-case")
         jobrun.write(self.inv / "investigation.json", {"name": "corp case"})
+
+    def _stop_blocked_worker(self, detached):
+        import psutil
+        # A second writer blocks access to the schema. No SQLite VM progress
+        # handler runs during the busy wait. Keep the writer open until the job has exited.
+        exited = threading.Event()
+        watch = wb.jobs._watch_runner
+
+        def watched(*args):
+            try:
+                watch(*args)
+            finally:
+                exited.set()
+
+        with closing(sqlite3.connect(self.inv / "entities" / "mapper.db")) as writer, \
+                mock.patch.object(wb.jobs, "_watch_runner", watched), \
+                mock.patch.object(wb.core, "INV_ROOT", self.inv.parent):
+            writer.execute("BEGIN EXCLUSIVE")
+            jd = wb.compaction._spawn_compact(self.inv, automatic=True)
+            try:
+                until = time.monotonic() + 10
+                while True:
+                    self.assertFalse(exited.wait(0.05), wb.job_status(self.inv, jd.name))
+                    self.assertLess(time.monotonic(), until)
+                    pid = jobrun.optional(jd / "job.json").get("pid")
+                    if pid and any(Path(f.path) == self.inv / "entities" / "mapper.db"
+                                   for child in psutil.Process(pid).children(recursive=True) for f in child.open_files()):
+                        break
+                self.assertTrue(sc.is_compaction_locked(self.inv))
+                if detached:
+                    wb._request_compact_yield(jd, wb.compaction.USER_STOP_REASON)
+                    wb.compact_idle_tick(recovery_only=True)  # a restarted server inherits the request
+                else:
+                    wb.stop_job(self.inv.name, jd.name)
+                self.assertTrue(exited.wait(7), "Stop is still waiting for the unrelated database writer")
+                self.assertFalse(sc.is_compaction_locked(self.inv))
+                self.assertTrue(writer.in_transaction)
+                self.assertEqual(wb.job_status(self.inv, jd.name)["status"], "stopped")
+            finally:
+                writer.rollback()
+                self.assertTrue(exited.wait(10))
+        self.assertEqual(_kind_ex_rows(self.inv), 40)
+        self.assertTrue(wb.compaction._user_stopped(self.inv))
+
+    def test_stop_exits_while_another_writer_still_owns_sqlite(self):
+        self._stop_blocked_worker(False)
+
+    def test_restart_completes_a_detached_workers_pending_user_stop(self):
+        self._stop_blocked_worker(True)
 
     def _stop_in_round(self, during_prune):
         jid = wb._new_job(self.inv, "compact", "Compact", [], meta={"by": "automatic", "compact": True})

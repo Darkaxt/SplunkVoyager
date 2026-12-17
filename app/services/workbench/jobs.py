@@ -145,6 +145,7 @@ def _queue_job(d, jd, jid):
         _refresh_analysis_steps(d, job)
         if job.get("kind") == "compact":
             job["step"] = 0
+            job.pop("stop_detail", None)
         job.update(status="queued", error=None, queued_at=_now(), runner_required=True, pid=None)
         for field in ("waiting_for_results", "waiting_for_compaction", "runner", "runner_worker", "launch_id"):
             job.pop(field, None)
@@ -205,6 +206,9 @@ def stop_job(slug, jid, d=None):
                 _compaction._request_compact_yield(jd, _compaction.USER_STOP_REASON)
                 if job["status"] == "queued":  # admission excludes a runner claim until this is persisted
                     _modify_job(jd, stopped)
+                else:
+                    from . import compact_stop
+                    compact_stop.schedule(jd)
             return jid
         pid = job.get("pid")
         if pid and not _alive(pid, jid):
@@ -399,8 +403,11 @@ def job_status(d, jid, tail=40):
         if out["status"] in ("queued", "running", "waiting"):
             out["yield_reason"] = (_read(jd / "yield.json", {}) or {}).get("reason")
             out["stop_requested"] = out["yield_reason"] == _compaction.USER_STOP_REASON
+            if out["stop_requested"]:
+                out["waiting_reason"] = job.get("stop_detail")
         elif out["outcome"] and out["outcome"].get("status") == "stopped":
-            out["status"] = "stopped"
+            # An older runner may have seen the nonzero exit before the verified stop outcome.
+            out.update(status="stopped", error=None)
         elif out["status"] == "failed" and not out["outcome"]:
             from voyager import storage_compact
             if storage_compact.interrupted_undo(Path(d)) == jd:

@@ -218,7 +218,7 @@ def impact(slug, action, jid=None, values=None, earliest=None, latest=None):
                         "lines": ["Already stopped jobs stay stopped. No scratch will be discarded if still queued."]}
             if st.get("kind") == "compact":
                 return {"title": f"Stop “{title}”?", "token": f"stop:{jid}", "label": "Stop compaction", "lines": [
-                    "Uncommitted pruning rolls back. Committed work must finish verification before the job exits.",
+                    "Uncommitted pruning rolls back. Recovery restores any interrupted, unverified round.",
                     "Automatic compaction stays paused until you resume or start Compact. Recovery is still allowed."]}
             n = _searches(d, jid)
             return {"title": f"Stop “{title}”?", "token": f"stop:{jid}", "label": "Stop job", "lines": [
