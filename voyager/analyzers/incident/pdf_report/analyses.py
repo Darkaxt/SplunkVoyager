@@ -250,6 +250,7 @@ def _sec_kerberos_auth(snap, scrub):
             cmd = ""
             if with_cmd:
                 lines = [f'{_e(scrub(c.get("command") or ""))}<br><span class="small">{_e(c.get("how") or "")} · '
+                         f'{_e(scrub(c.get("host") or ""))} · '
                          f'{_e(scrub(c.get("source") or ""))} · {_e(_utc(c.get("t"), True))} · record '
                          f'{_e(c.get("ref") or "")}</span>' for c in r.get("commands") or []]
                 lines += [f'<span class="small">no command: {_e(g.get("reason") or "")}'

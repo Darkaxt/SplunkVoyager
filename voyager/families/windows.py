@@ -133,7 +133,7 @@ class Windows(Family):
         '<EventID[^>]*>\\d{1,5}<',
         '\\bMicrosoft-Windows-[A-Za-z-]+',
     )
-    version = 12
+    version = 13
     fields = ("event_id", "endpoint_event_id", "computer", "channel", "provider", "target_account", "target_domain", "subject_account",
               "subject_domain", "subject_logon_id", "target_logon_id", "logon_type", "auth_package",
               "logon_process", "lm_package", "key_length", "elevated_token", "impersonation_level",
@@ -159,7 +159,8 @@ class Windows(Family):
         "subject_account": ["subjectusername", "usercontext"],
         "subject_domain": ["subjectdomainname"],
         "subject_logon_id": ["subjectlogonid"],
-        "target_logon_id": ["targetlogonid"],
+        # Sysmon's LogonId: the logon session the process runs in (a 4688's TargetLogonId)
+        "target_logon_id": ["targetlogonid", "logonid"],
         "logon_type": ["logontype", "logon_type"],
         "auth_package": ["authenticationpackagename", "authenticationpackage"],
         "logon_process": ["logonprocessname", "logonprocess"],

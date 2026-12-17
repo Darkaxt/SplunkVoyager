@@ -214,7 +214,7 @@
       // only when some row has one or the other
       const withCmd = exps.some((r) => (r.commands || []).length || (r.command_gaps || []).length);
       const cmdCell = (r) => el("td", { class: "mono", style: { fontSize: "11px", whiteSpace: "pre-wrap" },
-        text: [...(r.commands || []).map((c) => c.command + "\n  " + [c.how, c.source, utc(c.t, true), "record " + c.ref].join(" · ")),
+        text: [...(r.commands || []).map((c) => c.command + "\n  " + [c.how, c.host, c.source, utc(c.t, true), "record " + c.ref].filter(Boolean).join(" · ")),
           ...(r.command_gaps || []).map((g) => "no command: " + g.reason
             + (g.host ? " for " + g.host + " in " + utcSpan(g.t0, g.t1, true).replace(/\n/g, " ") : "") + (g.count > 1 ? " (" + fmtNum(g.count) + ")" : ""))].join("\n") || "—" });
       const xtbl = el("table", { class: "dk-table" },

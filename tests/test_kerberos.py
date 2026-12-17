@@ -404,9 +404,9 @@ class ExplicitTargetCommandTest(unittest.TestCase):
     HOST = "ws01.example"
 
     @classmethod
-    def launch(cls, t, cmd, pid="0x1a2c", lid="0x3e7a", host=None):
+    def launch(cls, t, cmd, pid="0x1a2c", lid="0x3e7a", host=None, image="C:\\Windows\\System32\\runas.exe"):
         raw = (f'EventCode=4688 Computer="{host or cls.HOST}" SubjectUserName="alice" SubjectLogonId="{lid}" '
-               f'NewProcessId="{pid}" ProcessId="0x99" NewProcessName="C:\\Windows\\System32\\runas.exe" '
+               f'NewProcessId="{pid}" ProcessId="0x99" NewProcessName="{image}" '
                f'CommandLine="{cmd}"')
         return "corp · win", t, host or cls.HOST, raw, ""
 
@@ -434,7 +434,7 @@ class ExplicitTargetCommandTest(unittest.TestCase):
 
     def test_a_target_without_a_finding_gets_its_command_too(self):
         ka = analyze_kerberos(raw_events=[
-            self.launch(10, "sync.exe --target app02.example"),
+            self.launch(10, "sync.exe --target app02.example", image="C:\\Program Files\\Corp\\sync.exe"),
             self.explicit(30, proc="C:\\Program Files\\Corp\\sync.exe")])
         self.assertEqual(ka["findings"], [])
         self.assertEqual([c["command"] for c in ka["explicit_targets"][0]["commands"]],
@@ -459,6 +459,83 @@ class ExplicitTargetCommandTest(unittest.TestCase):
         r = self.row([self.explicit(30), self.explicit(50)])
         self.assertEqual(r["command_gaps"], [{"reason": NO_MATCH, "host": self.HOST, "t0": 30.0, "t1": 50.0,
                                               "count": 2}])
+
+    @classmethod
+    def sysmon(cls, t, cmd, pid="6700", lid="0x3e7a", host=None, image="C:\\Windows\\System32\\runas.exe"):
+        raw = (f'EventCode=1 Channel="Microsoft-Windows-Sysmon/Operational" Computer="{host or cls.HOST}" '
+               f'ProcessId="{pid}" Image="{image}" LogonId="{lid}" CommandLine="{cmd}"')
+        return "corp · win", t, host or cls.HOST, raw, ""
+
+    def test_the_caller_session_decides_not_the_target_logon(self):
+        """#105: a 4648's own process runs in its subject's session; its target logon is another one."""
+        r = self.row([self.launch(10, "runas /user:bob cmd.exe", lid="0x3e7a"),
+                      self.explicit(30, lid="0xdead", TargetLogonId="0x3e7a")])
+        self.assertEqual(r["commands"], [])
+        self.assertEqual(r["command_gaps"], [{"reason": "launch in another logon session", "count": 1}])
+
+    def test_a_sysmon_launch_in_another_session_is_not_linked(self):
+        """#105: Sysmon's LogonId is the process's session."""
+        r = self.row([self.sysmon(10, "runas /user:bob cmd.exe", lid="0xdead"), self.explicit(30)])
+        self.assertEqual(r["commands"], [])
+        self.assertEqual(r["command_gaps"], [{"reason": "launch in another logon session", "count": 1}])
+        r = self.row([self.sysmon(10, "runas /user:bob cmd.exe"), self.explicit(30)])
+        self.assertEqual([(c["command"], c["how"]) for c in r["commands"]],
+                         [("runas /user:bob cmd.exe", "process launch")])
+
+    def test_a_launch_of_another_program_is_not_linked(self):
+        r = self.row([self.launch(10, "runas /user:bob cmd.exe"),
+                      self.explicit(30, proc="C:\\Windows\\System32\\other.exe")])
+        self.assertEqual(r["commands"], [])
+        self.assertEqual(r["command_gaps"], [{"reason": "launch of another program", "count": 1}])
+
+    def test_an_unknown_session_is_said_not_confirmed(self):
+        launch = self.launch(10, "runas /user:bob cmd.exe")
+        launch = launch[:3] + (launch[3].replace(' SubjectLogonId="0x3e7a"', ""),) + launch[4:]
+        r = self.row([launch, self.explicit(30)])
+        self.assertEqual([(c["command"], c["how"]) for c in r["commands"]],
+                         [("runas /user:bob cmd.exe", "process launch, logon session not confirmed")])
+
+    def test_an_episode_host_is_never_the_record_host(self):
+        """#105: a record naming no computer, in an episode of several hosts, has no host to link on."""
+        strip = lambda rec: rec[3].replace(f' Computer="{self.HOST}"', "")  # noqa: E731
+        ka = analyze_kerberos(out_eps=[{"id": "E1", "source": "corp · win", "hosts": [self.HOST, "ws02.example"],
+                                        "events": [[10, "", strip(self.launch(10, "runas /user:bob cmd.exe"))],
+                                                   [30, "", strip(self.explicit(30))]]}])
+        r = ka["explicit_targets"][0]
+        self.assertEqual(r["commands"], [])
+        self.assertEqual(r["command_gaps"], [{"reason": "no host or time on the record", "count": 1}])
+
+    def test_each_host_and_way_keeps_its_own_proof(self):
+        """#107: the same command on two hosts, once on the event and once from a launch, is two proofs."""
+        r = self.row([self.explicit(30, CommandLine="runas /user:bob cmd.exe"),
+                      self.launch(10, "runas /user:bob cmd.exe", host="ws02.example"),
+                      self.explicit(40, host="ws02.example")])
+        self.assertEqual(sorted((c["host"], c["how"], c["count"]) for c in r["commands"]),
+                         [("ws01.example", "same event", 1), ("ws02.example", "process launch", 1)])
+
+    def test_the_join_is_not_quadratic_in_the_launches_of_one_process(self):
+        """#108: many launches of one host and PID, each followed by an event: the join grows about linearly."""
+        import time as _time
+
+        from voyager.analyzers.incident import kerberos as kb
+
+        class Multi(dict):
+            def get_list(self, k):
+                return self.get(k, [])
+
+            def iter_items(self):
+                return iter(self.items())
+
+        def join(n):
+            launches = Multi({"h|1": [[float(2 * i), "0x1", f"c{i}", "s", f"r{i}", ""] for i in range(n)]})
+            pending = Multi({"h|1": [[float(2 * i + 1), "0x1", 0, ""] for i in range(n)]})
+            rows = [{"commands": {}, "command_gaps": {}}]
+            t = _time.perf_counter()
+            kb._link_launches(launches, pending, rows)
+            return _time.perf_counter() - t
+        join(500)
+        small, big = min(join(1000) for _ in range(3)), min(join(4000) for _ in range(3))
+        self.assertLess(big / small, 10, (small, big))
 
     def test_a_reused_pid_links_only_the_launch_still_running(self):
         r = self.row([self.launch(10, "runas /user:bob old.exe"), self.launch(20, "runas /user:bob new.exe"),
@@ -561,6 +638,8 @@ class ExplicitTargetCommandTest(unittest.TestCase):
 
 NO_MATCH = "no matching launch in the pulled data"
 REBUILD = "command evidence needs a rebuild of this investigation"
+NO_COVERAGE = "no process-launch coverage for this host and time in the collected data"
+INCOMPLETE = "the collected data for this time could not all be read"
 
 
 class LaunchProjectionTest(unittest.TestCase):
@@ -568,7 +647,9 @@ class LaunchProjectionTest(unittest.TestCase):
     process ID, logon session, time, masked command, source, record), before the graph keeps only examples; a pull
     made before that says its command evidence needs a rebuild."""
 
-    def pull(self, records, wrap=lambda s: s):
+    def pull(self, records, wrap=lambda s: s, windows=((-60, 600),)):
+        """One pull of the records, in the given windows (offsets from t0); each record goes in the first window
+        that holds its time, else in the last one."""
         from voyager import common, mapper_store
         t0 = common.to_epoch("2026-10-20T08:00:00Z")
         tmp = Path(tempfile.mkdtemp())
@@ -576,14 +657,18 @@ class LaunchProjectionTest(unittest.TestCase):
         ed = tmp / "entities"
         d = ed / "seeds" / "01_k" / "raw" / "a"
         d.mkdir(parents=True)
-        events = [{"_time": t0 + t, "host": ExplicitTargetCommandTest.HOST, "sourcetype": "corp:win",
-                   "index": "main", "_raw": wrap(raw)} for _, t, _, raw, _ in records]
         sink = mapper_store.RawSink(ed, d, {"index": "main", "sourcetype": "corp:win"})
-        w = {"n": 1, "earliest": int(t0 - 60), "latest": int(t0 + 600)}
         try:
-            sink.begin(w)
-            sink.rows(events)
-            sink.commit(w, len(events))
+            for n, (a, b) in enumerate(windows, 1):
+                mine = [r for r in records if a <= r[1] <= b and not any(x <= r[1] <= y for x, y in windows[:n - 1])]
+                if n == len(windows):
+                    mine += [r for r in records if not any(x <= r[1] <= y for x, y in windows)]
+                events = [{"_time": t0 + t, "host": ExplicitTargetCommandTest.HOST, "sourcetype": "corp:win",
+                           "index": "main", "_raw": wrap(raw)} for _, t, _, raw, _ in mine]
+                w = {"n": n, "earliest": int(t0 + a), "latest": int(t0 + b)}
+                sink.begin(w)
+                sink.rows(events)
+                sink.commit(w, len(events))
         finally:
             sink.close()
         return ed, t0
@@ -647,6 +732,80 @@ class LaunchProjectionTest(unittest.TestCase):
         r = analyze_kerberos(ed)["explicit_targets"][0]
         self.assertEqual(r["commands"], [])
         self.assertEqual(r["command_gaps"], [{"reason": REBUILD, "count": 1}])
+
+    def test_an_event_no_pulled_window_holds_needs_no_rebuild(self):
+        """Pulling the same searches again cannot give a launch for a time no pull covered."""
+        E = ExplicitTargetCommandTest
+        for windows in (((-60, 10),), ((-60, 30),)):          # a window's latest is not in it (half-open)
+            with self.subTest(windows=windows):
+                ed, t0 = self.pull([E.explicit(30)], windows=windows)
+                r = analyze_kerberos(ed)["explicit_targets"][0]
+                self.assertEqual(r["command_gaps"], [{"reason": NO_COVERAGE, "host": E.HOST, "t0": t0 + 30,
+                                                      "t1": t0 + 30, "count": 1}])
+
+    def test_an_earlier_window_pulled_before_launches_were_kept_needs_a_rebuild(self):
+        """The launch can be hours before its event: an earlier window read without the store is a rebuild reason
+        even when the event's own window was read with it."""
+        E = ExplicitTargetCommandTest
+        ed, _ = self.pull([E.launch(10, "runas /user:bob cmd.exe"), E.explicit(30)], windows=((-60, 20), (21, 600)))
+        self.forget_examples(ed)
+        self.sql(ed, "DELETE FROM an_obs WHERE analyzer = 'actions'",
+                 "DELETE FROM an_win WHERE analyzer = 'actions' AND n = 1")
+        self.assertEqual(analyze_kerberos(ed)["explicit_targets"][0]["command_gaps"], [{"reason": REBUILD, "count": 1}])
+
+    def test_a_window_kept_under_another_selection_needs_a_rebuild(self):
+        """What the store keeps is versioned (an_win.ver, the analyzer's selection_version): a window kept under an
+        older selection is not covered by a newer one."""
+        from unittest import mock
+
+        from voyager.analyzers import actions
+        E = ExplicitTargetCommandTest
+        ed, _ = self.pull([E.explicit(30)])
+        with mock.patch.object(actions.ANALYZER, "selection_version", actions.ANALYZER.selection_version + 1):
+            gaps = analyze_kerberos(ed)["explicit_targets"][0]["command_gaps"]
+        self.assertEqual(gaps, [{"reason": REBUILD, "count": 1}])
+
+    def test_a_pull_the_store_failed_in_is_incomplete_not_a_rebuild(self):
+        E = ExplicitTargetCommandTest
+        ed, t0 = self.pull([E.explicit(30)])
+        self.sql(ed, "DELETE FROM an_win WHERE analyzer = 'actions'",
+                 "INSERT INTO an_cov SELECT 'actions', run, '', '', 'failed', 1 FROM pull_window")
+        self.assertEqual(analyze_kerberos(ed)["explicit_targets"][0]["command_gaps"],
+                         [{"reason": INCOMPLETE, "host": E.HOST, "t0": t0 + 30, "t1": t0 + 30, "count": 1}])
+
+    def test_a_launch_record_too_large_to_read_makes_it_incomplete(self):
+        E = ExplicitTargetCommandTest
+        ed, t0 = self.pull([E.explicit(30)])
+        self.sql(ed, "INSERT INTO an_cov SELECT 'actions', run, '', '', 'oversized', 1 FROM pull_window")
+        self.assertEqual(analyze_kerberos(ed)["explicit_targets"][0]["command_gaps"],
+                         [{"reason": INCOMPLETE, "host": E.HOST, "t0": t0 + 30, "t1": t0 + 30, "count": 1}])
+
+    def test_wire_copies_of_one_launch_are_one_launch(self):
+        """#107: the same launch stored plain, URL-encoded and Base64-wrapped is one launch, not three."""
+        import base64
+        from urllib.parse import quote
+        E = ExplicitTargetCommandTest
+        lau = E.launch(10, "runas /user:bob cmd.exe")
+        copies = [lau, lau[:3] + (quote(lau[3], safe=""),) + lau[4:],
+                  lau[:3] + ("base64:" + base64.b64encode(lau[3].encode()).decode("ascii"),) + lau[4:]]
+        ed, t0 = self.pull(copies + [E.explicit(30)])
+        self.forget_examples(ed)
+        r = analyze_kerberos(ed)["explicit_targets"][0]
+        self.assertEqual([(c["command"], c["how"]) for c in r["commands"]],
+                         [("runas /user:bob cmd.exe", "process launch")])
+        self.assertEqual(r["command_gaps"], [])
+
+    def test_a_kept_launch_without_a_command_still_ends_the_earlier_one(self):
+        """A reused PID: the later launch, kept without a command line, is the process still running."""
+        E = ExplicitTargetCommandTest
+        bare = E.launch(20, "x")
+        bare = bare[:3] + (bare[3].replace(' CommandLine="x"', ""),) + bare[4:]
+        ed, _ = self.pull([E.launch(10, "runas /user:bob old.exe"), bare, E.explicit(30)])
+        self.forget_examples(ed)
+        self.assertEqual(len(self.sql(ed, "SELECT 1 FROM an_obs WHERE analyzer = 'actions'")[0]), 2)
+        r = analyze_kerberos(ed)["explicit_targets"][0]
+        self.assertEqual(r["commands"], [])
+        self.assertEqual(r["command_gaps"], [{"reason": "launch without a command line", "count": 1}])
 
 
 if __name__ == "__main__":

@@ -29,6 +29,9 @@ class Actions(Analyzer):
     consumes = {fam: set(acts) for fam, acts in SUPPORTED.items()}
     keeps = ("action",)
     prefilter = r"4688|sysmon"
+    # raised whenever SUPPORTED, FIELDS or MASKED change: a window measured under an older selection (an_win.ver) is
+    # not covered by this one, so its case needs a rebuild for what is kept now
+    selection_version = 1
 
     def observe(self, con, run, r):
         from voyager.analyzers.incident import evidence
