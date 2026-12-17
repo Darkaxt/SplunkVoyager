@@ -520,7 +520,9 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
                 : `Rebuild needed for ${rbd.module}: it reads records this investigation did not keep. The current report stays until the rebuild finishes. `;
             rrec.append(txt);
             const start = $('#inv-rebuild');
-            if (!running && start) {
+            // an archived case offers no Rebuild (#142): the page's archived flag, as the toolbar's button follows
+            const archived = last ? !!last.archived : !!(start && start.hidden);
+            if (!running && start && !archived) {
               const b = document.createElement('button');
               b.type = 'button';
               b.textContent = 'Rebuild investigation…';

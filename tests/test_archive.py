@@ -641,6 +641,16 @@ def test_a_publish_retried_past_an_archive_never_moves_the_pointer(root):
     assert flag(a)["report_version"] == 90
 
 
+def test_the_rebuild_badge_offers_no_rebuild_on_an_archived_case():
+    """#142 (A3): a stopped rebuild's summary still feeds the badge of an archived case; its button follows the
+    page's archived flag, as the toolbar's Rebuild does (the server refuses it anyway)."""
+    from pathlib import Path
+    js = (Path(__file__).parent.parent / "app" / "static" / "js" / "workbench.js").read_text(encoding="utf-8")
+    block = js[js.index("const rbd = rs.rebuild;"):js.index("} else if (rs.needs_manual_retry)")]
+    assert "const archived = last ? !!last.archived : !!(start && start.hidden);" in block
+    assert "if (!running && start && !archived) {" in block
+
+
 def test_a_confirmed_delete_removes_an_archived_case(root):
     a = make_case(root, "case-a")
     with mock.patch.object(wb.investigations, "_after_archive"):
