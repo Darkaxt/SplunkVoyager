@@ -51,6 +51,32 @@ class WebAppTest(unittest.TestCase):
         self.assertIn("http://localhost/api/receive_cookies", js)
         self.assertEqual(self.c.post("/api/settings", json={"splunk_base": "not a url"}).status_code, 400)
 
+    def test_update_status_is_local_and_settings_wake_the_scheduler(self):
+        from voyager import updater
+
+        patch = unittest.mock.patch
+        with (patch.dict(os.environ, {"VOYAGER_CHILD": "1"}),
+              patch.object(updater, "STATE", Path(self.tmp.name) / "update_state.json"),
+              patch.object(updater, "status", updater.status.copy()),
+              patch.object(updater, "settings_changed") as wake,
+              patch.object(updater, "_git", side_effect=RuntimeError("simulated offline")) as git):
+            saved = self.c.post("/api/settings", json={"auto_update": "apply", "update_interval": 5})
+            self.assertEqual(saved.status_code, 200)
+            wake.assert_called_once_with()
+            updater.write_state(last_auto_check="earlier", next_check="later", hold_reason="compaction")
+            polled = self.c.get("/api/update")
+            self.assertEqual(polled.status_code, 200)
+            self.assertTrue(polled.cache_control.no_store)
+            state = polled.get_json()
+            self.assertEqual((state["last_auto_check"], state["next_check"], state["hold_reason"]),
+                             ("earlier", "later", "compaction"))
+            self.assertIsNone(state["last_manual_check"])
+            git.assert_not_called()
+            manual = self.c.post("/api/update/check", json={})
+            git.assert_called_once_with("fetch", "--quiet", "origin", timeout=120)
+            self.assertTrue(manual.get_json()["last_manual_check"])
+            self.assertEqual(updater.read_state()["next_check"], "later")
+
     def test_blocklist(self):
         import blocklist
         bl = blocklist.Blocklist(blocklist.DEFAULT + "203.0.113.0/24\n*.cdn.example\n=http://exact\nre:\\.local(/|$)\n")

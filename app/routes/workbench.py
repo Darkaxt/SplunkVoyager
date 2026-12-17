@@ -321,7 +321,11 @@ def api_settings():
                         "bridge": bridge.state(voyager_settings.origins())})
     data = _json()
     try:
-        return jsonify({**voyager_settings.save(data), "secrets": _secrets_status()})
+        saved = voyager_settings.save(data)
+        if "auto_update" in data or "update_interval" in data:
+            from voyager import updater
+            updater.settings_changed()
+        return jsonify({**saved, "secrets": _secrets_status()})
     except (ValueError, OSError) as e:
         return _err(e)
 
@@ -381,8 +385,17 @@ def api_blocklist_suggest():
 def api_update_status():
     from voyager import updater
     s = voyager_settings.load()
-    return jsonify({**updater.status, "mode": s.get("auto_update"), "interval": s.get("update_interval"),
-                    "supervised": voyager_settings.env("VOYAGER_CHILD") == "1", "checkout": updater.is_checkout()})
+    saved = updater.read_state()
+    supervised = voyager_settings.env("VOYAGER_CHILD") == "1"
+    mode = s.get("auto_update")
+    response = jsonify({**updater.status, "mode": mode, "interval": s.get("update_interval"),
+                        "supervised": supervised, "checkout": updater.is_checkout(),
+                        "last_auto_check": saved.get("last_auto_check"),
+                        "last_manual_check": saved.get("last_manual_check"),
+                        "next_check": saved.get("next_check") if supervised and mode != "off" else None,
+                        "hold_reason": saved.get("hold_reason") if supervised and mode == "apply" else None})
+    response.cache_control.no_store = True
+    return response
 
 
 @workbench_bp.route("/api/update/<action>", methods=["POST"])
@@ -391,7 +404,7 @@ def api_update_action(action):
     from voyager import updater
     _json()
     if action == "check":
-        updater.check()
+        updater.check(manual=True)
         return api_update_status()
     if action in ("apply", "force"):
         force = action == "force"

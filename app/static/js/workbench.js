@@ -82,7 +82,10 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       else if (u.behind) parts.push(`${u.behind} new commit${u.behind > 1 ? 's' : ''} on GitHub`);
       else if (u.checked) parts.push('up to date');
       if (u.blocked) parts.push(u.blocked);
-      if (u.checked) parts.push(`checked ${String(u.checked).replace('T', ' ')}`);
+      if (u.hold_reason) parts.push(u.hold_reason);
+      parts.push(`Last automatic check: ${fmt(u.last_auto_check) || 'not yet'}`);
+      parts.push(`Next automatic check: ${fmt(u.next_check) || (u.mode === 'off' || !u.supervised ? 'off' : 'not scheduled')}`);
+      parts.push(`Last manual check: ${fmt(u.last_manual_check) || 'not yet'}`);
       if (!u.supervised) parts.push('started with --no-supervisor: no automatic restart');
       $('#u-state').textContent = parts.join(' · ');
       $('#u-apply').style.display = u.behind && !u.blocked && u.supervised && !u.applying ? '' : 'none';
@@ -90,7 +93,19 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       $('#u-log').style.display = (u.log || []).length ? '' : 'none';
       $('#u-log').textContent = (u.log || []).join('\n');
     };
-    api('/api/update').then(show).catch(() => {});
+    let polling = false, checking = false, checkVersion = 0;
+    async function refresh() {
+      if (polling || checking) return;
+      polling = true;
+      const version = checkVersion;
+      try {
+        const u = await api('/api/update');
+        if (version === checkVersion) show(u);
+      } catch (e) { /* the next local status poll will retry */ }
+      finally { polling = false; }
+    }
+    refresh();
+    setInterval(refresh, 15000);
     if ($('#sr-save')) {
       const srMsg = t => { $('#sr-msg').textContent = t; };
       $('#sr-save').onclick = async () => {
@@ -124,9 +139,13 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       catch (e) { $('#u-msg').textContent = e.message; }
     };
     $('#u-check').onclick = async () => {
+      if (checking) return;
+      checking = true;
+      checkVersion++;
       $('#u-msg').textContent = 'Checking...';
       try { show(await api('/api/update/check', {})); $('#u-msg').textContent = ''; }
       catch (e) { $('#u-msg').textContent = e.message; }
+      finally { checking = false; }
     };
     const runUpdate = async (endpoint) => {
       $('#u-msg').textContent = 'Updating; Voyager restarts and this page reloads...';

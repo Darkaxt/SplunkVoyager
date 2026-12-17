@@ -1,10 +1,13 @@
 """updater.py against a throwaway remote.  (Moved from tests/test_voyager.py, Stage 8 T1.)"""
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 import unittest.mock
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -144,6 +147,130 @@ class UpdaterTest(unittest.TestCase):
             self.assertEqual((t / "inst" / "voyager" / "mod.py").read_text(), "v = 4\n")
             self.assertFalse((t / "inst" / "local.txt").exists())
             self.assertEqual((t / "inst" / "data" / "keep.txt").read_text(), "user-data")
+
+
+@pytest.mark.parametrize("mode, interval, change, limit, expected, busy_until, hold_max, applied", [
+    ("off", 5, {"auto_update": "check"}, 100, [60], 1000, 3600, None),
+    ("check", 30, {"update_interval": 5}, 400, [30, 60, 360], 1000, 3600, None),
+    ("apply", 5, {}, 720, [30, 330, 630], 1000, 3600, None),
+    ("apply", 5, {}, 100, [30], 90, 3600, 90),
+    ("apply", 5, {"auto_update": "off"}, 100, [30], 1000, 3600, None),
+    ("apply", 5, {}, 100, [30], 1000, 50, 80),
+    ("apply", 5, {}, 100, [30], 0, 3600, 30),
+], ids=["off-at-start", "shorter-interval", "compaction-hold", "compaction-finishes", "turn-off-during-hold",
+        "hold-timeout", "no-hold"])
+def test_background_cadence(monkeypatch, tmp_path, mode, interval, change, limit, expected, busy_until, hold_max,
+                            applied):
+    from voyager import updater, voyager_settings
+
+    settings = {"auto_update": mode, "update_interval": interval}
+    now = 0
+    checks, applies, restarts = [], [], []
+
+    class EndSimulation(BaseException):
+        pass
+
+    def advance(delay=None, interruptible=True):
+        nonlocal now
+        target = now + delay if delay is not None else limit + 1
+        if change and now < 60 <= target:
+            settings.update(change)
+            if interruptible:
+                now = 60
+                return True
+        if target > limit:
+            raise EndSimulation
+        now = target
+        return False
+
+    def check():
+        checks.append(now)
+        return 1
+
+    def hold():
+        assert checks and updater.holding.is_set()
+        return now < busy_until
+
+    def apply(_log):
+        assert updater.holding.is_set()
+        applies.append(now)
+        return True
+
+    event = updater.threading.Event()
+    wake = unittest.mock.Mock(wraps=event)
+
+    def wait(delay=None):
+        if event.is_set():
+            return True
+        if advance(delay):
+            event.set()
+            return True
+        return False
+
+    wake.wait.side_effect = wait
+    monkeypatch.setattr(updater, "_wake", wake, raising=False)
+    monkeypatch.setattr(updater.time, "monotonic", lambda: now)
+    monkeypatch.setattr(updater.time, "sleep", lambda delay: advance(delay, interruptible=False))
+    monkeypatch.setattr(updater, "STATE", tmp_path / "update_state.json")
+    monkeypatch.setattr(updater, "status", updater.status.copy())
+    monkeypatch.setattr(updater, "holding", updater.threading.Event())
+    monkeypatch.setattr(updater, "hold_hook", hold)
+    monkeypatch.setattr(updater, "HOLD_MAX", hold_max)
+    monkeypatch.setattr(updater, "check", check)
+    monkeypatch.setattr(updater, "apply", apply)
+    monkeypatch.setattr(voyager_settings, "load", lambda: settings.copy())
+    try:
+        updater.loop(lambda: restarts.append(now), lambda _: None, mode, interval)
+    except EndSimulation:
+        pass
+    assert checks == expected
+    assert applies == restarts == ([] if applied is None else [applied])
+    still_waiting = settings["auto_update"] == "apply" and applied is None
+    assert updater.holding.is_set() == (still_waiting or applied is not None)
+    saved = updater.read_state()
+    assert saved["last_auto_check"]
+    assert bool(saved["next_check"]) == (settings["auto_update"] != "off")
+    assert bool(saved.get("hold_reason")) == still_waiting
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="needs node")
+def test_updates_panel_refreshes_without_posting_a_check():
+    script = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const box = {style: {}}, calls = [], timers = [];
+let stamp = 'first check';
+const element = {style: {}, querySelector: () => ({}), appendChild() {}};
+const sandbox = {
+  window: {},
+  document: {
+    querySelector: sel => sel === '#u-state' ? box : /^(#u-|#inst-|#[sba]-save$)/.test(sel) ? element : null,
+    createElement: () => element,
+  },
+  fetch: async (url, opts) => {
+    calls.push([url, opts.method]);
+    return {ok: true, headers: {get: () => 'application/json'},
+      json: async () => ({checkout: true, supervised: true, last_auto_check: stamp})};
+  },
+  setTimeout: fn => timers.push(fn),
+  setInterval: fn => timers.push(fn),
+};
+(async () => {
+  vm.runInNewContext(fs.readFileSync(process.argv[1], 'utf8'), sandbox);
+  sandbox.window.WB.settingsPage([], '', 'check');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(timers.length, 'the settings panel must schedule a status refresh');
+  stamp = 'second check';
+  timers.shift()();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, [['/api/update', 'GET'], ['/api/update', 'GET']]);
+  assert.match(box.textContent, /second check/);
+})().catch(err => { console.error(err); process.exitCode = 1; });
+"""
+    result = subprocess.run(["node", "-e", script, str(ROOT / "app/static/js/workbench.js")],
+                            capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
 
 
 if __name__ == "__main__":

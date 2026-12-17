@@ -25,6 +25,7 @@ RESTART_CODE = 42                               # exit code of the server asking
 status = {"enabled": False, "checked": None, "behind": 0, "current": None, "upstream": None, "error": None,
           "blocked": None, "can_force": False, "missing": 0, "applying": False, "log": []}
 _lock = threading.Lock()
+_state_lock = threading.RLock()
 _version_cache = None
 _REL_RE = re.compile(r"\bRelease\s+([0-9]+(?:\.[0-9]+)*)\b", re.I)
 
@@ -90,30 +91,44 @@ def _note(msg, log=None):
 
 
 def read_state():
-    try:
-        return json.loads(STATE.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
+    with _state_lock:
+        try:
+            return json.loads(STATE.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
 
 
 def write_state(**kv):
-    s = read_state()
-    s.update(kv)
-    STATE.parent.mkdir(parents=True, exist_ok=True)
-    STATE.write_text(json.dumps(s, indent=2), encoding="utf-8")
+    with _state_lock:
+        s = read_state()
+        s.update(kv)
+        STATE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = STATE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(s, indent=2), encoding="utf-8")
+        tmp.replace(STATE)
+
+
+def _save_check_status(**values):
+    # Status diagnostics must not stop checks or an otherwise safe update if storage is unavailable.
+    try:
+        write_state(**values)
+    except OSError:
+        pass
 
 
 def is_checkout():
     return (HERE / ".git").exists()
 
 
-def check(fetch=True):
+def check(fetch=True, *, manual=False):
     """Refresh `status`. Returns the number of commits the checkout is behind (0 if it can't tell)."""
     with _lock:
         status["error"] = status["blocked"] = None
         status["can_force"] = False
         status["missing"] = 0
         status["checked"] = datetime.now().isoformat(timespec="seconds")
+        if manual:
+            _save_check_status(last_manual_check=status["checked"])
         if not is_checkout():
             status["error"] = "not a git checkout (installed from a zip?): updating needs `git clone`"
             return 0
@@ -254,64 +269,97 @@ HOLD_POLL = 30             # seconds between looks while an update waits
 HOLD_MAX = 6 * 3600        # an update never waits longer than this, so a stuck compaction cannot starve it
 
 
-def _mode():
-    from voyager import voyager_settings
-    return voyager_settings.load().get("auto_update", "apply")
+_wake = threading.Event()
 
 
-def _wait_for_hold(log):
-    """Wait while hold_hook says work is running that an update would interrupt (never longer than HOLD_MAX), and
-    return whether to apply now: the auto-update setting is read again at every look, so changing it while the
-    update waits is obeyed. `holding` is set from the first look: work that would hold the update yields at its
-    next safe point and none starts. It stays set when the update goes ahead (cleared by the caller if applying
-    fails) and is cleared when it does not."""
-    t0, told = time.monotonic(), False
-    holding.set()
-    while True:
-        if _mode() != "apply":
-            holding.clear()
-            return False
-        try:
-            busy = hold_hook is not None and bool(hold_hook())
-        except Exception:           # a broken hook never blocks updates
-            busy = False
-        if not busy:
-            return True
-        if time.monotonic() - t0 >= HOLD_MAX:
-            _note("storage compaction still running after the longest wait: updating now", log)
-            return True
-        if not told:
-            _note("the update waits until the running storage compaction finishes", log)
-            told = True
-        time.sleep(HOLD_POLL)
+def settings_changed():
+    """Wake the scheduler after the new settings have been saved."""
+    _wake.set()
+
+
+def _timestamp(seconds=0):
+    return datetime.fromtimestamp(time.time() + seconds).isoformat(timespec="seconds")
+
+
+def _work_is_busy():
+    try:
+        return hold_hook is not None and bool(hold_hook())
+    except Exception:  # a broken hook never blocks updates
+        return False
 
 
 def loop(request_restart, log, mode, interval_min):
-    """Background thread in the server: check every interval; apply and restart when mode == 'apply'."""
-    status["enabled"] = mode != "off"
-    if mode == "off":
-        return
-    time.sleep(30)        # let the server start first
+    """Check on one deadline and reconsider pending automatic applies on another."""
+    from voyager import voyager_settings
+
+    next_check = time.monotonic() + 30 if mode != "off" else None  # let the server start first
+    _save_check_status(next_check=_timestamp(30) if next_check is not None else None, hold_reason=None)
+    hold_started = hold_poll = None
+
+    def cancel_hold():
+        nonlocal hold_started, hold_poll
+        if holding.is_set():
+            holding.clear()
+            _save_check_status(hold_reason=None)
+        hold_started = hold_poll = None
+
     while True:
+        woke = _wake.is_set()
+        if woke:
+            _wake.clear()
         try:
-            from voyager import voyager_settings
             s = voyager_settings.load()
             mode, interval_min = s.get("auto_update", mode), s.get("update_interval", interval_min)
             status["enabled"] = mode != "off"
-            if mode != "off":
+            if mode != "apply":
+                cancel_hold()
+            if mode == "off":
+                if next_check is not None:
+                    next_check = None
+                    _save_check_status(next_check=None)
+                _wake.wait()
+                continue
+
+            now = time.monotonic()
+            if woke or next_check is None or now >= next_check:
+                interval = max(5, int(interval_min)) * 60
+                next_check = now + interval
+                _save_check_status(last_auto_check=_timestamp(), next_check=_timestamp(interval))
                 behind = check()
+                now = time.monotonic()
                 if behind and not status["blocked"]:
-                    _note(f"{behind} new commit(s) on GitHub", log)
-                    if mode == "apply" and _wait_for_hold(log):     # GitHub was checked; only applying waits
-                        ok = False
-                        try:
-                            ok = apply(log)
-                        finally:
-                            if not ok:
-                                holding.clear()
-                        if ok:
-                            request_restart()           # holding stays set: nothing starts before the restart
-                            return
-        except Exception as e:          # never let the updater take the server down
+                    if hold_started is None:
+                        _note(f"{behind} new commit(s) on GitHub", log)
+                        if mode == "apply":
+                            hold_started = hold_poll = now
+                elif not status["error"]:
+                    cancel_hold()
+
+            # A save during a fetch must take effect before deciding whether to install.
+            if _wake.is_set():
+                continue
+            if hold_started is not None and (hold_poll is None or now >= hold_poll):
+                first = not holding.is_set()
+                holding.set()    # compaction yields; new work cannot start while we wait
+                busy = _work_is_busy()
+                if busy and now - hold_started < HOLD_MAX:
+                    if first:
+                        reason = "the update waits until the running storage compaction finishes"
+                        _save_check_status(hold_reason=reason)
+                        _note(reason, log)
+                    hold_poll = min(now + HOLD_POLL, hold_started + HOLD_MAX)
+                else:
+                    if busy:
+                        _note("storage compaction still running after the longest wait: updating now", log)
+                    _save_check_status(hold_reason=None)
+                    if apply(log):
+                        request_restart()  # holding stays set: nothing starts before the restart
+                        return
+                    cancel_hold()
+
+            deadline = min(next_check, hold_poll) if hold_poll is not None else next_check
+            _wake.wait(max(0, deadline - time.monotonic()))
+        except Exception as e:  # never let the updater take the server down
+            cancel_hold()
             status["error"] = str(e)
-        time.sleep(max(5, int(interval_min)) * 60)
+            _wake.wait(HOLD_POLL)
