@@ -1542,6 +1542,90 @@ _FALLBACK_TOKEN = re.compile(r"[^\s;&|]+|[;&|]+")
 _USER_CRED_FLAG = re.compile(r"^(?:-u|--user)$", re.I)
 _UID_GID = re.compile(r"^\d+:\d+$")
 _MAX_USEROPT_DEPTH = 3
+# Verbatim 3a47dbe RE_USEROPT kept private to form the union with the recursive tokeniser (no regression by construction).
+_LEGACY_USEROPT = re.compile(
+    r"""((?<![\w-])(?:-u|--user)(?:\s+|=|,\s*)['"]?(?!\d+:\d+(?![^\s'",]))[^\s:'"]+:)"""
+    r"""(?!\*{3}|REDACTED)([^\s'",]+)"""
+)
+_LEGACY_USEROPT_PFX = re.compile(r"""^(?:-u|--user)(?:\s+|=|,\s*)['"]?""")
+
+
+def _legacy_user_option_spans(text):
+    """Spans from verbatim 3a47dbe _LEGACY_USEROPT, normalized to (sec_start, sec_end, user, secret_val, flag, opt_start)."""
+    out = []
+    for m in _LEGACY_USEROPT.finditer(text):
+        opt = m.group(1)
+        flag = "--user" if opt.lower().startswith("--") else "-u"
+        user = _LEGACY_USEROPT_PFX.sub("", opt).rstrip(":")
+        out.append((m.start(2), m.end(2), user, m.group(2), flag, m.start(1)))
+    return out
+
+
+def _inner_quoted_slices(text, start, end):
+    """Yield (quote_ch, inner_start, inner_end) for every balanced quoted span anywhere inside text[start:end],
+    including when punctuation (such as ')' or ',') surrounds the quotes."""
+    i = start
+    while i < end:
+        ch = text[i]
+        if ch in ("'", '"'):
+            j = i + 1
+            while j < end:
+                c = text[j]
+                if ch == '"' and c == "\\" and j + 1 < end:
+                    j += 2
+                    continue
+                if c == ch:
+                    yield ch, i + 1, j
+                    i = j + 1
+                    break
+                j += 1
+            else:
+                i += 1
+            continue
+        i += 1
+
+
+def _scan_compact_comma_token(raw, start):
+    """Match compact comma-delimited option tokens such as 'example,-u,alice:Marker' or '-u,alice:part,Marker'.
+    A comma ends an option name; it never splits a password value that comes after the colon.
+    Returns (span_or_None, occ_or_None, needs_next_flag)."""
+    pos = 0
+    n = len(raw)
+    while pos < n:
+        comma = raw.find(",", pos)
+        seg = raw[pos:] if comma == -1 else raw[pos:comma]
+        # Skip JSON-quoted array tokens ("-u"); _json_user_option_spans handles JSON arrays with exact boundaries.
+        if len(seg) >= 2 and seg[0] == '"' and seg[-1] == '"':
+            if comma == -1:
+                break
+            pos = comma + 1
+            continue
+        seg_clean = seg.strip("'").lstrip("(")
+        name, eq, _ = seg_clean.partition("=")
+        if eq and _USER_CRED_FLAG.fullmatch(name):
+            eq_pos = raw.find("=", pos)
+            occ = (start + pos, start + n)
+            parsed = _parse_user_arg(raw[eq_pos + 1:], start + eq_pos + 1)
+            if parsed is not None:
+                a, b, user, sec_val = parsed
+                return (a, b, user, sec_val, name.lower()), occ, None
+            return None, occ, None
+        if seg_clean.lower() in ("-u", "--user"):
+            if comma == -1:
+                return None, None, None
+            rest = raw[comma + 1:]
+            if not rest:
+                return None, None, seg_clean.lower()
+            occ = (start + pos, start + n)
+            parsed = _parse_user_arg(rest, start + comma + 1)
+            if parsed is not None:
+                a, b, user, sec_val = parsed
+                return (a, b, user, sec_val, seg_clean.lower()), occ, None
+            return None, occ, None
+        if comma == -1:
+            break
+        pos = comma + 1
+    return None, None, None
 
 
 def _shlex_tokens(text):
@@ -1646,26 +1730,31 @@ def _decode_dquote_slice(text, start, end):
 
 
 def _recurse_user_slice(text, start, end, quote_ch, depth):
-    """Recursively scan a quoted or field-value slice text[start:end] and map spans back to text offsets."""
+    """Recursively scan a quoted or field-value slice text[start:end] and map (spans, occs) back to text offsets."""
     if depth >= _MAX_USEROPT_DEPTH or end <= start:
-        return []
+        return [], []
     sub_raw = text[start:end]
     low = sub_raw.lower()
     if "-u" not in low and "--user" not in low:
-        return []
+        return [], []
     if quote_ch == '"':
         decoded, pos_map = _decode_dquote_slice(text, start, end)
-        return [(pos_map[a], pos_map[b], u, s, fl)
-                for a, b, u, s, fl in _scan_user_options_recursive(decoded, depth + 1)]
-    return [(start + a, start + b, u, s, fl)
-            for a, b, u, s, fl in _scan_user_options_recursive(sub_raw, depth + 1)]
+        spans, occs = _scan_user_options_recursive(decoded, depth + 1)
+        return ([(pos_map[a], pos_map[b], u, s, fl) for a, b, u, s, fl in spans],
+                [(pos_map[oa], pos_map[ob]) for oa, ob in occs])
+    spans, occs = _scan_user_options_recursive(sub_raw, depth + 1)
+    return ([(start + a, start + b, u, s, fl) for a, b, u, s, fl in spans],
+            [(start + oa, start + ob) for oa, ob in occs])
 
 
 def _scan_user_options_recursive(text, depth=0):
-    """Extract (sec_start, sec_end, user, secret_val, flag) from text using _shlex_tokens, recursing up to
-    _MAX_USEROPT_DEPTH into quoted tokens and key='...' / key=\"...\" field values that contain a user option."""
+    """Extract (spans, recognized_occs) from text using _shlex_tokens, recursing up to _MAX_USEROPT_DEPTH into any
+    balanced quoted slices inside tokens (including surrounded by punctuation such as ')' or ',') and into field
+    values, plus compact comma-delimited option tokens ('example,-u,alice:secret'). recognized_occs records every
+    user-option occurrence recognised by the tokeniser (masked OR exempted) so legacy never widens or overrides it."""
     tokens = _shlex_tokens(text)
     out = []
+    occs = []
     i = 0
     n = len(tokens)
     while i < n:
@@ -1677,6 +1766,7 @@ def _scan_user_options_recursive(text, depth=0):
         name, eq, arg = raw_inner.partition("=")
         name_clean = name.lstrip("(") if name.startswith("(") else name
         if eq and _USER_CRED_FLAG.fullmatch(name_clean):
+            occs.append((start, end))
             parsed = _parse_user_arg(arg, inner_start + len(name) + 1)
             if parsed is not None:
                 a, b, user, sec_val = parsed
@@ -1687,33 +1777,68 @@ def _scan_user_options_recursive(text, depth=0):
         flag_clean = (raw[:-1] if comma_sep else raw).strip("\"'").lstrip("(").lower()
         if flag_clean in ("-u", "--user") and i + 1 < n:
             _, v_start, v_end = tokens[i + 1]
-            parsed = _parse_user_arg(text[v_start:v_end], v_start, strip_trailing_comma=comma_sep)
-            if parsed is not None:
-                a, b, user, sec_val = parsed
-                out.append((a, b, user, sec_val, flag_clean))
+            val_raw = text[v_start:v_end]
+            if ":" in val_raw:
+                occs.append((start, v_end))
+                parsed = _parse_user_arg(val_raw, v_start, strip_trailing_comma=comma_sep)
+                if parsed is not None:
+                    a, b, user, sec_val = parsed
+                    out.append((a, b, user, sec_val, flag_clean))
                 i += 2
                 continue
-        if depth < _MAX_USEROPT_DEPTH:
-            if outer_q:
-                out.extend(_recurse_user_slice(text, start + 1, end - 1, outer_q, depth))
-            elif len(raw) >= 2 and raw[0] == "(" and raw[-1] == ")":
-                out.extend(_recurse_user_slice(text, start + 1, end - 1, None, depth))
-            elif eq and arg:
-                val_start = inner_start + len(name) + 1
-                if len(arg) >= 2 and arg[0] in ("'", '"') and arg[-1] == arg[0]:
-                    out.extend(_recurse_user_slice(text, val_start + 1, val_start + len(arg) - 1, arg[0], depth))
-                elif arg.lower() in ("-u", "--user") and i + 1 < n:
-                    _, v_start, v_end = tokens[i + 1]
-                    parsed = _parse_user_arg(text[v_start:v_end], v_start)
+        if "," in raw:
+            compact, comp_occ, next_flag = _scan_compact_comma_token(raw, start)
+            if comp_occ is not None:
+                occs.append(comp_occ)
+            if compact is not None:
+                out.append(compact)
+                i += 1
+                continue
+            if comp_occ is not None:
+                i += 1
+                continue
+            if next_flag is not None and i + 1 < n:
+                _, v_start, v_end = tokens[i + 1]
+                val_raw = text[v_start:v_end]
+                if ":" in val_raw:
+                    occs.append((start, v_end))
+                    parsed = _parse_user_arg(val_raw, v_start, strip_trailing_comma=True)
                     if parsed is not None:
                         a, b, user, sec_val = parsed
-                        out.append((a, b, user, sec_val, arg.lower()))
-                        i += 2
-                        continue
-                else:
-                    out.extend(_recurse_user_slice(text, val_start, val_start + len(arg), None, depth))
+                        out.append((a, b, user, sec_val, next_flag))
+                    i += 2
+                    continue
+        if depth < _MAX_USEROPT_DEPTH:
+            quoted_hit = False
+            for q_ch, q_a, q_b in _inner_quoted_slices(text, start, end):
+                quoted_hit = True
+                sub_s, sub_o = _recurse_user_slice(text, q_a, q_b, q_ch, depth)
+                out.extend(sub_s)
+                occs.extend(sub_o)
+            if not quoted_hit:
+                if len(raw) >= 2 and raw[0] == "(" and raw[-1] == ")":
+                    sub_s, sub_o = _recurse_user_slice(text, start + 1, end - 1, None, depth)
+                    out.extend(sub_s)
+                    occs.extend(sub_o)
+                elif eq and arg:
+                    val_start = inner_start + len(name) + 1
+                    if arg.lower() in ("-u", "--user") and i + 1 < n:
+                        _, v_start, v_end = tokens[i + 1]
+                        val_raw = text[v_start:v_end]
+                        if ":" in val_raw:
+                            occs.append((val_start, v_end))
+                            parsed = _parse_user_arg(val_raw, v_start)
+                            if parsed is not None:
+                                a, b, user, sec_val = parsed
+                                out.append((a, b, user, sec_val, arg.lower()))
+                            i += 2
+                            continue
+                    else:
+                        sub_s, sub_o = _recurse_user_slice(text, val_start, val_start + len(arg), None, depth)
+                        out.extend(sub_s)
+                        occs.extend(sub_o)
         i += 1
-    return out
+    return out, occs
 
 
 def _decode_json_slice(text, start, end):
@@ -1749,7 +1874,7 @@ def _decode_json_slice(text, start, end):
 
 def _json_user_option_spans(text):
     """Scan JSON string arrays (e.g. EXECVE.ARGV) and JSON string field values for -u/--user credentials,
-    reusing the exact same _parse_user_arg and _scan_user_options_recursive helpers and mapping spans back."""
+    returning (spans, recognized_occs) mapped back to raw offsets."""
     n = len(text)
     strings = []  # (quote_start, quote_end, prev_ch, prev_before_colon, next_ch)
     i = 0
@@ -1795,6 +1920,7 @@ def _json_user_option_spans(text):
         i = j + 1
 
     out = []
+    occs = []
     m = len(strings)
     idx = 0
     while idx < m:
@@ -1807,82 +1933,144 @@ def _json_user_option_spans(text):
             between = text[qe + 1:nqs].strip()
             if between == ",":
                 ndec, npos = _decode_json_slice(text, nqs + 1, nqe)
-                parsed = _parse_user_arg(ndec, 0)
-                if parsed is not None:
-                    da, db, user, sec_val = parsed
-                    out.append((npos[da], npos[db], user, sec_val, low))
+                if ":" in ndec:
+                    occs.append((qs, nqe + 1))
+                    parsed = _parse_user_arg(ndec, 0)
+                    if parsed is not None:
+                        da, db, user, sec_val = parsed
+                        out.append((npos[da], npos[db], user, sec_val, low))
                     idx += 2
                     continue
         # Single JSON array element with inline =: "--user=alice:secret"
         if prev_ch in ("[", ",") and next_ch in (",", "]"):
             name, eq, arg = decoded.partition("=")
             if eq and _USER_CRED_FLAG.fullmatch(name):
+                occs.append((qs, qe + 1))
                 parsed = _parse_user_arg(arg, len(name) + 1)
                 if parsed is not None:
                     da, db, user, sec_val = parsed
                     out.append((pos_map[da], pos_map[db], user, sec_val, name.lower()))
-                    idx += 1
-                    continue
+                idx += 1
+                continue
         # JSON string field value (or quoted array command string) containing a command line with -u/--user
         if (prev_colon_q or prev_ch in ("[", ",")) and ("-u" in low or "--user" in low):
-            for da, db, user, sec_val, flag in _scan_user_options_recursive(decoded, depth=1):
+            sub_s, sub_o = _scan_user_options_recursive(decoded, depth=1)
+            for da, db, user, sec_val, flag in sub_s:
                 out.append((pos_map[da], pos_map[db], user, sec_val, flag))
+            for oa, ob in sub_o:
+                occs.append((pos_map[oa], pos_map[ob]))
         idx += 1
-    return out
+    return out, occs
 
 
-def _merge_user_option_spans(json_spans, token_spans):
-    """Forward O(N log N) merge over spans sorted by start, with JSON spans taking precedence over overlapping
-    token spans (no quadratic overlap rescan)."""
+def _merge_user_option_spans(json_spans, token_spans, legacy_spans=(), recognized_occs=()):
+    """Forward O(N log N) merge: JSON spans take precedence over overlapping token spans; then legacy 3a47dbe
+    spans are added ONLY for occurrences not recognised by the tokeniser (by option start against recognized_occs)
+    and never winning any overlap against primary spans."""
+    # 1) Primary merge: JSON strictly precedes overlapping token spans
     kept_json = []
     if json_spans:
         for item in sorted(json_spans, key=lambda x: (x[0], x[1])):
             if not kept_json or item[0] >= kept_json[-1][1]:
                 kept_json.append(item)
-    if not token_spans:
-        return kept_json
     kept_tok = []
-    j = 0
-    nj = len(kept_json)
-    for item in sorted(token_spans, key=lambda x: (x[0], x[1])):
-        a, b = item[0], item[1]
-        if kept_tok and a < kept_tok[-1][1]:
-            continue
-        while j < nj and kept_json[j][1] <= a:
-            j += 1
-        if j < nj and kept_json[j][0] < b:
-            continue
-        kept_tok.append(item)
+    if token_spans:
+        j, nj = 0, len(kept_json)
+        for item in sorted(token_spans, key=lambda x: (x[0], x[1])):
+            a, b = item[0], item[1]
+            if kept_tok and a < kept_tok[-1][1]:
+                continue
+            while j < nj and kept_json[j][1] <= a:
+                j += 1
+            if j < nj and kept_json[j][0] < b:
+                continue
+            kept_tok.append(item)
     if not kept_json:
-        return kept_tok
+        primary = kept_tok
+    elif not kept_tok:
+        primary = kept_json
+    else:
+        primary = []
+        ij, it, nj, nt = 0, 0, len(kept_json), len(kept_tok)
+        while ij < nj and it < nt:
+            if kept_json[ij][0] <= kept_tok[it][0]:
+                primary.append(kept_json[ij])
+                ij += 1
+            else:
+                primary.append(kept_tok[it])
+                it += 1
+        if ij < nj:
+            primary.extend(kept_json[ij:])
+        if it < nt:
+            primary.extend(kept_tok[it:])
+
+    if not legacy_spans:
+        return primary
+
+    # 2) Build coalesced sorted intervals of all tokeniser-recognised occurrences (masked OR exempted)
+    cov_raw = list(recognized_occs)
+    for item in primary:
+        cov_raw.append((item[0], item[1]))
+    cov = []
+    if cov_raw:
+        for a, b in sorted(cov_raw, key=lambda x: (x[0], x[1])):
+            if not cov or a > cov[-1][1]:
+                cov.append([a, b])
+            elif b > cov[-1][1]:
+                cov[-1][1] = b
+
+    # 3) Forward sweep over legacy spans: drop any whose opt_start is inside a recognised occurrence or that
+    #    overlaps any primary span; never let legacy win an overlap.
+    kept_leg = []
+    r, nr = 0, len(cov)
+    p, np = 0, len(primary)
+    for item in sorted(legacy_spans, key=lambda x: (x[5], x[0], x[1])):
+        a, b, user, sec_val, flag, opt_start = item
+        while r < nr and cov[r][1] <= opt_start:
+            r += 1
+        if r < nr and cov[r][0] <= opt_start < cov[r][1]:
+            continue
+        while p < np and primary[p][1] <= a:
+            p += 1
+        if p < np and primary[p][0] < b:
+            continue
+        if kept_leg and a < kept_leg[-1][1]:
+            continue
+        kept_leg.append((a, b, user, sec_val, flag))
+
+    if not kept_leg:
+        return primary
+    if not primary:
+        return kept_leg
+    # 4) Linear merge of primary + kept_leg
     merged = []
-    ij, it = 0, 0
-    nt = len(kept_tok)
-    while ij < nj and it < nt:
-        if kept_json[ij][0] <= kept_tok[it][0]:
-            merged.append(kept_json[ij])
-            ij += 1
+    ip, il, np, nl = 0, 0, len(primary), len(kept_leg)
+    while ip < np and il < nl:
+        if primary[ip][0] <= kept_leg[il][0]:
+            merged.append(primary[ip])
+            ip += 1
         else:
-            merged.append(kept_tok[it])
-            it += 1
-    if ij < nj:
-        merged.extend(kept_json[ij:])
-    if it < nt:
-        merged.extend(kept_tok[it:])
+            merged.append(kept_leg[il])
+            il += 1
+    if ip < np:
+        merged.extend(primary[ip:])
+    if il < nl:
+        merged.extend(kept_leg[il:])
     return merged
 
 
 def user_option_spans(text):
     """Single shared extractor returning [(start, end, user, secret_val, flag), ...] for every -u/--user user:secret
-    option in text. Uses recursive stdlib shlex (posix=True, punctuation_chars=';&|', whitespace_split=True; bounded
-    at depth 3) plus JSON array/string decoding, merged in a forward linear sweep with JSON precedence."""
+    option in text. The recursive shlex/JSON tokeniser is primary (every recognised occurrence—masked or exempted—is
+    final); verbatim 3a47dbe _LEGACY_USEROPT adds coverage only for occurrences the tokeniser did not recognise."""
     text = str(text or "")
     low = text.lower()
     if "-u" not in low and "--user" not in low:
         return []
-    json_spans = _json_user_option_spans(text) if '"' in text else []
-    token_spans = _scan_user_options_recursive(text, depth=0)
-    return _merge_user_option_spans(json_spans, token_spans)
+    json_spans, json_occs = _json_user_option_spans(text) if '"' in text else ([], [])
+    token_spans, token_occs = _scan_user_options_recursive(text, depth=0)
+    legacy_spans = _legacy_user_option_spans(text)
+    return _merge_user_option_spans(json_spans, token_spans, legacy_spans, json_occs + token_occs)
 
 
 def mask_user_options(text, mark):

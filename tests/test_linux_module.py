@@ -1291,6 +1291,141 @@ class LinuxModuleTests(_LinuxCase):
             # Linear merge + Python Timsort on pre-sorted inputs does O(N) comparisons (quadratic would be >= n^2)
             self.assertLess(ops[0], 20 * n, f"span merge scaled quadratically for n={n}: {ops[0]} ops")
 
+    def test_a1_round6_union_legacy_and_tokenizer_cron_commandline_comma_and_xlsx_events(self):
+        import re
+        from voyager import pivot_graph
+        from voyager.analyzers.incident import creds as cr, evidence as ev_mask
+
+        # Verbatim legacy regex must exist as private _LEGACY_USEROPT and only fill unrecognised gaps
+        self.assertTrue(hasattr(pivot_graph, "_LEGACY_USEROPT"))
+
+        # 0) Required corrected-ruling controls (exact values, preserved suffixes, exemptions, idempotency)
+        ctrl_cases = (
+            ("example -u alice:MarkerX;date", "MarkerX", "alice", ";date"),
+            ("example -u alice:MarkerY&&other", "MarkerY", "alice", "&&other"),
+            ("example -u alice:MarkerN|other", "MarkerN", "alice", "|other"),
+            ("example -u alice:part,MarkerP", "part,MarkerP", "alice", ""),
+        )
+        for line, want_val, want_acct, suffix in ctrl_cases:
+            with self.subTest(control=line):
+                r_once = pivot_graph.redact(line)
+                m_once = ev_mask.mask(line)
+                self.assertNotIn(want_val, r_once)
+                self.assertNotIn(want_val, m_once)
+                if suffix:
+                    self.assertTrue(r_once.endswith(suffix), r_once)
+                    self.assertTrue(m_once.endswith(suffix), m_once)
+                # Idempotent on second pass
+                self.assertEqual(pivot_graph.redact(r_once), r_once)
+                self.assertEqual(ev_mask.mask(m_once), m_once)
+                got = cr.collect(line)
+                self.assertEqual([(r["account"], r["value"]) for r in got], [(want_acct, want_val)])
+
+        # Numeric uid:gid before shell operator MUST stay completely exempt (no credential, no masking)
+        uid_semi = "example -u 1000:1000;date"
+        self.assertEqual(cr.collect(uid_semi), [])
+        self.assertEqual(pivot_graph.redact(uid_semi), uid_semi)
+        self.assertEqual(ev_mask.mask(uid_semi), uid_semi)
+
+        # Two chained commands: exactly two K values, both commands preserved, idempotent on second mask
+        chained = "example -u alice:MarkerX;other -u bob:MarkerY"
+        self.assertEqual([(r["account"], r["value"]) for r in cr.collect(chained)],
+                         [("alice", "MarkerX"), ("bob", "MarkerY")])
+        r_ch = pivot_graph.redact(chained)
+        m_ch = ev_mask.mask(chained)
+        self.assertEqual(r_ch, "example -u alice:REDACTED;other -u bob:REDACTED")
+        self.assertEqual(m_ch, "example -u alice:****;other -u bob:****")
+        self.assertEqual(pivot_graph.redact(r_ch), r_ch)
+        self.assertEqual(ev_mask.mask(m_ch), m_ch)
+
+        # 1) All Round 6 failing shapes across redact, evidence.mask, creds.collect, and collect_event(decoded=True)
+        cron_line = "2026-12-10T10:00:05Z exec.example.net CRON[901]: (alice) CMD (/bin/sh -c 'example -u alice:ExampleMarker')"
+        direct_cases = (
+            ("cron_quoted_paren", cron_line, "ExampleMarker", "ExampleMarker", "alice"),
+            ("cmdline_comma", 'CommandLine="example -u alice:ExampleMarker", Image=example',
+             "ExampleMarker", "ExampleMarker", "alice"),
+            ("compact_comma_all", "example,-u,alice:ExampleMarker",
+             "ExampleMarker", "ExampleMarker", "alice"),
+            ("compact_comma_opt", "example -u,alice:ExampleMarker",
+             "ExampleMarker", "ExampleMarker", "alice"),
+            ("compact_comma_pw_keeps_comma", "example,-u,alice:part,ExampleMarker",
+             "ExampleMarker", "part,ExampleMarker", "alice"),
+            ("compact_long_pw_keeps_comma", "example --user,alice:part,ExampleMarker",
+             "ExampleMarker", "part,ExampleMarker", "alice"),
+        )
+        for name, line, marker, want_val, want_acct in direct_cases:
+            with self.subTest(direct=name):
+                self.assertNotIn(marker, pivot_graph.redact(line), f"redact leaked {name}")
+                self.assertNotIn(marker, ev_mask.mask(line), f"evidence.mask leaked {name}")
+                for form in FORMS:
+                    wired = wire(line, form)
+                    got = list(cr.collect_event(wired, decoded=True))
+                    self.assertTrue(
+                        any(r["value"] == want_val and r["account"] == want_acct for r in got),
+                        f"{name}/{form}: expected {want_val!r} for {want_acct!r}, got {got}",
+                    )
+
+        # 2) Existing cron fixture ALONE: verify BOTH Findings AND Events sheet (every cell of XLSX XML) in all 3 forms
+        for form in FORMS:
+            with self.subTest(cron_alone=form):
+                self.setUp()
+                self.pull([ev(cron_line, dt=0, st="corp:auth", form=form)])
+                out, md = self.report_out()
+                obs_dump = json.dumps([o["body"] for o in self.mod.observations(self.ed)])
+                fs_dump = json.dumps(self.mod.findings(self.ed))
+                non_k = "\n".join(ln for ln in md.splitlines() if not re.match(r"^\|\s*K\d+\b", ln))
+                self.assertNotIn("ExampleMarker", obs_dump, f"obs leaked ({form})")
+                self.assertNotIn("ExampleMarker", fs_dump, f"findings leaked ({form})")
+                self.assertNotIn("ExampleMarker", non_k, f"md outside K leaked ({form})")
+                xlsx = out / "incident_events.xlsx"
+                self.assertTrue(xlsx.exists(), f"workbook missing ({form})")
+                with zipfile.ZipFile(xlsx) as zf:
+                    wb_xml = zf.read("xl/workbook.xml").decode("utf-8", "replace")
+                    self.assertIn('name="Events"', wb_xml)
+                    for member in zf.namelist():
+                        if member.endswith(".xml"):
+                            xml_txt = zf.read(member).decode("utf-8", "replace")
+                            self.assertNotIn("ExampleMarker", xml_txt,
+                                             f"ExampleMarker leaked in workbook {member} ({form})")
+
+        # 3) Full corpus including compact-comma + CommandLine + all earlier markers (D,E,F,J,K,M,N,P,Q,W,A,X)
+        sudo_pfx = "2026-12-10T10:00:05Z exec.example.net sudo: alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND="
+        corpus_cmds = (
+            ("MarkerC1", "example,-u,alice:MarkerC1"),
+            ("MarkerC2", "example -u,alice:MarkerC2"),
+            ("MarkerC3", "example,-u,alice:part,MarkerC3"),
+            ("MarkerA2", 'CommandLine="example -u alice:MarkerA2", Image=example'),
+            ("MarkerW", "/bin/sh -c 'example -u alice:MarkerW'"),
+            ("MarkerX", "example -u alice:MarkerX;date"),
+            ("MarkerJ", r"example -u alice:part\MarkerJ"),
+            ("MarkerK", 'example -u "alice:part MarkerK"'),
+            ("MarkerM", 'example -u alice:"part MarkerM"'),
+            ("MarkerN", "example --user=alice:'part MarkerN'"),
+            ("MarkerP", "example -u alice:part,MarkerP"),
+            ("MarkerQ", "example -u alice:****MarkerQ"),
+        )
+        for form in FORMS:
+            with self.subTest(full_corpus=form):
+                self.setUp()
+                rows = [ev(cron_line, dt=0, st="corp:auth", form=form)] + [
+                    ev(sudo_pfx + cmd, dt=1 + i, st="corp:auth", form=form)
+                    for i, (_, cmd) in enumerate(corpus_cmds)
+                ]
+                self.pull(rows)
+                out, md = self.report_out()
+                obs_dump = json.dumps([o["body"] for o in self.mod.observations(self.ed)])
+                fs_dump = json.dumps(self.mod.findings(self.ed))
+                non_k = "\n".join(ln for ln in md.splitlines() if not re.match(r"^\|\s*K\d+\b", ln))
+                xlsx = out / "incident_events.xlsx"
+                self.assertTrue(xlsx.exists())
+                with zipfile.ZipFile(xlsx) as zf:
+                    xml_all = "\n".join(zf.read(n).decode("utf-8", "replace") for n in zf.namelist() if n.endswith(".xml"))
+                for marker in ("ExampleMarker", *(m for m, _ in corpus_cmds)):
+                    self.assertNotIn(marker, obs_dump, f"{marker} leaked in obs ({form})")
+                    self.assertNotIn(marker, fs_dump, f"{marker} leaked in findings ({form})")
+                    self.assertNotIn(marker, non_k, f"{marker} leaked in md ({form})")
+                    self.assertNotIn(marker, xml_all, f"{marker} leaked in XLSX XML ({form})")
+
 
 if __name__ == "__main__":
     unittest.main()
