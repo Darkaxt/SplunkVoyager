@@ -33,11 +33,8 @@ def refresh_report_async(slug, include_creds=True):
 
     Runs at most one background check per slug at a time so opening or polling an investigation
     never stalls for tens of seconds waiting on disk/SQLite cleanup or another investigation's lock.
-    Does nothing until automatic compaction has had its first turn after a start (the report refresher
-    catches up then).
+    Before compaction has had its first turn only missing evidence may queue, not routine reports.
     """
-    if not COMPACT_FIRST.is_set():
-        return False
     from voyager import archive
     try:
         if archive.frozen(_core.inv_dir(slug)) is not None:   # no thread at all for an archived case
@@ -247,8 +244,11 @@ def refresh_report(slug, include_creds=True):
     with rebuild.admission(d), _slug_refresh_lock(slug):
         if (d / rebuild.MARK).exists():
             return None
-        if not _entities._has_report_input(d) or storage_compact.is_compaction_locked(d):
-            return None         # compaction first: the report is regenerated once it finishes
+        if not _entities._has_report_input(d):
+            return None
+        if not COMPACT_FIRST.is_set() or storage_compact.is_compaction_locked(d):
+            from .compaction import priority_topup
+            return priority_topup(d)
         current = _report_current(d)
         # Release 18.9: if an update just ruled one or more auto-added credential seeds unconditionally invalid
         # (e.g. auth-scheme tokens, bare hashes, plain words), stop any active entity search wasting Splunk time on

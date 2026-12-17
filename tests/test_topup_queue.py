@@ -133,3 +133,53 @@ def test_an_endpoint_keeps_its_port_and_path_case():
     assert e("HTTPS://Splunk.Example:8089/Splunk/") == e("https://splunk.example:8089/Splunk")
     assert e("https://splunk.example:8089/Splunk") != e("https://splunk.example:8089/splunk")
     assert e("https://splunk.example:8089") != e("https://splunk.example")
+
+
+def test_eligible_topup_precedes_idle_compaction_without_opening_a_page(root, monkeypatch):
+    from voyager import storage_compact as sc
+    d = case(root)
+    compact = mock.Mock(return_value={"busy": True})
+    monkeypatch.setattr(wb.compaction, "_compact_job", compact)
+    monkeypatch.setattr(sc, "inspect_investigation", lambda *a, **k: {"needs_compaction": True})
+    wb.COMPACT_FIRST.clear()
+    try:
+        wb.compact_idle_tick()
+        assert not compact.called
+        wb.jobs._spawn.assert_called_once()
+        job = jobrun.read(wb.jobs._spawn.call_args.args[0] / "job.json")
+        assert job["meta"]["topup"] == V and job["status"] == "queued"
+        assert reports.topup_state(d)[0]["state"] == "waiting"
+    finally:
+        wb.COMPACT_FIRST.set()
+
+
+def test_topup_requests_prompt_safe_yield_even_during_startup(root, monkeypatch):
+    from voyager import storage_compact as sc
+    d = case(root)
+    jd = wb.compaction._spawn_compact(d, automatic=True)
+    wb.jobs._spawn.reset_mock()
+    wb._request_compact_yield(jd, sc.UPDATE_YIELD_REASON)
+    monkeypatch.setattr(sc, "is_compaction_locked", lambda d: True)
+    check = sc.JobCheck(jd)
+    assert not check.stop_pending(force=True)  # update alone waits for one unit
+    wb.COMPACT_FIRST.clear()
+    try:
+        jid = reports.refresh_report(d.name, include_creds=False)
+        assert jid and jobrun.read(d / "jobs" / jid / "job.json")["meta"]["topup"] == V
+        assert check.stop_pending(force=True) and not check.unit_done
+        assert not wb.compaction._user_stopped(d)
+        wb._request_compact_yield(jd, wb.compaction.USER_STOP_REASON)
+        assert wb.compaction._user_stopped(d)
+        assert reports.refresh_report(d.name, include_creds=False) is None
+        wb.jobs._spawn.assert_called_once()
+    finally:
+        wb.COMPACT_FIRST.set()
+
+
+def test_topup_never_preempts_interrupted_storage_recovery(root, monkeypatch):
+    d = case(root)
+    monkeypatch.setattr(wb.compaction, "_needs_recovery", lambda p: True)
+    compact = mock.Mock(return_value={"busy": True})
+    monkeypatch.setattr(wb.compaction, "_compact_job", compact)
+    wb.compact_idle_tick(recovery_only=True)
+    assert compact.call_args.args[0] == d and not wb.jobs._spawn.called

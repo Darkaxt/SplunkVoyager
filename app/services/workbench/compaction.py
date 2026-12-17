@@ -8,6 +8,7 @@ from . import core as _core, entities as _entities, jobs as _jobs, reports as _r
 
 
 _COMPACT_LOCK = threading.Lock()
+TOPUP_YIELD_REASON = "an evidence update is waiting"
 USER_STOP_REASON = "stopped by you"     # a Compact job's yield the user asked for: automatic passes keep off (#81)
 
 
@@ -260,7 +261,8 @@ def _request_compact_yield(jd, reason):
     path = jd / "yield.json"
     with jobrun.locked(path):
         pending = jobrun.optional(path).get("reason")
-        if not pending or (pending == storage_compact.UPDATE_YIELD_REASON and pending != reason):
+        if not pending or (pending == storage_compact.UPDATE_YIELD_REASON and pending != reason) or (
+                pending == TOPUP_YIELD_REASON and reason == USER_STOP_REASON):
             _write(path, {"reason": reason})
 
 
@@ -309,6 +311,32 @@ def _user_stopped(p):
 def _needs_recovery(p):
     from voyager import storage_compact
     return bool(storage_compact.interrupted_undo(p) or storage_compact.network.interrupted_install(p))
+
+
+def priority_topup(p):
+    """Queue missing evidence independently of routine reports. The runner waits for the storage lock.
+    Only automatic compaction yields; an interrupted install or rollback must finish first."""
+    from voyager import cred_seeds
+    if not (p / "entities" / "case.json").is_file():
+        return None
+    with rebuild.admission(p):
+        if _needs_recovery(p) or (p / rebuild.MARK).exists():
+            return None
+        compact = []
+        for job in _jobs._active_jobs(p):
+            if job["kind"] != "compact" or (job.get("meta") or {}).get("by") != "automatic":
+                return None
+            jd = p / "jobs" / job["id"]
+            if any("--recover-only" in step["argv"] for step in _read(jd / "job.json", {}).get("steps", [])):
+                return None
+            compact.append(jd)
+        if cred_seeds.auto_added(p / "entities", prune_stale=False):
+            return None  # the normal refresh must remove invalid automatic seeds before another search
+        jid = _reports.queue_topup(p)
+        if jid and _jobs._launch_live(_read(p / "jobs" / jid / "job.json", {}), jid):
+            for jd in compact:
+                _request_compact_yield(jd, TOPUP_YIELD_REASON)
+        return jid
 
 
 def compact_idle_tick(stop_event=None, log=None, *, recovery_only=False):
@@ -364,6 +392,13 @@ def _compact_pass(stop_event, log, *, recovery_only=False):
             return done
         if not (p.is_dir() and (p / "investigation.json").is_file()) or archive.frozen(p) is not None:
             continue
+        # Queue before picking any idle work, even with automatic compaction disabled.
+        try:
+            if priority_topup(p):
+                continue
+        except Exception as e:
+            if log:
+                log(f"Evidence update check of {p.name} skipped: {e}")
         try:
             with rebuild.result_access(p, "checking storage compaction candidates"):
                 if not (p / "investigation.json").is_file():
