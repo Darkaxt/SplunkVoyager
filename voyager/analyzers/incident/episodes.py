@@ -289,6 +289,18 @@ def _same_pattern(a, b):
     return True
 
 
+def sequence(a, b):
+    """The one order relation the report tells two episodes by: "before" when a's window ends before b's starts,
+    "after" when b's ends before a's starts, "overlapping" otherwise (overlapping or identical windows: neither
+    follows the other, and an overlap does not show their events were simultaneous either); None when either has no
+    time."""
+    if a.get("t") is None or b.get("t") is None:
+        return None
+    end_a = a["t"] if a.get("t1") is None else a["t1"]
+    end_b = b["t"] if b.get("t1") is None else b["t1"]
+    return "before" if end_a < b["t"] else "after" if end_b < a["t"] else "overlapping"
+
+
 def steps_of(e):
     """The detections of an episode: its own, then the ones inside it."""
     return ([] if e["kind"] == "change" else [e["obj"]]) + e["inside"]

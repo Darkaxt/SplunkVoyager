@@ -97,13 +97,25 @@ class OpeningChronologyTest(unittest.TestCase):
                                                              source="dc · win")]
         first = self.opening(narrative(eps=eps))
         self.assertNotIn("->", first)
-        self.assertIn("at the same time as", first)
+        self.assertNotIn("at the same time", first)         # an overlap does not prove the events were simultaneous
+        self.assertIn("(overlapping windows)", first)
+        linked(eps)
+        link(eps[1], eps[0])
+        self.assertIn("(overlapping windows, linked by 192.0.2.10)", self.opening(narrative(eps=eps)))
         eps = [change("E11", T + 1800, "timeline.volume", "", source="dc · win"), change("E10", T, "timeline.new", KEY)]
         first = self.opening(narrative(eps=eps))
         self.assertLess(first.index("a change in web · access"), first.index("a change in dc · win"))
         first = self.opening(narrative())
         self.assertIn("->", first)
         self.assertNotIn("at the same time", first)
+
+    def test_identical_windows_never_follow_one_another(self):
+        a, b = change("E10", T, "timeline.new", KEY), change("E11", T, "timeline.volume", "", source="dc · win")
+        for t1 in (T + 3600, None):                         # identical windows, and identical instants
+            a["t1"] = b["t1"] = t1
+            first = self.opening(narrative(eps=[a, b]))
+            self.assertNotIn("->", first)
+            self.assertIn("(overlapping windows)", first)
 
     def test_the_key_figures_count_a_detection_inside_a_change_window(self):
         from voyager.analyzers.incident import report
@@ -114,6 +126,67 @@ class OpeningChronologyTest(unittest.TestCase):
                                   ep)[1]
         self.assertIn("2 changes", fig)
         self.assertIn("1 detection inside a change's window", fig)
+
+
+def linked(eps):
+    """The fields the linker gives every episode, on the fixture's episodes."""
+    for e in eps:
+        e.update({"link": None, "led": [], "also": [], "corr": [], "drivers": set(), "notes": {}, "creds": [],
+                  "cats": [], "state": "chain", "kinds": []})
+    return eps
+
+
+def link(b, a, value="192.0.2.10"):
+    """b linked to a through an address both hold."""
+    a["ents"][("ip", value)] = b["ents"][("ip", value)] = value
+    b["link"] = {"to": a, "via": [("ip", value)]}
+    a["led"].append(b)
+
+
+def text(inl):
+    return "".join(x if isinstance(x, str) else x[2] for x in inl)
+
+
+class SequenceWordingTest(unittest.TestCase):
+    """Stage F: "follows" / "followed by" only where one window ends before the next starts, in the scenario lines,
+    the episode table's Link column and the cards alike (one order relation); overlapping or identical windows are
+    told as overlapping, linked by the entity they share."""
+
+    def pair(self, t, t1):
+        a = change("E10", T, "timeline.new", KEY)
+        b = change("E11", t, "timeline.volume", "", source="dc · win")
+        b["t1"] = t1
+        for e in (a, b):
+            e["obj"]["f"].update({"count": 1, "criterion": "a change", "cat": "timeline"})
+            e["obj"].update({"hosts": [], "hits": set()})
+        linked([a, b])
+        link(b, a)
+        return a, b
+
+    def told(self, a, b):
+        from voyager.analyzers.incident import cards, lines, report
+        rows = next(blk for blk in report._table({}, {}, {"all": [a, b], "groups": [[a, b]]}, False)
+                    if blk[0] == "table")[2]
+        card = [text(x) if isinstance(x, list) else x for x in cards._card({}, b, False)[3][1][1]]
+        return text(lines._line(a)[0]), text(lines._line(b)[0]), rows[1][-1], " | ".join(map(str, card))
+
+    def test_overlapping_and_identical_windows_are_told_as_overlapping_everywhere(self):
+        for t, t1 in ((T + 1800, T + 5400), (T, T + 3600)):
+            first, second, cell, card = self.told(*self.pair(t, t1))
+            for said in (first, second, cell, card):
+                self.assertNotIn("follow", said)
+            self.assertIn("overlapping windows with E11, linked by 192.0.2.10", first)
+            self.assertIn("overlapping windows with E10, linked by 192.0.2.10", second)
+            self.assertEqual("overlapping windows with E10, linked by 192.0.2.10", cell)
+            self.assertIn("overlapping windows with E10", card)
+            self.assertNotIn("later", card)
+
+    def test_a_window_after_another_follows_it(self):
+        first, second, cell, card = self.told(*self.pair(T + 7200, T + 9000))
+        self.assertIn("followed by E11 via 192.0.2.10", first)
+        self.assertIn("follows E10, shown via 192.0.2.10", second)
+        self.assertEqual("follows E10 via 192.0.2.10", cell)
+        self.assertIn("follows E10", card)
 
 
 if __name__ == "__main__":

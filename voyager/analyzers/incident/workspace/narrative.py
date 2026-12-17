@@ -13,23 +13,37 @@ def _told(e, mask, steps_of):
     return ", ".join(titles) or mask(e.get("what") or "")
 
 
-def _chronology(scen, mask, steps_of):
-    """The episodes in their actual time order: one that starts before the windows told so far have ended is told
-    as at the same time as them, a later one after them (a shared entity links episodes; it is not an order)."""
-    order = sorted(scen, key=lambda e: (e.get("t") is None, e.get("t") or 0.0))
-    out, end = "", None
-    for e in order:
+def _chronology(scen, mask, steps_of, sequence):
+    """The episodes in their actual time order (episodes.sequence, the order the scenario lines and the table tell
+    too): windows that overlap the ones told so far are told together as overlapping windows, linked by the entity
+    they share (an overlap is no proof the events were simultaneous), and "->" only where the windows told so far
+    end before the next starts."""
+    def end(e):
+        return e["t"] if e.get("t1") is None else e["t1"]
+    groups, last = [], None                         # last: the episode of the current group ending last
+    for e in sorted(scen, key=lambda e: (e.get("t") is None, e.get("t") or 0.0)):
         told = _told(e, mask, steps_of)
         if not told:
             continue
-        t = e.get("t")
-        if out:
-            out += ", at the same time as " if t is not None and end is not None and t < end else " -> "
-        out += told
-        t1 = e.get("t1") if e.get("t1") is not None else t
-        if t1 is not None:
-            end = t1 if end is None else max(end, t1)
-    return out
+        if last is not None and sequence(last, e) == "overlapping":
+            groups[-1].append((e, told))
+            if end(e) > end(last):
+                last = e
+        else:
+            groups.append([(e, told)])
+            last = e if e.get("t") is not None else None
+    out = []
+    for g in groups:
+        if len(g) == 1:
+            out.append(g[0][1])
+            continue
+        ids = {id(e) for e, _ in g}
+        via = dict.fromkeys(mask(lk["to"]["ents"][lk["via"][0]]) for e, _ in g
+                            for lk in ([e["link"]] if e.get("link") else []) + list(e.get("also") or ())
+                            if id(lk["to"]) in ids)
+        out.append(" and ".join(told for _, told in g)
+                   + (f" (overlapping windows, linked by {' and '.join(via)})" if via else " (overlapping windows)"))
+    return " -> ".join(out)
 
 
 def what_happened_narrative(res, model, snap, ep=None):
@@ -152,7 +166,7 @@ def what_happened_narrative(res, model, snap, ep=None):
         numbers = [int(ref[1:]) for ref in refs]
         consecutive = all(b == a + 1 for a, b in zip(numbers, numbers[1:]))
         span_refs = f"{refs[0]}–{refs[-1]}" if len(refs) > 1 and consecutive else ", ".join(refs)
-        chain_desc = _chronology(scen, inc.mask, ep_mod.steps_of) or "linked activity"
+        chain_desc = _chronology(scen, inc.mask, ep_mod.steps_of, ep_mod.sequence) or "linked activity"
         beh = (res or {}).get("behaviour") or {}
         # established only by evidence of THIS activity: a compromise lead whose supporting episodes are in it, or an
         # entry verified here by an observed effect; a lead resting elsewhere or severity alone does not promote it

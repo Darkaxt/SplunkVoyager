@@ -207,8 +207,9 @@ def _table(res, model, ep, html_out):
     rows, attrs = [], []
     for e in ep["all"]:
         inner = [s for s in episodes.steps_of(e) if s is not e["obj"]]
-        link = [f"follows {e['link']['to']['n']} via {mask(e['link']['to']['ents'][e['link']['via'][0]])}"] \
-            if e["link"] else []
+        link = [(f"overlapping windows with {e['link']['to']['n']}, linked by "
+                 if episodes.sequence(e["link"]["to"], e) == "overlapping" else f"follows {e['link']['to']['n']} via ")
+                + mask(e['link']['to']['ents'][e['link']['via'][0]])] if e["link"] else []
         rows.append([[("a", f"#{e['n']}", e["n"])], _range(e["t"], e["t1"]), e["source"],
                      mask(e["what"]) + (f" (+{_plural(len(inner), 'detection')})" if inner else ""),
                      "change" if e["kind"] == "change" else "detection", e["sev"],

@@ -155,11 +155,19 @@ def _line(e, inside=True, tail="", ctx_note=""):
     ents = _ent_text(e, _named(e))
     if ents:
         out.append(f"; with {ents}")
-    if e["link"]:
+    if e["link"]:                                # in time order (episodes.sequence): follows only what ended before
         to = e["link"]["to"]
-        out += ["; follows ", _ref(to["n"]), f", shown via {mask(to['ents'][e['link']['via'][0]])}"]
+        shown = mask(to['ents'][e['link']['via'][0]])
+        out += (["; overlapping windows with ", _ref(to["n"]), f", linked by {shown}"]
+                if episodes.sequence(to, e) == "overlapping" else ["; follows ", _ref(to["n"]), f", shown via {shown}"])
     elif e["led"]:                               # what follows it, through what (each episode's line says once)
-        out += ["; followed by "] + _id_links([(o["n"], f" via {mask(e['ents'][_via(o, e)])}") for o in e["led"]])
+        later = [o for o in e["led"] if episodes.sequence(e, o) != "overlapping"]
+        over = [o for o in e["led"] if episodes.sequence(e, o) == "overlapping"]
+        if later:
+            out += ["; followed by "] + _id_links([(o["n"], f" via {mask(e['ents'][_via(o, e)])}") for o in later])
+        if over:
+            out += ["; overlapping windows with "] + _id_links([(o["n"], f", linked by {mask(e['ents'][_via(o, e)])}")
+                                                                for o in over])
     for o, k in _confirms(e):
         out += ["; confirmed by ", _ref(o["n"]), f" in {o['source']} via {mask(o['ents'][k])}"]
     if ctx_note:

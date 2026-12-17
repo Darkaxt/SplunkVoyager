@@ -182,16 +182,25 @@ def _card(res, e, examples):
           f"where: {e['source']}" + (f", {', '.join(hosts)}" if hosts else "")]
     why = f"{mask(e['what'])}; {_context_detail(f)}" if e["kind"] == "change" else mask(f["criterion"])
     it.append(f"why it stood out: {why.rstrip('; ')}")
-    if e["link"]:
+    if e["link"]:                                  # in time order (episodes.sequence), as the lines and table
         to, via = e["link"]["to"], e["link"]["via"]
         more = f" and {_plural(len(via) - 1, 'other shared entity')}" if len(via) > 1 else ""
-        it.append(["link: follows ", ("a", f"#{to['n']}", to["n"]),
-                   f" ({mask(to['what'])}), {gap(e['t'] - to['t'])} later, shown via "
-                   f"{mask(to['ents'][via[0]])}{more}"])
+        if episodes.sequence(to, e) == "overlapping":
+            it.append(["link: overlapping windows with ", ("a", f"#{to['n']}", to["n"]),
+                       f" ({mask(to['what'])}), linked by {mask(to['ents'][via[0]])}{more}"])
+        else:
+            it.append(["link: follows ", ("a", f"#{to['n']}", to["n"]),
+                       f" ({mask(to['what'])}), {gap(e['t'] - to['t'])} later, shown via "
+                       f"{mask(to['ents'][via[0]])}{more}"])
     elif e["led"]:
-        it.append(["link: followed by "] + [x for i, o in enumerate(e["led"]) for x in
-                                             ([", "] if i else []) + [("a", f"#{o['n']}", o["n"]),
-                                                                      f" via {mask(e['ents'][_via(o, e)])}"]])
+        for head, word, eps in (("link: followed by ", " via ",
+                                 [o for o in e["led"] if episodes.sequence(e, o) != "overlapping"]),
+                                ("link: overlapping windows with ", ", linked by ",
+                                 [o for o in e["led"] if episodes.sequence(e, o) == "overlapping"])):
+            if eps:
+                it.append([head] + [x for i, o in enumerate(eps) for x in
+                                    ([", "] if i else []) + [("a", f"#{o['n']}", o["n"]),
+                                                             f"{word}{mask(e['ents'][_via(o, e)])}"]])
     else:
         it.append("link: no entity shared with another episode (not linked to the scenario)")
     for lk in e["also"]:
