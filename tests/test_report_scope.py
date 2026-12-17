@@ -296,7 +296,8 @@ class RebuildBadge(unittest.TestCase):
         with mock.patch.object(self.wb.jobs, "start_rebuild", side_effect=AssertionError("queued by itself")):
             self.assertEqual(self.background(), ["case-unix", "case-windows"])    # 90 is "all"
             self.opened("case-windows")
-        want = {"version": 91, "module": "Kerberos commands", "job": None, "state": None, "error": None}
+        want = {"version": 91, "module": "Kerberos commands", "job": None, "state": None, "error": None,
+                "topup": False, "short": 0}
         self.assertEqual(self.status("case-windows"), want)
         self.assertIsNone(self.status("case-unix"))
         self.assertFalse(any(p.name.startswith("rebuild") for p in (d / "jobs").iterdir()) if (d / "jobs").is_dir()
@@ -312,7 +313,8 @@ class RebuildBadge(unittest.TestCase):
         cut = make_case(self.root, "case-cut", ["windows"])
         (cut / "entities" / "incident_report.html").write_text(_report(88)[:120], encoding="utf-8")
         self.assertEqual(self.background(), ["case-cut", "case-gone"])
-        want = {"version": 91, "module": "Kerberos commands", "job": None, "state": None, "error": None}
+        want = {"version": 91, "module": "Kerberos commands", "job": None, "state": None, "error": None,
+                "topup": False, "short": 0}
         for slug in ("case-gone", "case-cut"):
             (self.root / slug / "entities" / "incident_report.html").write_text(_report(91), encoding="utf-8")
             self.assertEqual(self.status(slug), want, slug)

@@ -550,7 +550,13 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
             rrec.replaceChildren();
             const txt = document.createElement('span');
             const running = ['queued', 'running', 'waiting'].includes(rbd.state);
-            txt.textContent = running
+            // the automatic top-up of a new module: nothing to start or confirm; Jobs pauses and resumes it
+            const short = rbd.short ? ` ${rbd.short} window(s) came back short: some of their events had aged out of the index; what was held is kept.` : '';
+            txt.textContent = rbd.topup
+              ? (running
+                ? `Updating for ${rbd.module}. The current report stays until the update finishes.`
+                : `The update for ${rbd.module} is paused (${rbd.error || rbd.state}); resume it in Jobs. The current report is kept.`) + short
+              : running
               ? `Rebuilding for ${rbd.module}. The current report stays until the rebuild finishes. `
               : (rbd.state && rbd.state !== 'done')
                 ? `The rebuild for ${rbd.module} did not finish (${rbd.error || rbd.state}); the current report is kept. `
@@ -559,7 +565,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
             const start = $('#inv-rebuild');
             // an archived case offers no Rebuild (#142): the page's archived flag, as the toolbar's button follows
             const archived = last ? !!last.archived : !!(start && start.hidden);
-            if (!running && start && !archived) {
+            if (!running && start && !archived && !rbd.topup) {
               const b = document.createElement('button');
               b.type = 'button';
               b.textContent = 'Rebuild investigation…';

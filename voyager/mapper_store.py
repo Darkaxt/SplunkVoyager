@@ -966,10 +966,18 @@ class TopUpSink(RawSink):
         self.tags, self.alone = {}, False
 
     def done(self, n):
+        """Every named module measured the window at its current selection, with its own share recorded (a window of
+        a store from before the shares is read again: topup.plan)."""
         for a in self.typed:
             row = self.con.execute("SELECT ver FROM an_win WHERE analyzer = ? AND run = ? AND n = ?",
                                    (a.name, self.run, int(n))).fetchone()
             if row is None or int(row[0]) != int(getattr(a, "selection_version", 1)):
+                return False
+            try:
+                if self.con.execute("SELECT 1 FROM an_wcov WHERE analyzer = ? AND run = ? AND n = ? AND family = '' "
+                                    "AND event_type = '' AND view = ''", (a.name, self.run, int(n))).fetchone() is None:
+                    return False
+            except sqlite3.OperationalError:
                 return False
         return True
 

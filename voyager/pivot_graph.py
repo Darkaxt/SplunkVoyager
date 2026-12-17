@@ -1342,6 +1342,38 @@ def _manifest_state(out_dir, query):
     return "same" if same else "changed"
 
 
+def _topup_pull(args, top, q, out, earliest, latest, masks, windows, meta):
+    """Auto top-up of one finished raw pull: the windows of the plan (top["plan"], topup.plan) read again through the
+    same search for the named typed modules only (mapper_store.topup_sink); their rows replace those modules' rows
+    of the window, nothing else is touched. A pull made with another search (its group changed since), unfinished, or
+    an earlier version's files is left as it is: a top-up never resets a pull (those windows stay to be rebuilt).
+    Returns the export's exit code."""
+    from voyager import mapper_store as ms
+    from voyager import splunk_export
+    out = Path(out)
+    want = set(top["plan"].get(ms.run_of(args.case, out)) or ())
+    if not want:
+        return 0
+    if not (out / "node.json").is_file() or ms.legacy_parts(out):
+        print("         top-up: an unfinished pull or an earlier version's files; left as it is")
+        return 0
+    man = splunk_export.Manifest(out)
+    try:
+        man.load()
+    except (OSError, ValueError):
+        return 0
+    if man.data.get("query_sha256") != splunk_export.query_hash(q):
+        print("         top-up: this pull's search changed since it was made; left as it is")
+        return 0
+    for w in man.data.get("windows") or []:
+        if w.get("n") in want and w.get("state") == "done":
+            w.update(state="pending", sid=None, attempts=0, file=None)
+    man.save()
+    print(f"         top-up for {', '.join(top['names'])}: {len(want)} window(s) read again")
+    return run_export(args, q, out, earliest, latest, None, "jsonl", masks, windows=windows or None,
+                      sink=lambda: _sinks().topup_sink(args.case, out, meta, top["names"]))
+
+
 def _reset_export_dir(case_dir, out_dir):
     """Remove an unfinished export folder whose group membership changed and drop its rows from mapper.db: the rows
     first, so a removal that stops (DropBusy, raised to the caller) keeps the folder and the next run finishes it."""
@@ -1431,6 +1463,10 @@ def run_group(args, gid):
     base = o["base_search"] or "index=*"
     q1 = f"{base} {any_terms} | eval {marks} | bin _time span=1h | stats count {sums} by index sourcetype _time"
     st1 = _manifest_state(gdir / "stage1", q1)
+    top = getattr(args, "topup", None)
+    if top is not None and st1 != "done":
+        print("  -> top-up: this group's stage 1 is unfinished; its own search reads every module")
+        return 0
     if st1 == "done":
         rc = 0
         print("  -> stage 1 already complete for this group; reusing existing counts.")
@@ -1487,6 +1523,11 @@ def run_group(args, gid):
               + " | fields - _bkt _cd _si _serial _indextime _sourcetype _subsecond")
         out = gdir / "raw" / slug(f"{idx}__{st}", 90)
         meta = {"index": idx, "sourcetype": st, "seeds": [str(i) for i in take]}
+        if top is not None:
+            if _topup_pull(args, top, q2, out, str(o["earliest"]), str(o["latest"]), masks, rngs, meta):
+                failed += 1
+                print(f"  !! top-up of {idx}/{st} did not finish; the next start resumes it")
+            continue
         st2 = _manifest_state(out, q2)
         if st2 == "done" and (out / "node.json").is_file():
             print(f"         already complete; keeping existing pull.")
@@ -1501,6 +1542,8 @@ def run_group(args, gid):
             print(f"  !! raw pull for {idx}/{st} did not finish (exit {rc}); rerun to resume")
         else:
             (out / "node.json").write_text(json.dumps(meta), encoding="utf-8")
+    if top is not None:                 # a top-up changes no search: its seeds' bounds stay as they are
+        return 1 if failed else 0
     if not failed:
         case = case_load(args.case)
         for sd in case["seeds"]:
@@ -2548,6 +2591,34 @@ def ent_key_for_seed(v):
 
 
 # =========================================================================== status
+def cmd_topup(args):
+    """Auto top-up: the group searches' finished pulls read again, window by window, for the named typed modules
+    only (a module added or whose selection changed since), through the same searches. Additive: nothing is
+    dropped; an interrupted top-up resumes at the windows still to read."""
+    from voyager import topup
+    progress.stage("Updating for new modules")
+    names = [n.strip() for n in (args.analyzers or "").split(",") if n.strip()]
+    case = case_load(args.case)
+    if case.get("recreate"):
+        print("A discard-and-search-again run has not finished yet; it reads every module.", file=sys.stderr)
+        sys.exit(1)
+    pl = topup.plan(args.case, names)
+    if not pl:
+        print("Nothing to read again.")
+        return
+    args.topup = {"names": names, "plan": pl}
+    groups = case.get("groups") or {}
+    gids = sorted({r.split("/")[1] for r in pl if r.count("/") >= 3} & set(groups))
+    failed = sum(run_group(args, gid) for gid in gids)
+    left = topup.plan(args.case, names)
+    if left:
+        print(f"\n{sum(map(len, left.values())):,} window(s) of {len(left):,} pull(s) not read again (their search "
+              "changed, or a pull failed): a rebuild reads them")
+    print("\nDone.")
+    if failed:
+        sys.exit(1)
+
+
 def cmd_status(args):
     case = case_load(args.case)
     if not case["seeds"]:
@@ -2644,6 +2715,12 @@ def main():
     ex.add_argument("iocs", nargs="*", help="optional values (or password tags) to extend (default: all searches)")
     _exec_options(ex)
 
+    tp = sub.add_parser("topup", help="read the group searches' finished pulls again for the named typed modules only "
+                                      "(added or changed since): nothing is dropped, resumable")
+    tp.add_argument("case")
+    tp.add_argument("--analyzers", required=True, help="comma-separated typed module names")
+    _exec_options(tp)
+
     t = sub.add_parser("status", help="show what the case holds")
     t.add_argument("case")
 
@@ -2653,7 +2730,8 @@ def main():
             a.iocs = list(a.iocs) + rest[1:]
         else:
             ap.error("unrecognized arguments: " + " ".join(rest))
-    {"seed": cmd_seed, "seeds": cmd_seeds, "recreate": cmd_recreate, "extend": cmd_extend, "status": cmd_status}[a.cmd](a)
+    {"seed": cmd_seed, "seeds": cmd_seeds, "recreate": cmd_recreate, "extend": cmd_extend, "topup": cmd_topup,
+     "status": cmd_status}[a.cmd](a)
 
 
 if __name__ == "__main__":

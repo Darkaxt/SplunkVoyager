@@ -1,0 +1,98 @@
+"""Auto top-up, the job: queued from the report refresh for a module's rebuild, one case at a time, never on a case
+the rebuild guard refuses, resumed when interrupted, paused when the owner stopped it; and its badge. Invented cases
+only; no runner is launched, no Splunk."""
+import sys
+from pathlib import Path
+from unittest import mock
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent))
+from test_analyzer_interface import Typed  # noqa: E402
+
+from app.services import workbench as wb  # noqa: E402
+from app.services.workbench import reports  # noqa: E402
+from voyager import analyzers, jobrun, rebuild, report_scope  # noqa: E402
+from voyager.analyzers import incident  # noqa: E402
+
+V = 9001
+SCOPE = {V: {"families": {"windows"}, "rebuild": True, "analyzer": "typed_t", "module": "the example module"}}
+
+
+@pytest.fixture
+def root(tmp_path, monkeypatch):
+    r = tmp_path / "investigations"
+    r.mkdir()
+    monkeypatch.setattr(wb.core, "INV_ROOT", r)
+    monkeypatch.setattr(wb.jobs, "_spawn", mock.Mock())
+    monkeypatch.setattr(wb.core, "_common_export_args", lambda d: ["--base", "https://splunk.example:8089"])
+    with mock.patch.dict(incident.REPORT_SCOPE, SCOPE), \
+            mock.patch.object(analyzers, "installed", return_value={"typed_t": Typed()}):
+        yield r
+
+
+def case(root, slug):
+    d = root / slug
+    (d / "jobs").mkdir(parents=True)
+    (d / "entities").mkdir()
+    jobrun.write(d / "investigation.json", {"slug": slug, "name": slug, "earliest": "-7d", "latest": "now",
+                                            "created": "2026-01-01T00:00:00", "version": 1})
+    report_scope.record_rebuild(d, V, None, "needed")
+    return d
+
+
+def test_a_needed_module_rebuild_becomes_a_top_up_job(root):
+    d = case(root, "case-a")
+    jid = reports.queue_topup(d)
+    job = jobrun.read(d / "jobs" / jid / "job.json")
+    argv = job["steps"][0]["argv"]
+    assert argv[argv.index("voyager.pivot_graph") + 1] == "topup"
+    assert argv[argv.index("--analyzers") + 1] == "typed_t"
+    assert job["lock"] == "entities" and job["meta"]["topup"] == V
+    assert job["steps"][-1]["name"] == "Incident report"
+    wb.jobs._spawn.assert_called_once_with(d / "jobs" / jid)
+    assert report_scope.rebuilds(d)[str(V)] == {"version": V, "job": jid, "state": "queued"}
+    assert reports.queue_topup(d) is None                  # queued once
+
+
+def test_one_case_tops_up_at_a_time(root):
+    a, b = case(root, "case-a"), case(root, "case-b")
+    assert reports.queue_topup(a)
+    assert reports.queue_topup(b) is None
+    assert not list((b / "jobs").iterdir())
+    assert report_scope.rebuilds(b)[str(V)]["state"] == "needed"
+
+
+def test_a_case_the_rebuild_guard_refuses_gets_no_job(root):
+    d = case(root, "case-a")
+    jobrun.write(d / rebuild.MARK, {"phase": "search", "job": "rebuild-20260101-000000"})
+    assert reports.queue_topup(d) is None
+    assert not list((d / "jobs").iterdir()) and not wb.jobs._spawn.called
+
+
+def test_an_interrupted_top_up_resumes_and_a_stopped_one_stays_paused(root):
+    d = case(root, "case-a")
+    jid = reports.queue_topup(d)
+    jd = d / "jobs" / jid
+    jobrun.write(jd / "job.json", {**jobrun.read(jd / "job.json"), "status": "stopped"})
+    with mock.patch.object(wb.jobs, "start_job") as start:
+        assert reports.queue_topup(d) is None              # the owner's Stop: paused
+        assert not start.called
+        jobrun.write(jd / "job.json", {**jobrun.read(jd / "job.json"), "status": "running", "pid": None})
+        reports.queue_topup(d)                             # interrupted (the app stopped): resumed
+        start.assert_called_once_with("case-a", jid)
+
+
+def test_the_badge_says_updating_and_counts_windows_cut_short(root):
+    d = case(root, "case-a")
+    jid = reports.queue_topup(d)
+    import sqlite3
+    con = sqlite3.connect(d / "entities" / "mapper.db")
+    with con:
+        con.execute("CREATE TABLE an_short(analyzer TEXT, run TEXT, n INTEGER, held INTEGER, got INTEGER)")
+        con.execute("INSERT INTO an_short VALUES ('typed_t', 'groups/g1/raw/a', 1, 5, 3)")
+    con.close()
+    st = reports._rebuild_status(d)
+    assert (st["topup"], st["job"], st["module"], st["short"]) == (True, jid, "the example module", 1)
+    js = (Path(__file__).parent.parent / "app" / "static" / "js" / "workbench.js").read_text(encoding="utf-8")
+    assert "Updating for ${rbd.module}" in js

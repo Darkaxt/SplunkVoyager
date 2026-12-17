@@ -126,8 +126,93 @@ def _rebuild_status(d):
     if not pending:
         return None
     version, r, st = max(pending, key=lambda x: x[0])
+    job = (_read(Path(d) / "jobs" / r["job"] / "job.json", {}) or {}) if r.get("job") else {}
+    topup = bool((job.get("meta") or {}).get("topup"))
+    analyzer = (incident.REPORT_SCOPE.get(version) or {}).get("analyzer") if topup else None
     return {"version": version, "module": report_scope.module(incident.REPORT_SCOPE, version), "job": r.get("job"),
-            "state": st.get("status"), "error": st.get("error")}
+            "state": st.get("status"), "error": st.get("error"), "topup": topup,
+            "short": _short_windows(d, analyzer) if analyzer else 0}
+
+
+def _short_windows(d, analyzer):
+    """The windows a top-up read again with fewer records than they held (aged out of the index): 0 when none."""
+    import sqlite3
+    db = Path(d) / "entities" / "mapper.db"
+    if not db.is_file():
+        return 0
+    try:
+        con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=1.0)
+        try:
+            return int(con.execute("SELECT count(*) FROM an_short WHERE analyzer = ?", (analyzer,)).fetchone()[0])
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return 0
+
+
+def _topup_elsewhere():
+    """Whether a top-up job of any case is still active: one case at a time."""
+    if not _core.INV_ROOT.is_dir():
+        return False
+    for c in _core.INV_ROOT.iterdir():
+        for jd in (c / "jobs").glob("entities-*") if (c / "jobs").is_dir() else ():
+            job = _read(jd / "job.json", {}) or {}
+            if (job.get("meta") or {}).get("topup") and job.get("status") in ("queued", "running", "waiting") \
+                    and _jobs.job_status(c, jd.name, tail=0)["status"] in ("queued", "running", "waiting"):
+                return True
+    return False
+
+
+def queue_topup(d):
+    """Auto top-up: a rebuild a new typed module needs (rebuild_check.json, state "needed") becomes a background job
+    that reads the case's pulls again for that module only (pivot_graph topup), then writes the report: no button,
+    no confirm, one case at a time, low priority (every runner is), never on a case the rebuild guard refuses (an
+    archived case, a rebuild, a discard). An interrupted top-up is resumed; one the owner stopped stays paused (Jobs
+    resumes it). A version that is not a typed module's keeps the owner's Rebuild. Returns the job id it queued."""
+    from voyager import report_scope
+    from voyager.analyzers import incident
+    d = Path(d)
+    rec = report_scope.rebuilds(d)
+    want = []
+    for r in rec.values():
+        if not isinstance(r, dict) or not isinstance(r.get("version"), int) or r.get("state") == "done":
+            continue
+        scope = incident.REPORT_SCOPE.get(r["version"])
+        if report_scope.valid(scope) and report_scope._typed(scope.get("analyzer")) is not None:
+            want.append(r)
+    if not want:
+        return None
+    started = [r["job"] for r in want if r.get("job")]
+    if started:                                         # already given to a job (a top-up, or the owner's rebuild)
+        for jid in dict.fromkeys(started):
+            job = _read(d / "jobs" / jid / "job.json", {}) or {}
+            if (job.get("meta") or {}).get("topup") and _jobs.job_status(d, jid, tail=0)["status"] == "interrupted":
+                try:
+                    _jobs.start_job(d.name, jid)
+                except (RuntimeError, ValueError, OSError) as e:
+                    logger.info("top-up of %s not resumed: %s", d.name, e)
+        return None
+    if _topup_elsewhere():
+        return None
+    try:
+        rebuild.require_available(d)
+        common = _core._common_export_args(d)
+    except (RuntimeError, ValueError, TypeError, KeyError):
+        return None
+    version = max(r["version"] for r in want)
+    names = sorted({incident.REPORT_SCOPE[r["version"]]["analyzer"] for r in want})
+    title = f"Update for {report_scope.module(incident.REPORT_SCOPE, version)}"
+    ed = d / "entities"
+    steps = [{"name": title, "argv": [_core.PY, "-m", "voyager.pivot_graph", "topup", str(ed),
+                                      "--analyzers", ",".join(names), *common],
+              "progress": _core._entity_progress(ed)},
+             _core._report_step(d)]
+    jid = _jobs._new_job(d, "entities", title, steps, lock="entities", meta={"topup": version, "analyzers": names})
+    for r in want:
+        r.update(job=jid, state="queued")
+    report_scope.save_rebuilds(d, rec)
+    _jobs._spawn(d / "jobs" / jid)
+    return jid
 
 
 def note_rebuild(d, jid):
@@ -258,6 +343,9 @@ def refresh_report(slug, include_creds=True):
             if job.get("lock") == "entities" and job.get("status") in ("queued", "running", "waiting") and \
                     _jobs.job_status(d, jd.name, tail=0)["status"] in ("queued", "running", "waiting"):
                 return None
+        topup = queue_topup(d)                  # a new module's records: read again in the background (auto top-up)
+        if topup:
+            return topup
         if inc_tags and not inc_tried:
             return _entities.start_entities(slug, [], include_incomplete=True,
                                   title=f"Search {len(inc)} incomplete value(s)",

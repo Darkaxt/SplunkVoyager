@@ -163,6 +163,16 @@ Jobs run detached in `voyager.jobrun`; this package creates, queues, launches, s
   some maybe past Splunk retention. The owner's click opens the existing confirmation and `start_rebuild`, whose
   job is recorded for every version waiting. A failed or refused rebuild shows its error and is never retried by
   itself; a completed one settles the record and clears the badge.
+- **Auto top-up** (`voyager/topup.py`, `reports.queue_topup`): a needed version whose scope names a typed module
+  installed here is not rebuilt; the report refresh queues one background job (kind `entities`, lock `entities`,
+  `meta.topup`) for one case at a time, admitted through `rebuild.require_available`, so a case the guard refuses
+  never tops up. Its `pivot_graph topup` step reads again, through the saved searches and the same sink, only the
+  windows of group pulls the module has not measured at its current selection (`an_win`), plus the windows of
+  those pulls without a window share (`an_wcov`); nothing held is discarded and rows dedupe (`TopUpSink`). A pull
+  whose saved query changed, single-value searches and legacy pulls are not topped up. Then the report step runs.
+  The owner's Stop pauses it (left as is); an interrupted one resumes at the next refresh and keeps the windows
+  already done. The badge reads "Updating for <module>" and counts windows cut short by retention (`an_short`).
+  The manual Rebuild keeps its confirmation.
 - **Published report generations** (`voyager/published.py`, #109, #113): every report run in place writes its
   whole set (`published.NAMES`: the report, workbook, facts and `credentials_found.json`; its credential labels
   are read from the rows it writes) into a fresh folder of its own, `entities/report/<gen>/`, and publishes it with

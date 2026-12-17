@@ -170,5 +170,98 @@ class TopUpSinkTest(_Store):
         self.assertEqual(self.kept(), ["alice", "bob"])
 
 
+class _Group(_Store):
+    """A pull of a group search (groups/<gid>/raw/<pull>): what a top-up reads again."""
+    def setUp(self):
+        super().setUp()
+        self.folder = self.ed / "groups" / "g1" / "raw" / "a"
+        self.folder.mkdir(parents=True)
+        self.run = mapper_store.run_of(self.ed, self.folder)
+
+
+class TopUpPlanTest(_Group):
+    def test_the_plan_names_the_windows_a_module_has_not_measured(self):
+        from voyager import topup
+        with self.install():
+            self.window(W1, [logon("alice", T0)])           # read while the module was not installed
+        with self.install(self.typed):
+            self.window(W2, [logon("carol", T0 + 4000)])
+            self.assertEqual(topup.plan(self.ed, ["typed_t"]), {self.run: [1]})
+        with self.install(self.typed), mock.patch.object(Typed, "selection_version", 2):
+            self.assertEqual(topup.plan(self.ed, ["typed_t"]), {self.run: [1, 2]})
+
+    def test_a_pull_of_a_store_without_window_shares_is_read_whole(self):
+        """Its counts are not split by window: the windows already measured are read again with the others."""
+        from voyager import topup
+        with self.install():
+            self.window(W1, [logon("alice", T0)])
+        with self.install(self.typed):
+            self.window(W2, [logon("carol", T0 + 4000)])
+        con = sqlite3.connect(self.ed / "mapper.db")
+        with con:
+            con.execute("DROP TABLE an_wcov")
+        con.close()
+        with self.install(self.typed):
+            self.assertEqual(topup.plan(self.ed, ["typed_t"]), {self.run: [1, 2]})
+
+    def test_a_single_value_search_is_not_in_the_plan(self):
+        from voyager import topup
+        self.folder = self.ed / "seeds" / "01_k" / "raw" / "a"
+        with self.install():
+            self.window(W1, [logon("alice", T0)])
+        with self.install(self.typed):
+            self.assertEqual(topup.plan(self.ed, ["typed_t"]), {})
+
+
+class TopUpPullTest(_Group):
+    Q = 'index=main sourcetype="corp:sec" ("alice") | eval voyager_seeds=if(searchmatch("alice"),"1",null())'
+
+    def manifest(self, query):
+        from voyager import splunk_export
+        w = [{"n": n, "earliest": x["earliest"], "latest": x["latest"], "state": "done", "sid": "s%d" % n,
+              "attempts": 1, "records": 1, "file": None, "notes": []} for n, x in ((1, W1), (2, W2))]
+        (self.folder / "manifest.json").write_text(json.dumps(
+            {"version": 1, "query": query, "query_sha256": splunk_export.query_hash(query), "windows": w}))
+        (self.folder / "node.json").write_text(json.dumps({"index": "main", "sourcetype": "corp:sec"}))
+
+    def pull(self, plan):
+        import argparse
+        from voyager import pivot_graph as pg
+        args = argparse.Namespace(case=str(self.ed), dry_run=False)
+        top = {"names": ["typed_t"], "plan": plan}
+        seen = []
+
+        def export(args, q, out, earliest, latest, chunk, fmt, masks=(), windows=None, sink=None):
+            s = sink()
+            seen.append((json.loads((Path(out) / "manifest.json").read_text())["windows"], type(s).__name__))
+            s.close()
+            return 0
+        with mock.patch.object(pg, "run_export", side_effect=export), \
+                mock.patch.object(pg, "_reset_export_dir") as reset:
+            rc = pg._topup_pull(args, top, self.Q, self.folder, W1["earliest"], W2["latest"], [], [], {"index": "main"})
+        self.assertFalse(reset.called)
+        return rc, seen
+
+    def test_a_top_up_reads_only_its_windows_again(self):
+        with self.install(self.typed):
+            self.window(W1, [logon("alice", T0)])
+        self.manifest(self.Q)
+        rc, seen = self.pull({self.run: [1]})
+        self.assertEqual(rc, 0)
+        (windows, sink), = seen
+        self.assertEqual([w["state"] for w in windows], ["pending", "done"])
+        self.assertEqual(sink, "TopUpSink")
+
+    def test_a_pull_whose_search_changed_is_never_reset_nor_read(self):
+        with self.install(self.typed):
+            self.window(W1, [logon("alice", T0)])
+        self.manifest(self.Q + " bob")
+        before = (self.folder / "manifest.json").read_text()
+        rc, seen = self.pull({self.run: [1]})
+        self.assertEqual((rc, seen), (0, []))
+        self.assertEqual((self.folder / "manifest.json").read_text(), before)
+        self.assertEqual(self.kept(), ["alice"])
+
+
 if __name__ == "__main__":
     unittest.main()
