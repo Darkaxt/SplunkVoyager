@@ -640,6 +640,17 @@ class CloudModuleTests(_CloudCase):
                     {"Name": "AccessRights", "Value": "FullAccess"},
                 ],
             }, "alice@example.net", "delegate@example.net"),
+            ("folder-perm", {
+                "CreationTime": "2026-10-20T08:34:02Z", "Operation": "AddFolderPermissions",
+                "UserId": "alice@example.net", "SourceAddress": "198.51.100.16",
+                "Workload": "mail", "ObjectId": "folder-inbox",
+                "OrganizationId": "tenant-example-blue", "Id": "fam-folder-1",
+                "ResultStatus": "Succeeded",
+                "Parameters": [
+                    {"Name": "User", "Value": "folderuser@example.net"},
+                    {"Name": "AccessRights", "Value": "Editor"},
+                ],
+            }, "alice@example.net", "folderuser@example.net"),
             ("consent", dict(EVENTS["consent-grant"]), "alice@example.net", "service-example-reports"),
             ("sharing-link-named", dict(EVENTS["file-share"]), "bob@example.net", "guest@example.net"),
             ("invitation-accepted", {
@@ -647,7 +658,8 @@ class CloudModuleTests(_CloudCase):
                 "UserId": "bob@example.net", "SourceAddress": "198.51.100.17",
                 "Workload": "files", "ObjectId": "https://files.example.net/doc/shared-2",
                 "OrganizationId": "tenant-example-blue", "Id": "fam-accept-1",
-                "ResultStatus": "Succeeded", "AcceptedBy": "partner@example.net",
+                "ResultStatus": "Succeeded",
+                "InvitedUser": "partner@example.net", "AcceptedBy": "partner@example.net",
             }, "bob@example.net", "partner@example.net"),
         )
         for label, rec, want_src, want_dst in family_positives:
@@ -706,6 +718,73 @@ class CloudModuleTests(_CloudCase):
         console_ok = dict(list_login, api={"operation": "ConsoleSignIn", "service": {"name": "console.example.net"}})
         fam, got = fam_read({"_raw": _as_raw(console_ok)}, "app")
         self.assertEqual(fam.facts(got), [("ip", "192.0.2.34", "logged-on-as", "account", "alice@example.net")])
+
+    def test_r6_a1_per_family_recipient_isolation_deny_veto_and_invitation_accepter(self):
+        # Round 6 A1 (#101) — all 3 Auditor cases across plain, URL, and Base64 forms:
+        # 1) AddMailboxPermission with Deny=True (or Deny/Remove AccessRights) vetoes grant; stays observation
+        mbx_deny = {
+            "CreationTime": "2026-10-20T08:36:00Z", "Operation": "AddMailboxPermission",
+            "UserId": "alice@example.net", "SourceAddress": "198.51.100.16",
+            "Workload": "mail", "ObjectId": "mailbox-exec",
+            "OrganizationId": "tenant-example-blue", "Id": "r6-deny-1",
+            "ResultStatus": "Succeeded",
+            "Parameters": [
+                {"Name": "User", "Value": "carol@example.net"},
+                {"Name": "AccessRights", "Value": "FullAccess"},
+                {"Name": "Deny", "Value": "True"},
+            ],
+        }
+        mbx_deny_right = dict(mbx_deny, Id="r6-deny-2", Parameters=[
+            {"Name": "User", "Value": "carol@example.net"},
+            {"Name": "AccessRights", "Value": "Deny"},
+        ])
+        # 2) AcceptedBy alone (or mismatched visitor) must NEVER grant; stays observation
+        accept_alone = {
+            "CreationTime": "2026-10-20T08:36:01Z", "Operation": "SharingInvitationAccepted",
+            "UserId": "bob@example.net", "SourceAddress": "198.51.100.17",
+            "Workload": "files", "ObjectId": "https://files.example.net/doc/shared-3",
+            "OrganizationId": "tenant-example-blue", "Id": "r6-acc-1",
+            "ResultStatus": "Succeeded", "AcceptedBy": "visitor@example.net",
+        }
+        accept_mismatch = dict(accept_alone, Id="r6-acc-2", InvitedUser="intended@example.net")
+        # 3) TargetUserOrGroupName must NEVER override mailbox's actual Parameters User (and no fallback when User absent)
+        mbx_override = {
+            "CreationTime": "2026-10-20T08:36:02Z", "Operation": "AddMailboxPermission",
+            "UserId": "alice@example.net", "SourceAddress": "198.51.100.16",
+            "Workload": "mail", "ObjectId": "mailbox-exec",
+            "OrganizationId": "tenant-example-blue", "Id": "r6-ovr-1",
+            "ResultStatus": "Succeeded",
+            "TargetUserOrGroupName": "wrong@example.net",
+            "Parameters": [
+                {"Name": "User", "Value": "carol@example.net"},
+                {"Name": "AccessRights", "Value": "FullAccess"},
+            ],
+        }
+        mbx_no_user = dict(mbx_override, Id="r6-ovr-2", Parameters=[
+            {"Name": "AccessRights", "Value": "FullAccess"},
+        ])
+
+        for form in FORMS:
+            for label, rec in (
+                ("deny-param", mbx_deny),
+                ("deny-right", mbx_deny_right),
+                ("accept-alone", accept_alone),
+                ("accept-mismatch", accept_mismatch),
+                ("mailbox-no-user-no-fallback", mbx_no_user),
+            ):
+                with self.subTest(case=label, form=form):
+                    self.setUp()
+                    self.pull([ev(rec, dt=0, form=form)])
+                    self.assertGreaterEqual(len(list(self.mod.observations(self.ed))), 1)
+                    _, rels = self.mod.facts(self.ed)
+                    self.assertEqual([r for r in rels if r["kind"] == "granted-access-to"], [])
+
+            with self.subTest(case="mailbox-user-not-overridden", form=form):
+                self.setUp()
+                self.pull([ev(mbx_override, dt=0, form=form)])
+                _, rels = self.mod.facts(self.ed)
+                granted = [(r["source"], r["kind"], r["target"]) for r in rels if r["kind"] == "granted-access-to"]
+                self.assertEqual(granted, [("alice@example.net", "granted-access-to", "carol@example.net")])
 
 
 if __name__ == "__main__":

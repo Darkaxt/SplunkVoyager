@@ -76,22 +76,36 @@ _HIGH_RISK_WORDS = re.compile(
     re.I,
 )
 
-# Closed set of exact normalized complete operation names (case-folded, non-alphanumerics stripped)
+# Closed per-family map of exact normalized complete operation names (case-folded, non-alphanumerics stripped)
 # whose documented semantics establish a positive entitlement grant for a named recipient (#101).
-# No verb or object word lists, no prefixes, no substrings.
-GRANT_OPS = frozenset({
-    # Role, group, and application-role membership grants
-    "addmembertorole", "addmembertogroup", "addrolemember", "addgroupmember",
-    "addapproleassignment", "assignrole",
-    # Permission and access grants (mailbox, folder, resource)
-    "grantpermission", "grantaccess", "addmailboxpermission", "addrecipientpermission",
-    "addfolderpermissions",
-    # Application consent grants (consented principal as target)
-    "grantconsent", "consenttoapplication",
-    # Sharing sets, named-recipient links, and accepted invitations
-    "createsharinglink", "sharingset", "addedtosecurelink", "sharinginvitationaccepted",
-    "sharefile",
-})
+# No verb or object word lists, no prefixes, no substrings, and no cross-family recipient fallbacks.
+GRANT_FAMILIES = {
+    # membership: MemberUserId / MemberId only
+    "addmembertorole": "membership",
+    "addmembertogroup": "membership",
+    "addrolemember": "membership",
+    "addgroupmember": "membership",
+    "assignrole": "membership",
+    # mailbox / recipient permission: Parameters User / Trustee + positive AccessRights, no Deny
+    "addmailboxpermission": "mailbox_perm",
+    "addrecipientpermission": "mailbox_perm",
+    "grantpermission": "mailbox_perm",
+    "grantaccess": "mailbox_perm",
+    # folder permission: Parameters User + positive AccessRights, no Deny
+    "addfolderpermissions": "folder_perm",
+    # app role assignment / consent: principal Target (and consent scope/permission evidence for consent ops)
+    "addapproleassignment": "app_consent",
+    "grantconsent": "app_consent",
+    "consenttoapplication": "app_consent",
+    # sharing: TargetUserOrGroupName only (no anonymous/company scope)
+    "createsharinglink": "sharing",
+    "sharingset": "sharing",
+    "addedtosecurelink": "sharing",
+    "sharefile": "sharing",
+    # invitation accepted: invitee only when the same record also names it as the accepter
+    "sharinginvitationaccepted": "invitation_accepted",
+}
+GRANT_OPS = frozenset(GRANT_FAMILIES)
 _ANON_RECIPIENTS = frozenset({
     "anonymous", "anyone", "everyone", "public", "company", "organization", "org",
     "tenant", "all", "allusers", "anyonewithlink",
@@ -100,11 +114,8 @@ _RECIPIENT_TARGET_TYPES = frozenset({
     "user", "group", "member", "principal", "service", "serviceprincipal",
     "application", "app", "grantee",
 })
-_RECIPIENT_PARAM_NAMES = frozenset({"user", "trustee", "member", "grantee", "assignee", "principal"})
-_RECIPIENT_KEYS = (
-    "TargetUserOrGroupName", "MemberUserId", "MemberId", "Grantee",
-    "AcceptedBy", "PrincipalId", "Assignee",
-)
+_RIGHTS_PARAM_NAMES = frozenset({"accessrights", "rights", "permission", "permissions"})
+_DENY_VALUE_RE = re.compile(r"\b(?:deny|denied|remove|removed|revoke|revoked|none|noaccess|block|blocked)\b", re.I)
 
 # Semantic sensitive parameter/property matcher applied after stripping separators & lowercasing (A3 #102):
 # catches ClientSecret, AccessToken, RefreshToken, ApiKey, PrivateKey, SessionId, session_uid, etc. in any case style.
@@ -267,35 +278,116 @@ def _is_saas_grant(op: str | None) -> bool:
     return bool(op) and _KEY_SEP_RE.sub("", op.lower()) in GRANT_OPS
 
 
-def _extract_grant_recipient(ev: dict, actor: str | None) -> str | None:
-    """Extract an explicit named recipient of a positive entitlement (#101); reject anonymous/company scopes,
-    generic/resource/owner targets, and the actor alone."""
-    for sk in ("SharingLinkScope", "LinkScope", "Scope"):
-        sv = _str(ev.get(sk))
-        if sv and _KEY_SEP_RE.sub("", sv.lower()) in _ANON_RECIPIENTS:
-            return None
+def _is_truthy(val) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int):
+        return val != 0
+    if isinstance(val, str):
+        return val.strip().lower() in ("true", "1", "yes")
+    return False
 
-    cand = None
-    for key in _RECIPIENT_KEYS:
-        if val := _mask(ev.get(key)):
-            cand = val
-            break
-    if not cand and isinstance(ev.get("Parameters"), list):
+
+def _has_deny_veto(ev: dict, params_map: dict[str, list[str]]) -> bool:
+    """Any explicit Deny flag or deny/remove/revoke rights value vetoes a grant (#101)."""
+    if _is_truthy(ev.get("Deny")) or _is_truthy(ev.get("deny")):
+        return True
+    for raw_v in params_map.get("deny", ()):
+        if _is_truthy(raw_v):
+            return True
+    for key in ("AccessRights", "Rights", "Permission", "Permissions", "Effect", "Action"):
+        if (sv := _str(ev.get(key))) and _DENY_VALUE_RE.search(sv):
+            return True
+    for pkey in ("accessrights", "rights", "permission", "permissions", "effect", "action"):
+        for sv in params_map.get(pkey, ()):
+            if _DENY_VALUE_RE.search(sv):
+                return True
+    if isinstance(ev.get("ModifiedProperties"), list):
+        for prop in ev["ModifiedProperties"]:
+            if not isinstance(prop, dict):
+                continue
+            pname = (_str(prop.get("Name")) or "").lower()
+            if any(w in pname for w in ("deny", "effect", "action", "permission", "right", "consent")):
+                if (nv := _str(prop.get("NewValue"))) and _DENY_VALUE_RE.search(nv):
+                    return True
+    return False
+
+
+def _extract_grant_recipient(ev: dict, op: str | None, actor: str | None) -> str | None:
+    """Per-family recipient and positive-entitlement extractor (#101): reads ONLY the operation's own family
+    recipient field (never falling back to another family's field), requires positive entitlement evidence when
+    the family carries rights/permissions, and vetoes on any deny signal."""
+    op_norm = _KEY_SEP_RE.sub("", (op or "").lower())
+    family = GRANT_FAMILIES.get(op_norm)
+    if not family:
+        return None
+
+    params_map: dict[str, list[str]] = defaultdict(list)
+    if isinstance(ev.get("Parameters"), list):
         for p in ev["Parameters"]:
             if not isinstance(p, dict):
                 continue
             pname = (_str(p.get("Name")) or "").lower()
-            if pname in _RECIPIENT_PARAM_NAMES and (pval := _mask(p.get("Value"))):
-                cand = pval
+            pval = p.get("Value")
+            if pname and pval is not None:
+                if isinstance(pval, bool):
+                    params_map[pname].append("true" if pval else "false")
+                elif sv := _str(str(pval)):
+                    params_map[pname].append(sv)
+
+    if _has_deny_veto(ev, params_map):
+        return None
+
+    cand = None
+    if family == "membership":
+        cand = _mask(ev.get("MemberUserId")) or _mask(ev.get("MemberId"))
+    elif family == "mailbox_perm":
+        rights = [v for k in _RIGHTS_PARAM_NAMES for v in params_map.get(k, ())]
+        if not rights:
+            return None
+        for k in ("user", "trustee"):
+            if params_map.get(k):
+                cand = _mask(params_map[k][0])
                 break
-    if not cand and isinstance(ev.get("Target"), list):
-        for item in ev["Target"]:
-            if not isinstance(item, dict):
-                continue
-            ttype = _KEY_SEP_RE.sub("", (_str(item.get("Type")) or "").lower())
-            if ttype in _RECIPIENT_TARGET_TYPES and (tid := _mask(item.get("ID"))):
-                cand = tid
-                break
+    elif family == "folder_perm":
+        rights = [v for k in _RIGHTS_PARAM_NAMES for v in params_map.get(k, ())]
+        if not rights:
+            return None
+        cand = _mask(params_map["user"][0]) if params_map.get("user") else _mask(ev.get("User"))
+    elif family == "app_consent":
+        if op_norm in ("grantconsent", "consenttoapplication"):
+            has_perm = False
+            if isinstance(ev.get("ModifiedProperties"), list):
+                for prop in ev["ModifiedProperties"]:
+                    if not isinstance(prop, dict):
+                        continue
+                    pname = (_str(prop.get("Name")) or "").lower()
+                    if ("permission" in pname or "scope" in pname or "consent" in pname) and _str(prop.get("NewValue")):
+                        has_perm = True
+                        break
+            if not has_perm and any(params_map.get(k) for k in ("permission", "permissions", "scope", "scopes")):
+                has_perm = True
+            if not has_perm:
+                return None
+        if isinstance(ev.get("Target"), list):
+            for item in ev["Target"]:
+                if not isinstance(item, dict):
+                    continue
+                ttype = _KEY_SEP_RE.sub("", (_str(item.get("Type")) or "").lower())
+                if ttype in _RECIPIENT_TARGET_TYPES and (tid := _mask(item.get("ID"))):
+                    cand = tid
+                    break
+    elif family == "sharing":
+        for sk in ("SharingLinkScope", "LinkScope", "Scope"):
+            sv = _str(ev.get(sk))
+            if sv and _KEY_SEP_RE.sub("", sv.lower()) in _ANON_RECIPIENTS:
+                return None
+        cand = _mask(ev.get("TargetUserOrGroupName"))
+    elif family == "invitation_accepted":
+        invitee = _mask(ev.get("InvitedUser")) or _mask(ev.get("TargetUserOrGroupName"))
+        accepter = _mask(ev.get("AcceptedBy"))
+        if invitee and accepter and invitee.lower() == accepter.lower():
+            cand = invitee
 
     if not cand:
         return None
@@ -548,7 +640,7 @@ class Cloud(Analyzer):
             return "lacking"
 
         res_id = _mask(ev.get("ObjectId"))
-        grantee = _extract_grant_recipient(ev, actor)
+        grantee = _extract_grant_recipient(ev, op, actor)
 
         old_role = new_role = granted_perm = None
         if isinstance(ev.get("ModifiedProperties"), list):
