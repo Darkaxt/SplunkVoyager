@@ -77,5 +77,44 @@ class WhatHappenedWordingTest(unittest.TestCase):
         self.assertIn(f"no link to {KEY} is established", txt)
 
 
+class OpeningChronologyTest(unittest.TestCase):
+    """Stage F: the opening tells a group of changes as changes (what changed, in which source), a detection folded
+    into a change's window as embedded in it, and the windows in their actual time order: overlapping windows are
+    concurrent, never "one, then the other"."""
+
+    @staticmethod
+    def opening(txt):
+        return next(s for s in txt.split(". ") if s.startswith(("The most closely linked", "The most likely")))
+
+    def test_a_group_of_changes_is_named_by_its_changes_not_by_a_detection_inside_one(self):
+        first = self.opening(narrative())
+        self.assertNotIn("activity is Large response", first)
+        self.assertIn("a change in web · access", first)
+        self.assertIn("Large response inside", first)
+
+    def test_windows_that_overlap_are_told_as_concurrent_and_later_ones_in_order(self):
+        eps = [change("E10", T, "timeline.new", KEY), change("E11", T + 1800, "timeline.volume", "",
+                                                             source="dc · win")]
+        first = self.opening(narrative(eps=eps))
+        self.assertNotIn("->", first)
+        self.assertIn("at the same time as", first)
+        eps = [change("E11", T + 1800, "timeline.volume", "", source="dc · win"), change("E10", T, "timeline.new", KEY)]
+        first = self.opening(narrative(eps=eps))
+        self.assertLess(first.index("a change in web · access"), first.index("a change in dc · win"))
+        first = self.opening(narrative())
+        self.assertIn("->", first)
+        self.assertNotIn("at the same time", first)
+
+    def test_the_key_figures_count_a_detection_inside_a_change_window(self):
+        from voyager.analyzers.incident import report
+        eps = [change("E10", T, "timeline.new", KEY), change("E50", T + 7200, "timeline.volume", "",
+                                                             inside=[large_response()])]
+        ep = {"all": eps, "groups": [eps], "chain": eps}
+        fig = report._key_figures({"keys": [KEY], "period": [T, T + 9000]}, {"steps": [], "context": [], "creds": []},
+                                  ep)[1]
+        self.assertIn("2 changes", fig)
+        self.assertIn("1 detection inside a change's window", fig)
+
+
 if __name__ == "__main__":
     unittest.main()

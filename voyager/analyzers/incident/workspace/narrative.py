@@ -1,6 +1,37 @@
 """The report's "What happened" paragraph."""
 
 
+def _told(e, mask, steps_of):
+    """One episode as the opening names it: a change by what changed and in which source, with any detection folded
+    into its window told as inside it; a detection by its title."""
+    titles = list(dict.fromkeys(t for t in (str((st.get("f") or {}).get("title") or "").strip() for st in steps_of(e))
+                                if t))
+    if e.get("kind") == "change":
+        what = mask(e.get("what") or "a change")
+        told = f"{what} in {e['source']}" if e.get("source") else what
+        return told + (f", with {' and '.join(titles)} inside its window" if titles else "")
+    return ", ".join(titles) or mask(e.get("what") or "")
+
+
+def _chronology(scen, mask, steps_of):
+    """The episodes in their actual time order: one that starts before the windows told so far have ended is told
+    as at the same time as them, a later one after them (a shared entity links episodes; it is not an order)."""
+    order = sorted(scen, key=lambda e: (e.get("t") is None, e.get("t") or 0.0))
+    out, end = "", None
+    for e in order:
+        told = _told(e, mask, steps_of)
+        if not told:
+            continue
+        t = e.get("t")
+        if out:
+            out += ", at the same time as " if t is not None and end is not None and t < end else " -> "
+        out += told
+        t1 = e.get("t1") if e.get("t1") is not None else t
+        if t1 is not None:
+            end = t1 if end is None else max(end, t1)
+    return out
+
+
 def what_happened_narrative(res, model, snap, ep=None):
     """Build a concise 2-4 sentence plain-language 'What happened' summary strictly from computed facts
     (generic wording, zero source-specific phrasing).
@@ -104,17 +135,13 @@ def what_happened_narrative(res, model, snap, ep=None):
     chain_word = "the chain"
     if groups:
         scen = groups[0]
-        scen_titles = []
         scen_hosts = set()
         scen_rules = set()
         for e in scen:
             for st in ep_mod.steps_of(e):
-                ttl = str((st.get("f") or {}).get("title") or "").strip()
                 rl = str((st.get("f") or {}).get("rule") or "").strip()
                 if rl:
                     scen_rules.add(rl)
-                if ttl and ttl not in scen_titles:
-                    scen_titles.append(ttl)
                 for h in (st.get("hosts") or ()):
                     scen_hosts.add(str(h).lower())
             for (typ, low) in _iter_ep_ents(e):
@@ -125,7 +152,7 @@ def what_happened_narrative(res, model, snap, ep=None):
         numbers = [int(ref[1:]) for ref in refs]
         consecutive = all(b == a + 1 for a, b in zip(numbers, numbers[1:]))
         span_refs = f"{refs[0]}–{refs[-1]}" if len(refs) > 1 and consecutive else ", ".join(refs)
-        chain_desc = " -> ".join(scen_titles) if scen_titles else inc.mask(scen[0].get("what") or "linked activity")
+        chain_desc = _chronology(scen, inc.mask, ep_mod.steps_of) or "linked activity"
         beh = (res or {}).get("behaviour") or {}
         # established only by evidence of THIS activity: a compromise lead whose supporting episodes are in it, or an
         # entry verified here by an observed effect; a lead resting elsewhere or severity alone does not promote it

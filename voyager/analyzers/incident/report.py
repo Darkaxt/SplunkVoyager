@@ -83,7 +83,9 @@ def _key_figures(res, model, ep):
              _plural(len(read), "source") + " read" + (f", {len(unpulled):,} not pulled" if unpulled else "")]
     eps = ep["all"]
     nc = sum(1 for e in eps if e["kind"] == "change")
-    parts.append(f"{_plural(len(eps), 'episode')} ({_plural(nc, 'change')}, {_plural(len(eps) - nc, 'detection')})")
+    inside = sum(len(e.get("inside") or ()) for e in eps if e["kind"] == "change")   # folded into a change's window
+    parts.append(f"{_plural(len(eps), 'episode')} ({_plural(nc, 'change')}, {_plural(len(eps) - nc, 'detection')})"
+                 + (f"; {_plural(inside, 'detection')} inside a change's window" if inside else ""))
     parts.append(f"{len(ep['groups'][0]) if ep['groups'] else 0:,} in the most likely scenario"
                  + (f", {len(ep['chain']) - len(ep['groups'][0]):,} in {_plural(len(ep['groups']) - 1, 'other linked group')}"
                     if len(ep["groups"]) > 1 else ""))
