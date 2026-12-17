@@ -90,17 +90,24 @@ def _note(msg, log=None):
         log(msg)
 
 
-def read_state():
+def read_state(*, strict=False):
     with _state_lock:
         try:
-            return json.loads(STATE.read_text(encoding="utf-8"))
+            state = json.loads(STATE.read_text(encoding="utf-8"))
+            if not isinstance(state, dict):
+                raise ValueError("invalid updater state: expected a JSON object")
+            return state
+        except FileNotFoundError:
+            return {}
         except (OSError, ValueError):
+            if strict:
+                raise
             return {}
 
 
 def write_state(**kv):
     with _state_lock:
-        s = read_state()
+        s = read_state(strict=True)
         s.update(kv)
         STATE.parent.mkdir(parents=True, exist_ok=True)
         tmp = STATE.with_suffix(".tmp")
@@ -112,7 +119,7 @@ def _save_check_status(**values):
     # Status diagnostics must not stop checks or an otherwise safe update if storage is unavailable.
     try:
         write_state(**values)
-    except OSError:
+    except (OSError, ValueError):
         pass
 
 
@@ -152,10 +159,10 @@ def check(fetch=True, *, manual=False):
             elif behind and other:
                 status["blocked"] = "files of the app were edited locally: update by hand (git stash / git pull)"
                 status["can_force"] = True
-            elif behind and _git("rev-parse", "@{u}") in read_state().get("skip", []):
+            elif behind and _git("rev-parse", "@{u}") in read_state(strict=True).get("skip", []):
                 status["blocked"] = "this version failed to start before and was rolled back"
             return behind
-        except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+        except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as e:
             status["error"] = f"update check failed: {e}"
             return 0
 
@@ -351,8 +358,16 @@ def loop(request_restart, log, mode, interval_min):
                 else:
                     if busy:
                         _note("storage compaction still running after the longest wait: updating now", log)
-                    _save_check_status(hold_reason=None)
+                    # A settings save can happen while the compaction hook is running.
+                    if _wake.is_set():
+                        continue
+                    if voyager_settings.load().get("auto_update", mode) != "apply":
+                        cancel_hold()
+                        continue
+                    if _wake.is_set():
+                        continue
                     if apply(log):
+                        _save_check_status(hold_reason=None)
                         request_restart()  # holding stays set: nothing starts before the restart
                         return
                     cancel_hold()

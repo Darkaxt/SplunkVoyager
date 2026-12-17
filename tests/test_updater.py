@@ -149,6 +149,92 @@ class UpdaterTest(unittest.TestCase):
             self.assertEqual((t / "inst" / "data" / "keep.txt").read_text(), "user-data")
 
 
+def test_failed_diagnostic_state_read_preserves_skipped_commit(monkeypatch, tmp_path):
+    from voyager import updater
+
+    state = tmp_path / "update_state.json"
+    monkeypatch.setattr(updater, "STATE", state)
+    monkeypatch.setattr(updater, "status", updater.status.copy())
+    monkeypatch.setattr(updater, "is_checkout", lambda: True)
+    monkeypatch.setattr(updater, "_dirty_state", lambda: ([], []))
+    responses = iter(["", "old", "candidate", "1", "0", "candidate"])
+    monkeypatch.setattr(updater, "_git", lambda *args, **kwargs: next(responses))
+    updater.write_state(previous="old", applied="new", skip=["candidate"])
+    before = state.read_bytes()
+    read_text = Path.read_text
+    reads = 0
+
+    def fail_first_state_read(path, *args, **kwargs):
+        nonlocal reads
+        if path == state:
+            reads += 1
+            if reads == 1:
+                raise PermissionError("simulated access conflict")
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", fail_first_state_read)
+    updater._save_check_status(last_auto_check="now", next_check="later")
+    updater.check()
+    assert (state.read_bytes(), updater.status["blocked"]) == (
+        before, "this version failed to start before and was rolled back")
+
+
+def test_turning_off_during_final_hold_check_prevents_apply(monkeypatch, tmp_path):
+    from flask import Flask
+
+    from app.routes import workbench
+    from voyager import updater, voyager_settings
+
+    monkeypatch.setattr(voyager_settings, "SETTINGS_PATH", tmp_path / "settings.json")
+    monkeypatch.setattr(workbench, "_secrets_status", lambda: {})
+    voyager_settings.save({"auto_update": "apply", "update_interval": 5})
+    app = Flask(__name__)
+    now = 0
+
+    class EndSimulation(BaseException):
+        pass
+
+    wake = updater.threading.Event()
+    def wait(delay=None):
+        nonlocal now
+        if delay is None:
+            raise EndSimulation
+        if wake.is_set():
+            return True
+        now += delay
+        return False
+
+    def finish_compaction():
+        nonlocal now
+        if now == 30:
+            return True
+        now += 1
+        with app.test_request_context("/api/settings", method="POST", json={"auto_update": "off"}):
+            assert workbench.api_settings().status_code == 200
+        return False
+
+    monkeypatch.setattr(updater, "STATE", tmp_path / "update_state.json")
+    monkeypatch.setattr(updater, "status", updater.status.copy())
+    monkeypatch.setattr(updater, "holding", updater.threading.Event())
+    monkeypatch.setattr(updater, "_wake", wake)
+    monkeypatch.setattr(wake, "wait", wait)
+    monkeypatch.setattr(updater.time, "monotonic", lambda: now)
+    monkeypatch.setattr(updater, "hold_hook", finish_compaction)
+    monkeypatch.setattr(updater, "check", lambda: 1)
+    install = unittest.mock.Mock(return_value=True)
+    restart = unittest.mock.Mock()
+    monkeypatch.setattr(updater, "apply", install)
+    try:
+        updater.loop(restart, lambda _: None, "apply", 5)
+    except EndSimulation:
+        pass
+    assert voyager_settings.load()["auto_update"] == "off"
+    install.assert_not_called()
+    restart.assert_not_called()
+    assert not updater.holding.is_set()
+    assert not updater.read_state().get("hold_reason")
+
+
 @pytest.mark.parametrize("mode, interval, change, limit, expected, busy_until, hold_max, applied", [
     ("off", 5, {"auto_update": "check"}, 100, [60], 1000, 3600, None),
     ("check", 30, {"update_interval": 5}, 400, [30, 60, 360], 1000, 3600, None),
