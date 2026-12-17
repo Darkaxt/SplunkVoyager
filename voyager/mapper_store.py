@@ -393,9 +393,72 @@ class _Sink(WindowSink):
                 continue
             self.cov[(a.name, r["family"], r["event_type"], r["view"])] += 1
 
+    def _mark_window(self):
+        """At a window's start (its transaction open, before the modules' begin): what the typed modules held of
+        this pull so far, so that the window's own rows and counts can be told at its commit."""
+        self._obs_mark, self._cov_snap = None, {}
+        if not self.typed:
+            return
+        con = self.con
+        self._obs_mark = con.execute("SELECT coalesce(max(rowid), 0) FROM an_obs").fetchone()[0]
+        self._cov_snap = {(a, f, et, v): n for a, f, et, v, n in con.execute(
+            "SELECT analyzer, family, event_type, view, n FROM an_cov WHERE run = ? AND view != 'failed'",
+            (self.run,))}
+
+    def _window_share(self, con, run, w, a):
+        """One typed module's rows of the window `w` that it measured before (read again: a top-up, a newer
+        selection) are replaced by this reading, never added to it: its observations in the window's time and its
+        share of the counts. A reading with fewer records than the window held (events aged out of the index) drops
+        only what it found again, so nothing held is lost. A store from before the per-window shares (an_wcov) has
+        the pull's counts unsplit: the first window read again takes the whole unsplit remainder."""
+        n = int(w["n"])
+        snap = {k[1:]: c for k, c in self._cov_snap.items() if k[0] == a.name}
+        cur = {(f, et, v): c for f, et, v, c in con.execute(
+            "SELECT family, event_type, view, n FROM an_cov WHERE analyzer = ? AND run = ? AND view != 'failed'",
+            (a.name, run))}
+        new = {k: c - snap.get(k, 0) for k, c in cur.items() if c - snap.get(k, 0)}
+        final = new
+        if con.execute("SELECT 1 FROM an_win WHERE analyzer = ? AND run = ? AND n = ?", (a.name, run, n)).fetchone():
+            rows = con.execute("SELECT family, event_type, view, cnt FROM an_wcov WHERE analyzer = ? AND run = ? "
+                               "AND n = ?", (a.name, run, n)).fetchall()
+            split = bool(rows)
+            if split:
+                old = {(f, et, v): c for f, et, v, c in rows if v}
+            else:
+                done = Counter()
+                for f, et, v, c in con.execute("SELECT family, event_type, view, cnt FROM an_wcov WHERE analyzer = ? "
+                                               "AND run = ?", (a.name, run)):
+                    done[(f, et, v)] += c
+                old = {k: c - done[k] for k, c in snap.items() if c - done[k] > 0}
+            held = con.execute("SELECT records FROM pull_window WHERE run = ? AND n = ?", (run, n)).fetchone()
+            short = held is not None and held[0] is not None and getattr(self, "records", held[0]) < held[0]
+            if short and split:
+                final = {k: max(old.get(k, 0), new.get(k, 0)) for k in set(old) | set(new)}
+            con.executemany("UPDATE an_cov SET n = n + ? WHERE analyzer = ? AND run = ? AND family = ? AND "
+                            "event_type = ? AND view = ?",
+                            [(final.get(k, 0) - old.get(k, 0) - new.get(k, 0), a.name, run, *k)
+                             for k in set(old) | set(new) if final.get(k, 0) - old.get(k, 0) - new.get(k, 0)])
+            con.execute("DELETE FROM an_cov WHERE analyzer = ? AND run = ? AND n <= 0 AND view != 'failed'",
+                        (a.name, run))
+            same = ("" if not short else
+                    " AND EXISTS (SELECT 1 FROM an_obs x WHERE x.rowid > ? AND x.analyzer = an_obs.analyzer AND "
+                    "x.run = an_obs.run AND x.kind = an_obs.kind AND x.eid = an_obs.eid AND x.ref IS an_obs.ref AND "
+                    "x.view IS an_obs.view AND x.principal IS an_obs.principal AND x.session IS an_obs.session AND "
+                    "x.request IS an_obs.request AND x.object IS an_obs.object AND x.cites = an_obs.cites AND "
+                    "x.body IS an_obs.body)")
+            where = ("analyzer = ? AND run = ? AND rowid <= ? AND t >= ? AND t < ?" + same)
+            args = (a.name, run, self._obs_mark, w["earliest"], w["latest"]) + ((self._obs_mark,) if short else ())
+            cited = [e for (e,) in con.execute("SELECT DISTINCT eid FROM an_obs WHERE cites = 1 AND " + where, args)]
+            con.execute("DELETE FROM an_obs WHERE " + where, args)
+            con.executemany("DELETE FROM an_evidence WHERE eid = ? AND NOT EXISTS (SELECT 1 FROM an_obs WHERE eid = ? "
+                            "AND cites = 1)", [(e, e) for e in cited])
+        con.execute("DELETE FROM an_wcov WHERE analyzer = ? AND run = ? AND n = ?", (a.name, run, n))
+        con.executemany("INSERT INTO an_wcov VALUES (?,?,?,?,?,?,?)",
+                        [(a.name, run, n, "", "", "", 0)] + [(a.name, run, n, *k, c) for k, c in final.items() if c])
+
     def _write_cov(self, con, run, w):
         """In the window's transaction: the failures of this pull again (idempotent), the modules' counts, and the
-        window as measured by every typed analyzer still in the pull, empty or not."""
+        window as measured by every typed analyzer still in the pull, empty or not, with its own share of them."""
         for a in self.dead:
             a.drop(con, run)
             if a.module:
@@ -404,6 +467,8 @@ class _Sink(WindowSink):
             con.executemany("INSERT INTO an_cov VALUES (?,?,?,?,?,?) ON CONFLICT (analyzer, run, family, event_type, "
                             "view) DO UPDATE SET n = n + excluded.n",
                             [(a, run, f, et, v, n) for (a, f, et, v), n in self.cov.items()])
+        for a in self.typed:
+            self._window_share(con, run, w, a)
         if self.typed:
             con.executemany(
                 "INSERT OR REPLACE INTO an_win(analyzer, run, n, ver) VALUES (?,?,?,?)",
@@ -517,6 +582,7 @@ class RawSink(_Sink):
         self.ent_kind_bin = Counter()
         self.kind, self.kex = {}, {}
         self.cov = Counter()
+        self._mark_window()
         self._each("begin", self.con, self.run)
 
     def _dir_stat(self, tg: str) -> list[int]:
@@ -830,9 +896,9 @@ class RawSink(_Sink):
                         "DO UPDATE SET value = CAST(min(CAST(value AS INTEGER), CAST(excluded.value AS INTEGER)) "
                         "AS TEXT)", (str(ver),))
             self._meta_stamped = True
+        self._each("commit", con, run)           # a module's own commit writes rows of this window too
         if self.cov or self.typed or self.dead:
             self._write_cov(con, run, w)
-        self._each("commit", con, run)
         if self.nsampled > 2 * SAMPLE_ENTS:
             self._prune()
         self.texts = {}

@@ -46,9 +46,15 @@ OBS_TABLES = ("""CREATE TABLE IF NOT EXISTS an_obs(
               """CREATE TABLE IF NOT EXISTS an_win(
     analyzer TEXT NOT NULL, run TEXT NOT NULL, n INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (analyzer, run, n)) WITHOUT ROWID""",
+              # each committed window's own share of an_cov (a row with no family, event type or view marks a window
+              # whose share is recorded, empty or not): what a window read again replaces. A window measured with no
+              # row here (a store from before it) has its share in the pull's unsplit remainder
+              """CREATE TABLE IF NOT EXISTS an_wcov(
+    analyzer TEXT NOT NULL, run TEXT NOT NULL, n INTEGER NOT NULL, family TEXT NOT NULL, event_type TEXT NOT NULL,
+    view TEXT NOT NULL, cnt INTEGER NOT NULL, PRIMARY KEY (analyzer, run, n, family, event_type, view)) WITHOUT ROWID""",
               # the investigation's key for scoped references (scoped()): random, made once, never leaves mapper.db
               "CREATE TABLE IF NOT EXISTS an_key(id INTEGER PRIMARY KEY CHECK (id = 1), k BLOB NOT NULL)")
-MODULE_TABLES = ("an_obs", "an_cov", "an_win")       # rows per run; an_evidence goes with the last citation
+MODULE_TABLES = ("an_obs", "an_cov", "an_win", "an_wcov")       # rows per run; an_evidence goes with the last citation
 UNREAD = {"error": "a family failed on it", "oversized": "too large to decode",
           "not_read": "in a format no family reads",     # not_read: only for a module whose unread_hint it matched
           # observe() said so of its own record

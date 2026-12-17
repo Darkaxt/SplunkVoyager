@@ -47,6 +47,7 @@ class WindowSink:
             self.on_rows(rows)
 
     def commit(self, w, records):
+        self.records = int(records)
         self.on_commit(w)
         self.con.execute("INSERT OR REPLACE INTO pull_window VALUES (?, ?, ?, ?, ?, ?)",
                          (self.run, int(w["n"]), w["earliest"], w["latest"], int(records),
