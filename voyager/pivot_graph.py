@@ -580,11 +580,16 @@ def cmd_seeds(args):
                 if not g0.get("search") and g0:
                     _legacy_group_search(args, case, g0, peers, Path(args.case) / "groups" / gid0 / "stage1")
                 kept = g0.get("search")
+                if kept:
+                    for p in peers:
+                        if not p.get("search"):
+                            p["search"] = dict(kept)
+                    # durable before the folder (maybe its only record of the span) goes: a retry interrupted
+                    # after the removal finds the group, still attached, with its definition (#97)
+                    case_save(args.case, case)
                 for p in peers:
                     p.pop("group", None)
                     p.pop("gi", None)
-                    if kept and not p.get("search"):
-                        p["search"] = dict(kept)
                 (case.get("groups") or {}).pop(gid0, None)
                 shutil.rmtree(Path(args.case) / "groups" / gid0, ignore_errors=True)
                 for p in (peers if kept else [sd]):

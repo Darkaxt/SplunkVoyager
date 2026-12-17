@@ -6,6 +6,7 @@ import contextlib
 import hashlib
 import io
 import json
+import shutil
 import sys
 import tempfile
 import unittest
@@ -448,6 +449,34 @@ class SeedSearchTest(unittest.TestCase):
                                                "latest": 1795900000, "windows": [{"state": "pending"}]})
             calls, _ = self._seeds(ed, ["203.0.113.9"])
             self.assertEqual(calls, [("stage1", "1795300000", "1795900000")])
+
+    def test_a_retry_interrupted_right_after_the_old_folder_goes_keeps_the_original_span(self):
+        """The folder held the only record of the span (its stage-1 manifest): the kept definition is in case.json
+        before it goes, so a retry after an interruption there still searches the original span, marked assumed."""
+        from voyager import pivot_graph
+        real = shutil.rmtree
+
+        def interrupted(path, *a, **kw):
+            real(path, *a, **kw)
+            raise RuntimeError("interrupted")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ed, gid = self._legacy_group(tmp, {"query_sha256": "old", "earliest": 1795300000,
+                                               "latest": 1795900000, "windows": [{"state": "pending"}]})
+            ns = pivot_graph.argparse.Namespace(
+                case=str(ed), iocs=["203.0.113.9"], incomplete=False, credentials=False, reset_range=False,
+                base_search="", earliest="-7d", latest="now", chunk_stage1="1d", no_variants=True, dry_run=False,
+                stage1_only=False, include=[], max_events=500000, min_window_events=1, max_window_events=50000,
+                gap_hours=4,
+            )
+            with mock.patch.object(pivot_graph.shutil, "rmtree", interrupted), self.assertRaises(RuntimeError), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                pivot_graph.cmd_seeds(ns)
+            self.assertFalse((ed / "groups" / gid).exists())
+            calls, case = self._seeds(ed, ["203.0.113.9"])
+            self.assertEqual(calls, [("stage1", "1795300000", "1795900000")])
+            g, = case["groups"].values()
+            self.assertTrue(g["search"].get("assumed"))
 
 
 class WorkbenchTest(unittest.TestCase):
