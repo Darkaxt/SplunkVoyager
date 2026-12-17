@@ -13,6 +13,7 @@ Typed and joins-only analyzers ("modules") reach the incident report through fin
 import hashlib
 import hmac
 import json
+from collections import Counter
 import os
 import re
 import sqlite3
@@ -23,6 +24,8 @@ from voyager import common
 EVENT_TABLE = """CREATE TABLE IF NOT EXISTS an_event(
     analyzer TEXT NOT NULL, run TEXT, t REAL, st TEXT, host TEXT, raw TEXT)"""
 EVENT_INDEX = "CREATE INDEX IF NOT EXISTS an_event_by_time ON an_event(analyzer, t)"
+GAP_TABLE = """CREATE TABLE IF NOT EXISTS an_gap(
+    analyzer TEXT NOT NULL, run TEXT NOT NULL, reason TEXT NOT NULL, at TEXT, PRIMARY KEY (analyzer, run)) WITHOUT ROWID"""
 # 4i: the modules' tables, created by their open() only (older stores open unchanged). an_obs: one row per kept
 # observation and occurrence; eid: the event's origin-scoped identity (source, host, time, raw); ref: the anomaly
 # hits' hash (time, raw), kept for joining with them; cites: the row cites the event as evidence (an_evidence).
@@ -46,27 +49,12 @@ OBS_TABLES = ("""CREATE TABLE IF NOT EXISTS an_obs(
               """CREATE TABLE IF NOT EXISTS an_win(
     analyzer TEXT NOT NULL, run TEXT NOT NULL, n INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (analyzer, run, n)) WITHOUT ROWID""",
-              # each committed window's own share of an_cov (a row with no family, event type or view marks a window
-              # whose share is recorded, empty or not): what a window read again replaces. A window measured with no
-              # row here (a store from before it) has its share in the pull's unsplit remainder
-              """CREATE TABLE IF NOT EXISTS an_wcov(
-    analyzer TEXT NOT NULL, run TEXT NOT NULL, n INTEGER NOT NULL, family TEXT NOT NULL, event_type TEXT NOT NULL,
-    view TEXT NOT NULL, cnt INTEGER NOT NULL, PRIMARY KEY (analyzer, run, n, family, event_type, view)) WITHOUT ROWID""",
-              # a window read again with fewer records than it held, as stores before an_gap recorded it (read as
-              # a "short" gap; no longer written)
-              """CREATE TABLE IF NOT EXISTS an_short(
-    analyzer TEXT NOT NULL, run TEXT NOT NULL, n INTEGER NOT NULL, held INTEGER NOT NULL, got INTEGER NOT NULL,
-    PRIMARY KEY (analyzer, run, n)) WITHOUT ROWID""",
-              # what a window read again (a top-up) could not confirm of what it held (#148, #149): "short" (fewer
-              # records than it held), "multiplicity" (held observations not found again: other records, not
-              # always fewer), "failed" (the module failed in the top-up; n = 0: the whole run). held/got: the
-              # counts compared, when there are counts. What was held is always kept; these say so in coverage
-              """CREATE TABLE IF NOT EXISTS an_gap(
-    analyzer TEXT NOT NULL, run TEXT NOT NULL, n INTEGER NOT NULL, kind TEXT NOT NULL, held INTEGER, got INTEGER,
-    PRIMARY KEY (analyzer, run, n, kind)) WITHOUT ROWID""",
+              # a pull a top-up could not update for the module (#148, #149): why, said in its coverage until a
+              # later swap of that pull or a rebuild; what the pull held stays as it was
+              GAP_TABLE,
               # the investigation's key for scoped references (scoped()): random, made once, never leaves mapper.db
               "CREATE TABLE IF NOT EXISTS an_key(id INTEGER PRIMARY KEY CHECK (id = 1), k BLOB NOT NULL)")
-MODULE_TABLES = ("an_obs", "an_cov", "an_win", "an_wcov", "an_short", "an_gap")       # rows per run; an_evidence goes with the last citation
+MODULE_TABLES = ("an_obs", "an_cov", "an_win", "an_gap")   # rows per run; an_evidence goes with the last citation
 UNREAD = {"error": "a family failed on it", "oversized": "too large to decode",
           "not_read": "in a format no family reads",     # not_read: only for a module whose unread_hint it matched
           # observe() said so of its own record
@@ -456,7 +444,7 @@ class Analyzer:
         if not self.consumes:
             return None
         db = Path(entities_dir) / "mapper.db"
-        rows, windows, measured, stale, pulled, gap_rows = [], set(), set(), set(), set(), []
+        rows, windows, measured, stale, pulled, gaps = [], set(), set(), set(), set(), {}
         cur_ver = int(getattr(self, "selection_version", 1))
         if db.is_file():
             con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
@@ -490,13 +478,11 @@ class Analyzer:
                 except sqlite3.OperationalError as e:
                     if not _no_tables(e):
                         raise
-                for q in ("SELECT run, n, kind, held, got FROM an_gap WHERE analyzer = ?",
-                          "SELECT run, n, 'short', held, got FROM an_short WHERE analyzer = ?"):
-                    try:
-                        gap_rows += con.execute(q, (self.name,)).fetchall()
-                    except sqlite3.OperationalError as e:
-                        if not _no_tables(e):
-                            raise
+                try:
+                    gaps = dict(con.execute("SELECT run, reason FROM an_gap WHERE analyzer = ?", (self.name,)))
+                except sqlite3.OperationalError as e:
+                    if not _no_tables(e):
+                        raise
             finally:
                 con.close()
         seen = sum(n for _, v, n in rows if v == "seen")
@@ -508,37 +494,25 @@ class Analyzer:
         stale_runs = {r for r, _ in stale_active}
         legacy_left = legacy_runs - failed_runs - {r for r, _ in measured}
         skipped = len(missing) + len(stale_active) + len(legacy_left)
-        # what a top-up read again without confirming what was held (#148, #149): by window, a failure by pull
-        by_kind = {"short": {(r, n) for r, n, k, _, _ in gap_rows if k == "short"},
-                   "multiplicity": {(r, n) for r, n, k, _, _ in gap_rows if k == "multiplicity"},
-                   "failed": {r for r, _, k, _, _ in gap_rows if k == "failed"}}
-        gaps = {k: len(v) for k, v in by_kind.items() if v}
         parts = [f"failed in {len(failed_runs):,} pull(s)"] if failed_runs else []
         parts += [f"{n:,} event(s) could not be read ({self.lacking if k == 'lacking' else UNREAD[k]})"
                   for k, n in unread.items() if n]
         if stale_active:
             parts.append(f"not measured under current selection (v{cur_ver}) in {len(stale_active):,} window(s) "
                          f"of {len(stale_runs):,} pull(s)")
-        if gaps.get("short"):
-            parts.append(f"{gaps['short']:,} window(s) returned fewer records when read again than they held; what "
-                         "was held is kept")
-        if gaps.get("multiplicity"):
-            lost = sum(h - g for _, _, k, h, g in gap_rows if k == "multiplicity" and h is not None and g is not None)
-            parts.append(f"{gaps['multiplicity']:,} window(s) read again did not return {lost:,} observation(s) they "
-                         "held (other records, not always fewer); what was held is kept")
-        if gaps.get("failed"):
-            parts.append(f"failed while reading {gaps['failed']:,} pull(s) again; what they held is kept")
         if missing:
             parts.append(f"not measured in {len(missing):,} window(s) of {len({r for r, _ in missing}):,} pull(s) "
                          f"read while {self.name} was not installed")
         if legacy_left:
             parts.append(f"not measured in {len(legacy_left):,} pull(s) from an earlier version (no window records)")
-        cov = cv.make(self.name, eligible=seen, scanned=seen - sum(unread.values()), skipped=skipped,
-                      failed=len(failed_runs), found=found, reason="; ".join(parts),
-                      status="incomplete" if gaps and not failed_runs else None)    # never a verified zero (#149)
-        if gaps:
-            cov["gaps"] = gaps
-        return cov
+        if gaps:            # a pull a top-up could not update: never a verified zero, whatever its stamps (#149)
+            why = Counter(gaps.values())
+            parts.append(f"not updated in {len(gaps):,} pull(s): "
+                         + "; ".join(w if n == 1 else f"{w} ({n:,} pulls)" for w, n in sorted(why.items()))
+                         + "; what they held is kept")
+        return cv.make(self.name, eligible=seen, scanned=seen - sum(unread.values()), skipped=skipped,
+                       failed=len(failed_runs), found=found, reason="; ".join(parts),
+                       status="incomplete" if gaps and not failed_runs else None)
 
     def analyze(self, events, out_dir, options):
         """Write this analyzer's outputs into out_dir; return a short summary for the command line."""

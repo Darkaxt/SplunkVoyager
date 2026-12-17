@@ -47,10 +47,9 @@ class WindowSink:
             self.on_rows(rows)
 
     def commit(self, w, records):
-        self.records = int(records)
         self.on_commit(w)
         self.con.execute("INSERT OR REPLACE INTO pull_window VALUES (?, ?, ?, ?, ?, ?)",
-                         (self.run, int(w["n"]), w["earliest"], w["latest"], self.kept_records(w, int(records)),
+                         (self.run, int(w["n"]), w["earliest"], w["latest"], int(records),
                           datetime.now().isoformat(timespec="seconds")))
         self.con.execute("COMMIT")
         self.window = None
@@ -61,10 +60,6 @@ class WindowSink:
             self.con.execute("ROLLBACK")
         self.window = None
         self.on_abort(w)
-
-    def kept_records(self, w, records):
-        """The window's record count as recorded (in its transaction)."""
-        return records
 
     # ------------------------------------------------------------------ readers
     def covered(self):

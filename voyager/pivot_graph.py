@@ -1343,71 +1343,94 @@ def _manifest_state(out_dir, query):
 
 
 def _topup_pull(args, top, q, out, earliest, latest, masks, windows, meta):
-    """Auto top-up of one finished raw pull: the windows of the plan (top["plan"], topup.plan) read again through the
-    same search for the named typed modules only (mapper_store.topup_sink). A pull made with another search (its
-    group changed since), unfinished, or an earlier version's files is left as it is: a top-up never resets a pull
-    (those windows stay to be rebuilt). Only windows the pull itself finished (done in its manifest, committed in
-    its records, the same bounds in both) are read again, by their own bounds. The reading is a replay of its own
-    (#150): its exporter manifest is <pull>/.topup/<key> (exportfiles.REPLAY_DIR, never counted as the pull's), its
-    records topup_window, so the pull's manifest, records, coverage and resume state stay as they are whether the
-    replay finishes, is refused or stops. The key binds the search, the modules' selections and the windows: a replay
-    resumes only under the same ones, another key starts afresh. `windows` (the pull's planned ranges) is not used.
-    Returns the export's exit code."""
+    """Auto top-up of one finished raw pull (round 3): its committed windows exported once into a replay of their own
+    (<pull>/.topup/<key>, exportfiles.REPLAY_DIR: never the pull's manifest, records, coverage or resume state), then
+    read locally once per planned module (top["plan"][run]), each in one transaction (mapper_store.topup_unit). A
+    pull made with another search, unfinished, with an earlier version's files, or whose windows disagree with its
+    records is not read: its modules record it as not updated (an_gap), and a top-up never resets a pull. The key
+    binds the search and the windows: a replay resumes only under the same ones; another key's is removed. The job's
+    record (top["record"], topup.Record) holds the replay folder, whether it was exported and each unit's outcome.
+    `windows` (the pull's planned ranges) is not used. Returns the export's exit code (1 for a full disk)."""
     import hashlib
-    from voyager import exportfiles
+    from voyager import exportfiles, topup
     from voyager import mapper_store as ms
     from voyager import splunk_export
-    out = Path(out)
-    want = set(top["plan"].get(ms.run_of(args.case, out)) or ())
-    if not want:
+    out, rec = Path(out), top["record"]
+    run = ms.run_of(args.case, out)
+    names = [n for n in top["plan"].get(run) or () if not rec.done(run, n)]
+    if not names:
         return 0
+
+    def gap(why):
+        print(f"         top-up: {why}; what the pull holds is kept")
+        if not getattr(args, "dry_run", False):
+            ms.topup_gap(args.case, out, names, why)
+            for n in names:
+                rec.unit(run, n, f"not updated: {why}")
+        return 0
+
     if not (out / "node.json").is_file() or ms.legacy_parts(out):
-        print("         top-up: an unfinished pull or an earlier version's files; left as it is")
-        return 0
+        return gap("not read: the pull is unfinished or holds an earlier version's files")
     man = splunk_export.Manifest(out)
     try:
         man.load()
     except (OSError, ValueError):
-        return 0
+        return gap("not read: the pull's manifest cannot be read")
     if man.data.get("query_sha256") != splunk_export.query_hash(q):
-        print("         top-up: this pull's search changed since it was made; left as it is")
-        return 0
-    if getattr(args, "dry_run", False):
-        print(f"         top-up for {', '.join(top['names'])}: {len(want)} window(s) to read again")
-        return 0
-    s = _sinks().topup_sink(args.case, out, meta, top["names"])
+        return gap("not read: the pull's search changed since it was made")
+    held = ms.pull_windows(args.case, run)
     try:
-        held = s.committed()
-        bounds = {}
-        for w in man.data.get("windows") or []:
-            n = w.get("n")
-            if n not in want or w.get("state") != "done" or n not in held:
-                continue
-            try:
-                b = (int(w["earliest"]), int(w["latest"]))
-                same = (float(held[n][0]), float(held[n][1])) == (float(w["earliest"]), float(w["latest"]))
-            except (KeyError, TypeError, ValueError):
-                continue
-            if same:
-                bounds.setdefault(b, []).append(int(n))
-        owner = {b: ns[0] for b, ns in bounds.items() if len(ns) == 1}      # two windows of one range: neither
-        if not owner or not s.typed:
-            print("         top-up: no window this pull finished is left to read again")
-            return 0
-        key = hashlib.sha256(json.dumps({
-            "query": man.data["query_sha256"],
-            "modules": sorted([a.name, int(getattr(a, "selection_version", 1))] for a in s.typed),
-            "windows": sorted([n, e, lt] for (e, lt), n in owner.items())}, sort_keys=True).encode()).hexdigest()[:16]
-        root = out / exportfiles.REPLAY_DIR
-        if root.is_dir():
-            for p in root.iterdir():                    # another key's replay: never resumed
-                if p.name != key and p.is_dir():
-                    shutil.rmtree(p, ignore_errors=True)
-        s.replay(key, owner)
-        print(f"         top-up for {', '.join(top['names'])}: {len(owner)} window(s) read again")
-        return _topup_export(args, q, root / key, earliest, latest, sorted(owner), masks, s)
-    finally:
-        s.close()
+        done = {int(w["n"]): (float(w["earliest"]), float(w["latest"])) for w in man.data.get("windows") or []
+                if w.get("state") == "done"}
+    except (KeyError, TypeError, ValueError):
+        done = None
+    if not held or done != held or len(set(held.values())) != len(held):
+        return gap("not read: the pull's windows and its records disagree")
+    if getattr(args, "dry_run", False):
+        print(f"         top-up for {', '.join(names)}: {len(held)} window(s) to read again")
+        return 0
+    key = hashlib.sha256(json.dumps({"query": man.data["query_sha256"], "windows": sorted(
+        [n, e, lt] for n, (e, lt) in held.items())}, sort_keys=True).encode()).hexdigest()[:16]
+    root = out / exportfiles.REPLAY_DIR
+    if root.is_dir():
+        for p in root.iterdir():                    # another key's replay: never resumed
+            if p.name != key and p.is_dir():
+                shutil.rmtree(p, ignore_errors=True)
+    rdir = root / key
+    rec.pull(run, rdir)
+    files = topup.ReplayFiles(rdir, {b: n for n, b in held.items()})
+    if not all(files.file(n) for n in held):
+        print(f"         top-up for {', '.join(names)}: {len(held)} window(s) read again")
+        try:
+            rc = _topup_export(args, q, rdir, earliest, latest, sorted(held.values()), masks, files)
+        except OSError as e:                        # a full disk: the replay stops, what was held stays
+            print(f"  !! top-up export stopped ({e}); the next start resumes it", file=sys.stderr)
+            return 1
+        finally:
+            files.close()
+        if rc or not all(files.file(n) for n in held):
+            return rc or 1
+    rec.exported(run)
+
+    def still():                                    # the pull's search, at the swap
+        m = splunk_export.Manifest(out)
+        try:
+            m.load()
+        except (OSError, ValueError):
+            return False
+        return m.data.get("query_sha256") == splunk_export.query_hash(q)
+
+    for name in names:
+        wins = [({"n": n, "earliest": e, "latest": lt}, topup.batches(files.file(n)))
+                for n, (e, lt) in sorted(held.items())]
+        status, why = ms.topup_unit(args.case, out, meta, name, wins, still=still)
+        said = status if why is None else f"{status}: {why}"
+        rec.unit(run, name, said)
+        print(f"         top-up {name}: {said}")
+    shutil.rmtree(rdir, ignore_errors=True)
+    if root.is_dir() and not any(root.iterdir()):
+        root.rmdir()
+    return 0
 
 
 def _topup_export(args, query, rdir, earliest, latest, windows, masks, sink):
@@ -2639,28 +2662,33 @@ def ent_key_for_seed(v):
 
 # =========================================================================== status
 def cmd_topup(args):
-    """Auto top-up: the group searches' finished pulls read again, window by window, for the named typed modules
-    only (a module added or whose selection changed since), through the same searches. Additive: nothing is
-    dropped; an interrupted top-up resumes at the windows still to read."""
-    from voyager import topup
+    """Auto top-up: the group searches' finished pulls read again for the named typed modules only (a module added
+    or whose selection changed since), through the same searches, one pull and module at a time, all or nothing
+    (_topup_pull). An interrupted top-up resumes its own replays; a pull not updated is said so and not retried."""
+    from voyager import exportfiles, topup
     progress.stage("Updating for new modules")
     names = [n.strip() for n in (args.analyzers or "").split(",") if n.strip()]
     case = case_load(args.case)
     if case.get("recreate"):
         print("A discard-and-search-again run has not finished yet; it reads every module.", file=sys.stderr)
         sys.exit(1)
+    rec = topup.Record(getattr(args, "record", None))
     pl = topup.plan(args.case, names)
+    rec.reconcile(args.case, pl)
+    rec.plan(pl, topup.windows(args.case, list(pl)))
+    for rd in Path(args.case).glob(f"groups/*/raw/*/{exportfiles.REPLAY_DIR}"):     # a replay no plan resumes
+        if rd.parent.relative_to(Path(args.case)).as_posix() not in pl and rd.is_dir():
+            shutil.rmtree(rd, ignore_errors=True)
     if not pl:
         print("Nothing to read again.")
         return
-    args.topup = {"names": names, "plan": pl}
+    args.topup = {"names": names, "plan": pl, "record": rec}
     groups = case.get("groups") or {}
     gids = sorted({r.split("/")[1] for r in pl if r.count("/") >= 3} & set(groups))
     failed = sum(run_group(args, gid) for gid in gids)
-    left = topup.plan(args.case, names)
-    if left:
-        print(f"\n{sum(map(len, left.values())):,} window(s) of {len(left):,} pull(s) not read again (their search "
-              "changed, or a pull failed): a rebuild reads them")
+    left = topup.left(args.case, names)
+    if any(left.values()):
+        print("\nLeft: " + ", ".join(f"{k.replace('_', ' ')} {v:,}" for k, v in left.items() if v))
     print("\nDone.")
     if failed:
         sys.exit(1)
@@ -2766,6 +2794,7 @@ def main():
                                       "(added or changed since): nothing is dropped, resumable")
     tp.add_argument("case")
     tp.add_argument("--analyzers", required=True, help="comma-separated typed module names")
+    tp.add_argument("--record", help="the job's top-up record (replays, transport, units), kept across resumes")
     _exec_options(tp)
 
     t = sub.add_parser("status", help="show what the case holds")

@@ -29,6 +29,12 @@ FIELDS = {("windows", "4688"): _LAUNCH + ("new_process_id",), ("windows", "1"): 
 MASKED = frozenset({"command_line"})
 
 
+def qualified(word, fields):
+    """The record's channel or provider holds `word` (SUPPORTED's test of an action needing one, e.g. Sysmon's 1):
+    never another field, so a host or a command naming it is not taken for the provider."""
+    return not word or word in f"{fields.get('channel') or ''} {fields.get('provider') or ''}".lower()
+
+
 class Actions(Analyzer):
     name = "actions"
     title = "Supported actions"
@@ -40,6 +46,8 @@ class Actions(Analyzer):
     # raised whenever SUPPORTED, FIELDS or MASKED change: a window measured under an older selection (an_win.ver) is
     # not covered by this one, so its case needs a rebuild for what is kept now
     selection_version = 2           # 2: process ends kept, and the command's fingerprint
+    # what version 2 adds to a body version 1 kept: a top-up compares held v1 bodies without it (mapper_store)
+    topup_added = ("command_fp",)
 
     def observe(self, con, run, r):
         from voyager.analyzers.incident import evidence
@@ -47,7 +55,7 @@ class Actions(Analyzer):
         word = SUPPORTED.get(r["family"], {}).get(act)
         if word is None or r["t"] is None:
             return False
-        if word and word not in f"{f.get('channel') or ''} {f.get('provider') or ''}".lower():
+        if not qualified(word, f):
             return False
         kept = {k: evidence.mask(str(f[k])) if k in MASKED else str(f[k])
                 for k in FIELDS.get((r["family"], act), ()) if f.get(k) not in (None, "")}
