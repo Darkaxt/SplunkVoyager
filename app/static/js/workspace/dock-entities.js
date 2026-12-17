@@ -192,19 +192,19 @@
       box.appendChild(ttbl);
     }
 
-    // 3. Correlated listener connections & Peak activity hours
+    // 3. Correlated service connections & Peak activity hours
     const conns = p.connections || [];
     if (conns.length) {
-      box.appendChild(el("div", { class: "acct-sec-title", text: "Listener / Service Connections (" + conns.length + ")" }));
+      box.appendChild(el("div", { class: "acct-sec-title", text: "Service Connections (" + conns.length + ")" }));
       const ctbl = el("table", { class: "dk-table acct-subtbl" },
         el("thead", null, el("tr", null,
-          el("th", { text: "Service" }), el("th", { text: "Listener" }), el("th", { text: "Program" }),
+          el("th", { text: "Service" }), el("th", { text: "Endpoint" }), el("th", { text: "Program" }),
           el("th", { text: "Source" }), el("th", { text: "Count" }), el("th", { text: "Results" }))));
       const ctb = el("tbody");
       for (const c of conns) {
         ctb.appendChild(el("tr", null,
           el("td", { class: "mono", text: c.service || "—" }),
-          el("td", { class: "mono", text: c.listener || "—" }),
+          el("td", { class: "mono", text: c.endpoint || "—" }),
           el("td", { class: "mono", style: { fontSize: "11px" }, text: c.program || "—" }),
           el("td", { class: "mono", style: { fontSize: "11px" }, text: [c.src_ip, c.src_host].filter(Boolean).join(" / ") || "—" }),
           el("td", { class: "mono", text: fmtNum(c.count) }),

@@ -547,7 +547,8 @@ def _account_profiles(res, model, ed=None):
         else:
             p["hourly_summary"] = {}
 
-        # Correlate listener connections by account/os_user or matching source IPs
+        # Correlate service connections by account/os_user or matching source IPs; the connection's endpoint
+        # (the auth analysis' listener) under a generic name, the only one the workspace reads
         src_ips = {s.split(" ", 1)[0].lower() for s, _ in p["top_sources"]}
         os_lows = {u.lower() for u, _ in p["top_os_users"]} | {low, _bare_acct(low)}
         matched_c = []
@@ -556,7 +557,7 @@ def _account_profiles(res, model, ed=None):
             cip = str(c.get("src_ip") or "").strip().lower()
             if (cu and cu in os_lows) or (cip and cip in src_ips):
                 matched_c.append({
-                    "service": c.get("service") or "", "listener": c.get("listener") or "",
+                    "service": c.get("service") or "", "endpoint": c.get("listener") or "",
                     "program": c.get("program") or "", "user": c.get("user") or "",
                     "src_ip": c.get("src_ip") or "", "src_host": c.get("src_host") or "",
                     "count": int(c.get("count") or 0),
