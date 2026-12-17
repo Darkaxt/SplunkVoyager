@@ -34,6 +34,7 @@ _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 PART_CHARS = 60_000                      # GitHub takes 65,536 per body; room for the continuation line
 CONTINUED = "<!-- splunktego:continued -->\n"
 COVERAGE_LABEL = "coverage:"             # the share of events the family reads, in V7 bands
+COVERAGE_LABELS = frozenset({f"{COVERAGE_LABEL}80-100", f"{COVERAGE_LABEL}50-79", f"{COVERAGE_LABEL}0-49"})
 FAMILY_LABEL = "family:"                 # M3: issue labels, so unsupported sources list themselves
 ANALYZER_LABEL = "analyzer:"             # M0: whether the source's family has a compatible analyzer
 ANALYZER_LABELS = frozenset({f"{ANALYZER_LABEL}yes", f"{ANALYZER_LABEL}none"})
@@ -257,8 +258,13 @@ def coverage_label(share) -> str | None:
     return f"{COVERAGE_LABEL}{'80-100' if pct >= 80 else '50-79' if pct >= 50 else '0-49'}"
 
 
+def _owned_family_labels() -> frozenset[str]:
+    from voyager import families
+    return frozenset({UNSUPPORTED, *(f"{FAMILY_LABEL}{f.name}" for f in families.FAMILIES)})
+
+
 def _ours(label: str) -> bool:
-    return label.startswith((FAMILY_LABEL, COVERAGE_LABEL)) or label == UNSUPPORTED or label in ANALYZER_LABELS
+    return label in ANALYZER_LABELS or label in COVERAGE_LABELS or label in _owned_family_labels()
 
 
 def _is_source_st(ps) -> bool:
@@ -270,7 +276,8 @@ def _issue_matches_source(info, ps: str) -> bool:
         return False
     if info.get("title") != f"Source {ps}":
         return False
-    return f"<!-- splunktego:{ps} -->" in (info.get("body") or "")
+    body = info.get("body")
+    return isinstance(body, str) and body.partition("\n")[0].removesuffix("\r") == f"<!-- splunktego:{ps} -->"
 
 
 def _labels_from_info(info: dict) -> list[str]:
@@ -374,12 +381,14 @@ def issue_kind(ps: str) -> str:
     return "Investigation" if ps.startswith(INVESTIGATION + "-") else "Source"
 
 
-def set_investigation_label(gh: GitHub, ps: str, number: int, log) -> None:
+def set_investigation_label(gh: GitHub, ps: str, number: int, log, _stopped=None) -> None:
     """F4: an investigation's issue carries the label `investigation`. A failure is logged and the post stands."""
     try:
         if INVESTIGATION_LABEL not in gh.labels(number):
             gh.add_labels(number, [INVESTIGATION_LABEL])
     except PostError as x:
+        if _stopped is not None and x.stop:
+            _stopped.append(True)
         log(f"{ps}: issue #{number} posted, its label not set ({x.category})")
 
 
@@ -596,6 +605,7 @@ def post_pending(store, gh: GitHub, pause_s: float = 10, log=None, frozen=None, 
     log = log or (lambda m: None)
     from voyager import families
     counts, created, known = {"posted": 0, "failed": 0}, False, None
+    stopped = _stopped if _stopped is not None else []
     current, waiting = families.versions(), 0
     for e in sorted(store.outbox(["pending"]), key=lambda e: e["id"]):
         body = (store.entry(e["id"]) or {}).get("body") or ""
@@ -667,22 +677,23 @@ def post_pending(store, gh: GitHub, pause_s: float = 10, log=None, frozen=None, 
             for p in parts:
                 gh.comment(number, p)
             if ps.startswith(INVESTIGATION + "-"):
-                set_investigation_label(gh, ps, number, log)
+                set_investigation_label(gh, ps, number, log, _stopped=stopped)
             else:
-                set_family_label(store, gh, ps, number, log, _stopped=_stopped)
+                set_family_label(store, gh, ps, number, log, _stopped=stopped)
             if store.mark_posted(e["id"], body, number):
                 counts["posted"] += 1
                 log(f"{ps}: report unavailable notice posted to issue #{number}" if unavailable
                     else f"{ps}: posted to issue #{number}")
             else:
                 log(f"{ps}: posted to issue #{number}; a newer shape arrived meanwhile and waits for the next run")
+            if stopped:
+                break
         except PostError as x:
             store.set_status(e["id"], "pending", x.category, issue=number)
             counts["failed"] += 1
             log(f"{ps}: not posted ({x.category}); it stays pending for the next run")
             if x.stop:
-                if _stopped is not None:
-                    _stopped.append(True)
+                stopped.append(True)
                 break
     if waiting:
         log(f"{waiting} report(s) made by an earlier version wait for the re-profile with the current parsers")

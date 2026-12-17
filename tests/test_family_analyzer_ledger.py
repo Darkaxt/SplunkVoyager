@@ -400,6 +400,128 @@ class ShapesLabelAndBeaconTest(unittest.TestCase):
         self.assertIn("dn", by_name["directory"]["fields_unused"])
         self.assertEqual(by_name["directory"]["fields_unknown_usage"], ())
 
+    def test_a1_round3_exact_owned_labels_only_and_first_line_marker(self):
+        # A1 (#143):
+        # 1) Manual labels under family:/coverage:/analyzer: prefixes (family:review, coverage:manual,
+        #    analyzer:needs-review) must NEVER be removed on direct set_family_label or full-retry sync.
+        prof = {"family": {"name": "http", "version": 5, "scores": [["http", 0.95]]}}
+        ps_full, _ = self._queue("full_retry_src", prof)
+        mock_github.STATE["fail_labels"] = 500
+        self.assertEqual(github.post_pending(self.st, self.gh(), pause_s=0)["posted"], 1)
+        n_full = self.st.issue_of(ps_full)
+        mock_github.STATE["fail_labels"] = None
+        mock_github.STATE["issues"][n_full]["labels"] = [
+            "family:windows", "coverage:0-49", "analyzer:none",
+            "family:review", "coverage:manual", "analyzer:needs-review",
+        ]
+        res = github.sync_analyzer_labels(self.st, self.gh(), pause_s=0)
+        self.assertEqual(res["synced"], 1)
+        self.assertEqual(res["failed"], 0)
+        self.assertEqual(
+            sorted(mock_github.STATE["issues"][n_full]["labels"]),
+            [
+                "analyzer:needs-review", "analyzer:yes",
+                "coverage:80-100", "coverage:manual",
+                "family:http", "family:review",
+            ],
+        )
+
+        # Direct set_family_label must also preserve manual prefix labels while replacing generated ones.
+        mock_github.STATE["issues"][n_full]["labels"] = [
+            "unsupported", "coverage:50-79", "analyzer:none",
+            "family:review", "coverage:manual", "analyzer:needs-review",
+        ]
+        self.assertTrue(github.set_family_label(self.st, self.gh(), ps_full, n_full, lambda m: None))
+        self.assertEqual(
+            sorted(mock_github.STATE["issues"][n_full]["labels"]),
+            [
+                "analyzer:needs-review", "analyzer:yes",
+                "coverage:80-100", "coverage:manual",
+                "family:http", "family:review",
+            ],
+        )
+
+        # 2) Feedback issue with exact Source title quoting the marker on a later line (or inline)
+        #    must NOT be labelled by either sync_analyzer_labels or set_family_label.
+        ps_quote = self.st.pseudonym("sourcetype", "quoted_marker")
+        n_quote = mock_github.add_issue(
+            f"Source {ps_quote}",
+            f"User feedback quoting an earlier report:\n> <!-- splunktego:{ps_quote} -->\n",
+        )
+        mock_github.STATE["issues"][n_quote]["labels"] = ["feedback"]
+        self.st.queue(ps_quote, "sourcetype", "x", "hq", "pending", "", prof, "saved")
+        self.st.set_status(self.st.outbox()[0]["id"], "posted", issue=n_quote)
+
+        ps_inline = self.st.pseudonym("sourcetype", "inline_marker")
+        n_inline = mock_github.add_issue(
+            f"Source {ps_inline}",
+            f"Quoting <!-- splunktego:{ps_inline} --> on line 1\n",
+        )
+        mock_github.STATE["issues"][n_inline]["labels"] = ["feedback"]
+        self.st.queue(ps_inline, "sourcetype", "x", "hi", "pending", "", prof, "saved")
+        self.st.set_status(self.st.outbox()[0]["id"], "posted", issue=n_inline)
+
+        self.assertFalse(github.set_family_label(self.st, self.gh(), ps_quote, n_quote, lambda m: None))
+        self.assertFalse(github.set_family_label(self.st, self.gh(), ps_inline, n_inline, lambda m: None))
+        self.st.set_meta("analyzer_labels_state", "{}")
+        github.sync_analyzer_labels(self.st, self.gh(), pause_s=0)
+        self.assertEqual(mock_github.STATE["issues"][n_quote]["labels"], ["feedback"])
+        self.assertEqual(mock_github.STATE["issues"][n_inline]["labels"], ["feedback"])
+
+    def test_a2_round3_label_stop_breaks_before_next_body_in_post_after_job_and_post_pending(self):
+        # A2 (#144): when the first label POST hits 403 (stop=True), mark body 1 posted, keep its label
+        # queued, and break immediately before body 2 — zero further HTTP requests.
+        import types
+        from voyager import secret_store
+
+        prof = {"family": {"name": "http", "version": 5}}
+        # 1) Direct post_pending caller (without _stopped) with 3 pending bodies
+        ps1, e1 = self._queue("stop_one", prof)
+        ps2, e2 = self._queue("stop_two", prof)
+        ps3, e3 = self._queue("stop_three", prof)
+        mock_github.STATE["fail_labels"] = 403
+        mock_github.STATE["requests"].clear()
+        counts = github.post_pending(self.st, self.gh(), pause_s=0)
+        self.assertEqual(counts["posted"], 1)
+        self.assertEqual(len(mock_github.STATE["issues"]), 1)
+        self.assertIsNone(self.st.entry(e1))
+        self.assertIsNotNone(self.st.entry(e2))
+        self.assertIsNotNone(self.st.entry(e3))
+        self.assertTrue(github.analyzer_labels_need_sync(self.st))
+        # Requests must stop right at the first 403 label POST (no requests for issue 2 or 3).
+        last_req = mock_github.STATE["requests"][-1]
+        self.assertEqual(last_req["method"], "POST")
+        self.assertTrue(last_req["path"].endswith("/labels"))
+
+        # 2) Real post_after_job with 3 pending bodies and fail_labels=403
+        self.setUp()
+        secret_store.set_secret(self.data, "github_token", TOKEN)
+        p1, id1 = self._queue("job_one", prof)
+        p2, id2 = self._queue("job_two", prof)
+        p3, id3 = self._queue("job_three", prof)
+        mock_github.STATE["fail_labels"] = 403
+        mock_github.STATE["requests"].clear()
+        args = types.SimpleNamespace(
+            post=True,
+            repo="owner/shapes",
+            data_dir=str(self.data),
+            proxy_url="",
+            proxy_user="",
+            github_api=self.base,
+            pause_s=0,
+        )
+        job_counts = github.post_after_job(args, lambda m: None)
+        self.assertEqual(job_counts["posted"], 1)
+        self.assertEqual(len(mock_github.STATE["issues"]), 1)
+        self.assertIsNone(self.st.entry(id1))
+        self.assertIsNotNone(self.st.entry(id2))
+        self.assertIsNotNone(self.st.entry(id3))
+        self.assertTrue(github.analyzer_labels_need_sync(self.st))
+        # Exact stop at the first 403 label POST: 0 extra requests after it (no body 2/3, no sync pass).
+        label_posts = [r for r in mock_github.STATE["requests"] if r["path"].endswith("/labels")]
+        self.assertEqual(len(label_posts), 1)
+        self.assertIs(mock_github.STATE["requests"][-1], label_posts[0])
+
 
 if __name__ == "__main__":
     unittest.main()
