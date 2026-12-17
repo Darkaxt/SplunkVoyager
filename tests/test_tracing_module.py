@@ -462,6 +462,103 @@ class TracingModuleTests(_TracingCase):
         self.assertEqual(missing, [])
         self.assertLess(dt, 0.05, f"2000-node fan-out took {dt:.3f}s (expected < 0.05s with heapq)")
 
+    def test_r3_a1_isolate_contextual_failure_and_fix_same_tier_wording(self):
+        # A1 (#115): alpha->beta (both 200, traced) + request-only "other" (503, NO trace_id)
+        # -> alpha->beta stays tracing.chain success (never "Transaction failed at other" or "also seen in same trace")
+        alpha = {"time": "2026-03-05T07:04:00.000Z", "level": "INFO", "service": {"name": "alpha"}, "message": "ok",
+                 "trace_id": TRACE_A, "span_id": "0000000000000001", "request_id": "req-iso-1", "status": 200}
+        beta = {"time": "2026-03-05T07:04:00.010Z", "level": "INFO", "service": {"name": "beta"}, "message": "ok",
+                "trace_id": TRACE_A, "span_id": "0000000000000002", "parent_span_id": "0000000000000001",
+                "request_id": "req-iso-1", "status": 200}
+        other = {"time": "2026-03-05T07:04:00.020Z", "level": "ERROR", "service": {"name": "other"}, "message": "err",
+                 "request_id": "req-iso-1", "status": 503}
+        self.pull([ev(alpha, dt=0, st="app:alpha"), ev(beta, dt=0, st="app:beta"), ev(other, dt=0, st="app:other")])
+        fs = self.mod.findings(self.ed)
+        trace_fs = [f for f in fs if TRACE_A in f["detail"]]
+        self.assertEqual(len(trace_fs), 1)
+        self.assertEqual(trace_fs[0]["rule"], "tracing.chain")
+        self.assertEqual(trace_fs[0]["outcome"], "success")
+        self.assertNotIn("other", trace_fs[0]["title"])
+        self.assertNotIn("also seen in same trace", trace_fs[0]["title"].lower())
+
+        # Unlinked same-trace hop with 503 must ALSO never turn causal alpha->beta (both 200) into a transaction failure
+        self.setUp()
+        unlinked = {"time": "2026-03-05T07:04:00.020Z", "level": "ERROR", "service": {"name": "sidecar"}, "message": "err",
+                    "trace_id": TRACE_A, "span_id": "0000000000000099", "status": 503}
+        self.pull([ev(alpha, dt=0, st="app:alpha"), ev(beta, dt=0, st="app:beta"), ev(unlinked, dt=0, st="app:sidecar")])
+        fs2 = self.mod.findings(self.ed)
+        chain_fs = [f for f in fs2 if f["rule"] == "tracing.chain"]
+        self.assertEqual(len(chain_fs), 1)
+        self.assertEqual(chain_fs[0]["outcome"], "success")
+        self.assertNotIn("sidecar", chain_fs[0]["title"])
+
+        # Same-tier spans on two hosts must NEVER produce awkward "across items" wording
+        self.setUp()
+        i1 = {"time": "2026-03-05T07:04:00.000Z", "level": "INFO", "service": {"name": "items"}, "message": "ok",
+              "trace_id": TRACE_A, "span_id": "0000000000000001", "status": 200}
+        i2 = {"time": "2026-03-05T07:04:00.010Z", "level": "INFO", "service": {"name": "items"}, "message": "ok",
+              "trace_id": TRACE_A, "span_id": "0000000000000002", "parent_span_id": "0000000000000001", "status": 200}
+        self.pull([ev(i1, dt=0, st="app:items", host="items01.example.net"),
+                   ev(i2, dt=0, st="app:items", host="items02.example.net")])
+        fs3 = self.mod.findings(self.ed)
+        self.assertEqual(len(fs3), 1)
+        self.assertNotIn("across items", fs3[0]["title"].lower())
+        self.assertIn("within items", fs3[0]["title"].lower())
+
+    def test_r3_a2_collect_all_top_level_and_nested_status_signals(self):
+        # A2 (#117): top-level status=200 alongside nested http.response.status_code=503 -> failure (never success)
+        edge = {"time": "2026-03-05T07:04:00.000Z", "level": "INFO", "service": {"name": "edge"}, "message": "done",
+                "trace_id": TRACE_A, "span_id": "0000000000000001",
+                "status": 200, "http": {"response": {"status_code": 503}}}
+        back = {"time": "2026-03-05T07:04:00.010Z", "level": "INFO", "service": {"name": "backend"}, "message": "done",
+                "trace_id": TRACE_A, "span_id": "0000000000000002", "parent_span_id": "0000000000000001", "status": 200}
+        self.pull([ev(edge, dt=0, st="app:edge"), ev(back, dt=0, st="app:backend")])
+        fs = self.mod.findings(self.ed)
+        self.assertEqual(len(fs), 1)
+        self.assertEqual(fs[0]["rule"], "tracing.failure")
+        self.assertEqual(fs[0]["outcome"], "failure")
+
+        # Top-level status=200 alongside nested http.response.status_code=404 -> unclear (conflict, never success)
+        self.setUp()
+        edge404 = dict(edge, http={"response": {"status_code": 404}})
+        self.pull([ev(edge404, dt=0, st="app:edge"), ev(back, dt=0, st="app:backend")])
+        fs2 = self.mod.findings(self.ed)
+        self.assertEqual(len(fs2), 1)
+        self.assertEqual(fs2[0]["outcome"], "unclear")
+
+    def test_r3_a3_ambiguous_id_proof_preserves_all_records_without_cursor_reset(self):
+        # A3 (#123): 3 distinct records sharing a reused request_id across 2 traces -> ambiguous proof has all 3 records
+        r1 = {"time": "2026-03-05T07:04:00Z", "level": "INFO", "service": {"name": "s1"}, "message": "ok",
+              "trace_id": TRACE_A, "span_id": "0000000000000001", "request_id": "req-ambig-3"}
+        r2 = {"time": "2026-03-05T07:04:01Z", "level": "INFO", "service": {"name": "s2"}, "message": "ok",
+              "trace_id": TRACE_B, "span_id": "0000000000000002", "request_id": "req-ambig-3"}
+        r3 = {"time": "2026-03-05T07:04:02Z", "level": "INFO", "service": {"name": "s3"}, "message": "ok",
+              "trace_id": TRACE_B, "span_id": "0000000000000003", "parent_span_id": "0000000000000002",
+              "request_id": "req-ambig-3"}
+        self.pull([ev(r1, dt=0, st="app:1"), ev(r2, dt=1, st="app:2"), ev(r3, dt=2, st="app:3")])
+        amb = next(f for f in self.mod.findings(self.ed) if f["rule"] == "tracing.ambiguous_id")
+        self.assertEqual(amb["count"], 3)
+        self.assertEqual(sum(len(p["records"]) for p in amb["proof"]), 3)
+
+    def test_r3_a4_iterative_topology_handles_500_hop_linear_chain_without_recursion_error(self):
+        # A4 (#124): 500-hop linear chain must render cleanly without RecursionError
+        from voyager.analyzers.tracing import _format_topology, _order_and_link
+
+        hops = []
+        for i in range(500):
+            hops.append({
+                "t": float(i), "tier": f"t{i}", "span_id": f"{i + 1:016x}",
+                "parent_span_id": f"{i:016x}" if i > 0 else None,
+                "rec": f"r{i}", "occ": 0,
+            })
+        ordered, edges, missing = _order_and_link(hops)
+        self.assertEqual(len(ordered), 500)
+        self.assertEqual(len(edges), 499)
+        self.assertEqual(missing, [])
+        topo = _format_topology(hops, edges)
+        self.assertTrue(topo.startswith("t0 -> t1 -> "))
+        self.assertTrue(topo.endswith(" -> t498 -> t499"))
+
 
 if __name__ == "__main__":
     unittest.main()

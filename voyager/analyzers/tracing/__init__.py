@@ -118,7 +118,15 @@ def _extract_meta(r, text: str) -> dict:
     payload_s = payload.strip()
     meta: dict = {}
     signals: set[str] = set()
+    status_codes: list[int] = []
     is_5xx = False
+
+    def add_status(raw_val):
+        if raw_val is None or isinstance(raw_val, bool):
+            return
+        s = str(raw_val).strip()
+        if s.isdigit():
+            status_codes.append(int(s))
 
     def add_bool(val, *, true_out="success", false_out="failure"):
         if isinstance(val, bool):
@@ -167,9 +175,13 @@ def _extract_meta(r, text: str) -> dict:
             meta["operation"] = _mask(
                 _str(flat.get("operation")) or _str(flat.get("rpc.method")) or _str(flat.get("db.operation"))
             )
-            st_raw = flat.get("status") if "status" in flat else flat.get("http.response.status_code")
-            if st_raw is not None and str(st_raw).strip().isdigit():
-                meta["status"] = int(str(st_raw).strip())
+            for st_key in (
+                "status", "status_code", "http.status_code",
+                "http.response.status_code", "http.response.status",
+                "response.status", "response.status_code",
+            ):
+                if st_key in flat:
+                    add_status(flat[st_key])
             for ok_key in ("event.outcome", "outcome", "result"):
                 if (out_raw := _str(flat.get(ok_key))) and (mapped := _OUTCOME_MAP.get(out_raw.lower())):
                     signals.add(mapped)
@@ -202,8 +214,9 @@ def _extract_meta(r, text: str) -> dict:
         meta["tier"] = _mask(kv.get("service") or kv.get("tier") or (head.get("program") if head else None))
         meta["peer"] = _mask(kv.get("peer") or kv.get("upstream") or kv.get("upstream_addr"))
         meta["operation"] = _mask(kv.get("operation"))
-        if (st_s := kv.get("status")) and st_s.isdigit():
-            meta["status"] = int(st_s)
+        for st_key in ("status", "status_code"):
+            if st_key in kv:
+                add_status(kv[st_key])
         for ok_key in ("outcome", "result"):
             if (out_s := kv.get(ok_key)) and (mapped := _OUTCOME_MAP.get(out_s.lower())):
                 signals.add(mapped)
@@ -228,21 +241,22 @@ def _extract_meta(r, text: str) -> dict:
         if method and uri and not meta.get("operation"):
             full_uri = f"{uri}?{query}" if query else uri
             meta["operation"] = f"{method} {ev_mask.mask(full_uri)}"
-        if "status" not in meta and (st_f := _str(f.get("status"))) and st_f.isdigit():
-            meta["status"] = int(st_f)
+        add_status(_str(f.get("status")))
     if not meta.get("tier"):
         meta["tier"] = _mask(f.get("component") or (head.get("program") if head else None)
                              or _str(r.get("st")).split(":")[-1] or _str(r.get("host")))
-    # Conservative status/outcome conflict resolution (A4 #117): 5xx is ALWAYS failure; any non-5xx conflict is unclear.
-    if "status" in meta:
-        code = meta["status"]
-        if 500 <= code <= 599:
-            is_5xx = True
-            signals.add("failure")
-        elif 400 <= code <= 499:
-            signals.add("failure")
-        elif 100 <= code < 400:
-            signals.add("success")
+    # Conservative status/outcome conflict resolution (A2 #117): collect ALL top-level and nested status signals;
+    # any 5xx is ALWAYS failure; any non-5xx conflict is unclear, never success.
+    if status_codes:
+        meta["status"] = max(status_codes)
+        for code in status_codes:
+            if 500 <= code <= 599:
+                is_5xx = True
+                signals.add("failure")
+            elif 400 <= code <= 499:
+                signals.add("failure")
+            elif 100 <= code < 400:
+                signals.add("success")
     if is_5xx:
         meta["outcome"] = "failure"
     elif "success" in signals and (signals - {"success"}):
@@ -338,8 +352,9 @@ def _order_and_link(hops: list[dict]):
 
 
 def _format_topology(hops: list[dict], causal_edges: list[tuple[int, int]]) -> str:
-    """Render acyclic causal edges as a call graph (branches as `parent -> [b1, b2]`, never sibling -> sibling)
-    and separate any unlinked hops seen in the same trace (A2 #115)."""
+    """Iteratively render acyclic causal edges as a call graph using an explicit stack (A4 #124: no recursion limit;
+    A2 #115: branches rendered as `parent -> [b1, b2]`, never sibling -> sibling, and unlinked contextual hops are
+    never merged into the transaction call graph)."""
     if not causal_edges:
         return ""
     children: dict[int, list[int]] = defaultdict(list)
@@ -354,25 +369,35 @@ def _format_topology(hops: list[dict], causal_edges: list[tuple[int, int]]) -> s
     def _node_key(i: int):
         return (hops[i]["tier"], hops[i]["t"], hops[i].get("span_id") or "", hops[i]["rec"], hops[i]["occ"])
 
-    def _render(i: int) -> str:
-        tier = hops[i]["tier"]
-        ch = sorted(children.get(i, ()), key=_node_key)
-        if not ch:
-            return tier
-        sub = [_render(c) for c in ch]
-        sub_dedup = list(dict.fromkeys(sub))
-        if len(sub_dedup) == 1:
-            return sub_dedup[0] if sub_dedup[0] == tier else f"{tier} -> {sub_dedup[0]}"
-        return f"{tier} -> [{', '.join(sub_dedup)}]"
-
     roots = sorted((i for i in involved if i not in has_parent), key=_node_key)
-    parts = list(dict.fromkeys(_render(r) for r in roots))
-    topo = "; ".join(parts)
-    unlinked_tiers = sorted({hops[i]["tier"] for i in range(len(hops)) if i not in involved}
-                            - {hops[i]["tier"] for i in involved})
-    if unlinked_tiers:
-        topo += f"; also seen in same trace: {', '.join(unlinked_tiers)}"
-    return topo
+    rendered: dict[int, str] = {}
+    for root in roots:
+        if root in rendered:
+            continue
+        stack: list[tuple[int, bool]] = [(root, False)]
+        while stack:
+            node, expanded = stack.pop()
+            if node in rendered:
+                continue
+            ch = sorted(children.get(node, ()), key=_node_key)
+            if not ch:
+                rendered[node] = hops[node]["tier"]
+                continue
+            if not expanded:
+                stack.append((node, True))
+                for c in reversed(ch):
+                    if c not in rendered:
+                        stack.append((c, False))
+            else:
+                tier = hops[node]["tier"]
+                sub_dedup = list(dict.fromkeys(rendered[c] for c in ch))
+                if len(sub_dedup) == 1:
+                    rendered[node] = sub_dedup[0] if sub_dedup[0] == tier else f"{tier} -> {sub_dedup[0]}"
+                else:
+                    rendered[node] = f"{tier} -> [{', '.join(sub_dedup)}]"
+
+    parts = list(dict.fromkeys(rendered[r] for r in roots))
+    return "; ".join(parts)
 
 
 def _proof(what: str, hops: list[dict]):
@@ -490,7 +515,6 @@ class Tracing(Analyzer):
                     "CREATE TABLE opq_trace(ok TEXT, trace_id TEXT, PRIMARY KEY (ok, trace_id));"
                     "CREATE TABLE opq_hop(ok TEXT, ns_rank INTEGER NOT NULL, k TEXT, PRIMARY KEY (ok, k));"
                     "CREATE TABLE ambig(ok TEXT PRIMARY KEY);"
-                    "CREATE TABLE opq_single(ok TEXT PRIMARY KEY, trace_id TEXT NOT NULL);"
                     "CREATE INDEX grp_by_rank_gk ON grp(ns_rank, gk);"
                     "CREATE INDEX opq_hop_by_ok ON opq_hop(ok);"
                 )
@@ -530,36 +554,29 @@ class Tracing(Analyzer):
                 db.execute(
                     "INSERT INTO ambig(ok) SELECT ok FROM opq_trace GROUP BY ok HAVING count(DISTINCT trace_id) > 1"
                 )
-                db.execute(
-                    "INSERT INTO opq_single(ok, trace_id) "
-                    "SELECT ok, min(trace_id) FROM opq_trace GROUP BY ok HAVING count(DISTINCT trace_id) = 1"
-                )
-                # Merge unambiguous single-trace opaque IDs into their trace group, and zero-trace opaque IDs into grp.
+                # Keep trace groups strictly to records that carry a trace_id (A1 #115: never pull request-only
+                # hops without a trace_id into a trace group); group pure opaque-ID hops in their own shared context.
                 wcur = db.cursor()
-                for ok, trace_id in db.execute("SELECT ok, trace_id FROM opq_single"):
-                    tenant, env, _, _ = ok.split("\x1f", 3)
-                    gk = f"{tenant}\x1f{env}\x1ftrace\x1f{trace_id}"
-                    wcur.execute(
-                        "INSERT OR IGNORE INTO grp(ns_rank, gk, k) SELECT 0, ?, k FROM opq_hop WHERE ok = ?",
-                        (gk, ok),
-                    )
                 wcur.execute(
                     "INSERT OR IGNORE INTO grp(ns_rank, gk, k) "
                     "SELECT h.ns_rank, h.ok, h.k FROM opq_hop h "
                     "LEFT JOIN opq_trace t ON t.ok = h.ok WHERE t.ok IS NULL"
                 )
 
+                # Separate cursors (A3 #123): qcur for group membership queries, hcur exclusively for load_hops
+                # point lookups, so an iterating cursor is never reset mid-iteration.
                 qcur = db.cursor()
+                hcur = db.cursor()
 
                 def load_hops(keys_rows):
                     loaded = []
                     for (k,) in keys_rows:
-                        row = qcur.execute("SELECT hop_json FROM hop WHERE k = ?", (k,)).fetchone()
+                        row = hcur.execute("SELECT hop_json FROM hop WHERE k = ?", (k,)).fetchone()
                         if not row:
                             continue
                         base = json.loads(row[0])
-                        max_n = qcur.execute("SELECT max(n) FROM evt WHERE k = ?", (k,)).fetchone()[0] or 1
-                        refs = tuple(qcur.execute("SELECT eid, ref FROM prf WHERE k = ? ORDER BY eid, ref", (k,)))
+                        max_n = hcur.execute("SELECT max(n) FROM evt WHERE k = ?", (k,)).fetchone()[0] or 1
+                        refs = tuple(hcur.execute("SELECT eid, ref FROM prf WHERE k = ? ORDER BY eid, ref", (k,)))
                         for occ in range(max_n):
                             loaded.append(dict(base, refs=refs, occ=occ))
                     return loaded
@@ -567,7 +584,8 @@ class Tracing(Analyzer):
                 for (ok,) in db.execute("SELECT ok FROM ambig ORDER BY ok"):
                     _, _, ns, val = ok.split("\x1f", 3)
                     traces = [r[0] for r in qcur.execute("SELECT trace_id FROM opq_trace WHERE ok = ? ORDER BY trace_id", (ok,))]
-                    hops = load_hops(qcur.execute("SELECT k FROM opq_hop WHERE ok = ? ORDER BY k", (ok,)))
+                    k_rows = list(qcur.execute("SELECT k FROM opq_hop WHERE ok = ? ORDER BY k", (ok,)))
+                    hops = load_hops(k_rows)
                     yield "ambiguous_id", {"namespace": ns, "id": val, "traces": traces, "hops": hops}
 
                 for _, gk in db.execute("SELECT DISTINCT ns_rank, gk FROM grp ORDER BY ns_rank, gk"):
@@ -591,9 +609,17 @@ class Tracing(Analyzer):
         hops = info["hops"]
         ordered, causal_edges, missing = _order_and_link(hops)
         topo = _format_topology(hops, causal_edges)
-        tier_list = list(dict.fromkeys(h["tier"] for h in ordered))
-        failed_hops = [h for h in ordered if h["outcome"] == "failure"]
-        has_unclear = any(h["outcome"] == "unclear" for h in ordered)
+        # A1 (#115): isolate contextual outcomes — when causal edges exist, ONLY hops in the causal chain
+        # participate in transaction outcome, failure attribution, latency, and proof.
+        if causal_edges:
+            involved = {i for p, c in causal_edges for i in (p, c)}
+            involved_ids = {id(hops[i]) for i in involved}
+            active_hops = [h for h in ordered if id(h) in involved_ids]
+        else:
+            active_hops = ordered
+        tier_list = list(dict.fromkeys(h["tier"] for h in active_hops))
+        failed_hops = [h for h in active_hops if h["outcome"] == "failure"]
+        has_unclear = any(h["outcome"] == "unclear" for h in active_hops)
 
         # A4 (#117): attribute first failing tier ONLY from timestamps (never call/traversal order); ties -> unknown.
         first_fail_tier = None
@@ -610,6 +636,7 @@ class Tracing(Analyzer):
             else:
                 tied_fail_tiers = earliest_tiers
 
+        scope_phrase = f"within {tier_list[0]}" if len(tier_list) == 1 else f"across {', '.join(tier_list)}"
         if failed_hops:
             rule, sev, outcome = "tracing.failure", "medium", "failure"
             if causal_edges:
@@ -624,12 +651,15 @@ class Tracing(Analyzer):
                     title = f"Failure observed in shared {info['namespace']} context (first failing tier unknown; {', '.join(tier_list)})"
         else:
             rule, sev = "tracing.chain", "low"
-            outs = {h["outcome"] for h in ordered}
+            outs = {h["outcome"] for h in active_hops}
             outcome = "unclear" if has_unclear else ("success" if outs == {"success"} else "unknown")
             if causal_edges:
-                title = f"Traced transaction across {topo}"
+                if len(tier_list) == 1 and "->" not in topo:
+                    title = f"Traced transaction within {tier_list[0]}"
+                else:
+                    title = f"Traced transaction across {topo}"
             else:
-                title = f"Shared {info['namespace']} context across {', '.join(tier_list)}"
+                title = f"Shared {info['namespace']} context {scope_phrase}"
 
         parts = [f"{info['namespace']} {ev_mask.mask(info['id'])}"]
         if info.get("tenant"):
@@ -644,26 +674,26 @@ class Tracing(Analyzer):
                 parts.append(f"failing tiers tied at earliest timestamp ({', '.join(tied_fail_tiers)}); first failing tier unknown")
         elif has_unclear:
             parts.append("conflicting status and outcome signals (outcome unclear)")
-        durs = [(h["tier"], h["duration_ms"]) for h in ordered if h["duration_ms"] is not None]
+        durs = [(h["tier"], h["duration_ms"]) for h in active_hops if h["duration_ms"] is not None]
         if durs:
             parts.append("durations: " + ", ".join(f"{t} {d:.1f} ms" for t, d in durs))
             slowest = max(durs, key=lambda x: x[1])
             parts.append(f"slowest {slowest[0]} ({slowest[1]:.1f} ms)")
-        ops = list(dict.fromkeys(f"{h['tier']}: {h['operation']}" for h in ordered if h["operation"]))
+        ops = list(dict.fromkeys(f"{h['tier']}: {h['operation']}" for h in active_hops if h["operation"]))
         if ops:
             parts.append("operations: " + ", ".join(ops))
         if missing:
             parts.append("missing parent spans in collected logs: "
                          + ", ".join(f"{pid} before {tier}" for pid, tier in missing))
-        sess_refs = sorted({h["session_ref"] for h in ordered if h["session_ref"]})
+        sess_refs = sorted({h["session_ref"] for h in active_hops if h["session_ref"]})
         if sess_refs:
             parts.append(f"session_ref {sess_refs[0]}")
 
-        accounts = list(dict.fromkeys(h["actor"] for h in ordered if h["actor"]))
-        addresses = list(dict.fromkeys(h["client"] for h in ordered if h["client"]))
-        times = [h["t"] for h in ordered]
-        idxs = sorted({h["idx"] for h in ordered if h["idx"]})
-        sts = sorted({h["st"] for h in ordered if h["st"]})
+        accounts = list(dict.fromkeys(h["actor"] for h in active_hops if h["actor"]))
+        addresses = list(dict.fromkeys(h["client"] for h in active_hops if h["client"]))
+        times = [h["t"] for h in active_hops]
+        idxs = sorted({h["idx"] for h in active_hops if h["idx"]})
+        sts = sorted({h["st"] for h in active_hops if h["st"]})
         return {
             "rule": rule,
             "severity": sev,
@@ -671,7 +701,7 @@ class Tracing(Analyzer):
             "title": title,
             "t0": min(times),
             "t1": max(times),
-            "count": len(ordered),
+            "count": len(active_hops),
             "accounts": accounts,
             "addresses": addresses,
             "hosts": [],
@@ -681,7 +711,7 @@ class Tracing(Analyzer):
                           if causal_edges else
                           "HTTP and application records observed sharing the same trace, request or correlation ID"),
             "detail": "; ".join(parts),
-            "proof": _proof("traced transaction records", ordered),
+            "proof": _proof("traced transaction records", active_hops),
         }
 
     def _ambiguous_finding(self, info: dict) -> dict:
