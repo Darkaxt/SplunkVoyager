@@ -418,10 +418,19 @@ def test_bridge_uses_matching_attempt_not_outer_step_or_latest_job(offline, monk
         assert 'phase local report; phase start 1970-01-01T00:03:21Z' in body
         assert 'report step workbook' in body and 'progress 0/1' not in body and 'private-' not in body
         rec.save(phase=None, phase_started=None)  # worker from before the bridge upgrade
+        (jd / 'stage.json').write_text(json.dumps({'stage': 'Incident report: workbook · Logon events (50,000 rows)',
+                                                   't': 210}))
         bridge.tick(gh=gh, now=4000)
         assert 'phase local report; phase start unknown' in transport.rows[12]['body']
+        assert 'sheet logons; rows 50000; stage time 1970-01-01T00:03:30Z' in transport.rows[12]['body']
     monkeypatch.setattr(jobrun, 'launch_state', lambda *_: 'unknown')
     bridge.tick(gh=gh, now=4010)
     body = transport.rows[12]['body']
     assert 'runner unknown; attempt free' in body and 'entities: running' in body
     assert 'phase local report' not in body and 'private-' not in repr(bridge._records)
+
+
+def test_historical_gap_labels():
+    from app.services.workbench.status import _reason
+    assert [_reason('not updated: not read: ' + why) for why in (
+        'original group membership cannot be proved', 'legacy import is incomplete or changed')] == ['members', 'import']

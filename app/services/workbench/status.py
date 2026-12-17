@@ -93,6 +93,10 @@ def _reason(text):
     # Never relay search text, paths, exception details, or even a substring of the stored reason.
     from voyager.topup_legacy import WORDS
     reason = str(text).removeprefix('not updated: ')
+    if reason == 'not read: original group membership cannot be proved':
+        return 'members'
+    if reason == 'not read: legacy import is incomplete or changed':
+        return 'import'
     if reason in WORDS:
         return WORDS[reason]
     for match, word in (("fewer records", "short"), ("not found again", "missing"), ("unread inputs", "unread"),
@@ -125,6 +129,23 @@ def _report_step(stage):
     return None
 
 
+_SHEETS = {'Findings': 'findings', 'Events': 'events', 'Anomalous windows': 'windows', 'Logon events': 'logons',
+           'Entities': 'entities', 'Network findings': 'network', 'Claims': 'claims', 'Long values': 'long'}
+
+
+def _workbook(case, jid):
+    # Read the timestamp and text from the same atomic stage sample, including pre-upgrade workers.
+    sample = core._read(case / 'jobs' / jid / 'stage.json', {})
+    if not isinstance(sample, dict):
+        return '', ''
+    m = re.fullmatch(r'Incident report: workbook · ([A-Za-z ]+)(?: \(([0-9]{1,3}(?:,[0-9]{3}){0,5}) rows\))?',
+                     str(sample.get('stage'))[:200])
+    if not m or m[1] not in _SHEETS:
+        return '', ''
+    rows = int(m[2].replace(',', '')) if m[2] else 0
+    return '; sheet ' + _SHEETS[m[1]], f"; rows {rows}; stage time {_utc(sample.get('t'))}"
+
+
 def _attempt_status(case, jid, raw, current):
     """Only this job's own attempt. Observations never change the runner's authoritative job state."""
     from voyager import jobrun, topup
@@ -146,6 +167,9 @@ def _attempt_status(case, jid, raw, current):
                     phase = 'local report'
                     detail = '; report step ' + (step or 'unknown')
                     progress = _counts(stage)
+                    if step == 'workbook':
+                        sheet, progress = _workbook(case, jid)
+                        detail += sheet
                 elif not rec.get('outcome') and rec.get('admitted'):
                     phase = 'export'
                     done, total = record.progress()
@@ -287,7 +311,7 @@ class StatusBridge:
         for ps, (state, active, last, failure, undated, case) in named:
             lines.append(f"\n## {ps}: {state}")
             for kind, status, start, detail, progress in active:
-                lines.append(f"- {kind}: {status}; start {start}{progress}{detail}")
+                lines.append(f"- {kind}: {status}; start {start}{detail}{progress}")
             if last:
                 end = last[0].isoformat().replace("+00:00", "Z")
                 lines.append(f"- Last job: {last[2]}; end {end}")
