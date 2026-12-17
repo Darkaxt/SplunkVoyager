@@ -642,6 +642,127 @@ def test_no_phantom_compaction_behind_a_stopped_rebuild_checkpoint(root):
         assert wb.job_status(b, j.name, tail=0)["status"] not in ("queued", "running", "waiting")
 
 
+def _denied_cmdline(pid):
+    """psutil refuses the command line of this one process (AccessDenied), as for another user's process."""
+    import psutil
+    real = psutil.Process.cmdline
+
+    def cmdline(self):
+        if self.pid == pid:
+            raise psutil.AccessDenied(pid)
+        return real(self)
+    return mock.patch.object(psutil.Process, "cmdline", cmdline)
+
+
+def _wait_for(cond, timeout=30):
+    end = time.monotonic() + timeout
+    while not cond() and time.monotonic() < end:
+        time.sleep(0.05)
+    return cond()
+
+
+def test_a_live_runner_that_cannot_be_identified_is_never_taken_for_gone(root):
+    """#126 (Auditor d92d6b64): its command line refused, the live runner's job is still a stop target and the
+    archive's compaction waits for that process to exit."""
+    import functools
+    a = make_case(root, "case-a")
+    jid = "entities-20260101-000000"
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", "jobrun", jid])
+    try:
+        jd = add_job(a, jid, "running", pid=proc.pid)
+        with _denied_cmdline(proc.pid):
+            assert wb.investigations._stop_targets(a) == [[jid, wb.investigations._launch(a, jid)]]
+            real = wb.investigations._after_archive
+            with mock.patch.object(wb.investigations, "_after_archive",
+                                   functools.partial(real, poll=0.05, grace=0.2)):
+                wb.archive_investigation("case-a")
+                time.sleep(1.5)
+                assert not wb.jobs._spawn.called           # alive, identity unknown: never compacted
+                assert flag(a).get("waiting")
+                assert jobrun.read(jd / "job.json")["pid"] == proc.pid
+            proc.kill()
+            proc.wait(timeout=30)
+            assert _wait_for(lambda: wb.jobs._spawn.called)  # exited for real: compacted
+    finally:
+        proc.kill()
+
+
+def test_a_runner_identified_by_its_recorded_start_is_stopped_though_its_command_line_is_refused(root):
+    import psutil
+    a = make_case(root, "case-a")
+    jid = "entities-20260101-000000"
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", "jobrun", jid])
+    try:
+        jd = add_job(a, jid, "running", pid=proc.pid, pid_ctime=psutil.Process(proc.pid).create_time())
+        with _denied_cmdline(proc.pid):
+            wb.stop_job("case-a", jid)
+        assert proc.wait(timeout=30) is not None
+        assert jobrun.read(jd / "job.json")["status"] == "stopped"
+    finally:
+        proc.kill()
+
+
+def test_a_child_that_survived_its_stop_is_waited_for_after_a_restart(root):
+    """#126 (comment 7803623824): the child of a stopped runner lives on; the app restarts; the archive's compaction
+    waits for that child, known from the archive record on disk (process id and start time)."""
+    import functools
+    import psutil
+    a = make_case(root, "case-a")
+    jid = "entities-20260101-000000"
+    code = ("import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)']);"
+            " time.sleep(120)")
+    base = getattr(sys, "_base_executable", sys.executable)    # no venv redirector: its job object ends the child
+    proc = subprocess.Popen([base, "-c", code, "jobrun", jid])
+    child = None
+    try:
+        assert _wait_for(lambda: psutil.Process(proc.pid).children())
+        child = psutil.Process(proc.pid).children()[0]
+        add_job(a, jid, "running", pid=proc.pid)
+        real_terminate = psutil.Process.terminate
+
+        def terminate(self):
+            if self.pid == child.pid:
+                raise psutil.AccessDenied(self.pid)
+            return real_terminate(self)
+        with mock.patch.object(wb.investigations, "_after_archive") as later:
+            wb.archive_investigation("case-a")
+        with mock.patch.object(psutil.Process, "terminate", terminate):
+            wb.investigations._stop_archived(*later.call_args.args)    # the Stop; then the app stops
+        assert proc.wait(timeout=30) is not None and child.is_running()
+        real = wb.investigations._after_archive
+        with mock.patch.object(wb.investigations, "_after_archive", functools.partial(real, poll=0.05, grace=0.2)):
+            wb.resume_archives()                           # the next start: nothing of the Stop in memory
+            time.sleep(1.5)
+            assert not wb.jobs._spawn.called               # the child lives: no compaction
+            child.kill()
+            child.wait(timeout=30)
+            assert _wait_for(lambda: wb.jobs._spawn.called)
+    finally:
+        proc.kill()
+        if child is not None:
+            try:
+                child.kill()
+            except psutil.Error:
+                pass
+
+
+def test_a_user_stop_of_the_archives_compaction_survives_a_restart(root):
+    """#131 (comment 7803624304): Stop on the running archive compaction, its runner gone before it recorded an
+    outcome: the next start leaves it stopped and says so."""
+    from app.services.workbench import compaction
+    a = make_case(root, "case-a")
+    wb.archive_investigation("case-a", wait=True)
+    cj = a / "jobs" / flag(a)["job"]
+    jobrun.write(cj / "job.json", {**jobrun.read(cj / "job.json"), "status": "running", "pid": None,
+                                   "launch_id": "first"})
+    wb.stop_job("case-a", cj.name)
+    assert jobrun.read(cj / "yield.json")["reason"] == compaction.USER_STOP_REASON
+    wb.resume_archives(wait=True)                          # the runner vanished; the next start
+    assert wb.jobs._spawn.call_count == 1                  # not launched again
+    assert jobrun.read(cj / "yield.json")["reason"] == compaction.USER_STOP_REASON
+    assert flag(a)["compaction"] == "stopped"
+
+
 def test_the_archive_confirmation_names_the_compaction(root):
     make_case(root, "case-a")
     text = " ".join(wb.investigations.impact("case-a", "archive")["lines"]).lower()

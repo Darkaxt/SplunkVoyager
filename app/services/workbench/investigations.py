@@ -401,7 +401,7 @@ def _stop_targets(d):
         owner = (archive.state(d) or {}).get("job")
     except (OSError, ValueError):
         owner = None
-    return [[st["id"], _launch(d, st["id"])] for st in _jobs._active_jobs(d) if st["id"] != owner]
+    return [[jid, _launch(d, jid)] for jid in _jobs._live_jobs(d) if jid != owner]
 
 
 def _job_processes(d, jid):
@@ -410,15 +410,72 @@ def _job_processes(d, jid):
     import psutil
     from voyager import jobrun
     job = _read(d / "jobs" / jid / "job.json", {}) or {}
-    out = []
-    for pid in {job.get("pid"), job.get("runner_worker"), job.get("runner")}:
-        if pid and jobrun.job_process(pid, jid):
-            try:
-                p = psutil.Process(int(pid))
-                out += [p, *p.children(recursive=True)]
-            except psutil.Error:
-                pass
+    out, seen = [], set()
+    for k in ("pid", "runner_worker", "runner"):
+        pid = job.get(k)
+        if not pid or pid in seen or jobrun.launch_state(pid, jid, job.get(k + "_ctime")) == "gone":
+            continue
+        seen.add(pid)
+        try:
+            p = psutil.Process(int(pid))
+        except psutil.Error:
+            continue
+        out.append(p)
+        try:
+            out += p.children(recursive=True)
+        except psutil.Error:
+            pass
     return out
+
+
+def _proc_ids(procs):
+    """Processes as [pid, start time] (None when it cannot be read): what the archive record keeps on disk."""
+    out = []
+    for p in procs:
+        try:
+            out.append([p.pid, p.create_time()])
+        except Exception:
+            out.append([p.pid, None])
+    return out
+
+
+def _proc_alive(pid, started=None):
+    """A process kept in the archive record counts as gone only when no process has that number any more, or the one
+    that has it started at another time; anything that cannot be read is still there."""
+    import psutil
+    try:
+        p = psutil.Process(int(pid))
+        if p.status() == psutil.STATUS_ZOMBIE:
+            return False
+    except psutil.NoSuchProcess:
+        return False
+    except Exception:
+        return True
+    if started is not None:
+        try:
+            return abs(p.create_time() - float(started)) < 0.01
+        except psutil.NoSuchProcess:
+            return False
+        except Exception:
+            return True
+    return True
+
+
+def _keep_procs(d, token, procs):
+    """Before a Stop: its processes into the archive record on disk, so that a restart still waits for them."""
+    from voyager import archive
+    try:
+        rec = archive.state(d) or {}
+    except (OSError, ValueError):
+        rec = {}
+    kept = [list(x) for x in rec.get("procs") or [] if isinstance(x, list) and x and _proc_alive(*x[:2])]
+    known = {(x[0], x[1] if len(x) > 1 else None) for x in kept}
+    kept += [x for x in _proc_ids(procs) if (x[0], x[1]) not in known]
+    archive.amend(d, token, procs=kept or None)
+
+
+def _kept_alive(rec):
+    return [x for x in (rec or {}).get("procs") or [] if isinstance(x, list) and x and _proc_alive(*x[:2])]
 
 
 def _running(p):
@@ -448,7 +505,12 @@ def _stop_archived(slug, d, token, targets):
             break
         if not _same_launch(_launch(d, jid), launch):
             continue
-        procs += _job_processes(d, jid)
+        now = _job_processes(d, jid)
+        procs += now
+        try:
+            _keep_procs(d, token, now)
+        except (OSError, ValueError) as e:
+            logger.warning("archive of %s: processes of %s not recorded: %s", slug, jid, e)
 
         def bound(job, jid=jid, launch=launch):         # read again under admission, at the moment of the Stop
             rec = _in_force(d, token)
@@ -479,11 +541,14 @@ def _after_archive(slug, d, token, targets, poll=1.0, grace=30.0):
         if rec is None or rec.get("token") != token or rec.get("job") or rec.get("compaction"):
             return None                     # unarchived or archived anew, or its compaction started or failed
         procs = [p for p in procs if _running(p)]
-        active = [st["id"] for st in _jobs._active_jobs(d)]
-        if rec.get("at") is not None and not procs and not active and not storage_compact.is_compaction_locked(d):
+        kept = _kept_alive(rec)             # those of a Stop before a restart too
+        active = _jobs._live_jobs(d)
+        if (rec.get("at") is not None and not procs and not kept and not active
+                and not storage_compact.is_compaction_locked(d)):
             break
         if time.monotonic() - start >= grace:
-            why = (f"{len(procs)} process(es) of stopped jobs still running" if procs
+            n = len({p.pid for p in procs} | {x[0] for x in kept})
+            why = (f"{n} process(es) of stopped jobs still running" if n
                    else f"job(s) still active: {', '.join(active)[:200]}" if active else "storage compaction running")
             if why != shown:
                 try:
@@ -492,11 +557,10 @@ def _after_archive(slug, d, token, targets, poll=1.0, grace=30.0):
                 except (OSError, ValueError):
                     pass
         time.sleep(poll)
-    if shown:
-        try:
-            archive.amend(d, token, waiting=None)
-        except (OSError, ValueError):
-            pass
+    try:
+        archive.amend(d, token, waiting=None, procs=None)
+    except (OSError, ValueError):
+        pass
     try:
         return _compaction.compact_archived(d, token)
     except (RuntimeError, ValueError, OSError) as e:
@@ -533,16 +597,26 @@ def resume_archives(wait=False):
             threading.Thread(target=fn, args=args, daemon=True, name=f"archive-{d.name[:24]}").start()
 
 
-def _resume_archive(slug, d, token, targets, owner):
+def _resume_archive(slug, d, token, targets, owner, poll=1.0):
     """A restart of an archive whose compaction was allocated: stop its other jobs still active, then launch its own
-    compaction again when no runner has it (queued, or interrupted); one stopped by the user stays stopped."""
+    compaction again when no runner has it (queued, or interrupted) and every process of the stops has exited; one
+    stopped by the user (its Stop marker) stays stopped, and the flag says so."""
     from voyager import archive
     from app.config import logger
     _stop_archived(slug, d, token, targets)
-    if not owner or _job_processes(d, owner):
-        return
-    rec = _in_force(d, token)
-    if rec is None or rec.get("job") != owner or rec.get("compaction"):
+    while True:
+        rec = _in_force(d, token)
+        if not owner or rec is None or rec.get("job") != owner or rec.get("compaction") or _job_processes(d, owner):
+            return                          # not this archive's, or its compaction has a runner
+        if not _kept_alive(rec):
+            break
+        time.sleep(poll)                    # a process of the stops lives on (no proof of exit): no launch yet
+    from . import compaction as _compaction
+    if (_read(d / "jobs" / owner / "yield.json", {}) or {}).get("reason") == _compaction.USER_STOP_REASON:
+        try:
+            archive.amend(d, token, compaction="stopped")
+        except (OSError, ValueError):
+            pass
         return
     try:
         st = _jobs.job_status(d, owner, tail=0)["status"]

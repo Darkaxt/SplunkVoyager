@@ -135,6 +135,51 @@ def job_process(pid, jid=None):
     return "jobrun" in cmd and (not jid or jid in cmd)     # python -m voyager.jobrun, or a Release 4 runner
 
 
+def ctime(pid):
+    """The start time of process `pid` (what tells it from a later process given the same number), or None."""
+    try:
+        import psutil
+        return psutil.Process(int(pid)).create_time()
+    except Exception:
+        return None
+
+
+def launch_state(pid, jid=None, started=None):
+    """Whether pid is a runner of the job: "ours", "gone" (no such process, or proven another one), or "unknown": a
+    process exists under that number but cannot be identified (its command line refused). A denied or failed
+    inspection never counts as gone. `started`: the runner's start time as recorded at its launch, which identifies
+    it when its command line cannot be read."""
+    if not pid:
+        return "gone"
+    if job_process(pid, jid):
+        return "ours"
+    try:
+        import psutil
+    except ImportError:
+        return "unknown" if pid_alive(pid) else "gone"
+    try:
+        p = psutil.Process(int(pid))
+    except psutil.NoSuchProcess:
+        return "gone"
+    except Exception:
+        return "unknown" if pid_alive(pid) else "gone"
+    try:
+        p.cmdline()
+        return "gone"                  # read, and not this job's runner: the number belongs to another process
+    except psutil.NoSuchProcess:
+        return "gone"
+    except Exception:
+        pass
+    if started is not None:
+        try:
+            return "ours" if abs(p.create_time() - float(started)) < 0.01 else "gone"
+        except psutil.NoSuchProcess:
+            return "gone"
+        except Exception:
+            pass
+    return "unknown"
+
+
 QUEUED_GRACE_S = 120
 
 
@@ -289,14 +334,15 @@ class Job:
             job = queued()
             if job is None:
                 return 1
-            self.update(runner_worker=pid)
+            self.update(runner_worker=pid, runner_worker_ctime=ctime(pid))
             common.check_version(job, "This job")
         if job.get("kind") not in ("compact", "rebuild"):
             self._wait_for_compaction(lambda: owns(optional(self.path)))
         with rebuild.admission(inv):
             if queued() is None:
                 return 1
-            d = self.update(status="running", pid=pid, started=now(), ended=None, rc=None, error=None)
+            d = self.update(status="running", pid=pid, pid_ctime=ctime(pid), started=now(), ended=None, rc=None,
+                            error=None)
         if d.get("kind") == "discard":
             from app.services.workbench.compaction import run_discard
             try:

@@ -9,7 +9,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from voyager import common, rebuild
+from voyager import common, jobrun, rebuild
 from app.config import logger
 from .core import PY, ROOT, _analysis_steps, _case_writer, _modify_job, _now, _read, _tail, _write
 from . import compaction as _compaction, core as _core, entities as _entities
@@ -104,7 +104,7 @@ def _spawn(jd):
                 _modify_job(jd, lambda job: job.update(status="interrupted", ended=_now(), rc=None, error=message))
                 raise
         # On Windows this may be the venv redirector, not the Python worker that claims the token.
-        _modify_job(jd, lambda job: job.update(runner=p.pid))
+        _modify_job(jd, lambda job: job.update(runner=p.pid, runner_ctime=jobrun.ctime(p.pid)))
         threading.Thread(target=_watch_runner, args=(jd, launch_id, p, log_start), daemon=True).start()
 
 
@@ -214,13 +214,18 @@ def stop_job(slug, jid, d=None, expect=None):
                     compact_stop.schedule(jd)
             return jid
         pid = job.get("pid")
-        if pid and not _alive(pid, jid):
+        state = jobrun.launch_state(pid, jid, job.get("pid_ctime")) if pid else "gone"
+        if state == "gone":
             pid = None          # the runner is gone; that number may now belong to an unrelated process: leave it
         if not pid and (jd / "job.json").is_file():
             # Atomically revoke the queue entry before a delayed runner can claim it.
             job = _modify_job(jd, stopped)
     survivors = []
-    if pid:
+    if pid and state == "unknown":
+        # a process under the runner's number that cannot be identified: never ended (it may not be ours), never
+        # taken for gone; the job keeps its pid and status
+        survivors = [int(pid)]
+    elif pid:
         # Only a process seen gone counts as gone: one the system will not let us look at or end (AccessDenied,
         # any other error) is a survivor, and the job keeps its pid and status.
         import psutil
@@ -487,6 +492,29 @@ def is_app_idle():
             if p.is_dir() and (p / "investigation.json").is_file() and _inv_busy(p):
                 return False
     return True
+
+
+def _launch_live(job, jid):
+    """From the job's own record, not its shown status (the archive's stops and its compaction): whether a launch of
+    it may still run. A process under its runner's number that cannot be identified counts as running."""
+    status = job.get("status")
+    if status in ("running", "waiting"):
+        return jobrun.launch_state(job.get("pid"), jid, job.get("pid_ctime")) != "gone"
+    if status != "queued":
+        return False
+    for k in ("runner_worker", "runner"):
+        if job.get(k):
+            return jobrun.launch_state(job[k], jid, job.get(k + "_ctime")) != "gone"
+    return _age_s(job.get("queued_at") or job.get("created")) <= QUEUED_GRACE_S
+
+
+def _live_jobs(d):
+    """The ids of the case's jobs whose launch may still run (_launch_live)."""
+    jd = Path(d) / "jobs"
+    if not jd.is_dir():
+        return []
+    return [j.name for j in sorted(jd.iterdir())
+            if j.is_dir() and _launch_live(_read(j / "job.json", {}) or {}, j.name)]
 
 
 def _active_jobs(d, except_job=None):

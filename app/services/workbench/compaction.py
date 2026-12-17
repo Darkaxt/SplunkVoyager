@@ -104,6 +104,9 @@ def compact_archived(d, token=None):
         reason = _jobs._busy_reason(d)
         if reason:
             raise RuntimeError(f"Compact is unavailable while {reason}.")
+        live = _jobs._live_jobs(d)          # from the launch records: a runner that cannot be identified runs
+        if live:
+            raise RuntimeError(f"Compact is unavailable while job(s) may still run: {', '.join(live)[:200]}.")
         rec_pending, rec_reason = storage_compact._recovery_status(d / "entities")
         if rec_pending and not storage_compact.interrupted_undo(d):
             raise RuntimeError(f"Compaction blocked: {rec_reason}")
