@@ -642,13 +642,20 @@ def test_a_publish_retried_past_an_archive_never_moves_the_pointer(root):
 
 
 def test_the_rebuild_badge_offers_no_rebuild_on_an_archived_case():
-    """#142 (A3): a stopped rebuild's summary still feeds the badge of an archived case; its button follows the
-    page's archived flag, as the toolbar's Rebuild does (the server refuses it anyway)."""
+    """#142: a stopped rebuild's summary still feeds the badge of an archived case. Its action follows the page's
+    archived flag, as the toolbar's Rebuild does (the server refuses it anyway), and an already rendered notice
+    follows Archive and Unarchive at once: the investigation render that applies the flag sets it too, with no
+    storage read of its own."""
     from pathlib import Path
     js = (Path(__file__).parent.parent / "app" / "static" / "js" / "workbench.js").read_text(encoding="utf-8")
     block = js[js.index("const rbd = rs.rebuild;"):js.index("} else if (rs.needs_manual_retry)")]
     assert "const archived = last ? !!last.archived : !!(start && start.hidden);" in block
-    assert "if (!running && start && !archived) {" in block
+    assert "if (!running && start && !rbd.topup) {" in block          # rendered whatever the flag ...
+    assert "b.dataset.rebuildAction = '1';" in block
+    assert "b.hidden = archived;" in block                             # ... and shown by it
+    render = js[js.index("const arch = inv.archived;"):js.index("const runBadge = $('#inv-running');")]
+    assert "document.querySelectorAll('#inv-report-recovery [data-rebuild-action]')" in render
+    assert "loadStorage" not in render
 
 
 def test_a_confirmed_delete_removes_an_archived_case(root):

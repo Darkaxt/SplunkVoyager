@@ -563,12 +563,15 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
                 : `Rebuild needed for ${rbd.module}: it reads records this investigation did not keep. The current report stays until the rebuild finishes. `;
             rrec.append(txt);
             const start = $('#inv-rebuild');
-            // an archived case offers no Rebuild (#142): the page's archived flag, as the toolbar's button follows
+            // an archived case offers no Rebuild (#142): the page's archived flag, as the toolbar's button follows;
+            // the investigation render shows or hides it again on Archive and Unarchive (data-rebuild-action)
             const archived = last ? !!last.archived : !!(start && start.hidden);
-            if (!running && start && !archived && !rbd.topup) {
+            if (!running && start && !rbd.topup) {
               const b = document.createElement('button');
               b.type = 'button';
               b.textContent = 'Rebuild investigation…';
+              b.dataset.rebuildAction = '1';
+              b.hidden = archived;
               b.onclick = () => start.click();
               rrec.append(b);
             }
@@ -1507,6 +1510,8 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
         }
       }
       for (const id of ['#inv-rebuild', '#inv-maint-sep', '#edit-range', '#edit-range-wrap']) { const el = $(id); if (el) el.hidden = !!arch; }
+      // a rebuild notice already shown follows at once (#142), from this same read: no storage read of its own
+      document.querySelectorAll('#inv-report-recovery [data-rebuild-action]').forEach(b => { b.hidden = !!arch; });
       const runBadge = $('#inv-running');
       if (runBadge) {
         const nRun = (inv.jobs || []).filter(j => ACTIVE.has(j.status)).length;
