@@ -387,7 +387,8 @@ class Job:
                 except (RuntimeError, ValueError, OSError) as e:
                     self.say(f"Rebuild preparation failed: {e}")
                     message = str(e) if isinstance(e, rebuild.ResultAccessError) else "Rebuild preparation failed; see job log."
-                    self.update(status="failed", rc=1, ended=now(), pid=None, error=message, error_class="RuntimeError")
+                    self.update(status="failed", rc=1, ended=now(), pid=None, error=message,
+                                error_class=type(e).__name__)
                     return 1
                 self.update(status="running", waiting_for_results=False, waiting_for_compaction=False)
             env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
@@ -441,7 +442,7 @@ class Job:
                 if rc != 0:
                     self.say(f"Step '{st['name']}' failed (exit {rc}).")
                     self.update(status="failed", rc=rc, ended=now(), pid=None,
-                                error=f"step '{st['name']}' failed (exit {rc})", error_class="CalledProcessError")
+                                error=f"step '{st['name']}' failed (exit {rc})", error_class=None)
                     return rc
             self.say("Done.")
             self.update(status="done", step=len(d["steps"]), rc=0, ended=now(), pid=None)

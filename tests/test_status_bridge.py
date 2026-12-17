@@ -59,7 +59,7 @@ def test_status_is_sanitised_and_one_issue_is_edited_in_place(tmp_path, monkeypa
                "steps": [{"argv": ["search index=private_index"]}]}
     job.write_text(json.dumps(payload))
     monkeypatch.setattr(core, "INV_ROOT", root)
-    monkeypatch.setattr(jobs, "_alive", lambda *_: True)
+    monkeypatch.setattr(jobs, "_shown_alive", lambda *_: True)
     running = case / "jobs" / "network-1"
     running.mkdir()
     (running / "job.json").write_text(json.dumps({
@@ -258,16 +258,87 @@ def test_compaction_uses_jobs_outcome_and_never_guesses_error_class(offline):
     assert "Last failure class" not in body
 
 
-def test_vanished_runner_without_end_supersedes_older_success(offline, monkeypatch):
+def test_fresh_bridge_keeps_latest_dated_success_and_separates_undated_outcomes(offline, monkeypatch):
+    from app.services.workbench.status import StatusBridge
+
     bridge, gh, transport, _, root = offline
-    _record_job(root, "network-1", kind="network", status="done", ended="2026-12-17T09:00:00Z")
-    _record_job(root, "network-2", kind="network", status="running", started="2026-12-17T10:00:00Z", pid=1)
-    monkeypatch.setattr(jobs, "_shown_alive", lambda *_: True)
-    bridge.tick(gh=gh, now=1797501660)
-    assert "Last job: ok" in transport.rows[12]["body"]
+    _record_job(root, "network-1", kind="network", status="failed", ended="2026-12-17T09:00:00Z",
+                error_class="OSError")
+    _record_job(root, "network-2", kind="network", status="failed", ended="2026-12-17T09:30:00Z")
+    _record_job(root, "network-3", kind="network", status="done", ended="2026-12-17T10:00:00Z")
+    _record_job(root, "network-4", kind="network", status="running", started="2026-12-17T10:01:00Z", pid=1)
+    monkeypatch.setattr(jobs, "_shown_alive", lambda *_: False)
+    for publisher in (bridge, StatusBridge()):
+        publisher.tick(gh=gh, now=1797501690)
+        body = transport.rows[12]["body"]
+        assert "Last job: ok; end 2026-12-17T10:00:00Z" in body
+        assert "Ended at unknown time: 1 (interrupted 1, stopped 0)" in body
+        assert "Last failure class" not in body
+
+
+def test_undated_manual_stop_and_interruption_do_not_inherit_dates_or_classes(offline, monkeypatch):
+    bridge, gh, transport, _, root = offline
+    legacy = {"kind": "compact", "status": "running", "pid": 1,
+              "ended": "2026-12-17T09:00:00Z", "error_class": "OSError"}
+    stopped = _record_job(root, "compact-1", **legacy)
+    (stopped / "yield.json").write_text(json.dumps({"reason": jobs._compaction.USER_STOP_REASON}))
+    _record_job(root, "compact-2", **legacy)
     monkeypatch.setattr(jobs, "_shown_alive", lambda *_: False)
     bridge.tick(gh=gh, now=1797501690)
-    assert "Last job: failed; end unknown" in transport.rows[12]["body"]
+    body = transport.rows[12]["body"]
+    assert "Ended at unknown time: 2 (interrupted 1, stopped 1)" in body
+    assert "Last job:" not in body and "Last failure class" not in body
+
+
+def test_early_death_after_rebuild_requeue_has_no_previous_attempt_fields(offline, monkeypatch):
+    bridge, gh, transport, _, root = offline
+    jd = _record_job(root, "rebuild-1", kind="rebuild", status="failed", error_class="OSError", rc=1,
+                     started="2026-12-17T08:00:00Z", ended="2026-12-17T09:00:00Z", steps=[])
+
+    def no_live_runner(path):
+        core._modify_job(path, lambda job: job.update(runner=1))
+
+    monkeypatch.setattr(jobs, "_spawn", no_live_runner)
+    monkeypatch.setattr(jobs, "_shown_alive", lambda *_: False)
+    jobs._queue_rebuild(jd.parent.parent, jd.name)
+    record = json.loads((jd / "job.json").read_text())
+    assert all(record.get(key) is None for key in ("started", "ended", "error_class", "rc"))
+    bridge.tick(gh=gh, now=1797501690)
+    body = transport.rows[12]["body"]
+    assert "Ended at unknown time: 1 (interrupted 1, stopped 0)" in body
+    assert "Last failure class" not in body
+
+
+@pytest.mark.parametrize("kind,rc,expected_class", [("rebuild", 1, "PermissionError"), ("entities", 2, None)])
+def test_runner_publishes_actual_caught_classes_not_exit_codes(offline, monkeypatch, kind, rc, expected_class):
+    from app.services import workbench
+    from voyager import common, jobrun, keep_awake
+
+    bridge, gh, transport, _, root = offline
+    jd = _record_job(root, f"{kind}-1", kind=kind, status="queued", version=common.FORMAT_VERSION,
+                     steps=[{"name": "fixture", "argv": ["test"]}])
+
+    def denied(*_args):
+        raise PermissionError("fixture access denied")
+
+    monkeypatch.setattr(workbench, "prepare_rebuild_job", denied)
+    monkeypatch.setattr(keep_awake, "is_enabled", lambda: False)
+    monkeypatch.setattr(jobrun.signal, "signal", lambda *_: None)
+    monkeypatch.setattr(jobrun.subprocess, "Popen", lambda *_a, **_kw: SimpleNamespace(wait=lambda: rc))
+    worker = jobrun.Job(jd)
+    try:
+        assert worker.run() == rc
+    finally:
+        worker.log.close()
+    record = json.loads((jd / "job.json").read_text())
+    assert record.get("error_class") == expected_class
+    bridge.tick(gh=gh, now=1797501690)
+    body = transport.rows[12]["body"]
+    assert "Last job: failed" in body
+    if expected_class is None:
+        assert "Last failure class" not in body
+    else:
+        assert "Last failure class: PermissionError" in body
 
 
 def test_cache_does_not_retain_completed_job_arguments(offline):

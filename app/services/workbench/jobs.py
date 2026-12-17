@@ -146,7 +146,8 @@ def _queue_job(d, jd, jid):
         if job.get("kind") == "compact":
             job["step"] = 0
             job.pop("stop_detail", None)
-        job.update(status="queued", error=None, queued_at=_now(), runner_required=True, pid=None)
+        job.update(status="queued", error=None, error_class=None, started=None, ended=None, rc=None,
+                   queued_at=_now(), runner_required=True, pid=None)
         for field in ("waiting_for_results", "waiting_for_compaction", "runner", "runner_worker", "launch_id"):
             job.pop(field, None)
     _modify_job(jd, queue)
@@ -417,8 +418,9 @@ def job_status(d, jid, tail=40, *, record=None):
                                                                   or job.get("created")) > QUEUED_GRACE_S:
         # every job is spawned as it is queued: no runner minutes later (a job queued before Release 6.1, or a
         # spawn that failed) means it never started, and it must not block the next job of its kind
-        job["status"] = "interrupted"
-        job["error"] = job.get("error") or "the job never started"
+        job["status"] = _ended(jd)
+        if job["status"] == "interrupted":
+            job["error"] = job.get("error") or "the job never started"
     steps = job.get("steps", [])
     out = {k: job.get(k) for k in ("id", "kind", "title", "created", "started", "ended", "status", "rc", "error", "meta")}
     out["step"] = job.get("step", 0)

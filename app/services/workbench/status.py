@@ -18,17 +18,22 @@ TITLE = "Splunktego status"
 BUSY = {"queued", "waiting", "running"}
 OUTCOME = {"done": "ok", "failed": "failed", "stopped": "stopped", "interrupted": "failed"}
 KINDS = {"entities", "network", "reanalysis", "compact", "discard", "rebuild", "structure"}
-ERROR_CLASSES = {"OSError", "FileNotFoundError", "PermissionError", "RuntimeError", "ValueError",
-                 "MemoryError", "TimeoutError", "TimeoutExpired", "CalledProcessError", "InterruptedError"}
+ERROR_CLASSES = {"OSError", "PermissionError", "FileNotFoundError", "TimeoutError", "ConnectionError",
+                 "MemoryError", "CalledProcessError", "ValueError", "KeyError", "RuntimeError"}
 
 
-def _utc(value):
+def _timestamp(value):
     try:
         stamp = (datetime.fromtimestamp(value, timezone.utc) if type(value) in (int, float)
                  else datetime.fromisoformat(value))
-        return stamp.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+        return stamp.astimezone(timezone.utc)
     except (TypeError, ValueError, OverflowError, OSError):
-        return "unknown"
+        return None
+
+
+def _utc(value):
+    stamp = _timestamp(value)
+    return stamp.isoformat(timespec="seconds").replace("+00:00", "Z") if stamp else "unknown"
 
 
 def _job_fields(record):
@@ -36,7 +41,7 @@ def _job_fields(record):
     kind = record.get("kind")
     failure = record.get("error_class")
     return (kind if kind in KINDS else "job", state, _utc(record.get("started")),
-            _utc(record.get("ended")), failure if failure in ERROR_CLASSES else None)
+            _timestamp(record.get("ended")), failure if failure in ERROR_CLASSES else None)
 
 
 def _status_fields(raw):
@@ -89,14 +94,14 @@ class StatusBridge:
         self._storage = "Storage: unknown"
         self._update = {}
         self._records = {}
-        self._unfinished_end = {}
 
-    def _cases(self, now):
-        cases, records, unfinished_end = {}, {}, {}
+    def _cases(self):
+        cases, records = {}, {}
         for meta in core.INV_ROOT.glob("*/investigation.json"):
             case = meta.parent
             rec = archive.frozen(case)
             active, latest, failure, archive_job = [], None, None, None
+            undated = {state: 0 for state in OUTCOME}
             for path in (case / "jobs").glob("*/job.json"):
                 try:
                     st = path.stat()
@@ -128,13 +133,11 @@ class StatusBridge:
                 if rec and rec.get("job") == path.parent.name:
                     archive_job = status
                 if status in OUTCOME:
-                    rank = end
-                    if end == "unknown":
-                        key = (path, stamp)
-                        # Use observed disappearance for ordering only; the true end time is not known.
-                        rank = unfinished_end[key] = self._unfinished_end.get(
-                            key, _utc(now if raw.get("status") in BUSY else st.st_mtime))
-                    candidate = (rank, path.parent.name, OUTCOME[status], end)
+                    if end is None or raw.get("status") in BUSY:
+                        # An inferred terminal state has no verified end or class for this launch.
+                        undated[status] += 1
+                        continue
+                    candidate = (end, path.parent.name, OUTCOME[status])
                     if latest is None or candidate > latest:
                         latest = candidate
                     if OUTCOME[status] == "failed" and (failure is None or candidate > failure[0]):
@@ -145,8 +148,8 @@ class StatusBridge:
                          (rec.get("token") and not rec.get("job") and not rec.get("compaction")) else "archived")
             else:
                 state = "waiting" if active and not any(a[1] == "running" for a in active) else "active"
-            cases[case.name] = (state, sorted(active), latest, failure)
-        self._records, self._unfinished_end = records, unfinished_end
+            cases[case.name] = (state, sorted(active), latest, failure, undated)
+        self._records = records
         return cases
 
     def _render(self, store, update_line, cases):
@@ -154,12 +157,16 @@ class StatusBridge:
         marker = store.pseudonym("status", "installation")
         lines = [f"<!-- splunktego:{marker} -->", f"# {TITLE}", update_line, self._storage]
         named = sorted((store.pseudonym("investigation", slug), fields) for slug, fields in cases.items())
-        for ps, (state, active, last, failure) in named:
+        for ps, (state, active, last, failure, undated) in named:
             lines.append(f"\n## {ps}: {state}")
             for kind, status, start, progress in active:
                 lines.append(f"- {kind}: {status}; start {start}{progress}")
             if last:
-                lines.append(f"- Last job: {last[2]}; end {last[3]}")
+                end = last[0].isoformat().replace("+00:00", "Z")
+                lines.append(f"- Last job: {last[2]}; end {end}")
+            if total := sum(undated.values()):
+                lines.append(f"- Ended at unknown time: {total} (interrupted {undated['interrupted']}, "
+                             f"stopped {undated['stopped']})")
             if failure and failure[1]:
                 lines.append(f"- Last failure class: {failure[1]}")
         return marker, "\n".join(lines)
@@ -231,10 +238,10 @@ class StatusBridge:
                 finally:
                     updater._lock.release()
             update_line = _update_line(settings, self._update)
-            cases = self._cases(now)
+            cases = self._cases()
             # Progress is sampled on a state change or the hourly tick, not on every counter increment.
-            event = (update_line, {slug: (state, tuple(a[:3] for a in active), last, failure)
-                                   for slug, (state, active, last, failure) in cases.items()})
+            event = (update_line, {slug: (state, tuple(a[:3] for a in active), last, failure, undated)
+                                   for slug, (state, active, last, failure, undated) in cases.items()})
             if event == self._event and now < self._refresh_at:
                 return None
             if gh is None:
