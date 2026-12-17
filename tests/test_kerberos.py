@@ -953,6 +953,32 @@ class LaunchProjectionTest(unittest.TestCase):
         self.assertEqual((cov.gap(float("-inf"), t0 + 30, False), cov.qualify(t0 + 10, t0 + 30)),
                          (INCOMPLETE, kerberos.Q_INCOMPLETE))
 
+    def test_kept_launches_differing_in_a_secret_stay_two_when_the_key_cannot_be_read(self):
+        """#107 with #106: without the key, kept launches keep their stored fingerprints (two stay two, a conflict
+        never picks a proof); a launch read here pairs with a kept one by its masked command only when that pairing
+        is unique."""
+        from unittest import mock
+        E = ExplicitTargetCommandTest
+        real = sqlite3.connect
+        for forget in (True, False):
+            with self.subTest(examples=not forget):
+                ed, _ = self.pull([E.launch(10, "tool.exe --password MarkerA1 run"),
+                                   E.launch(10, "tool.exe --password MarkerB2 run"), E.explicit(30)])
+                if forget:
+                    self.forget_examples(ed)
+                calls = []
+
+                def first_fails(*a, **k):
+                    calls.append(a)
+                    if len(calls) == 1:
+                        raise sqlite3.OperationalError("database is locked")
+                    return real(*a, **k)
+
+                with mock.patch("sqlite3.connect", first_fails):
+                    r = analyze_kerberos(ed)["explicit_targets"][0]
+                self.assertEqual((r["commands"], r["command_gaps"]),
+                                 ([], [{"reason": "ambiguous: 2 launches at the same time", "count": 1}]))
+
     def test_a_kept_launch_without_a_command_still_ends_the_earlier_one(self):
         """A reused PID: the later launch, kept without a command line, is the process still running."""
         E = ExplicitTargetCommandTest

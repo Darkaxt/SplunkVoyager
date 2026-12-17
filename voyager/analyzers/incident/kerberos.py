@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import sqlite3
 from collections import Counter, defaultdict
@@ -515,8 +516,7 @@ def _end_of(got, host):
 def _command_key(ed):
     """The investigation's key for command fingerprints (an_key, as Analyzer.scoped() uses it), read-only; a random
     one when there is none (no launch was kept, so no kept fingerprint is under another); None when the store holds
-    one that cannot be read now (commands are then told apart by their masked form, kept and read alike)."""
-    import os
+    one that cannot be read now (_pair_unkeyed then pairs what is read with what was kept)."""
     from voyager import mapper_store
     db = mapper_store.path(ed) if ed is not None else None
     if db is not None and db.is_file():
@@ -543,10 +543,25 @@ def _fingerprint(key, command):
     import hmac
     if not command:
         return ""
-    if key is None:                                 # the key could not be read: the masked form, as kept actions say
-        from voyager.analyzers.incident import evidence
-        return f"m:{evidence.mask(command)}"
     return hmac.new(key, f"command\0{command}".encode("utf-8", "replace"), hashlib.sha256).hexdigest()[:16]
+
+
+_UNKEYED = "r:"                    # a launch read here under a key of its own: the store's could not be read
+
+
+def _pair_unkeyed(bucket):
+    """Launches at one time when the store's key could not be read: those read here carry fingerprints under a key
+    of their own, the kept ones their stored fingerprints (distinct kept launches stay distinct). Per session,
+    program and masked command, a read launch and a kept one are one launch only when that pairing is unique (one
+    of each); with more on either side the larger side stands, so a conflict stays a conflict and is not counted
+    twice."""
+    groups = {}
+    for k, v in bucket.items():
+        groups.setdefault((k[0], k[2], v[2]), ([], []))[0 if k[1].startswith(_UNKEYED) else 1].append(k)
+    for read, kept in groups.values():
+        if read and kept:
+            for k in (read if len(read) <= len(kept) else kept):
+                del bucket[k]
 
 
 def _add_command(row, command, src, t, ref, how, host, ident=None):
@@ -561,10 +576,9 @@ def _add_command(row, command, src, t, ref, how, host, ident=None):
         c.update(source=src, t=t, ref=ref)
 
 
-def _kept_launches(ed, launches, keyed=True):
+def _kept_launches(ed, launches):
     """The process launches and ends the pull kept (the actions store), into `launches` as the stored examples go:
-    a launch's command was masked when it was kept, with the fingerprint of its command as read (its masked form
-    when the key the fingerprints are under could not be read: keyed False)."""
+    a launch's command was masked when it was kept, with the fingerprint of its command as read."""
     from voyager.analyzers.base import Analyzer
     for o in Analyzer().observations(ed, "action", analyzer="actions"):
         b = o["body"]
@@ -576,7 +590,7 @@ def _kept_launches(ed, launches, keyed=True):
         if lau:
             launches.append(f"{lau[0]}|{lau[1]}", [float(o["t"]), lau[2], lau[3], b.get("source") or "",
                                                    bytes(o["ref"]).hex(), lau[4],
-                                                   (keyed and b.get("command_fp")) or (f"m:{lau[3]}" if lau[3] else ""),
+                                                   b.get("command_fp") or (f"m:{lau[3]}" if lau[3] else ""),
                                                    "launch"])
         elif end:
             launches.append(f"{end[0]}|{end[1]}", [float(o["t"]), "", "", b.get("source") or "",
@@ -735,6 +749,9 @@ def _link_launches(launches, pending, rows, cov=None):
                 continue
             fp = rest[0] if rest else cmd
             starts.setdefault(lt, {}).setdefault((sess, fp, _image(image)), (lt, sess, cmd, src, ref, image, fp))
+        for bucket in starts.values():
+            if len(bucket) > 1 and any(k[1].startswith(_UNKEYED) for k in bucket):
+                _pair_unkeyed(bucket)
         times, end_times = sorted(starts), sorted(ends)
         for t, sess, rid, image in events:
             row = rows[rid]
@@ -806,6 +823,7 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
     eligible = scanned = skipped = failed = 0
     stream = raw_events if raw_events is not None else _iter_sources(ed, out_eps, errors=read_errors)
     ckey = _command_key(ed if raw_events is None else None)
+    rkey, rtag = (ckey, "") if ckey is not None else (os.urandom(32), _UNKEYED)
     with (coverage.DiskBackedDedup() as seen, coverage.DiskBackedEventSpool() as spool,
           coverage.DiskBackedMultiMap() as launches, coverage.DiskBackedMultiMap() as pending):
         for item in stream:
@@ -871,7 +889,9 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
                 lau, end = _launch_of(got, machine), _end_of(got, machine)
                 if lau:
                     launches.append(f"{lau[0]}|{lau[1]}", [t_num, lau[2], evidence.mask(lau[3]) if lau[3] else "",
-                                                           src, ref, lau[4], _fingerprint(ckey, lau[3]), "launch"])
+                                                           src, ref, lau[4],
+                                                           (rtag + _fingerprint(rkey, lau[3])) if lau[3] else "",
+                                                           "launch"])
                 elif end:
                     launches.append(f"{end[0]}|{end[1]}", [t_num, "", "", src, ref, "", "", "end"])
                 continue
@@ -1011,7 +1031,7 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
                 pid, h = _norm_pid(got.get("process_id")), _norm_host(got.get("computer") or machine)
                 if cmd:
                     _add_command(x, evidence.mask(cmd), src, t, ref, "same event", h,
-                                 ident=("event", h, pid, _caller_session(got), _fingerprint(ckey, cmd)))
+                                 ident=("event", h, pid, _caller_session(got), _fingerprint(rkey, cmd)))
                 elif not pid or not h or t is None:
                     _gap(x, "no process id" if not pid else "no host or time on the record")
                 else:
@@ -1086,7 +1106,7 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
             read_errors.append("command fingerprint key read failed")
         if ed is not None and raw_events is None:
             try:
-                _kept_launches(ed, launches, keyed=ckey is not None)
+                _kept_launches(ed, launches)
             except sqlite3.Error as exc:
                 kept_failed = True
                 read_errors.append(f"kept actions read failed ({type(exc).__name__})")
