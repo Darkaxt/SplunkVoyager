@@ -492,6 +492,214 @@ class WebAppTest(unittest.TestCase):
             finally:
                 wb.core.INV_ROOT = orig
 
+    def test_investigation_header_menu_keyboard_focus_and_hidden_badge_css(self):
+        import subprocess
+
+        css = (ROOT / "app" / "static" / "css" / "workbench.css").read_text(encoding="utf-8")
+        self.assertRegex(
+            css,
+            r"\.wb\s+\.badge\[hidden\]\s*\{[^}]*display\s*:\s*none",
+            "expected scoped .wb .badge[hidden] { display: none; } in workbench.css",
+        )
+
+        # Drive the real WB.invPage menu listeners in Node with a minimal fake DOM (no jsdom).
+        harness = r"""
+const assert = require('assert');
+
+class El {
+  constructor(tag, { id = '', classes = [], attrs = {}, parent = null } = {}) {
+    this.tagName = tag.toUpperCase();
+    this.nodeType = 1;
+    this.id = id;
+    this.classes = new Set(classes);
+    this.attrs = { ...attrs };
+    this.hidden = !!attrs.hidden;
+    this.disabled = !!attrs.disabled;
+    this.open = false;
+    this.children = [];
+    this.parentElement = null;
+    this.listeners = new Map();
+    this.style = {};
+    this.dataset = {};
+    this.textContent = '';
+    this.value = '';
+    this.classList = {
+      add: c => this.classes.add(c),
+      remove: c => this.classes.delete(c),
+      toggle: (c, f) => (f === undefined ? (this.classes.has(c) ? this.classes.delete(c) : this.classes.add(c)) : (f ? this.classes.add(c) : this.classes.delete(c))),
+      contains: c => this.classes.has(c),
+    };
+    if (parent) parent.appendChild(this);
+  }
+  appendChild(c) { c.parentElement = this; this.children.push(c); return c; }
+  addEventListener(type, fn) {
+    if (!this.listeners.has(type)) this.listeners.set(type, []);
+    this.listeners.get(type).push(fn);
+  }
+  dispatch(type, ev = {}) {
+    ev.type = type;
+    ev.target = ev.target || this;
+    ev.preventDefault = ev.preventDefault || (() => { ev.defaultPrevented = true; });
+    for (const fn of (this.listeners.get(type) || [])) fn(ev);
+  }
+  focus() { globalThis.document.activeElement = this; }
+  matches(sel) {
+    return sel.split(',').map(s => s.trim()).filter(Boolean).some(part => {
+      if (part === '.wb-menu') return this.classes.has('wb-menu');
+      if (part === '.wb-menu-pop') return this.classes.has('wb-menu-pop');
+      if (part === '.wb-menu-pop > button') return this.tagName === 'BUTTON' && this.parentElement && this.parentElement.classes.has('wb-menu-pop');
+      if (part === '.wb-menu-pop button') return this.tagName === 'BUTTON' && !!this.closest('.wb-menu-pop');
+      if (part === '[hidden]') return !!this.hidden;
+      if (part === 'summary') return this.tagName === 'SUMMARY';
+      if (part === 'a[href]') return this.tagName === 'A' && 'href' in this.attrs;
+      if (part === 'button:not([disabled])') return this.tagName === 'BUTTON' && !this.disabled;
+      if (part === 'input:not([disabled])') return this.tagName === 'INPUT' && !this.disabled;
+      if (part === 'select:not([disabled])') return this.tagName === 'SELECT' && !this.disabled;
+      if (part === 'textarea:not([disabled])') return this.tagName === 'TEXTAREA' && !this.disabled;
+      if (part === '[tabindex]:not([tabindex="-1"])') return 'tabindex' in this.attrs && String(this.attrs.tabindex) !== '-1';
+      if (part === '[contenteditable]:not([contenteditable="false"])') return 'contenteditable' in this.attrs && String(this.attrs.contenteditable) !== 'false';
+      return false;
+    });
+  }
+  closest(sel) {
+    for (let cur = this; cur; cur = cur.parentElement) if (cur.matches(sel)) return cur;
+    return null;
+  }
+  _walk(out = []) {
+    for (const c of this.children) { out.push(c); c._walk(out); }
+    return out;
+  }
+  querySelectorAll(sel) { return this._walk().filter(n => n.matches(sel)); }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+}
+
+const body = new El('body');
+const outsideDiv = new El('div', { id: 'outside-inert', parent: body });
+const outsideBtn = new El('button', { id: 'outside-btn', parent: body });
+
+const maintMenu = new El('details', { id: 'inv-maint-menu', classes: ['wb-menu'], parent: body });
+const maintSum = new El('summary', { parent: maintMenu });
+const maintPop = new El('div', { classes: ['wb-menu-pop'], parent: maintMenu });
+const maintInfo = new El('div', { classes: ['wb-menu-info'], parent: maintPop });
+const invStorage = new El('span', { id: 'inv-storage', parent: maintInfo });
+const resolveBtn = new El('button', { id: 'dyn-resolve', parent: invStorage });
+const discardBtn = new El('button', { id: 'dyn-discard', parent: invStorage });
+const detailsBtn = new El('button', { id: 'inv-storage-details', parent: maintPop });
+const compactBtn = new El('button', { id: 'inv-compact', attrs: { hidden: true }, parent: maintPop });
+const convertBtn = new El('button', { id: 'inv-convert', attrs: { disabled: true }, parent: maintPop });
+const rebuildBtn = new El('button', { id: 'inv-rebuild', classes: ['danger'], parent: maintPop });
+
+const caseMenu = new El('details', { id: 'inv-case-menu', classes: ['wb-menu'], parent: body });
+const caseSum = new El('summary', { parent: caseMenu });
+const casePop = new El('div', { classes: ['wb-menu-pop'], parent: caseMenu });
+const archiveBtn = new El('button', { id: 'inv-archive', parent: casePop });
+const deleteBtn = new El('button', { id: 'inv-delete', classes: ['danger'], parent: casePop });
+
+const byId = new Map();
+for (const n of body._walk()) if (n.id) byId.set(n.id, n);
+const stubs = new Map();
+const docListeners = new Map();
+
+globalThis.document = {
+  hidden: true,
+  activeElement: null,
+  body,
+  getElementById: id => byId.get(id) || null,
+  querySelector: sel => {
+    if (sel.startsWith('#')) {
+      const id = sel.slice(1);
+      if (byId.has(id)) return byId.get(id);
+      if (!stubs.has(id)) stubs.set(id, new El('div', { id }));
+      return stubs.get(id);
+    }
+    return body.querySelector(sel);
+  },
+  querySelectorAll: sel => body.querySelectorAll(sel),
+  addEventListener: (type, fn) => {
+    if (!docListeners.has(type)) docListeners.set(type, []);
+    docListeners.get(type).push(fn);
+  },
+  dispatch: (type, ev) => {
+    for (const fn of (docListeners.get(type) || [])) fn(ev);
+  },
+  createElement: tag => new El(tag),
+};
+globalThis.window = { Voyager: { vConfirm: async () => false }, confirm: () => false };
+globalThis.setInterval = () => 0;
+globalThis.setTimeout = () => 0;
+globalThis.clearTimeout = () => {};
+globalThis.fetch = () => new Promise(() => {});
+
+process.on('beforeExit', () => {
+  if (globalThis.__tested) return;
+  globalThis.__tested = true;
+  window.WB.invPage('case');
+
+  // 1) Case menu: ArrowUp from summary -> last item (Delete); ArrowDown from summary -> first item (Archive)
+  caseMenu.open = true;
+  caseMenu.dispatch('toggle');
+  caseSum.focus();
+  caseMenu.dispatch('keydown', { key: 'ArrowUp' });
+  assert.strictEqual(document.activeElement, deleteBtn, 'ArrowUp on Case summary must select Delete (last item)');
+  caseSum.focus();
+  caseMenu.dispatch('keydown', { key: 'ArrowDown' });
+  assert.strictEqual(document.activeElement, archiveBtn, 'ArrowDown on Case summary must select Archive (first item)');
+
+  // 2) Maintenance menu: arrows traverse nested Resolve / Discard buttons + top-level enabled visible buttons in DOM order
+  maintMenu.open = true;
+  maintMenu.dispatch('toggle');
+  assert.strictEqual(caseMenu.open, false, 'Opening Maintenance must close Case');
+  maintSum.focus();
+  const seen = [];
+  for (let k = 0; k < 4; k++) {
+    maintMenu.dispatch('keydown', { key: 'ArrowDown' });
+    seen.push(document.activeElement.id);
+  }
+  assert.deepStrictEqual(seen, ['dyn-resolve', 'dyn-discard', 'inv-storage-details', 'inv-rebuild'],
+    'ArrowDown in Maintenance must cover nested Resolve/Discard and enabled visible items in DOM order');
+  maintSum.focus();
+  maintMenu.dispatch('keydown', { key: 'ArrowUp' });
+  assert.strictEqual(document.activeElement, rebuildBtn, 'ArrowUp on Maintenance summary must select Rebuild (last item)');
+  maintMenu.dispatch('keydown', { key: 'ArrowUp' });
+  assert.strictEqual(document.activeElement, detailsBtn);
+  maintMenu.dispatch('keydown', { key: 'ArrowUp' });
+  assert.strictEqual(document.activeElement, discardBtn);
+  maintMenu.dispatch('keydown', { key: 'ArrowUp' });
+  assert.strictEqual(document.activeElement, resolveBtn);
+  assert.ok(!seen.includes(compactBtn.id) && !seen.includes(convertBtn.id));
+
+  // 3) Outside click on non-focusable element closes menu and returns focus to its summary
+  document.activeElement = body;
+  document.dispatch('click', { target: outsideDiv });
+  assert.strictEqual(maintMenu.open, false, 'Outside click must close Maintenance');
+  assert.strictEqual(document.activeElement, maintSum, 'Outside click on non-focusable target must return focus to summary');
+
+  // Outside click on focusable button closes menu without stealing focus away from that button
+  caseMenu.open = true;
+  caseMenu.dispatch('toggle');
+  outsideBtn.focus();
+  document.dispatch('click', { target: outsideBtn });
+  assert.strictEqual(caseMenu.open, false, 'Outside click on button must close Case');
+  assert.strictEqual(document.activeElement, outsideBtn, 'Outside click on focusable button must keep focus on that button');
+
+  // Escape closes open menu and returns focus to summary
+  caseMenu.open = true;
+  caseMenu.dispatch('toggle');
+  archiveBtn.focus();
+  document.dispatch('keydown', { key: 'Escape' });
+  assert.strictEqual(caseMenu.open, false, 'Escape must close Case');
+  assert.strictEqual(document.activeElement, caseSum, 'Escape must return focus to summary');
+});
+"""
+        with tempfile.TemporaryDirectory() as td:
+            hpath = Path(td) / "harness.js"
+            hpath.write_text(harness, encoding="utf-8")
+            proc = subprocess.run(
+                ["node", "-r", str(hpath), str(ROOT / "app" / "static" / "js" / "workbench.js")],
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(proc.returncode, 0, f"workbench.js menu test failed:\n{proc.stdout}\n{proc.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()

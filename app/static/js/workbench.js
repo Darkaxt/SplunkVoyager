@@ -323,26 +323,43 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
     const closeMenus = except => {
       for (const m of menus) if (m !== except && m.open) m.open = false;
     };
+    const isFocusable = target => {
+      const el = target && target.nodeType === 3 ? target.parentElement : target;
+      if (!el || el.nodeType !== 1 || !el.closest) return false;
+      const f = el.closest('a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, label[for], [tabindex]:not([tabindex="-1"]), [contenteditable]:not([contenteditable="false"])');
+      return !!(f && !f.closest('[hidden]'));
+    };
     for (const m of menus) {
       m.addEventListener('toggle', () => { if (m.open) closeMenus(m); });
       m.addEventListener('click', ev => {
-        const btn = ev.target.closest('.wb-menu-pop > button');
+        const btn = ev.target && ev.target.closest ? ev.target.closest('.wb-menu-pop button') : null;
         if (btn && btn.id !== 'inv-storage-details') m.open = false;
       });
       m.addEventListener('keydown', ev => {
         if (!m.open) return;
         if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
-          const items = [...m.querySelectorAll('.wb-menu-pop > button')].filter(b => !b.hidden && !b.disabled);
+          const items = [...m.querySelectorAll('.wb-menu-pop button')]
+            .filter(b => !b.hidden && !b.disabled && !b.closest('[hidden]'));
           if (!items.length) return;
           ev.preventDefault();
           const i = items.indexOf(document.activeElement);
-          const step = ev.key === 'ArrowDown' ? 1 : -1;
-          items[(i + step + items.length) % items.length].focus();
+          const next = i < 0
+            ? (ev.key === 'ArrowDown' ? 0 : items.length - 1)
+            : (i + (ev.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length;
+          items[next].focus();
         }
       });
     }
     document.addEventListener('click', ev => {
-      if (!ev.target.closest('.wb-menu')) closeMenus(null);
+      const target = ev.target && ev.target.nodeType === 3 ? ev.target.parentElement : ev.target;
+      if (target && target.closest && target.closest('.wb-menu')) return;
+      const open = menus.find(m => m.open);
+      if (!open) return;
+      closeMenus(null);
+      if (!isFocusable(target)) {
+        const sum = open.querySelector('summary');
+        if (sum) sum.focus();
+      }
     });
     document.addEventListener('keydown', ev => {
       if (ev.key !== 'Escape') return;
