@@ -113,7 +113,8 @@ class HonestInitialAccessTests(unittest.TestCase):
                            second_phase="follow", second_src="app · audit", second_host="app01.example",
                            second_patterns=None):
         from voyager.analyzers.incident import episodes
-        f1 = _finding("f1", first_rule, "win · sec", 1000, 1060, sev="high", title=first_title)
+        f1 = _finding("f1", first_rule, "win · sec", 1000, 1060, sev="high", title=first_title,
+                      accounts=["alice"])  # the declared key entity takes part (#158)
         s1 = _step(f1, first_phase, ents=[("ip", "198.51.100.42")], hosts=["dc01.example"], hits={1})
         f2 = _finding("f2", second_rule, second_src, 1200, 1260, sev="high", title="Follow-up activity")
         s2 = _step(f2, second_phase, ents=[("ip", "198.51.100.42")], hosts=[second_host], hits={2})
@@ -679,7 +680,7 @@ class StreamingCoverageAndHonestReportingTests(unittest.TestCase):
 
         # (a) Two failed attempts and no execution -> suspected only
         s1 = _step(_finding("f1", "web.sqli", "web · access", 1000, 1000, sev="high", title="SQL injection",
-                            accounts=["alice"]), "access", ents=[("account", "alice")], hosts=["web01.example"], hits={1})
+                            accounts=["alice", "bob"]), "access", ents=[("account", "alice")], hosts=["web01.example"], hits={1})
         s2_fail = _step(_finding("f2", "auth.failed", "win · sec", 1200, 1200, sev="medium",
                                  title="Failed logons", cat="logon", ok=0, bad=5, outcome="failure", accounts=["alice"]),
                         "guessing", ents=[("account", "alice")], hosts=["dc01.example"], hits={2})
@@ -690,7 +691,7 @@ class StreamingCoverageAndHonestReportingTests(unittest.TestCase):
 
         # (b) Cross-source drift alone -> suspected only
         s1b = _step(_finding("f1b", "web.sqli", "web · access", 1000, 1000, sev="high", title="SQL injection",
-                             accounts=["alice"]), "access", ents=[("account", "alice")], hosts=["web01.example"], hits={1})
+                             accounts=["alice", "bob"]), "access", ents=[("account", "alice")], hosts=["web01.example"], hits={1})
         c_cross = _change("c_cross", "win · sec", 1200, 1800, "bob")
         ep_drift = _build([s1b], context=[c_cross])
         self.assertFalse(incident.entry_assessment(ep_drift)["verified"])
@@ -698,7 +699,7 @@ class StreamingCoverageAndHonestReportingTests(unittest.TestCase):
 
         # (c) Equal-timestamp follow-up execution -> suspected only (must be strictly later)
         s1c = _step(_finding("f1c", "web.sqli", "web · access", 1000, 1000, sev="high", title="SQL injection",
-                             accounts=["alice"]), "access", ents=[("account", "alice")], hosts=["web01.example"], hits={1})
+                             accounts=["alice", "bob"]), "access", ents=[("account", "alice")], hosts=["web01.example"], hits={1})
         s2_eq = _step(_finding("f2c", "web.cmd", "os · shell", 1000, 1000, sev="high", title="Shell execution",
                                accounts=["alice"]), "execution", ents=[("account", "alice")], hosts=["web01.example"], hits={2})
         ep_eq = _build([s1c, s2_eq])
@@ -707,7 +708,7 @@ class StreamingCoverageAndHonestReportingTests(unittest.TestCase):
 
         # (d) Strictly later successful logon of the same account -> verified!
         s1d = _step(_finding("f1d", "web.sqli", "web · access", 1000, 1000, sev="high", title="SQL injection",
-                             accounts=["alice"]), "access", ents=[("account", "alice")], hosts=["web01.example"], hits={1})
+                             accounts=["alice", "bob"]), "access", ents=[("account", "alice")], hosts=["web01.example"], hits={1})
         s2_ok = _step(_finding("f2d", "auth.valid", "win · sec", 1200, 1200, sev="medium",
                                title="Successful logon after failure", cat="logon", ok=1, bad=0,
                                outcome="success", accounts=["alice"]),
@@ -761,7 +762,7 @@ class StreamingCoverageAndHonestReportingTests(unittest.TestCase):
         # -> E3 (shares IP 198.51.100.41 only; execution on host9.example by acct_b).
         # E3 shares NO concrete entity with E1 -> MUST stay suspected!
         e1_mech = _step(_finding("t1", "web.sqli", "web · access", 1000, 1000, sev="high", title="SQL injection",
-                                 accounts=["acct_a"]),
+                                 accounts=["acct_a", "seedval"]),  # the declared key entity takes part (#158)
                         "access", ents=[("account", "acct_a"), ("host", "host1.example")],
                         hosts=["host1.example"], hits={1})
         e2_bridge = _step(_finding("t2", "ids.alert", "net · ids", 1100, 1100, sev="medium", title="IDS alert"),
@@ -782,7 +783,7 @@ class StreamingCoverageAndHonestReportingTests(unittest.TestCase):
 
         # (b) Later successful logon of a DIFFERENT account in the same group (linked via shared host) -> suspected!
         b1_mech = _step(_finding("b1", "web.sqli", "web · access", 1000, 1000, sev="high", title="SQL injection",
-                                 accounts=["acct_a"]),
+                                 accounts=["acct_a", "seedval"]),
                         "access", ents=[("account", "acct_a"), ("host", "host1.example")],
                         hosts=["host1.example"], hits={1})
         b2_other_acct = _step(_finding("b2", "auth.valid", "win · sec", 1200, 1200, sev="medium",
@@ -799,7 +800,7 @@ class StreamingCoverageAndHonestReportingTests(unittest.TestCase):
 
         # (c) Later successful logon of the SAME account -> verified!
         c1_mech = _step(_finding("c1", "web.sqli", "web · access", 1000, 1000, sev="high", title="SQL injection",
-                                 accounts=["acct_a"]),
+                                 accounts=["acct_a", "seedval"]),
                         "access", ents=[("account", "acct_a")], hosts=["host1.example"], hits={1})
         c2_same_acct = _step(_finding("c2", "auth.valid", "win · sec", 1200, 1200, sev="medium",
                                       title="Successful logon", cat="logon", ok=1, bad=0,
@@ -811,7 +812,7 @@ class StreamingCoverageAndHonestReportingTests(unittest.TestCase):
 
         # (d) Later observed execution by the same account on the mechanism's host -> verified!
         d1_mech = _step(_finding("d1", "web.sqli", "web · access", 1000, 1000, sev="high", title="SQL injection",
-                                 accounts=["acct_a"]),
+                                 accounts=["acct_a", "seedval"]),
                         "access", ents=[("account", "acct_a"), ("host", "host1.example")],
                         hosts=["host1.example"], hits={1})
         d2_same_exec = _step(_finding("d2", "web.cmd", "os · shell", 1200, 1200, sev="high", title="Shell execution",
@@ -891,7 +892,7 @@ class StreamingCoverageAndHonestReportingTests(unittest.TestCase):
         def _mech():
             return _step(
                 _finding("m1", "web.sqli", "web · access", 1000, 1000, sev="high",
-                         title="SQL injection", accounts=["acct_a"]),
+                         title="SQL injection", accounts=["acct_a", "seedval"]),  # the declared key entity takes part (#158)
                 "access", ents=[("account", "acct_a"), ("host", "web01.example"), ("ip", "198.51.100.45")],
                 hosts=["web01.example"], hits={1},
             )
