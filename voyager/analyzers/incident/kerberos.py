@@ -79,6 +79,10 @@ _DOM_SID_RE = re.compile(r"^S-1-5-21-\d+-\d+-\d+-(\d+)$", re.I)
 _KRB5_HASH_RE = re.compile(r"\$krb5(tgs|asrep)\$(\d+)\$([^\s\"'<>|;]{16,})", re.I)
 EVENT_IDS = {"4624", "4625", "4648", "4740", "4768", "4769", "4770", "4771", "4776"}
 _EVENT_HINT = re.compile(r"4624|4625|4648|4740|4768|4769|4770|4771|4776|\$krb5(?:tgs|asrep)\$", re.I)
+# the process launches an explicit-credential (4648) target's command is read from: a 4688 (its NewProcessId) or a
+# Sysmon process create (its ProcessId)
+_LAUNCH_IDS = {"4688", "1"}
+_LAUNCH_HINT = re.compile(r"4688|sysmon", re.I)
 WEAK = {"0x17", "0x18", "0x1", "0x3"}
 AES = {"0x11", "0x12"}
 NOISE = {"anonymous logon", "system", "local service", "network service"}
@@ -425,10 +429,83 @@ def _stream_burst_windows(rows_iter, window_s: float, min_distinct: int, *, fixe
         yield cur_acc
 
 
+def _windows(raw):
+    """The Windows family's reading of a record (its fields), else {}."""
+    from voyager import families
+    fam, got = families.read({"_raw": raw})
+    return got if fam is not None and fam.name == "windows" and got else {}
+
+
+def _session(got):
+    """The logon session a record's process runs in: the new logon's ID when the record names one, else the
+    subject's, normalised (hex and decimal alike)."""
+    from voyager.analyzers.incident.win_match import _norm_logon_id
+    lid = _norm_logon_id(got.get("target_logon_id") or "")
+    return lid if lid not in ("", "0x0") else _norm_logon_id(got.get("subject_logon_id") or "")
+
+
+def _launch(raw, host):
+    """(host, pid, session, command) of a process-launch record, else None: a 4688 names the new process by its
+    NewProcessId (never the creator's ProcessId), a Sysmon process create by its ProcessId."""
+    from voyager.analyzers.incident.win_match import _norm_host, _norm_pid
+    got = _windows(raw)
+    eid = str(got.get("event_id") or "")
+    if eid == "4688":
+        pid = got.get("new_process_id")
+    elif eid == "1" and "sysmon" in f"{got.get('channel') or ''} {got.get('provider') or ''}".lower():
+        pid = got.get("process_id")
+    else:
+        return None
+    pid, h = _norm_pid(pid), _norm_host(got.get("computer") or host)
+    return (h, pid, _session(got), str(got.get("command_line") or "").strip()) if pid and h else None
+
+
+def _add_command(row, command, src, t, ref, how):
+    c = row["commands"].setdefault(command, {"command": command, "source": src, "t": t, "ref": ref, "how": how,
+                                             "count": 0})
+    c["count"] += 1
+    if t is not None and (c["t"] is None or t < c["t"]):
+        c.update(source=src, t=t, ref=ref, how=how)
+
+
+def _link_launches(launches, pending, rows):
+    """Each explicit-credential event whose own record has no command gets the command of its process's launch: the
+    latest launch of that PID on that host at or before the event (an earlier one is a reused PID), only when its
+    logon session matches; never one inferred from a time or a name. One pass per host+PID over both indexes."""
+    import bisect
+    for key, events in pending.iter_items():
+        cands = {}
+        for lt, sess, cmd, src, ref in launches.get_list(key):
+            if lt is not None:
+                cands.setdefault(ref, (lt, sess, cmd, src, ref))
+        cands = sorted(cands.values())
+        times = [c[0] for c in cands]
+        for t, sess, rid in events:
+            row = rows[rid]
+            i = bisect.bisect_right(times, t)
+            latest = [c for c in cands[:i] if c[0] == times[i - 1]] if i else []
+            if not latest:
+                reason = "no launch record"
+            elif len(latest) > 1:
+                reason = f"ambiguous: {len(latest)} launches"
+            elif sess and latest[0][1] and sess != latest[0][1]:
+                reason = "launch in another logon session"
+            elif not latest[0][2]:
+                reason = "launch without a command line"
+            else:
+                lt, _, cmd, src, ref = latest[0]
+                _add_command(row, cmd, src, lt, ref, "process launch")
+                continue
+            row["command_gaps"][reason] += 1
+
+
 def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None) -> dict:
     """Stream all eligible auth telemetry in bounded memory with explicit coverage accounting."""
-    from voyager.analyzers.incident import coverage
+    from voyager.analyzers.incident import coverage, evidence
+    from voyager.analyzers.incident.win_match import _norm_host, _norm_pid
+    from voyager.families import base as _fam_base
     stats = _empty_stats()
+    target_rows_by_id = []
     encryption = defaultdict(lambda: Counter())
     spns, targets, failures, accounts = {}, {}, {}, {}
     packages, types = defaultdict(Counter), defaultdict(Counter)
@@ -458,15 +535,22 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
     read_errors = []
     eligible = scanned = skipped = failed = 0
     stream = raw_events if raw_events is not None else _iter_sources(ed, out_eps, errors=read_errors)
-    with coverage.DiskBackedDedup() as seen, coverage.DiskBackedEventSpool() as spool:
+    with (coverage.DiskBackedDedup() as seen, coverage.DiskBackedEventSpool() as spool,
+          coverage.DiskBackedMultiMap() as launches, coverage.DiskBackedMultiMap() as pending):
         for item in stream:
             if len(item) == 6:
                 src, t, host, raw, ep_id, src_flag = item
             else:
                 src, t, host, raw, ep_id = item
                 src_flag = 0
-            raw_s = str(raw or "")
-            if not raw_s or not _EVENT_HINT.search(raw_s):
+            raw_s = orig = str(raw or "")
+            if raw_s and _fam_base.may_decode(raw_s):
+                # a whole record stored URL- or Base64-encoded is read as the record it wraps, once with its plain form
+                for view in _fam_base.shared_views(raw_s):
+                    if _EVENT_HINT.search(view) or _LAUNCH_HINT.search(view):
+                        raw_s = view
+                        break
+            if not raw_s or not (_EVENT_HINT.search(raw_s) or _LAUNCH_HINT.search(raw_s)):
                 continue
             try:
                 t_num = float(t) if t is not None else None
@@ -480,7 +564,7 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
                 continue
             has_hash = ("$krb5" in raw_s) or ("$KRB5" in raw_s) or ("$krb5" in raw_s.lower() if "$" in raw_s else False)
             eid = f["event_id"]
-            if eid not in EVENT_IDS and not has_hash:
+            if eid not in EVENT_IDS and not has_hash and eid not in _LAUNCH_IDS:
                 continue
             machine = f["computer"] or str(host or "")
             t_round = round(t_num, 1) if t_num is not None else None
@@ -509,6 +593,13 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
                         (f["src_ip"] or "").strip().lower(),
                     )
                     raw_struct_counts[struct_key] += 1
+            ref = hashlib.sha1(f"{t_num}|{orig}".encode("utf-8", "replace")).digest()[:12].hex()
+            if eid in _LAUNCH_IDS and eid not in EVENT_IDS and not has_hash:
+                lau = _launch(raw_s, machine)
+                if lau:
+                    launches.append(f"{lau[0]}|{lau[1]}", [t_num, lau[2], evidence.mask(lau[3]) if lau[3] else "",
+                                                           src, ref])
+                continue
             eligible += 1
             if max_events is not None and scanned >= max_events:
                 skipped += 1
@@ -634,8 +725,21 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
                 key = (f["target_server"], f["target_account"], f["subject_account"], f["process"])
                 x = targets.setdefault(key, {"target_server": f["target_server"], "target_info": f["target_info"],
                     "subject_account": f["subject_account"], "target_account": f["target_account"],
-                    "process": f["process"], "hosts": set(), "src_ips": set(), "count": 0, "t0": None, "t1": None})
+                    "process": f["process"], "hosts": set(), "src_ips": set(), "count": 0, "t0": None, "t1": None,
+                    "commands": {}, "command_gaps": Counter(), "_id": len(target_rows_by_id)})
+                if x["_id"] == len(target_rows_by_id):
+                    target_rows_by_id.append(x)
                 x["count"] += 1
+                # its command: on this record, else its process's launch (linked after the stream)
+                got = _windows(raw_s)
+                cmd = str(got.get("command_line") or "").strip()
+                pid, h = _norm_pid(got.get("process_id")), _norm_host(got.get("computer") or machine)
+                if cmd:
+                    _add_command(x, evidence.mask(cmd), src, t, ref, "same event")
+                elif not pid or not h or t is None:
+                    x["command_gaps"]["no process id" if not pid else "no launch record"] += 1
+                else:
+                    pending.append(f"{h}|{pid}", [t, _session(got), x["_id"]])
                 if machine:
                     x["hosts"].add(machine)
                 if ip:
@@ -701,6 +805,7 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
                     eid, t, acct, ip, machine, service, src, ep_id, priv_labels,
                     hi=(eid in {"4625", "4740", "4771", "4648"} or enc in WEAK),
                 )
+        _link_launches(launches, pending, target_rows_by_id)
 
         findings = []
 
@@ -816,6 +921,10 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
     spn_rows = finish(list(spns.values()), ("enc_types", "src_ips", "dcs", "transmitted_services"))
     spn_rows.sort(key=lambda x: (x["is_machine_spn"], x["is_krbtgt"], -x["rc4_count"], -x["count"], x["service"]))
     target_rows = finish(list(targets.values()), ("hosts", "src_ips"))
+    for row in target_rows:
+        del row["_id"]
+        row["commands"] = sorted(row["commands"].values(), key=lambda c: (c["t"] is None, c["t"] or 0, c["command"]))
+        row["command_gaps"] = [{"reason": k, "count": n} for k, n in sorted(row["command_gaps"].items())]
     target_rows.sort(key=lambda x: (-x["count"], x["target_server"], x["target_account"]))
     failure_rows = finish(list(failures.values()), ("src_ips", "dcs", "services"))
     failure_rows.sort(key=lambda x: (-x["count"], x["status_code"], x["account"]))

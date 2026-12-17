@@ -397,5 +397,163 @@ class KerberosIntegrationTests(unittest.TestCase):
         self.assertEqual(len(rules(fwd, "kerberoast")), 2)
 
 
+class ExplicitTargetCommandTest(unittest.TestCase):
+    """The command behind an explicit-credential (4648) target: on the event itself, else the one launch of its
+    process (same host, PID and session, the latest launch before it); never a guess from a time or a name."""
+
+    HOST = "ws01.example"
+
+    @classmethod
+    def launch(cls, t, cmd, pid="0x1a2c", lid="0x3e7a", host=None):
+        raw = (f'EventCode=4688 Computer="{host or cls.HOST}" SubjectUserName="alice" SubjectLogonId="{lid}" '
+               f'NewProcessId="{pid}" ProcessId="0x99" NewProcessName="C:\\Windows\\System32\\runas.exe" '
+               f'CommandLine="{cmd}"')
+        return "corp · win", t, host or cls.HOST, raw, ""
+
+    @classmethod
+    def explicit(cls, t, pid="6700", lid="0x3E7A", host=None, proc="C:\\Windows\\System32\\runas.exe", **extra):
+        raw = (f'EventCode=4648 Computer="{host or cls.HOST}" SubjectUserName="alice" SubjectLogonId="{lid}" '
+               f'TargetUserName="bob" TargetServerName="app02.example" ProcessId="{pid}" '
+               f'ProcessName="{proc}"'
+               + "".join(f' {k}="{v}"' for k, v in extra.items()))
+        return "corp · win", t, host or cls.HOST, raw, ""
+
+    def row(self, events):
+        ka = analyze_kerberos(raw_events=events)
+        rows = ka["explicit_targets"]
+        self.assertEqual(len(rows), 1)
+        return rows[0]
+
+    def test_the_launch_of_its_process_gives_the_command_with_its_source_time_and_reference(self):
+        r = self.row([self.explicit(30), self.launch(10, "runas /user:bob cmd.exe")])
+        self.assertEqual([c["command"] for c in r["commands"]], ["runas /user:bob cmd.exe"])
+        c = r["commands"][0]
+        self.assertEqual((c["source"], c["t"], c["how"]), ("corp · win", 10.0, "process launch"))
+        self.assertRegex(c["ref"], r"^[0-9a-f]{24}$")
+        self.assertEqual(r["command_gaps"], [])
+
+    def test_a_target_without_a_finding_gets_its_command_too(self):
+        ka = analyze_kerberos(raw_events=[
+            self.launch(10, "sync.exe --target app02.example"),
+            self.explicit(30, proc="C:\\Program Files\\Corp\\sync.exe")])
+        self.assertEqual(ka["findings"], [])
+        self.assertEqual([c["command"] for c in ka["explicit_targets"][0]["commands"]],
+                         ["sync.exe --target app02.example"])
+
+    def test_a_command_on_the_event_itself_comes_first(self):
+        r = self.row([self.explicit(30, CommandLine="runas /user:bob notepad.exe"),
+                      self.launch(10, "runas /user:bob cmd.exe")])
+        self.assertEqual([(c["command"], c["how"]) for c in r["commands"]],
+                         [("runas /user:bob notepad.exe", "same event")])
+
+    def test_no_launch_record_is_told_not_guessed(self):
+        for events in ([self.explicit(30)],
+                       [self.explicit(30), self.launch(40, "runas /user:bob cmd.exe")],              # after it
+                       [self.explicit(30), self.launch(10, "runas /user:bob cmd.exe", host="ws02.example")],
+                       [self.explicit(30), self.launch(10, "runas /user:bob cmd.exe", pid="0x1a2d")]):
+            with self.subTest(events=events[1:]):
+                r = self.row(events)
+                self.assertEqual(r["commands"], [])
+                self.assertEqual(r["command_gaps"], [{"reason": "no launch record", "count": 1}])
+
+    def test_a_reused_pid_links_only_the_launch_still_running(self):
+        r = self.row([self.launch(10, "runas /user:bob old.exe"), self.launch(20, "runas /user:bob new.exe"),
+                      self.explicit(30)])
+        self.assertEqual([c["command"] for c in r["commands"]], ["runas /user:bob new.exe"])
+        r = self.row([self.launch(20, "runas /user:bob one.exe"), self.launch(20, "runas /user:bob two.exe"),
+                      self.explicit(30)])
+        self.assertEqual(r["commands"], [])
+        self.assertEqual(r["command_gaps"], [{"reason": "ambiguous: 2 launches", "count": 1}])
+
+    def test_a_launch_in_another_session_is_not_its_process(self):
+        r = self.row([self.launch(10, "runas /user:bob cmd.exe", lid="0x3e7b"), self.explicit(30)])
+        self.assertEqual(r["commands"], [])
+        self.assertEqual(r["command_gaps"], [{"reason": "launch in another logon session", "count": 1}])
+
+    def test_a_secret_in_the_command_stays_masked_in_every_form_and_counts_once(self):
+        import base64
+        from urllib.parse import quote
+
+        from voyager.analyzers.incident import pdf_report
+        cmd = "tool.exe -u alice --password MarkerK9 --token=MarkerT9 run"
+        forms = (lambda s: s, lambda s: quote(s, safe=""),
+                 lambda s: "base64:" + base64.b64encode(s.encode()).decode("ascii"))
+        events = []
+        for wrap in forms:
+            for src, t, host, raw, ep in (self.launch(10, cmd), self.explicit(30)):
+                events.append((src, t, host, wrap(raw), ep))
+        ka = analyze_kerberos(raw_events=events)
+        self.assertEqual(ka["stats"]["explicit_4648"], 1)
+        r = ka["explicit_targets"][0]
+        self.assertEqual(r["count"], 1)
+        self.assertEqual(len(r["commands"]), 1)
+        self.assertIn("tool.exe -u alice --password ", r["commands"][0]["command"])
+        data = json.dumps(ka)                                   # what the workspace's Kerberos dock reads
+        self.assertNotIn("Marker", data)
+        html, _ = pdf_report._sec_kerberos_auth({"kerberos_analysis": ka}, lambda s: str(s or ""))
+        self.assertIn("<th>Command</th>", html)
+        self.assertIn("tool.exe -u alice --password ", html)
+        self.assertNotIn("Marker", html)
+
+    def test_the_command_column_is_shown_only_when_a_row_has_a_command_or_a_reason(self):
+        from voyager.analyzers.incident import pdf_report
+        ka = analyze_kerberos(raw_events=[self.explicit(30)])
+        ka["explicit_targets"][0].pop("commands")
+        ka["explicit_targets"][0].pop("command_gaps")
+        html, _ = pdf_report._sec_kerberos_auth({"kerberos_analysis": ka}, lambda s: str(s or ""))
+        self.assertIn("app02.example", html)
+        self.assertNotIn("<th>Command</th>", html)
+        ka = analyze_kerberos(raw_events=[self.explicit(30)])
+        html, _ = pdf_report._sec_kerberos_auth({"kerberos_analysis": ka}, lambda s: str(s or ""))
+        self.assertIn("<th>Command</th>", html)
+        self.assertIn("no launch record", html)
+
+    def test_the_kerberos_dock_shows_the_commands_and_hides_an_empty_column(self):
+        from voyager.analyzers.incident.pages import workspace_js
+        js = workspace_js()
+        self.assertIn('el("th", { text: "Command" })', js)
+        self.assertIn("r.commands", js)
+        self.assertIn("r.command_gaps", js)
+
+    def test_no_secret_reaches_the_markdown_or_the_workbook(self):
+        import base64
+        import zipfile
+        from urllib.parse import quote
+
+        from voyager import analyzers, common, mapper_store
+        cmd = "tool.exe -u alice --password MarkerK9 run"
+        t0 = common.to_epoch("2026-10-20T08:00:00Z")
+        for name, wrap in (("plain", lambda s: s), ("url", lambda s: quote(s, safe="")),
+                           ("base64", lambda s: "base64:" + base64.b64encode(s.encode()).decode("ascii"))):
+            with self.subTest(form=name):
+                tmp = Path(tempfile.mkdtemp())
+                self.addCleanup(__import__("shutil").rmtree, tmp, True)
+                ed, out = tmp / "entities", tmp / "out"
+                d = ed / "seeds" / "01_k" / "raw" / "a"
+                d.mkdir(parents=True)
+                out.mkdir()
+                events = [{"_time": t0 + t, "host": self.HOST, "sourcetype": "corp:win", "index": "main",
+                           "_raw": wrap(raw)} for _, t, _, raw, _ in (self.launch(10, cmd), self.explicit(30))]
+                sink = mapper_store.RawSink(ed, d, {"index": "main", "sourcetype": "corp:win"})
+                w = {"n": 1, "earliest": int(t0 - 60), "latest": int(t0 + 600)}
+                try:
+                    sink.begin(w)
+                    sink.rows(events)
+                    sink.commit(w, len(events))
+                finally:
+                    sink.close()
+                an = analyzers.discover(None)["incident"]
+                an.analyze(an.events(ed), out, {"entities_dir": str(ed)})
+                md = (out / "incident_report.md").read_text(encoding="utf-8")
+                book = ""
+                for x in out.rglob("*.xlsx"):
+                    with zipfile.ZipFile(x) as z:
+                        book += "".join(z.read(n).decode("utf-8", "replace") for n in z.namelist()
+                                        if n.endswith(".xml"))
+                head, _, rest = md.partition("\n## Credentials found")
+                nxt = rest.find("\n## ")
+                self.assertNotIn("MarkerK9", head + (rest[nxt:] if nxt >= 0 else "") + book)
+
+
 if __name__ == "__main__":
     unittest.main()
