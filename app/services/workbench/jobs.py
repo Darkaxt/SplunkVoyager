@@ -563,9 +563,17 @@ def _busy_reason(d, *, except_job=None, defer_compaction=False):
 
 
 def start_rebuild(slug):
-    """Publish the stoppable queue entry before waiting for access to results."""
-    from voyager import jobrun
+    """Publish the stoppable queue entry before waiting for access to results. A rebuild a new module needs is
+    recorded against its version (reports.note_rebuild)."""
+    from app.services.workbench import reports
     d = _core.inv_dir(slug).resolve(strict=True)
+    jid = _start_rebuild(slug, d)
+    reports.note_rebuild(d, jid)
+    return jid
+
+
+def _start_rebuild(slug, d):
+    from voyager import jobrun
     with rebuild.admission(d):
         from voyager import archive
         archive.check(d)

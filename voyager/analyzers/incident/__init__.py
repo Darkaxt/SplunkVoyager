@@ -80,7 +80,7 @@ REPORT_VERSION = 90                       # base64-wrapped record shown as the r
 # learns to read records it did not read before. A version without an entry, or with "all", rewrites every
 # investigation (the behaviour before scopes), so a forgotten entry costs time, never a stale report.
 REPORT_SCOPE = {
-    89: {"families": {"unix"}},           # the Linux analyzer and unix v5 sudo/su fields read unix records only
+    89: "all",                            # the Linux analyzer, and the shared command masking (every family)
     90: "all",                            # a wrapped record of any family shown as the record it wraps
 }
 

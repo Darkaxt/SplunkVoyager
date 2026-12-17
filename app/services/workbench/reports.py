@@ -77,7 +77,7 @@ def _report_is_valid_current(d, target_version):
         return False
 
 
-def _report_current(d):
+def _report_current(d, evaluate=True):
     """The one rule both the background refresh and opening a case use: the report is complete and either written
     at REPORT_VERSION, or written earlier by a format whose later bumps none apply to this case's records
     (report_scope). False regenerates it."""
@@ -91,8 +91,54 @@ def _report_current(d):
         return False
     if not complete or version is None:
         return False
-    return version >= incident.REPORT_VERSION or \
-        report_scope.skips(d, version, incident.REPORT_VERSION, incident.REPORT_SCOPE)
+    if version >= incident.REPORT_VERSION:
+        return True
+    if not evaluate:            # the status path: a valid mark only, never the facts (#98)
+        return report_scope.marked(d, version, incident.REPORT_VERSION, incident.REPORT_SCOPE)
+    if report_scope.skips(d, version, incident.REPORT_VERSION, incident.REPORT_SCOPE):
+        return True
+    # In scope: the report is written again with what the stored records allow; a rebuild a new module needs is
+    # recorded first, so the rewritten report never hides it
+    report_scope.flag_rebuild(d, version, incident.REPORT_VERSION, incident.REPORT_SCOPE)
+    return False
+
+
+def _rebuild_status(d):
+    """The rebuild this case still needs for a new module: {"version", "module", "job", "state", "error"} (job and
+    live state of the rebuild the owner started for it, if any); None when none is needed. Driven by the record
+    (rebuild_check.json), never by the report's version; a completed rebuild job settles every version it was
+    started for."""
+    from voyager import report_scope
+    from voyager.analyzers import incident
+
+    rec = report_scope.rebuilds(d)
+    pending, settled = [], False
+    for r in rec.values():
+        if not isinstance(r, dict) or r.get("state") == "done" or not isinstance(r.get("version"), int):
+            continue
+        st = _jobs.job_status(d, r["job"], tail=0) if r.get("job") else {}
+        if st.get("status") == "done":
+            r["state"], settled = "done", True
+        else:
+            pending.append((r["version"], r, st))
+    if settled:
+        report_scope.save_rebuilds(d, rec)
+    if not pending:
+        return None
+    version, r, st = max(pending, key=lambda x: x[0])
+    return {"version": version, "module": report_scope.module(incident.REPORT_SCOPE, version), "job": r.get("job"),
+            "state": st.get("status"), "error": st.get("error")}
+
+
+def note_rebuild(d, jid):
+    """The owner started (or resumed) the investigation's rebuild: every version still waiting for one gets it."""
+    from voyager import report_scope
+    rec = report_scope.rebuilds(d)
+    waiting = [r for r in rec.values() if isinstance(r, dict) and r.get("state") != "done" and r.get("job") != jid]
+    for r in waiting:
+        r.update(job=jid, state="queued")
+    if waiting:
+        report_scope.save_rebuilds(d, rec)
 
 
 def report_status(slug):
@@ -100,7 +146,7 @@ def report_status(slug):
     from voyager.analyzers import incident
     d = _core.inv_dir(slug)
     has_input = _entities._has_report_input(d)
-    current = _report_current(d) if has_input else False
+    current = _report_current(d, evaluate=False) if has_input else False
     active = False
     auto_failed = 0
     last_error = ""
@@ -128,6 +174,7 @@ def report_status(slug):
         "max_auto_retries": REPORT_AUTO_RETRIES,
         "needs_manual_retry": bool(has_input and not current and not active and auto_failed >= REPORT_AUTO_RETRIES),
         "last_error": last_error,
+        "rebuild": _rebuild_status(d),
     }
 
 

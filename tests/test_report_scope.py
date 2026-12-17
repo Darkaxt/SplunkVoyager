@@ -3,6 +3,7 @@ the bump changed reads (mapper.db kind_fam), or network runs when it changed the
 keeps its report, opens as current and is marked checked; the mark lapses when its evidence or parser state
 changes. Unknown facts or a version with no declared scope regenerate as before. Invented data only."""
 import json
+import os
 import sqlite3
 import tempfile
 import unittest
@@ -176,6 +177,50 @@ class ScopedRegeneration(unittest.TestCase):
         (d / "entities" / report_scope.MARKER).write_text("{", encoding="utf-8")
         self.assertEqual(self.background(), ["case-unix"])
 
+    def test_a_valid_mark_is_checked_from_file_stats_without_reading_the_database(self):
+        """The status path (storage summary, report_status) checks the mark on every call: no table scan."""
+        make_case(self.root, "case-windows", ["windows"])
+        self.assertEqual(self.background(), [])
+        with mock.patch.object(report_scope.sqlite3, "connect", side_effect=AssertionError("database read")):
+            self.assertEqual(self.background(), [])
+            self.assertEqual(self.opened("case-windows"), ([], True))
+
+    def test_seeds_added_to_a_marked_case_without_a_mapping_check_it_again(self):
+        d = make_case(self.root, "case-net", [], network=True)
+        (d / "entities" / "mapper.db").unlink()
+        (d / "entities" / "case.json").write_text(json.dumps({"seeds": []}), encoding="utf-8")
+        self.assertEqual(self.background(), [])
+        (d / "entities" / "case.json").write_text(json.dumps({"seeds": [{"value": "user@example.com"}]}),
+                                                  encoding="utf-8")
+        self.assertEqual(self.background(), ["case-net"])
+
+    def test_the_status_path_never_evaluates_the_facts(self):
+        """Only the refresh (start, open) evaluates; the status read trusts a valid mark or says not current."""
+        make_case(self.root, "case-windows", ["windows"])
+        with mock.patch.object(report_scope, "facts", side_effect=AssertionError("evaluated on status")):
+            self.assertFalse(self.wb.report_status("case-windows")["current"])
+        self.assertEqual(self.background(), [])
+        with mock.patch.object(report_scope, "facts", side_effect=AssertionError("evaluated on status")):
+            self.assertTrue(self.wb.report_status("case-windows")["current"])
+
+    def test_a_family_change_of_equal_count_checks_again(self):
+        d = make_case(self.root, "case-windows", ["windows"])
+        self.assertEqual(self.background(), [])
+        with closing(sqlite3.connect(d / "entities" / "mapper.db")) as con, con:
+            con.execute("UPDATE kind_fam SET fam = 'unix'")
+        self.assertEqual(self.background(), ["case-windows"])
+
+    def test_a_blank_or_unknown_stored_family_proves_no_skip(self):
+        make_case(self.root, "case-blank", [""])
+        make_case(self.root, "case-unknown", ["no-such-family"])
+        self.assertEqual(self.background(), ["case-blank", "case-unknown"])
+
+    def test_an_entry_with_no_positive_selector_regenerates_every_case(self):
+        make_case(self.root, "case-windows", ["windows"])
+        for scope in ({"families": set()}, {"network": False}, {"unread": False, "families": []}):
+            self.version(89, {89: scope})
+            self.assertEqual(self.background(), ["case-windows"], scope)
+
     def test_a_later_bump_in_scope_regenerates_a_case_skipped_before(self):
         make_case(self.root, "case-windows", ["windows"])
         self.assertEqual(self.background(), [])
@@ -190,8 +235,150 @@ class ScopedRegeneration(unittest.TestCase):
         self.assertEqual(self.background(), ["case-windows"])
 
 
+KERBEROS = {89: {"families": {"unix"}}, 90: "all",
+            91: {"families": {"windows"}, "unread": True, "rebuild": True, "module": "Kerberos commands"}}
+
+
+class RebuildForNewModules(unittest.TestCase):
+    """A version adding a module that needs records discarded at ingest sets "rebuild": True (owner: "just rebuild
+    the investigation ... Just for new modules"). Only cases its own scope applies to need one (unknown facts count
+    as affected); nothing is queued automatically: the case shows it, and the owner starts the existing confirmed
+    rebuild. The last published report stays until the rebuild replaces it."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def test_the_flag_is_part_of_a_valid_scope(self):
+        self.assertTrue(report_scope.valid({"families": {"windows"}, "rebuild": True, "module": "Example module"}))
+        self.assertFalse(report_scope.valid({"families": {"windows"}, "rebuild": "yes"}))
+        self.assertFalse(report_scope.valid({"families": {"windows"}, "module": 3}))
+        self.assertFalse(report_scope.valid({"rebuild": True}))          # a rebuild must say what it applies to
+
+    def test_only_cases_the_rebuilding_version_applies_to_need_it(self):
+        win = make_case(self.root, "case-windows", ["windows"])
+        mail = make_case(self.root, "case-mail", ["mail"])
+        unread = make_case(self.root, "case-unread", ["mail"], unread=True)
+        old = make_case(self.root, "case-old-mapping", ["mail"], kind_fam=False)
+        self.assertEqual(report_scope.rebuild_due(win, 88, 91, KERBEROS), 91)
+        self.assertIsNone(report_scope.rebuild_due(mail, 88, 91, KERBEROS))
+        self.assertEqual(report_scope.rebuild_due(unread, 88, 91, KERBEROS), 91)
+        self.assertEqual(report_scope.rebuild_due(old, 88, 91, KERBEROS), 91)     # unknown facts: affected
+        self.assertIsNone(report_scope.rebuild_due(win, 88, 90, KERBEROS))        # no rebuilding version in the span
+        self.assertIsNone(report_scope.rebuild_due(win, 91, 91, KERBEROS))
+
+    def test_each_version_pairs_its_scope_with_its_own_rebuild(self):
+        """A report-only unix bump plus a windows rebuild must not flag a unix-only case for a rebuild."""
+        unix = make_case(self.root, "case-unix", ["unix"])
+        table = {89: {"families": {"unix"}}, 90: {"families": {"windows"}, "rebuild": True}}
+        self.assertIsNone(report_scope.rebuild_due(unix, 88, 90, table))
+
+
+class RebuildBadge(unittest.TestCase):
+    """The same harness as ScopedRegeneration (its helpers, not its tests)."""
+    _job, version = ScopedRegeneration._job, ScopedRegeneration.version
+    background, opened = ScopedRegeneration.background, ScopedRegeneration.opened
+
+    def setUp(self):
+        ScopedRegeneration.setUp(self)
+        self.version(91, KERBEROS)
+        p = mock.patch.object(self.wb.jobs, "_queue_job", side_effect=lambda d, jd, jid: jid)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def status(self, slug):
+        return self.wb.report_status(slug)["rebuild"]
+
+    def test_an_affected_case_is_flagged_its_report_still_regenerated_and_nothing_queued(self):
+        d = make_case(self.root, "case-windows", ["windows"])
+        make_case(self.root, "case-unix", ["unix"])
+        with mock.patch.object(self.wb.jobs, "start_rebuild", side_effect=AssertionError("queued by itself")):
+            self.assertEqual(self.background(), ["case-unix", "case-windows"])    # 90 is "all"
+            self.opened("case-windows")
+        want = {"version": 91, "module": "Kerberos commands", "job": None, "state": None, "error": None}
+        self.assertEqual(self.status("case-windows"), want)
+        self.assertIsNone(self.status("case-unix"))
+        self.assertFalse(any(p.name.startswith("rebuild") for p in (d / "jobs").iterdir()) if (d / "jobs").is_dir()
+                         else False)
+        # the regenerated report does not hide the need: it is recorded, not read from the report's version
+        (d / "entities" / "incident_report.html").write_text(_report(91), encoding="utf-8")
+        self.assertEqual(self.status("case-windows"), want)
+
+    def test_the_owner_started_rebuild_is_recorded_a_failure_shows_and_completion_clears_it(self):
+        d = make_case(self.root, "case-windows", ["windows"])
+        self.background()
+        (d / "jobs").mkdir(exist_ok=True)
+        jid = self.wb.start_rebuild("case-windows")
+        rec = json.loads((d / "entities" / report_scope.REBUILDS).read_text(encoding="utf-8"))
+        self.assertEqual(rec, {"91": {"version": 91, "job": jid, "state": "queued"}})
+
+        def finish(status, error=None):
+            job = json.loads((d / "jobs" / jid / "job.json").read_text(encoding="utf-8"))
+            job.update(status=status, error=error)
+            (d / "jobs" / jid / "job.json").write_text(json.dumps(job), encoding="utf-8")
+
+        finish("failed", "Cannot rebuild; kept all results. example reason")
+        got = self.status("case-windows")
+        self.assertEqual((got["job"], got["state"]), (jid, "failed"))
+        self.assertIn("example reason", got["error"])
+        with mock.patch.object(self.wb.jobs, "start_rebuild", side_effect=AssertionError("retried by itself")):
+            self.background()
+            self.opened("case-windows")
+        finish("done")
+        self.assertIsNone(self.status("case-windows"))
+        rec = json.loads((d / "entities" / report_scope.REBUILDS).read_text(encoding="utf-8"))
+        self.assertEqual(rec["91"]["state"], "done")
+        self.background()
+        self.assertIsNone(self.status("case-windows"))
+
+
+class RebuildKeepsThePublishedReport(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.inv = make_case(Path(tmp.name), "case-windows", ["windows"])
+        self.ed = self.inv / "entities"
+        for name in ("incident_report.md", "incident_events.xlsx", "incident_facts.json", "credentials_found.json"):
+            (self.ed / name).write_text("old", encoding="utf-8")
+        for name in os.listdir(self.ed):
+            os.utime(self.ed / name, ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
+
+    def test_the_discard_keeps_the_published_report(self):
+        from voyager import rebuild
+        (self.inv / "jobs").mkdir()
+        (self.ed / report_scope.MARKER).write_text("{}", encoding="utf-8")
+        with mock.patch.object(rebuild, "_entity_plan", return_value=(None, [["g01", {}]], [], [])), \
+                mock.patch.object(rebuild, "_unbound_mapper_runs", return_value=[]):
+            files = {rel for rel, _ in rebuild.prepare(self.inv)["files"]}
+        self.assertIn("entities/mapper.db", files)
+        self.assertIn("entities/" + report_scope.MARKER, files)
+        self.assertFalse(files & {"entities/" + n for n in rebuild.PUBLISHED})
+
+    def test_a_finished_rebuild_replaces_it_and_a_failed_one_keeps_it(self):
+        from voyager import rebuild
+
+        def fails(inv):
+            raise RuntimeError("report step failed")
+
+        with mock.patch.object(rebuild, "refresh", side_effect=fails), self.assertRaises(RuntimeError):
+            rebuild.replace_report(self.inv)
+        self.assertEqual(sorted(n for n in rebuild.PUBLISHED if (self.ed / n).exists()), sorted(rebuild.PUBLISHED))
+
+        def writes(inv):
+            (self.ed / "incident_report.html").write_text(_report(91), encoding="utf-8")
+            (self.ed / "credentials_found.json").write_text("[]", encoding="utf-8")
+            return {"e1"}
+
+        with mock.patch.object(rebuild, "refresh", side_effect=writes):
+            self.assertEqual(rebuild.replace_report(self.inv), {"e1"})
+        self.assertEqual(sorted(p.name for p in self.ed.iterdir() if p.name in rebuild.PUBLISHED),
+                         ["credentials_found.json", "incident_report.html"])
+
+
 def test_every_shipped_bump_declares_a_valid_scope():
     """Each later bump adds its own entry; a missing one would silently rewrite every case."""
     assert incident.REPORT_VERSION in incident.REPORT_SCOPE
+    assert incident.REPORT_SCOPE[89] == "all"       # 89 also changed the shared command masking
     for v, scope in incident.REPORT_SCOPE.items():
         assert scope == "all" or report_scope.valid(scope), v

@@ -13,7 +13,15 @@ case, as every bump did before.
 A case out of scope keeps its report and gets a mark (entities/report_check.json): the version it was checked
 against, the version its report was written at, and a fingerprint of its evidence and parser state. The mark
 lapses when any of them changes (a new pull or extension, a re-parse, a family version), so the next start or open
-checks again; while it holds, nothing is evaluated again."""
+checks again; while it holds, nothing is evaluated again.
+
+A version whose new module needs records discarded at ingest also sets "rebuild": True (and names the module in
+"module"): rewriting the report cannot bring those records back, only the investigation's rebuild can (owner: "just
+rebuild the investigation ... Just for new modules"). Each version's own scope decides whether its rebuild applies
+(unknown facts count as affected). A rebuild deletes local results, some maybe past Splunk retention, so it is never
+started here. The need is recorded per version (entities/rebuild_check.json) before the report is written again
+with what the stored records allow; the case shows it until a rebuild the owner starts (the existing confirmed one)
+completes."""
 import hashlib
 import json
 import os
@@ -23,15 +31,20 @@ from pathlib import Path
 from voyager import common, families
 
 MARKER = "report_check.json"
-_KEYS = {"families", "network", "unread"}
+REBUILDS = "rebuild_check.json"
+_FACTS = {"families", "network", "unread"}
+_KEYS = _FACTS | {"rebuild", "module"}
 
 
 def valid(scope):
-    """A scope entry the rule can read: known families, and flags only. Anything else counts as "all"."""
-    return isinstance(scope, dict) and set(scope) <= _KEYS and bool(set(scope) & _KEYS) \
+    """A scope entry the rule can read: known families, flags and a module name only, and at least one of the
+    facts it applies to. Anything else counts as "all"."""
+    return isinstance(scope, dict) and set(scope) <= _KEYS and bool(set(scope) & _FACTS) \
         and isinstance(scope.get("families", set()), (set, frozenset, list, tuple)) \
         and all(isinstance(f, str) and families.get(f) for f in scope.get("families", ())) \
-        and all(isinstance(scope.get(k, False), bool) for k in ("network", "unread"))
+        and all(isinstance(scope.get(k, False), bool) for k in ("network", "unread", "rebuild")) \
+        and isinstance(scope.get("module", ""), str) \
+        and bool(scope.get("families") or scope.get("network") or scope.get("unread"))
 
 
 def span(stored, current, table):
@@ -67,24 +80,12 @@ def _mapper(d):
 
 
 def state(d):
-    """A fingerprint of the case's evidence and parser state, from row counts and file stats only; None when it
-    cannot be read."""
-    parts = []
-    db = _mapper(d)
-    if db is not None:
-        try:
-            con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=1.0)
-            try:
-                have = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-                for table, what in (("kind", "count(*), coalesce(sum(n), 0)"),
-                                    ("kind_fam", "count(*)"),
-                                    ("run_parsers", "count(*), max(recorded_at)"),
-                                    ("window_parsers", "count(*), max(recorded_at)")):
-                    parts.append(list(con.execute(f"SELECT {what} FROM {table}").fetchone()) if table in have else None)
-            finally:
-                con.close()
-        except sqlite3.Error:
-            return None
+    """A fingerprint of the case's evidence and parser state from file stats only, so checking a mark reads no table
+    (the status path checks it on every call): the mapper database and its write-ahead log (any pull, extension or
+    re-parse writes them), case.json (its seeds), each network run's stream and manifests, and the family
+    versions."""
+    ed = Path(d) / "entities"
+    parts = [_stat(ed / name) for name in ("mapper.db", "mapper.db-wal", "case.json")]
     for p in _network_runs(d):
         parts.append([p.name] + [_stat(p / f) for f in ("stream.db", "pull/manifest.json", "export/manifest.json")])
     return hashlib.sha256(json.dumps([parts, families.versions()], sort_keys=True).encode()).hexdigest()
@@ -104,7 +105,9 @@ def facts(d):
             have = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
             if "kind" not in have or "kind_fam" not in have:
                 return None                         # mapped before the families were recorded per kind
-            out["families"] = {f for (f,) in con.execute("SELECT DISTINCT fam FROM kind_fam") if f}
+            out["families"] = {f for (f,) in con.execute("SELECT DISTINCT fam FROM kind_fam")}
+            if not all(isinstance(f, str) and f and families.get(f) for f in out["families"]):
+                return None                         # a blank or unknown family: what it read is unknown
             out["unread"] = bool(con.execute(
                 "SELECT EXISTS (SELECT 1 FROM kind k WHERE NOT EXISTS (SELECT 1 FROM kind_fam f "
                 "WHERE f.run = k.run AND f.tag = k.tag AND f.sig = k.sig))").fetchone()[0])
@@ -113,6 +116,76 @@ def facts(d):
     except sqlite3.Error:
         return None
     return out
+
+
+def _applies(got, scope):
+    return bool(got["families"] & set(scope.get("families", ())) or (got["unread"] and scope.get("unread"))
+                or (got["network"] and scope.get("network")))
+
+
+def rebuild_due(d, stored, current, table):
+    """The latest version in (stored, current] whose own scope asks for a rebuild and applies to the records this
+    case holds (unknown facts count as affected); None otherwise. Never raises."""
+    try:
+        if not isinstance(stored, int) or not isinstance(current, int) or stored >= current:
+            return None
+        wanted = [v for v in range(stored + 1, current + 1) if valid(table.get(v)) and table[v].get("rebuild")]
+        if not wanted:
+            return None
+        got = facts(d)
+        return next((v for v in reversed(wanted) if got is None or _applies(got, table[v])), None)
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def module(table, version):
+    return (table.get(version) or {}).get("module") or f"report version {version}"
+
+
+def rebuilds(d):
+    """{version: {"version", "job", "state"}} of the rebuilds started for this case's bumps."""
+    try:
+        got = common.read_json(Path(d) / "entities" / REBUILDS, {})
+    except ValueError:
+        return {}
+    return got if isinstance(got, dict) else {}
+
+
+def record_rebuild(d, version, job, state="queued"):
+    rec = rebuilds(d)
+    rec[str(version)] = {"version": version, "job": job, "state": state}
+    save_rebuilds(d, rec)
+
+
+def save_rebuilds(d, rec):
+    common.write_json_atomic(Path(d) / "entities" / REBUILDS, rec)
+
+
+def flag_rebuild(d, stored, current, table):
+    """Record that this case needs the rebuild of the latest version in (stored, current] whose module needs one,
+    once (state "needed"), before its report is written again. Never raises."""
+    try:
+        due = rebuild_due(d, stored, current, table)
+        if due is not None and str(due) not in rebuilds(d):
+            record_rebuild(d, due, None, "needed")
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def marked(d, stored, current, table):
+    """True when a valid mark already says the report written at `stored` stays current at `current`: file stats
+    only, no table read, nothing written. The status path uses this alone; only skips() evaluates."""
+    try:
+        if not isinstance(stored, int) or stored >= current or span(stored, current, table) is None:
+            return False
+        fp = state(d)
+        try:
+            mark = common.read_json(Path(d) / "entities" / MARKER, None)
+        except ValueError:
+            return False
+        return fp is not None and mark == {"checked": current, "from": stored, "state": fp}
+    except (OSError, ValueError, TypeError):
+        return False
 
 
 def skips(d, stored, current, table):

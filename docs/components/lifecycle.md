@@ -122,7 +122,8 @@ Jobs run detached in `voyager.jobrun`; this package creates, queues, launches, s
   the page, `report_status`) decide through the same `reports._report_current`.
 - **Every bump adds its own `incident.REPORT_SCOPE` entry**: `"families"` (the families whose records the change
   reads, analyzers built on them included), `"network": True` (the network-run analysis changed), `"unread": True`
-  (a family learns to read records it did not read before). A version with no entry, `"all"`, or an entry the rule
+  (a family learns to read records it did not read before; a record wrapped in data: or URL encoding is decoded
+  before its family is recorded, so only records no view reads count). A version with no entry, `"all"`, or an entry the rule
   cannot read rewrites every investigation, as before scopes.
 - A case is regenerated when the union of the entries in (its report's version, current] matches the SOURCE
   RECORDS it holds, never its earlier findings: the families its mapped kinds were read as (`mapper.db`
@@ -130,8 +131,23 @@ Jobs run detached in `voyager.jobrun`; this package creates, queues, launches, s
   table rows and file stats only; no event, parser run or Splunk query. Facts that cannot be read regenerate the
   case: a mapping from before `kind_fam`, an unreadable `mapper.db`, mapped seeds without one.
 - A case out of scope keeps its report, which opens as current, and gets `entities/report_check.json`:
-  `{"checked": current, "from": report version, "state": fingerprint}`. The fingerprint covers the mapper's kind,
-  `kind_fam`, `run_parsers` and `window_parsers` row counts and latest times, each network run's `stream.db` and
-  manifests (size, mtime), and `families.versions()`. A new pull or extension, a re-parse or a family version
-  change invalidates it, and the next start or open checks again; otherwise nothing is evaluated again. A later
-  bump in scope regenerates the case. A rebuild discards the mark with the report.
+  `{"checked": current, "from": report version, "state": fingerprint}`. The fingerprint is file stats only (size,
+  mtime), so checking a mark reads no table on the status path: `mapper.db` and its `-wal`, `case.json` (its
+  seeds), each network run's `stream.db` and manifests, plus `families.versions()`. A new pull or extension, a
+  re-parse, added seeds or a family version change invalidates it, and the next start or open checks again;
+  otherwise nothing is evaluated again. Only the refresh (a start, opening a case) evaluates; the status read
+  (`report_status`, the storage summary) trusts a valid mark or reports the case not current, and never reads
+  the mapper. Facts that prove nothing never skip: a blank or unknown stored family, an entry with no positive
+  selector (it counts as `"all"`). A later
+  bump in scope regenerates the case. A rebuild discards the mark.
+- **Rebuild for new modules**: an entry may add `"rebuild": True` and `"module": "<name>"` when its module needs
+  records discarded at ingest, which only the investigation's rebuild brings back. Each version's own scope decides
+  (unknown facts count as affected). Such a case is still regenerated with what its stored records allow, and the
+  need is recorded first in `entities/rebuild_check.json` (`{version: {"version", "job", "state"}}`). The case
+  shows "Rebuild needed for <module>"; nothing is queued automatically, because a rebuild deletes local results,
+  some maybe past Splunk retention. The owner's click opens the existing confirmation and `start_rebuild`, whose
+  job is recorded for every version waiting. A failed or refused rebuild shows its error and is never retried by
+  itself; a completed one settles the record and clears the badge.
+- A rebuild keeps the published report (`rebuild.PUBLISHED`: the report, workbook, facts and
+  `credentials_found.json`) out of its discard. It stays visible while the rebuild runs and after a Stop or a
+  failure; on success the new report replaces it, and a published file the new report did not write goes.

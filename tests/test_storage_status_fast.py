@@ -178,6 +178,10 @@ class StorageRouteTest(unittest.TestCase):
         ed.mkdir(exist_ok=True)
         (ed / "mapper.db").write_bytes(b"x" * 8192)
         (ed / "mapper.db-wal").write_bytes(b"y" * 512)
+        # an old complete report: its scoped-refresh check never reads the mapper on the status path (#98)
+        (ed / "incident_report.html").write_text(
+            '<!doctype html><html><head><meta name="voyager-report" content="1"></head><body>'
+            + "<p>example report</p>" * 40 + "</body></html>", encoding="utf-8")
         url = "/api/inv/case/storage"
         with mock.patch.object(sc.inspection.sqlite3, "connect", side_effect=AssertionError("opened mapper")), \
                 mock.patch.object(network_stream, "_source", side_effect=AssertionError("read archives")):

@@ -16,6 +16,10 @@ from pathlib import Path
 from voyager import jobrun, network_stream, owned_discard as owned, pivot_graph as pg, progress
 
 MARK = ".rebuild.json"
+# The last published report: kept through the rebuild (shown while it runs, and after a Stop or a failure), replaced
+# by the report the rebuild writes.
+PUBLISHED = ("incident_report.html", "incident_report.md", "incident_events.xlsx", "incident_facts.json",
+             "credentials_found.json")
 REQUEST = ".rebuild-request.json"
 UNKNOWN_HOLDER = "held by another process (unknown)"
 CURSOR = ".rebuild-discard.json"
@@ -654,10 +658,7 @@ def prepare(inv):
     if not entity and not networks:
         raise RuntimeError("No saved searches to rebuild")
     marks = _baselines(ed)
-    files = _database_files(ed, "mapper.db") + [ed / name for name in (
-        "incident_report.html", "incident_report.md", "incident_events.xlsx", "incident_events.xlsx.tmp",
-        "incident_facts.json", "credentials_found.json", "report_check.json",
-    )]
+    files = _database_files(ed, "mapper.db") + [ed / name for name in ("incident_events.xlsx.tmp", "report_check.json")]
     for root in entity_roots:
         files += owned.search_files(root)
     for root, plan, stage in zip(roots, networks, stages):
@@ -803,6 +804,22 @@ def refresh(inv):
     return {e["key"] for e in snap.get("episodes", [])}
 
 
+def replace_report(inv):
+    """Write the rebuilt report over the published one; a published file the new report did not write again goes,
+    so nothing of the old report outlives it. A failure leaves the published report as it was."""
+    ed = Path(inv) / "entities"
+    t0 = time.time_ns()
+    keys = refresh(inv)
+    for name in PUBLISHED:
+        p = ed / name
+        try:
+            if p.stat().st_mtime_ns < t0:
+                p.unlink()
+        except FileNotFoundError:
+            pass
+    return keys
+
+
 def discard_file(p):
     owned.discard_file(p)
 
@@ -847,7 +864,7 @@ def run(inv, jid):
             jobrun.write(p, mark)
         progress.stage("Restoring baseline marks and updating report")
         _restore(ed, mark["baseline"])
-        keys = refresh(inv)
+        keys = replace_report(inv)
         unmatched = [key for key, _ in mark["baseline"] if key not in keys]
         result = {"unmatched": unmatched, "unknown": mark["unknown"], "legacy_parts": mark["parts"]}
         jobrun.write(result_path, result)

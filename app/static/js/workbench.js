@@ -503,7 +503,29 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
         }
         if (rrec) {
           const rs = s.report_status || {};
-          if (rs.needs_manual_retry) {
+          const rbd = rs.rebuild;
+          if (rbd) {
+            // A new module needs records only a rebuild brings back. Never started from here by itself: the
+            // owner's click opens the rebuild's own confirmation.
+            rrec.hidden = false;
+            rrec.replaceChildren();
+            const txt = document.createElement('span');
+            const running = ['queued', 'running', 'waiting'].includes(rbd.state);
+            txt.textContent = running
+              ? `Rebuilding for ${rbd.module}. The current report stays until the rebuild finishes. `
+              : (rbd.state && rbd.state !== 'done')
+                ? `The rebuild for ${rbd.module} did not finish (${rbd.error || rbd.state}); the current report is kept. `
+                : `Rebuild needed for ${rbd.module}: it reads records this investigation did not keep. The current report stays until the rebuild finishes. `;
+            rrec.append(txt);
+            const start = $('#inv-rebuild');
+            if (!running && start) {
+              const b = document.createElement('button');
+              b.type = 'button';
+              b.textContent = 'Rebuild investigation…';
+              b.onclick = () => start.click();
+              rrec.append(b);
+            }
+          } else if (rs.needs_manual_retry) {
             rrec.hidden = false;
             rrec.replaceChildren();
             const txt = document.createElement('span');
