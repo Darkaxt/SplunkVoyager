@@ -73,7 +73,7 @@ __all__ = ["actions", "_AFTER_MASK", "_AKID", "_amount", "ANALYZER", "_asset", "
 
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 91                       # Kerberos explicit-credential targets show their command
+REPORT_VERSION = 92                       # the scenario is the key entities' chain, told in its time order
 # What each bump applies to (voyager/report_scope.py): only investigations holding records it reads are written
 # again. EVERY bump adds its own entry here: "families" (the families whose records its change reads, an analyzer
 # built on them included), "network": True when it changes the network-run analysis, "unread": True when a family
@@ -84,6 +84,9 @@ REPORT_SCOPE = {
     90: "all",                            # a wrapped record of any family shown as the record it wraps
     # Kerberos targets show their command: Windows records, and bare-Base64-wrapped ones (stored with no family)
     91: {"families": {"windows"}, "unread": True},
+    # the scenario is the key entities' chain (key matching, the narrative), windows told in their time order and a
+    # shared entity told as shared: the opening and the episode wording of every case
+    92: "all",
 }
 
 
