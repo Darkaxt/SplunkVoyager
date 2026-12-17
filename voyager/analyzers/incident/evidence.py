@@ -61,13 +61,27 @@ def mask(text):
     return _AKID.sub(lambda m: m.group(1)[:4] + "****", text)
 
 
+def _record(raw):
+    """The record an event carries: a whole record stored Base64-wrapped (base64:..., data:...;base64,...) read as
+    the record it wraps, the way the rules read it (#83: it was shown as "base64:[encoded text]"); else the event
+    itself (a URL-encoded record is display_text's)."""
+    from voyager.analyzers.anomalies import encoded
+
+    raw = str(raw or "")
+    if not (encoded.record_wrapper(raw) and raw.lstrip()[:1] in "BbDd"):
+        return raw
+    views = encoded.views(raw, records_only=True)
+    next(views)
+    return next(views, raw)
+
+
 def _event_text(raw):
     from voyager.analyzers.anomalies import rules
     from voyager.analyzers.incident import fields
 
     from voyager import pivot_graph
 
-    raw = pivot_graph.mask_secret_options(str(raw or ""), "****")
+    raw = pivot_graph.mask_secret_options(_record(raw), "****")
     return mask(rules.display_text(fields.protect(raw, _SECRET)))
 
 
@@ -78,6 +92,7 @@ def isolate(raw, rule):
     from voyager.analyzers.anomalies import encoded, rules
     from voyager.analyzers.incident import fields
     r = rules.BY_ID.get(rule)
+    raw = _record(raw)
 
     def matched(s):
         normal = encoded.url_text(s)

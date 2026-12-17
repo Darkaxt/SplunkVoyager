@@ -1014,8 +1014,8 @@ class FollowupAuditTest(unittest.TestCase):
         for form in self.FORMS:
             with self.subTest(form=form):
                 md, book = self.sinks([self.service(10, plain)], form)
-                if form != "base64":                # a Base64 7045 reaches no detection today: nothing to leak
-                    self.assertIn("ExampleUpdater", md + book)
+                self.assertIn("ExampleUpdater", md)  # a wrapped record is shown as the record it wraps (#83)
+                self.assertIn("ExampleUpdater", book)
                 self.assertNotIn("Marker", md)
                 self.assertNotIn("Marker", book)
 
@@ -1099,10 +1099,11 @@ class FollowupAuditTest(unittest.TestCase):
 
     def test_round_2_no_marker_reaches_the_report_or_the_workbook(self):
         records = [self.service(10 * (i + 1), raw) for i, raw in enumerate(self.ASSIGNED)]
-        for form in ("plain", "url"):                # the base64 7045 is never detected (#83)
+        for form in self.FORMS:
             with self.subTest(form=form):
                 md, book = self.sinks(records, form)
-                self.assertIn("ExampleUpdater", md + book)
+                self.assertIn("ExampleUpdater", md)
+                self.assertIn("ExampleUpdater", book)
                 # the one place values are shown in clear is the local report's Credentials found table
                 head, _, rest = md.partition("\n## Credentials found")
                 nxt = rest.find("\n## ")
