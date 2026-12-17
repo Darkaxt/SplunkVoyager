@@ -247,3 +247,38 @@ class UnixTest(unittest.TestCase):
         sshd_edges = UNIX.facts(read(sshd_auth))
         self.assertIn(("account", "alice", "logged-on-to", "host", "exec.example.net"), sshd_edges)
         self.assertIn(("ip", "198.51.100.5", "logged-on-as", "account", "alice"), sshd_edges)
+
+    def test_a3_round4_coalesced_openat_and_connect_with_proctitle_no_ran_command_edge(self):
+        # Successful coalesced openat with PROCTITLE.ARGV proves an existing process, NOT a launch at that time
+        openat_raw = (
+            '{"ID":"1772694101.000:90","SYSCALL":{"arch":"0xc000003e","syscall":257,"SYSCALL":"openat",'
+            '"success":"yes","pid":511,"uid":1001,"AUID":"alice","exe":"/usr/bin/example-reader"},'
+            '"PROCTITLE":{"ARGV":["example-reader","/etc/hosts"]}}'
+        )
+        f_open = read(openat_raw)
+        f_open["host"] = "exec.example.net"
+        self.assertEqual(f_open.get("syscall"), "openat")
+        self.assertEqual(f_open.get("command"), "example-reader /etc/hosts")
+        self.assertEqual(UNIX.facts(f_open), [])
+
+        # Successful coalesced connect with PROCTITLE.ARGV (numeric syscall 42 only) must NOT emit ran-command-on
+        connect_raw = (
+            '{"ID":"1772694102.000:91","SYSCALL":{"arch":"0xc000003e","syscall":42,"success":"yes",'
+            '"pid":511,"uid":1001,"AUID":"alice","exe":"/usr/bin/example-net"},'
+            '"PROCTITLE":{"ARGV":["example-net","203.0.113.5"]}}'
+        )
+        f_conn = read(connect_raw)
+        f_conn["host"] = "exec.example.net"
+        self.assertEqual(f_conn.get("syscall"), "connect")
+        self.assertEqual(UNIX.facts(f_conn), [])
+
+        # Control: coalesced EXECVE (and execve syscall) still emits ran-command-on
+        execve_raw = (
+            '{"ID":"1772694103.000:92","SYSCALL":{"arch":"0xc000003e","syscall":59,"SYSCALL":"execve",'
+            '"success":"yes","pid":512,"uid":1001,"AUID":"alice","exe":"/usr/bin/example-reader"},'
+            '"EXECVE":{"ARGV":["example-reader","--quiet"]}}'
+        )
+        f_exec = read(execve_raw)
+        f_exec["host"] = "exec.example.net"
+        self.assertEqual(f_exec.get("syscall"), "execve")
+        self.assertIn(("account", "alice", "ran-command-on", "host", "exec.example.net"), UNIX.facts(f_exec))

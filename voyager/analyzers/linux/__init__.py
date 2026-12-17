@@ -25,7 +25,7 @@ from collections import Counter, OrderedDict, defaultdict
 from voyager import common, pivot_graph
 from voyager.analyzers.base import Analyzer, record_text
 from voyager.analyzers.incident import evidence as ev_mask
-from voyager.families import unix_audit
+from voyager.families import unix as unix_fam, unix_audit
 from voyager.families.envelope import envelope
 
 # Audit record kinds assembled via unix_audit.AuditAssembler vs standalone session-origin audit records
@@ -298,6 +298,8 @@ def _parse_audit_session_line(text):
     res_raw = (unix_audit._value(inner, "res") or unix_audit._value(merged, "res") or "").lower()
     outcome = {"success": "success", "failed": "failure", "fail": "failure"}.get(res_raw)
     term = unix_audit._value(inner, "terminal") or unix_audit._value(merged, "terminal")
+    proc = (unix_audit._value(inner, "exe") or unix_audit._value(merged, "exe")
+            or unix_audit._value(inner, "comm") or unix_audit._value(merged, "comm"))
     return {
         "kind": kind,
         "node": node,
@@ -307,6 +309,7 @@ def _parse_audit_session_line(text):
         "ses": ses,
         "auid": auid,
         "user": user,
+        "process": proc,
         "src_ip": addr,
         "raw_addr": raw_addr,
         "terminal": term,
@@ -456,16 +459,17 @@ class Linux(Analyzer):
             sess = _parse_audit_session_line(text)
             if sess is None:
                 return "lacking"
-            # Record lacking if a non-USER_END record has a non-IP hostname addr, but still keep the observation
-            # (with src_ip=None) so new logins invalidate prior origins without inventing an IP.
-            if sess["kind"] != "USER_END" and sess["raw_addr"] and sess["src_ip"] is None:
+            # Record lacking if a login-session non-USER_END record has a non-IP hostname addr, but still keep the
+            # observation (with src_ip=None) so new logins invalidate prior origins without inventing an IP.
+            if (sess["kind"] != "USER_END" and sess["raw_addr"] and sess["src_ip"] is None
+                    and unix_fam.is_login_session_actor(process=sess["process"])):
                 self._record_lacking(con, run)
             host = sess["node"] or r["fields"].get("host") or r["host"] or ""
             body = {
                 "source_kind": "audit_session", "audit_type": sess["kind"], "host": host, "t": sess["t"],
                 "user": sess["user"], "auid": sess["auid"], "audit_ses": sess["ses"],
-                "src_ip": sess["src_ip"], "terminal": sess["terminal"], "outcome": sess["outcome"],
-                "idx": r["idx"], "st": r["st"], "rec": _record_key(r),
+                "process": sess["process"], "src_ip": sess["src_ip"], "terminal": sess["terminal"],
+                "outcome": sess["outcome"], "idx": r["idx"], "st": r["st"], "rec": _record_key(r),
             }
             pr = (sess["user"] or "").lower() or None
             keys = {"principal": pr,
@@ -788,6 +792,8 @@ class Linux(Analyzer):
             if b.get("source_kind") != "audit_session":
                 continue
             if b.get("audit_ses") is None or b.get("outcome") != "success":
+                continue
+            if not unix_fam.is_login_session_actor(program=b.get("program"), process=b.get("process")):
                 continue
             at = b.get("audit_type")
             if at in ("USER_END", "USER_LOGIN") or (at == "USER_START" and b.get("src_ip")):

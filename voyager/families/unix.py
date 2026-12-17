@@ -7,6 +7,44 @@ from ipaddress import ip_address
 
 from voyager.families.base import Family, unwrap
 
+_EXEC_SYSCALLS = frozenset({"execve", "execveat"})
+
+
+def process_purpose(program=None, process=None):
+    """Shared process/program purpose classifier for Unix.facts() and Linux session indexing.
+    Returns 'sudo', 'cron', or 'other': sudo/cron wrappers never open/close host login sessions and sudo
+    requests/auth are neither host logons nor confirmed execution."""
+    prog = str(program or "").strip().lower()
+    proc = str(process or "").strip().rsplit("/", 1)[-1].lower()
+    if prog in ("sudo", "sudo-i") or proc in ("sudo", "sudoedit"):
+        return "sudo"
+    if prog in ("cron", "crond") or proc in ("cron", "crond"):
+        return "cron"
+    return "other"
+
+
+def is_login_session_actor(program=None, process=None):
+    """True when the process/program can legitimately open or close a host login session (not sudo/cron)."""
+    return process_purpose(program=program, process=process) == "other"
+
+
+def _audit_syscall_name(raw_sc, arch=None):
+    """Normalize an auditd SYSCALL name or resolve numeric x86_64/arm64 syscall numbers via unix_audit."""
+    if raw_sc is None:
+        return None
+    s = str(raw_sc).strip()
+    if not s or s == "?":
+        return None
+    if not s.lstrip("-").isdigit():
+        return s.lower()
+    arch_hex = str(arch or "").strip().lower().removeprefix("0x")
+    from voyager.families import unix_audit
+    try:
+        resolved = unix_audit._SYSCALLS.get(arch_hex, {}).get(int(s))
+    except ValueError:
+        resolved = None
+    return resolved or s.lower()
+
 _HOST_PROGRAMS = frozenset({"sshd", "sshd-session", "sudo", "su", "cron", "crond", "systemd-logind", "sssd",
                             "sssd_be", "sssd_pam", "sssd_nss", "auditd", "hostd", "nodeagent"})
 _HOST_AGENT_PROGRAMS = frozenset({"sssd", "sssd_be", "sssd_pam", "sssd_nss", "hostd", "nodeagent"})
@@ -157,7 +195,7 @@ class Unix(Family):
     )
     version = 5
     fields = ("time", "host", "program", "pid", "user", "src_ip", "src_port", "action", "command", "process",
-              "audit_type", "uid", "actor", "target_account", "tty", "session", "cwd")
+              "audit_type", "syscall", "uid", "actor", "target_account", "tty", "session", "cwd")
     identity_fields = ("user", "src_ip", "host")
     identity_field_event_types = {
         "src_ip": frozenset({"accepted", "failed", "opened", "closed",
@@ -317,9 +355,13 @@ class Unix(Family):
         argv = (execve.get("ARGV") if isinstance(execve, dict) and execve.get("ARGV") else None) or (
             title.get("ARGV") if isinstance(title, dict) and title.get("ARGV") else None)
         command = " ".join(str(a) for a in argv) if isinstance(argv, list) else rec.get("cmd")
+        has_execve = isinstance(execve, dict) and bool(execve)
+        syscall = _audit_syscall_name(rec.get("SYSCALL") or rec.get("syscall"), rec.get("arch"))
+        if has_execve and (not syscall or syscall.isdigit()):
+            syscall = "execve"
         user = next((str(rec[k]) for k in ("AUID", "UID", "acct") if str(rec.get(k, "")) not in _UNSET), None)
         uid = rec.get("uid", rec.get("auid"))
-        for k, v in (("audit_type", kind), ("time", when), ("pid", rec.get("pid")),
+        for k, v in (("audit_type", kind), ("syscall", syscall), ("time", when), ("pid", rec.get("pid")),
                      ("uid", None if uid is None else str(uid)), ("user", user),
                      ("process", rec.get("exe") or rec.get("comm")), ("command", command),
                      ("src_ip", rec.get("addr")), ("action", rec.get("success") or rec.get("res"))):
@@ -351,8 +393,10 @@ class Unix(Family):
             command = " ".join(argv) or None
         elif audit_type == "PROCTITLE" and "proctitle" in pairs:
             command = _unhex(pairs["proctitle"]) if "proctitle" in bare else pairs["proctitle"]
-        for k, v in (("host", host), ("audit_type", audit_type), ("time", when), ("pid", pairs.get("pid")),
-                     ("uid", pairs.get("uid") or pairs.get("auid")), ("user", user),
+        syscall = (_audit_syscall_name(names.get("SYSCALL") or pairs.get("syscall"), pairs.get("arch"))
+                   if audit_type == "SYSCALL" else None)
+        for k, v in (("host", host), ("audit_type", audit_type), ("syscall", syscall), ("time", when),
+                     ("pid", pairs.get("pid")), ("uid", pairs.get("uid") or pairs.get("auid")), ("user", user),
                      ("process", pairs.get("exe") or pairs.get("comm")), ("command", command),
                      ("src_ip", pairs.get("addr")), ("action", pairs.get("res") or pairs.get("success"))):
             if v and v != "?":
@@ -371,25 +415,23 @@ class Unix(Family):
             return []
         out = []
         at = f.get("audit_type")
-        prog = str(f.get("program") or "").lower()
-        proc = str(f.get("process") or "").rsplit("/", 1)[-1].lower()
         act = f.get("action")
-        is_sudo = prog in ("sudo", "sudo-i") or proc in ("sudo", "sudoedit")
-        is_cron = prog in ("cron", "crond") or proc in ("cron", "crond")
+        purpose = process_purpose(f.get("program"), f.get("process"))
         is_auth = (at in ("USER_LOGIN", "USER_AUTH", "USER_START")) if at else True
-        if is_auth and not is_sudo and not is_cron and act in ("accepted", "opened"):
+        if is_auth and purpose == "other" and act in ("accepted", "opened"):
             if host:
                 out.append(("account", user, "logged-on-to", "host", host.lower()))
             if ip:
                 out.append(("ip", ip, "logged-on-as", "account", user))
         if f.get("command") and host:
             if at == "SYSCALL":
-                if act == "accepted":
+                sc = str(f.get("syscall") or "").lower()
+                if act == "accepted" and sc in _EXEC_SYSCALLS:
                     out.append(("account", user, "ran-command-on", "host", host.lower()))
             elif at == "USER_CMD":
-                if act == "accepted" and is_sudo:
+                if act == "accepted" and purpose == "sudo":
                     out.append(("account", user, "requested-sudo-on", "host", host.lower()))
             elif not at and act == "command":
-                rel = "requested-sudo-on" if is_sudo else "ran-command-on"
+                rel = "requested-sudo-on" if purpose == "sudo" else "ran-command-on"
                 out.append(("account", user, rel, "host", host.lower()))
         return out

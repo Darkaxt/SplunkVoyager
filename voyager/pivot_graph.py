@@ -20,9 +20,11 @@ import csv
 import importlib.util
 import glob
 import hashlib
+import io
 import json
-import shutil
 import re
+import shlex
+import shutil
 import sys
 from collections import defaultdict
 from datetime import datetime, timezone
@@ -1536,99 +1538,272 @@ KNOWN_SYSTEM_ACCOUNTS = frozenset({
 })
 JUNK_ENTITY_WORDS = frozenset((NOT_ACCOUNTS | PROSE) - KNOWN_SYSTEM_ACCOUNTS)
 STACK_LINE = re.compile(r"^\s*(?:at\s+[\w$.]+\(|\.\.\.\s*\d+\s+more|Caused by:)")
-# a user:password given to a command's -u/--user option (curl, field digest v9); a numeric uid:gid is not one.
-# Quote- and escape-aware across plain, shell-quoted ("...", '...'), JSON-escaped (\"...\", \'...\'), and JSON array
-# boundaries ("-u","alice:secret"), exposing standard group(1) (option + user:) and group(2) (whole password).
-_RE_USEROPT_RAW = re.compile(
-    r"""(?P<p1>(?<![\w-])(?:-u|--user)(?:\s+|=|\\["']?,\s*)\\"(?!\d+:\d+\\")(?:[^\s:'"\\]|\\(?!["']))+:)"""
-    r"""(?!\*{3}|REDACTED)(?P<s1>(?:\\\\|\\[^"\r\n]|[^"\\\r\n])+)(?=\\"|[\r\n]|$)"""
-    r"""|(?P<p2>(?<![\w-])(?:-u|--user)(?:\s+|=|\\["']?,\s*)\\'(?!\d+:\d+\\')(?:[^\s:'"\\]|\\(?!["']))+:)"""
-    r"""(?!\*{3}|REDACTED)(?P<s2>(?:\\\\|\\[^'\r\n]|[^'\\\r\n])+)(?=\\'|[\r\n]|$)"""
-    r"""|(?P<p3>(?<![\w-])(?:-u|--user)(?:\s+|=|["']?,\s*)"(?!\d+:\d+")(?:[^\s:'"\\]|\\(?!["']))+:)"""
-    r"""(?!\*{3}|REDACTED)(?P<s3>(?:\\.|[^"\\\r\n])+)(?="|[\r\n]|$)"""
-    r"""|(?P<p4>(?<![\w-])(?:-u|--user)(?:\s+|=|["']?,\s*)'(?!\d+:\d+')(?:[^\s:'"\\]|\\(?!["']))+:)"""
-    r"""(?!\*{3}|REDACTED)(?P<s4>[^'\r\n]+)(?='|[\r\n]|$)"""
-    r"""|(?P<p5>(?<![\w-])(?:-u|--user)(?:\s+|=|,\s*)(?!\d+:\d+(?:$|[\s'",;|&]|\\[rn"']))(?:[^\s:'"\\]|\\(?!["']))+:)"""
-    r"""(?!\*{3}|REDACTED)(?P<s5>(?:\\\\|\\(?![rn"'\r\n]).|[^\s'",;|&\\\r\n])+\\?)"""
-)
-_USEROPT_BRANCHES = (("p1", "s1"), ("p2", "s2"), ("p3", "s3"), ("p4", "s4"), ("p5", "s5"))
-_USEROPT_SUB_REF = re.compile(r"\\(?:([012])|g<([012])>)")
-
-
-class _UserOptMatch:
-    """Match proxy normalizing the quote-aware branches of RE_USEROPT to groups 1 (prefix + user:) and 2 (secret)."""
-    __slots__ = ("_m", "_p", "_s")
-
-    def __init__(self, m):
-        self._m = m
-        for p, s in _USEROPT_BRANCHES:
-            if m.group(p) is not None:
-                self._p, self._s = p, s
-                break
-
-    def _key(self, idx):
-        return 0 if idx == 0 else (self._p if idx == 1 else (self._s if idx == 2 else idx))
-
-    def group(self, *args):
-        if not args:
-            return self._m.group(0)
-        if len(args) == 1:
-            return self._m.group(self._key(args[0]))
-        return tuple(self._m.group(self._key(a)) for a in args)
-
-    def groups(self, default=None):
-        return (self._m.group(self._p), self._m.group(self._s))
-
-    def start(self, g=0):
-        return self._m.start(self._key(g))
-
-    def end(self, g=0):
-        return self._m.end(self._key(g))
-
-    def span(self, g=0):
-        return self._m.span(self._key(g))
-
-    @property
-    def string(self):
-        return self._m.string
-
-    def expand(self, template):
-        return _USEROPT_SUB_REF.sub(lambda r: self.group(int(r.group(1) or r.group(2))), template)
-
-
-class _UserOptPattern:
-    """Compiled-regex interface over _RE_USEROPT_RAW keeping exact group 1 / group 2 semantics."""
-    __slots__ = ("_rx",)
-
-    def __init__(self, rx):
-        self._rx = rx
-
-    @property
-    def pattern(self):
-        return self._rx.pattern
-
-    def finditer(self, text, pos=0, endpos=None):
-        it = self._rx.finditer(text, pos) if endpos is None else self._rx.finditer(text, pos, endpos)
-        for m in it:
-            yield _UserOptMatch(m)
-
-    def search(self, text, pos=0, endpos=None):
-        m = self._rx.search(text, pos) if endpos is None else self._rx.search(text, pos, endpos)
-        return _UserOptMatch(m) if m is not None else None
-
-    def match(self, text, pos=0, endpos=None):
-        m = self._rx.match(text, pos) if endpos is None else self._rx.match(text, pos, endpos)
-        return _UserOptMatch(m) if m is not None else None
-
-    def sub(self, repl, string, count=0):
-        if callable(repl):
-            return self._rx.sub(lambda m: repl(_UserOptMatch(m)), string, count=count)
-        return self._rx.sub(lambda m: _UserOptMatch(m).expand(repl), string, count=count)
-
-
-RE_USEROPT = _UserOptPattern(_RE_USEROPT_RAW)
+_WS_TOKEN = re.compile(r"\S+")
 _USER_CRED_FLAG = re.compile(r"^(?:-u|--user)$", re.I)
 _UID_GID = re.compile(r"^\d+:\d+$")
+
+
+def _shlex_tokens(text):
+    """Tokenise text once with stdlib shlex.shlex (posix=True, punctuation_chars=False, whitespace_split=True),
+    recording each token's (decoded_value, start, end) span in text. Falls back to a plain whitespace split on
+    unbalanced quotes and resumes shlex on the tail."""
+    n = len(text)
+    out = []
+    pos = 0
+    while pos < n:
+        lex = shlex.shlex(io.StringIO(text[pos:]), posix=True)
+        lex.whitespace_split = True
+        lex.commenters = ""
+        ws = lex.whitespace
+        base = pos
+        try:
+            while True:
+                while pos < n and text[pos] in ws:
+                    pos += 1
+                if pos >= n:
+                    break
+                start = pos
+                tok = lex.get_token()
+                if tok is None:
+                    break
+                end = base + lex.instream.tell() - len(lex.pushback)
+                while end > start and text[end - 1] in ws:
+                    bs = 0
+                    k = end - 2
+                    while k >= start and text[k] == "\\":
+                        bs += 1
+                        k -= 1
+                    if bs % 2 == 1:
+                        break
+                    end -= 1
+                out.append((tok, start, end))
+                pos = end
+            break
+        except ValueError:
+            m = _WS_TOKEN.match(text, pos)
+            if m is None:
+                break
+            out.append((m.group(0), m.start(), m.end()))
+            pos = m.end()
+    return out
+
+
+def _parse_user_arg(raw_arg, arg_start, *, strip_trailing_comma=False):
+    """Parse one -u/--user option argument (user:secret) into (sec_start, sec_end, user, secret_val), or None.
+    The secret is the whole rest of the argument after the first colon (including quotes, commas, and backslashes).
+    Numeric uid:gid and full-value placeholders (**** / REDACTED) stay unmasked."""
+    if strip_trailing_comma and raw_arg.endswith(","):
+        raw_arg = raw_arg[:-1]
+    if not raw_arg or ":" not in raw_arg:
+        return None
+    outer_q = None
+    if len(raw_arg) >= 2 and raw_arg[0] in ("'", '"') and raw_arg[-1] == raw_arg[0]:
+        colon0 = raw_arg.find(":")
+        if raw_arg.find(raw_arg[0], 1, colon0) == -1:
+            outer_q = raw_arg[0]
+    inner = raw_arg[1:-1] if outer_q else raw_arg
+    inner_start = arg_start + (1 if outer_q else 0)
+    colon = inner.find(":")
+    if colon <= 0:
+        return None
+    user = inner[:colon].strip("\"'")
+    raw_secret = inner[colon + 1:]
+    if not user or not raw_secret:
+        return None
+    sec_val = (raw_secret[1:-1]
+               if (len(raw_secret) >= 2 and raw_secret[0] in ("'", '"') and raw_secret[-1] == raw_secret[0])
+               else raw_secret)
+    if not sec_val:
+        return None
+    if _UID_GID.fullmatch(f"{user}:{sec_val}"):
+        return None
+    if _PLACEHOLDER.fullmatch(sec_val):
+        return None
+    return inner_start + colon + 1, inner_start + len(inner), user, sec_val
+
+
+def _scan_tokens_user_options(text, tokens):
+    """Extract (sec_start, sec_end, user, secret_val, flag) from pre-tokenised (tok, start, end) spans."""
+    out = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        _, start, end = tokens[i]
+        raw = text[start:end]
+        outer_q = raw[0] if (len(raw) >= 2 and raw[0] in ("'", '"') and raw[-1] == raw[0]) else None
+        raw_inner = raw[1:-1] if outer_q else raw
+        inner_start = start + (1 if outer_q else 0)
+        name, eq, arg = raw_inner.partition("=")
+        if eq and _USER_CRED_FLAG.fullmatch(name):
+            parsed = _parse_user_arg(arg, inner_start + len(name) + 1)
+            if parsed is not None:
+                a, b, user, sec_val = parsed
+                out.append((a, b, user, sec_val, name.lower()))
+            i += 1
+            continue
+        comma_sep = raw.endswith(",")
+        flag_clean = (raw[:-1] if comma_sep else raw).strip("\"'").lower()
+        if flag_clean in ("-u", "--user") and i + 1 < n:
+            _, v_start, v_end = tokens[i + 1]
+            parsed = _parse_user_arg(text[v_start:v_end], v_start, strip_trailing_comma=comma_sep)
+            if parsed is not None:
+                a, b, user, sec_val = parsed
+                out.append((a, b, user, sec_val, flag_clean))
+                i += 2
+                continue
+        i += 1
+    return out
+
+
+def _decode_json_slice(text, start, end):
+    """Decode the inside of a JSON string text[start:end], returning (decoded, pos_map) where pos_map[k] is the
+    raw offset in text for decoded char k (pos_map[len(decoded)] == end)."""
+    chars, pos_map = [], []
+    i = start
+    _ESC = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+    while i < end:
+        ch = text[i]
+        if ch == "\\" and i + 1 < end:
+            nxt = text[i + 1]
+            if nxt in _ESC:
+                pos_map.append(i)
+                chars.append(_ESC[nxt])
+                i += 2
+                continue
+            if nxt == "u" and i + 6 <= end:
+                try:
+                    cp = int(text[i + 2:i + 6], 16)
+                    pos_map.append(i)
+                    chars.append(chr(cp))
+                    i += 6
+                    continue
+                except ValueError:
+                    pass
+        pos_map.append(i)
+        chars.append(ch)
+        i += 1
+    pos_map.append(end)
+    return "".join(chars), pos_map
+
+
+def _json_user_option_spans(text):
+    """Scan JSON string arrays (e.g. EXECVE.ARGV) and JSON string field values for -u/--user credentials,
+    reusing the exact same _parse_user_arg and _shlex_tokens helpers and mapping spans back to raw offsets."""
+    n = len(text)
+    strings = []  # (quote_start, quote_end, prev_ch, prev_before_colon, next_ch)
+    i = 0
+    while i < n:
+        if text[i] != '"':
+            i += 1
+            continue
+        p = i - 1
+        while p >= 0 and text[p] in " \t\r\n":
+            p -= 1
+        prev_ch = text[p] if p >= 0 else ""
+        if prev_ch not in ("", "[", "{", ",", ":"):
+            i += 1
+            continue
+        prev_colon_q = False
+        if prev_ch == ":":
+            q0 = p - 1
+            while q0 >= 0 and text[q0] in " \t\r\n":
+                q0 -= 1
+            prev_colon_q = q0 >= 0 and text[q0] == '"'
+        j = i + 1
+        closed = False
+        while j < n:
+            c = text[j]
+            if c == "\\":
+                j += 2
+                continue
+            if c == '"':
+                closed = True
+                break
+            if c in "\r\n":
+                break
+            j += 1
+        if not closed:
+            i += 1
+            continue
+        k = j + 1
+        while k < n and text[k] in " \t\r\n":
+            k += 1
+        next_ch = text[k] if k < n else ""
+        if next_ch in ("", "]", "}", ",", ":"):
+            strings.append((i, j, prev_ch, prev_colon_q, next_ch))
+        i = j + 1
+
+    out = []
+    m = len(strings)
+    idx = 0
+    while idx < m:
+        qs, qe, prev_ch, prev_colon_q, next_ch = strings[idx]
+        decoded, pos_map = _decode_json_slice(text, qs + 1, qe)
+        low = decoded.lower()
+        # Coalesced JSON array element pair: "-u", "alice:secret"
+        if prev_ch in ("[", ",") and next_ch == "," and low in ("-u", "--user") and idx + 1 < m:
+            nqs, nqe, _, _, _ = strings[idx + 1]
+            between = text[qe + 1:nqs].strip()
+            if between == ",":
+                ndec, npos = _decode_json_slice(text, nqs + 1, nqe)
+                parsed = _parse_user_arg(ndec, 0)
+                if parsed is not None:
+                    da, db, user, sec_val = parsed
+                    out.append((npos[da], npos[db], user, sec_val, low))
+                    idx += 2
+                    continue
+        # Single JSON array element with inline =: "--user=alice:secret"
+        if prev_ch in ("[", ",") and next_ch in (",", "]"):
+            name, eq, arg = decoded.partition("=")
+            if eq and _USER_CRED_FLAG.fullmatch(name):
+                parsed = _parse_user_arg(arg, len(name) + 1)
+                if parsed is not None:
+                    da, db, user, sec_val = parsed
+                    out.append((pos_map[da], pos_map[db], user, sec_val, name.lower()))
+                    idx += 1
+                    continue
+        # JSON string field value containing a command line with -u/--user
+        if prev_colon_q and ("-u" in low or "--user" in low):
+            for da, db, user, sec_val, flag in _scan_tokens_user_options(decoded, _shlex_tokens(decoded)):
+                out.append((pos_map[da], pos_map[db], user, sec_val, flag))
+        idx += 1
+    return out
+
+
+def user_option_spans(text):
+    """Single shared extractor returning [(start, end, user, secret_val, flag), ...] for every -u/--user user:secret
+    option in text. Uses stdlib shlex (posix=True, punctuation_chars=False, whitespace_split=True; whitespace fallback
+    on unbalanced quotes) plus JSON array/string decoding when quotes are present."""
+    text = str(text or "")
+    low = text.lower()
+    if "-u" not in low and "--user" not in low:
+        return []
+    found = _json_user_option_spans(text) if '"' in text else []
+    taken = [(a, b) for a, b, _, _, _ in found]
+    for item in _scan_tokens_user_options(text, _shlex_tokens(text)):
+        a, b = item[0], item[1]
+        if not any(a < y and x < b for x, y in taken):
+            found.append(item)
+            taken.append((a, b))
+    found.sort(key=lambda x: (x[0], x[1]))
+    return found
+
+
+def mask_user_options(text, mark):
+    """Replace every user_option_spans(text) secret span with mark."""
+    text = str(text or "")
+    spans = user_option_spans(text)
+    if not spans:
+        return text
+    out, pos = [], 0
+    for a, b, _, _, _ in spans:
+        if a < pos:
+            continue
+        out.append(text[pos:a])
+        out.append(mark)
+        pos = b
+    out.append(text[pos:])
+    return "".join(out)
 
 
 # a secret given to a command option after a space (the key=value and key: value forms are RE_SECRETS'). Each
@@ -1735,15 +1910,12 @@ def _command_secrets(text, words):
 
 
 def _mask_user_cred(val, mark):
-    """Mask user:secret in a single argv value (skipping numeric uid:gid and already-masked values)."""
-    s = val.strip("\"'")
-    if ":" not in s or _UID_GID.fullmatch(s):
+    """Mask user:secret in a single argv token via the shared _parse_user_arg rule."""
+    parsed = _parse_user_arg(val, 0)
+    if parsed is None:
         return None
-    head, _, secret = val.partition(":")
-    inner_sec = secret.strip("\"'")
-    if not inner_sec or _PLACEHOLDER.fullmatch(inner_sec):
-        return None
-    return f"{head}:{mark}"
+    a, b, _, _ = parsed
+    return val[:a] + mark + val[b:]
 
 
 def mask_secret_argv(argv, mark):
@@ -1817,7 +1989,7 @@ def mask_secret_options(text, mark):
 
 def redact(text):
     text = mask_secret_options(text, "REDACTED")
-    text = RE_USEROPT.sub(r"\1REDACTED", text)
+    text = mask_user_options(text, "REDACTED")
     text = RE_USERINFO.sub(r"\1REDACTED@", text)
     # a value already masked (by the option pass above, or in the log itself) stays as it is
     return RE_SECRETS.sub(lambda m: m.group(0) if _PLACEHOLDER.fullmatch(m.group(3).strip("\"'"))

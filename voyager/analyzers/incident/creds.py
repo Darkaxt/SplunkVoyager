@@ -253,7 +253,6 @@ _USER_FIELD = re.compile(
     r"""(?:user(?:_?name)?|login|account|principal(?:_?id)?|upn|actor|email)["']?\s*[=:]\s*["']?"""
     r"""((?:(?!\\+(?:[rnt"']|u00(?:26|22|27|20|3[ce]|0[ad]|09)))[^\s"'`&,;{}\[\]()<>])+)"""
 )
-_OPT = re.compile(r"""^(?:-u|--user)(?:\s+|=|\\?["']?,\s*)\\?['"]?""")
 _ESC_BREAK = re.compile(r"\\+(?:[rnt]|u00(?:26|22|27|20|3[ce]|0[ad]|09))", re.I)
 _NON_ACCOUNTS = frozenset({
     "pass", "passwd", "password", "pwd", "secret", "token", "key", "apikey", "api_key", "auth",
@@ -362,10 +361,8 @@ def collect(text):
 
     for m in _inc._KEY.finditer(text):
         add(m.start(), m.end(), (m.group(1) + m.group(2) + m.group(3)).strip(), "", "private key block", clean=False)
-    for m in pivot_graph.RE_USEROPT.finditer(text):
-        opt = m.group(1)
-        add(m.start(2), m.end(2), m.group(2), _OPT.sub("", opt).rstrip(":"),
-            ("--user" if opt.startswith("--") else "-u") + " option")
+    for a, b, user, secret, flag in pivot_graph.user_option_spans(text):
+        add(a, b, secret, user, flag + " option")
     for m in pivot_graph.RE_USERINFO.finditer(text):
         user, _, pw = m.group(2).partition(":")
         if pw:

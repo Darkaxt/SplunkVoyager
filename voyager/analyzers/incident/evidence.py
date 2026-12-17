@@ -49,7 +49,7 @@ def mask(text):
 
     text = pivot_graph.mask_secret_options(text, "****")
     text = fields.protect(text, _SECRET)
-    text = pivot_graph.RE_USEROPT.sub(lambda m: m.group(1) + "****", text)
+    text = pivot_graph.mask_user_options(text, "****")
     text = pivot_graph.redact(text)
     text = _KEY.sub(lambda m: f"{m.group(1)} [key material removed] {m.group(3)}".rstrip(), text)
     text = _KRB5_HASH.sub(lambda m: f"{m.group(1)}[ticket hash removed]", text)

@@ -955,6 +955,138 @@ class LinuxModuleTests(_LinuxCase):
         self.assertEqual(stored_nodes[16], stored_nodes[64], stored_nodes)
         self.assertEqual(stored_nodes[64], stored_nodes[192], stored_nodes)
 
+    def test_a1_round4_shlex_user_option_all_markers_and_creds_collect(self):
+        import re
+        from voyager import pivot_graph
+        from voyager.analyzers.incident import creds as cr
+
+        # Single shared span function; old regex wrapper deleted
+        self.assertTrue(callable(getattr(pivot_graph, "user_option_spans", None)))
+        self.assertFalse(hasattr(pivot_graph, "RE_USEROPT"))
+
+        # Direct creds.collect verification for all -u/--user markers + uid:gid & full-placeholder exemptions
+        sudo_pfx = "2026-12-10T10:00:05Z exec.example.net sudo: alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND="
+        useropt_cases = (
+            ("MarkerJ", r'example -u alice:part\MarkerJ', r"part\MarkerJ", "-u option"),
+            ("MarkerK", 'example -u "alice:part MarkerK"', "part MarkerK", "-u option"),
+            ("MarkerM", 'example -u alice:"part MarkerM"', "part MarkerM", "-u option"),
+            ("MarkerN", "example --user=alice:'part MarkerN'", "part MarkerN", "--user option"),
+            ("MarkerP", "example -u alice:part,MarkerP", "part,MarkerP", "-u option"),
+            ("MarkerQ", "example -u alice:****MarkerQ", "****MarkerQ", "-u option"),
+        )
+        for marker, cmd, want_val, want_field in useropt_cases:
+            got = cr.collect(sudo_pfx + cmd)
+            self.assertTrue(
+                any(r["value"] == want_val and r["account"] == "alice" and r["field"] == want_field for r in got),
+                f"{marker} missing from creds.collect: {got}",
+            )
+        # Coalesced JSON ARGV MarkerF also collected by creds.collect
+        coal_f = json.loads(RECORDS["coalesced"])
+        coal_f["ID"] = "1772694102.012:83"
+        coal_f["EXECVE"]["ARGV"] = ["example", "-u", "alice:MarkerF"]
+        coal_f_raw = json.dumps(coal_f, separators=(",", ":"))
+        got_f = cr.collect(coal_f_raw)
+        self.assertTrue(
+            any(r["value"] == "MarkerF" and r["account"] == "alice" and r["field"] == "-u option" for r in got_f),
+            f"MarkerF missing from creds.collect: {got_f}",
+        )
+        # Numeric uid:gid and full placeholders stay exempt
+        for exempt in ("example -u 1000:1000", 'example -u "1000:1000"', "example -u alice:****", "example -u alice:REDACTED"):
+            self.assertEqual(cr.collect(exempt), [], exempt)
+            self.assertEqual(pivot_graph.mask_user_options(exempt, "****"), exempt, exempt)
+
+        # Build all 9 marker events (D, E, F, J, K, M, N, P, Q) + uid:gid control across plain, url, base64
+        cron_d = "2026-12-10T10:00:01Z exec.example.net CRON[901]: (alice) CMD (example --token --password MarkerD)"
+        coal_e = json.loads(RECORDS["coalesced"])
+        coal_e["ID"] = "1772694101.012:82"
+        coal_e["EXECVE"]["ARGV"] = ["example", "--password=multi MarkerE", "ok"]
+        coal_e_raw = json.dumps(coal_e, separators=(",", ":"))
+        uid_line = sudo_pfx + "chown -u 1000:1000 /tmp/file"
+        all_markers = ("MarkerD", "MarkerE", "MarkerF", "MarkerJ", "MarkerK", "MarkerM", "MarkerN", "MarkerP", "MarkerQ")
+
+        for form in FORMS:
+            with self.subTest(form=form):
+                self.setUp()
+                rows = [
+                    ev(cron_d, dt=0, st="corp:auth", form=form),
+                    ev(coal_e_raw, dt=1, st="corp:audit", form=form),
+                    ev(coal_f_raw, dt=2, st="corp:audit", form=form),
+                    ev(uid_line, dt=3, st="corp:auth", form=form),
+                ] + [
+                    ev(sudo_pfx + cmd, dt=4 + i, st="corp:auth", form=form)
+                    for i, (_, cmd, _, _) in enumerate(useropt_cases)
+                ]
+                self.pull(rows)
+                out, md = self.report_out()
+                obs_dump = json.dumps([o["body"] for o in self.mod.observations(self.ed)])
+                fs = self.mod.findings(self.ed)
+                fs_dump = json.dumps(fs)
+                non_k = "\n".join(ln for ln in md.splitlines() if not re.match(r"^\|\s*K\d+\b", ln))
+                xlsx = out / "incident_events.xlsx"
+                self.assertTrue(xlsx.exists(), f"workbook missing for {form}")
+                with zipfile.ZipFile(xlsx) as zf:
+                    xml_all = "\n".join(zf.read(n).decode("utf-8", "replace") for n in zf.namelist() if n.endswith(".xml"))
+                for marker in all_markers:
+                    self.assertNotIn(marker, obs_dump, f"{marker} leaked in observations ({form})")
+                    self.assertNotIn(marker, fs_dump, f"{marker} leaked in findings ({form})")
+                    self.assertNotIn(marker, non_k, f"{marker} leaked in Markdown outside K ({form})")
+                    self.assertNotIn(marker, xml_all, f"{marker} leaked in XLSX XML ({form})")
+                self.assertTrue(any("1000:1000" in f["detail"] for f in fs), fs)
+
+    def test_a2_round4_sudo_and_cron_user_start_end_never_open_or_close_login_session(self):
+        def exec_rows(serial, ts_str, dt_off):
+            return [
+                ev(RECORDS["syscall"].replace("1772694100.012:81", f"{ts_str}:{serial}").replace("items=1", "items=0"), dt=dt_off),
+                ev(f"node=exec.example.net type=EOE msg=audit({ts_str}:{serial}):", dt=dt_off),
+            ]
+
+        ssh_login = ('node=exec.example.net type=USER_LOGIN msg=audit(1772694080.000:70): pid=400 uid=0 auid=1001 '
+                     'ses=7 msg=\'op=login acct="alice" exe="/usr/sbin/sshd" addr=203.0.113.17 terminal=ssh res=success\' '
+                     'AUID="alice"')
+        sudo_start = ('node=exec.example.net type=USER_START msg=audit(1772694090.000:71): pid=410 uid=0 auid=1001 '
+                      'ses=7 msg=\'op=PAM:session_open acct="root" exe="/usr/bin/sudo" addr=192.0.2.5 terminal=pts/0 res=success\' '
+                      'AUID="alice"')
+        sudo_end = ('node=exec.example.net type=USER_END msg=audit(1772694095.000:72): pid=410 uid=0 auid=1001 '
+                    'ses=7 msg=\'op=PAM:session_close acct="root" exe="/usr/bin/sudo" addr=? terminal=pts/0 res=success\' '
+                    'AUID="alice"')
+        cron_start = ('node=exec.example.net type=USER_START msg=audit(1772694091.000:73): pid=411 uid=0 auid=1001 '
+                      'ses=7 msg=\'op=PAM:session_open acct="alice" exe="/usr/sbin/cron" addr=192.0.2.9 terminal=cron res=success\' '
+                      'AUID="alice"')
+        cron_end = ('node=exec.example.net type=USER_END msg=audit(1772694096.000:74): pid=411 uid=0 auid=1001 '
+                    'ses=7 msg=\'op=PAM:session_close acct="alice" exe="/usr/sbin/cron" addr=? terminal=cron res=success\' '
+                    'AUID="alice"')
+
+        # (a) sudo USER_START alone with addr=192.0.2.5 must NOT become execution origin
+        self.pull([ev(sudo_start, dt=-10), *exec_rows(81, "1772694100.012", 0)])
+        f_solo = [f for f in self.mod.findings(self.ed) if f["rule"] == "linux.exec"]
+        self.assertEqual(len(f_solo), 1)
+        self.assertEqual(f_solo[0]["addresses"], [])
+        self.assertNotIn("192.0.2.5", f_solo[0]["detail"])
+
+        # (b) sudo USER_START (addr=192.0.2.5) + sudo USER_END (addr=?) + cron USER_START/END must neither
+        #     overwrite nor remove the real SSH USER_LOGIN origin (203.0.113.17)
+        self.setUp()
+        self.pull([
+            ev(ssh_login, dt=-20), ev(sudo_start, dt=-10), ev(cron_start, dt=-9),
+            ev(sudo_end, dt=-5), ev(cron_end, dt=-4),
+            *exec_rows(81, "1772694100.012", 0),
+        ])
+        f_keep = [f for f in self.mod.findings(self.ed) if f["rule"] == "linux.exec"]
+        self.assertEqual(len(f_keep), 1)
+        self.assertEqual(f_keep[0]["addresses"], ["203.0.113.17"])
+        self.assertNotIn("192.0.2.5", f_keep[0]["detail"])
+        self.assertNotIn("192.0.2.9", f_keep[0]["detail"])
+
+        # (c) Real SSH USER_END still closes the SSH origin
+        self.setUp()
+        ssh_end = ('node=exec.example.net type=USER_END msg=audit(1772694095.000:75): pid=400 uid=0 auid=1001 '
+                   'ses=7 msg=\'op=PAM:session_close acct="alice" exe="/usr/sbin/sshd" addr=? terminal=ssh res=success\' '
+                   'AUID="alice"')
+        self.pull([ev(ssh_login, dt=-20), ev(ssh_end, dt=-5), *exec_rows(81, "1772694100.012", 0)])
+        f_closed = [f for f in self.mod.findings(self.ed) if f["rule"] == "linux.exec"]
+        self.assertEqual(len(f_closed), 1)
+        self.assertEqual(f_closed[0]["addresses"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
