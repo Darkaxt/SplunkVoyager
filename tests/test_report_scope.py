@@ -166,12 +166,19 @@ class ScopedRegeneration(unittest.TestCase):
                  *([("INSERT INTO an_win VALUES ('actions', 'r1', 1, ?)", (ver,))] if ver is not None else []))
         return d
 
-    def test_version_97_regenerates_windows_cases_legacy_pulls_and_retained_explicit_events_only(self):
-        """R8 (#160, A7): the top-up's wording reaches the Kerberos command coverage (Windows records, and a
-        retained explicit-credential (4648) sample the families never tagged, while the actions module has not
-        measured a committed window under its current selection) and the coverage reasons of an earlier version's
-        pulls (run_parsers with no window records). A Unix/HTTP case whose samples hold other records keeps its
-        report."""
+    def test_version_97_wording_alone_keeps_a_windows_case_current(self):
+        """Manager (fix-report-repeat): v96 to v97 changes wording only for a Windows case with no legacy pull and no
+        retained explicit-credential sample: its report stays current, nothing regenerates."""
+        make_case(self.root, "case-windows", ["windows"], stored=96)
+        self.version(97, {97: SCOPE[97]})
+        self.assertEqual(self.background(), [])
+        self.assertEqual(self.opened("case-windows"), ([], True))
+
+    def test_version_97_regenerates_legacy_pulls_and_retained_explicit_events_only(self):
+        """R8 (#160, A7): only a real evidence change regenerates: a retained explicit-credential (4648) sample the
+        families never tagged, while the actions module has not measured a committed window under its current
+        selection, and an earlier version's pulls (run_parsers with no window records). A Windows case, or a
+        Unix/HTTP case whose samples hold other records, keeps its report."""
         import base64
         make_case(self.root, "case-windows", ["windows"], stored=96)
         make_case(self.root, "case-plain", ["mail"], stored=96)
@@ -191,8 +198,8 @@ class ScopedRegeneration(unittest.TestCase):
                  "INSERT INTO run_parsers VALUES ('r1', '{}', 0)")                  # its windows are recorded
         self.version(97, {97: SCOPE[97]})
         self.assertEqual(self.background(), ["case-explicit", "case-explicit-encoded", "case-explicit-unmeasured",
-                                             "case-legacy", "case-windows"])
-        for slug in ("case-plain", "case-unix-http", "case-explicit-measured", "case-measured"):
+                                             "case-legacy"])
+        for slug in ("case-windows", "case-plain", "case-unix-http", "case-explicit-measured", "case-measured"):
             self.assertEqual(self.opened(slug), ([], True), slug)
 
     def test_the_explicit_fallback_is_read_only_when_needed_and_unknown_refreshes(self):
@@ -211,8 +218,7 @@ class ScopedRegeneration(unittest.TestCase):
     def test_the_legacy_and_explicit_facts_and_their_span(self):
         self.assertEqual(VERSION, 97)
         self.assertEqual(report_scope.span(96, 97, SCOPE),
-                         {"families": {"windows"}, "network": False, "unread": False, "legacy": True,
-                          "explicit": True})
+                         {"families": set(), "network": False, "unread": False, "legacy": True, "explicit": True})
         self.assertTrue(report_scope.valid({"legacy": True}))
         self.assertTrue(report_scope.valid({"explicit": True}))
         self.assertFalse(report_scope.valid({"legacy": "yes"}))
