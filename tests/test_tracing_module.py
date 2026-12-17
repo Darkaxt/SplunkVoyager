@@ -123,12 +123,17 @@ class TracingModuleTests(_TracingCase):
         self.assertIn("unobserved", self.cov_line(md))
 
     def test_three_tier_proxy_app_backend_all_three_forms_latency_failure_and_missing_parent(self):
-        # 1) Pull all 3 encodings of checked-in proxy, app, backend -> ONE merged chain with 9 proof refs!
+        # 1) Pull all 3 encodings of explicit-causality proxy -> app -> backend (local span_id + explicit parent_span_id)
+        proxy_causal = RECORDS["proxy"] + f" trace_id={TRACE_A} span_id=00f067aa0ba902b7"
+        app_causal = json.loads(RECORDS["app"])
+        backend_causal = json.loads(RECORDS["backend"])
+        backend_causal["parent_span_id"] = "00f067aa0ba902b8"
+
         rows = []
         for form in FORMS:
-            rows.append(ev(RECORDS["proxy"], dt=0, form=form, st="web:access", host="edge.example.net"))
-            rows.append(ev(RECORDS["app"], dt=0, form=form, st="app:items", host="app.example.net"))
-            rows.append(ev(RECORDS["backend"], dt=0, form=form, st="db:backend", host="store.example.net"))
+            rows.append(ev(proxy_causal, dt=0, form=form, st="web:access", host="edge.example.net"))
+            rows.append(ev(app_causal, dt=0, form=form, st="app:items", host="app.example.net"))
+            rows.append(ev(backend_causal, dt=0, form=form, st="db:backend", host="store.example.net"))
         self.pull(rows)
         obs = list(self.mod.observations(self.ed))
         self.assertEqual(len(obs), 9)
@@ -160,13 +165,12 @@ class TracingModuleTests(_TracingCase):
         self.assertIn(("edge", "called", "items"), called)
         self.assertIn(("items", "called", "backend"), called)
 
-        # 2) Failing backend tier -> tracing.failure, outcome == "failure", names first failing tier
+        # 2) Failing backend tier -> tracing.failure, outcome == "failure", names failing tier
         self.setUp()
-        bad_backend = json.loads(RECORDS["backend"])
-        bad_backend["event"]["outcome"] = "failure"
+        bad_backend = dict(backend_causal, event={"duration": 5000000, "outcome": "failure"})
         self.pull([
-            ev(RECORDS["proxy"], dt=0, st="web:access", host="edge.example.net"),
-            ev(RECORDS["app"], dt=0, st="app:items", host="app.example.net"),
+            ev(proxy_causal, dt=0, st="web:access", host="edge.example.net"),
+            ev(app_causal, dt=0, st="app:items", host="app.example.net"),
             ev(bad_backend, dt=0, st="db:backend", host="store.example.net"),
         ])
         fs_err = self.mod.findings(self.ed)
@@ -178,8 +182,8 @@ class TracingModuleTests(_TracingCase):
         # 3) Missing middle tier (proxy + backend only): names missing parent span, never says "rebuild", no false edge
         self.setUp()
         self.pull([
-            ev(RECORDS["proxy"], dt=0, st="web:access", host="edge.example.net"),
-            ev(RECORDS["backend"], dt=0, st="db:backend", host="store.example.net"),
+            ev(proxy_causal, dt=0, st="web:access", host="edge.example.net"),
+            ev(backend_causal, dt=0, st="db:backend", host="store.example.net"),
         ])
         fs_gap = self.mod.findings(self.ed)
         self.assertEqual(len(fs_gap), 1)
@@ -324,6 +328,139 @@ class TracingModuleTests(_TracingCase):
                            dt=i * 2 + 1, st="app:svc"))
         self.pull(rows)
         self.assertEqual(len([f for f in self.mod.findings(self.ed) if f["rule"] == "tracing.chain"]), 30)
+
+    def test_r2_a1_explicit_local_span_owner_explicit_parent_and_cycle_rejection(self):
+        # A1 (#114): remote_span_id is NOT a local owner, transaction_id is NOT a parent -> zero called edges
+        self.pull([
+            ev(RECORDS["proxy"], dt=0, st="web:access", host="edge.example.net"),
+            ev(RECORDS["app"], dt=0, st="app:items", host="app.example.net"),
+            ev(RECORDS["backend"], dt=0, st="db:backend", host="store.example.net"),
+        ])
+        self.assertEqual(self.mod.facts(self.ed), ([], []))
+
+        # Two-span cycle across two tiers must NEVER emit called edges
+        self.setUp()
+        c1 = {"time": "2026-03-05T07:04:00Z", "level": "INFO", "service": {"name": "svc-a"}, "message": "ok",
+              "trace_id": TRACE_A, "span_id": "0000000000000001", "parent_span_id": "0000000000000002"}
+        c2 = {"time": "2026-03-05T07:04:01Z", "level": "INFO", "service": {"name": "svc-b"}, "message": "ok",
+              "trace_id": TRACE_A, "span_id": "0000000000000002", "parent_span_id": "0000000000000001"}
+        self.pull([ev(c1, dt=0, st="app:a"), ev(c2, dt=1, st="app:b")])
+        self.assertEqual(self.mod.facts(self.ed), ([], []))
+
+    def test_r2_a2_shared_context_vs_causal_edges_and_sibling_branches(self):
+        # A2 (#115): zero causal edges (opaque request_id only) -> shared context wording, NEVER "->"
+        u1 = {"time": "2026-03-05T07:04:00Z", "level": "INFO", "service": {"name": "edge"}, "message": "ok",
+              "request_id": "req-shared-1", "status": 200}
+        u2 = {"time": "2026-03-05T07:04:01Z", "level": "ERROR", "service": {"name": "worker"}, "message": "err",
+              "request_id": "req-shared-1", "status": 500}
+        self.pull([ev(u1, dt=0, st="app:edge"), ev(u2, dt=1, st="app:worker")])
+        fs = self.mod.findings(self.ed)
+        self.assertEqual(len(fs), 1)
+        self.assertNotIn("->", fs[0]["title"])
+        self.assertIn("shared", fs[0]["title"].lower())
+        self.assertEqual(self.mod.facts(self.ed), ([], []))
+
+        # Sibling branches: edge -> billing and edge -> items must render as branches, NEVER billing -> items
+        self.setUp()
+        root = {"time": "2026-03-05T07:04:00.000Z", "level": "INFO", "service": {"name": "edge"}, "message": "ok",
+                "trace_id": TRACE_A, "span_id": "0000000000000001", "status": 200}
+        b_bill = {"time": "2026-03-05T07:04:00.010Z", "level": "INFO", "service": {"name": "billing"}, "message": "ok",
+                  "trace_id": TRACE_A, "span_id": "0000000000000002", "parent_span_id": "0000000000000001", "status": 200}
+        b_items = {"time": "2026-03-05T07:04:00.020Z", "level": "INFO", "service": {"name": "items"}, "message": "ok",
+                   "trace_id": TRACE_A, "span_id": "0000000000000003", "parent_span_id": "0000000000000001", "status": 200}
+        self.pull([ev(root, dt=0, st="app:edge"), ev(b_bill, dt=0, st="app:billing"), ev(b_items, dt=0, st="app:items")])
+        fs_b = self.mod.findings(self.ed)
+        self.assertEqual(len(fs_b), 1)
+        self.assertNotIn("billing -> items", fs_b[0]["title"])
+        self.assertNotIn("items -> billing", fs_b[0]["title"])
+        self.assertIn("edge -> [billing, items]", fs_b[0]["title"])
+        _, rels = self.mod.facts(self.ed)
+        called = {(r["source"], r["kind"], r["target"]) for r in rels}
+        self.assertEqual(called, {("edge", "called", "billing"), ("edge", "called", "items")})
+
+    def test_r2_a3_prefilter_accepts_dotted_and_nested_trace_and_http_request_ids(self):
+        # A3 (#116): trace.id, http.request.id, and nested http/request/id must pass prefilter in plain/URL/Base64
+        r_trace_dot = {"time": "2026-03-05T07:04:00Z", "level": "INFO", "service": {"name": "s1"}, "message": "ok",
+                       "trace.id": TRACE_A, "span.id": "0000000000000001"}
+        r_http_dot = {"time": "2026-03-05T07:04:01Z", "level": "INFO", "service": {"name": "s2"}, "message": "ok",
+                      "http.request.id": "req-dot-9"}
+        r_http_nested = {"time": "2026-03-05T07:04:02Z", "level": "INFO", "service": {"name": "s3"}, "message": "ok",
+                         "http": {"request": {"id": "req-dot-9"}}}
+        for form in FORMS:
+            with self.subTest(form=form):
+                self.setUp()
+                self.pull([
+                    ev(r_trace_dot, dt=0, form=form, st="app:1"),
+                    ev(r_http_dot, dt=1, form=form, st="app:2"),
+                    ev(r_http_nested, dt=2, form=form, st="app:3"),
+                ])
+                obs = list(self.mod.observations(self.ed))
+                self.assertEqual(len(obs), 3, f"expected 3 observations in {form}, got {len(obs)}")
+
+    def test_r2_a4_conservative_conflict_resolution_and_timestamp_failure_order(self):
+        # A4 (#117): 1) 503 with success=true -> failure (5xx is ALWAYS failure, never success)
+        s503 = {"time": "2026-03-05T07:04:00.050Z", "level": "INFO", "service": {"name": "edge"}, "message": "done",
+                "trace_id": TRACE_A, "span_id": "0000000000000001", "status": 503, "success": True}
+        s200 = {"time": "2026-03-05T07:04:00.010Z", "level": "INFO", "service": {"name": "backend"}, "message": "done",
+                "trace_id": TRACE_A, "span_id": "0000000000000002", "parent_span_id": "0000000000000001", "status": 200}
+        self.pull([ev(s503, dt=0, st="app:edge"), ev(s200, dt=0, st="app:backend")])
+        fs_503 = self.mod.findings(self.ed)
+        self.assertEqual(len(fs_503), 1)
+        self.assertEqual(fs_503[0]["rule"], "tracing.failure")
+        self.assertEqual(fs_503[0]["outcome"], "failure")
+
+        # 2) Non-5xx conflict (status=200 + outcome=failure) -> unclear, NEVER success
+        self.setUp()
+        c_edge = {"time": "2026-03-05T07:04:00.000Z", "level": "INFO", "service": {"name": "edge"}, "message": "done",
+                  "trace_id": TRACE_A, "span_id": "0000000000000001", "status": 200, "outcome": "failure"}
+        c_back = {"time": "2026-03-05T07:04:00.010Z", "level": "INFO", "service": {"name": "backend"}, "message": "done",
+                  "trace_id": TRACE_A, "span_id": "0000000000000002", "parent_span_id": "0000000000000001", "status": 200}
+        self.pull([ev(c_edge, dt=0, st="app:edge"), ev(c_back, dt=0, st="app:backend")])
+        fs_conf = self.mod.findings(self.ed)
+        self.assertEqual(len(fs_conf), 1)
+        self.assertEqual(fs_conf[0]["outcome"], "unclear")
+
+        # 3) Two failing tiers: child fails EARLIER (0.010Z) than upstream parent (0.050Z) -> pick child by timestamp!
+        self.setUp()
+        up_late = {"time": "2026-03-05T07:04:00.050Z", "level": "ERROR", "service": {"name": "edge"}, "message": "502",
+                   "trace_id": TRACE_A, "span_id": "0000000000000001", "status": 502}
+        ch_early = {"time": "2026-03-05T07:04:00.010Z", "level": "ERROR", "service": {"name": "backend"}, "message": "500",
+                    "trace_id": TRACE_A, "span_id": "0000000000000002", "parent_span_id": "0000000000000001", "status": 500}
+        self.pull([ev(up_late, dt=0, st="app:edge"), ev(ch_early, dt=0, st="app:backend")])
+        fs_ts = self.mod.findings(self.ed)
+        self.assertEqual(len(fs_ts), 1)
+        self.assertIn("failed at backend", fs_ts[0]["title"].lower())
+
+        # 4) Tied earliest failure timestamps -> first failing tier is unknown (never inferred from call order!)
+        self.setUp()
+        up_tie = dict(up_late, time="2026-03-05T07:04:00.010Z")
+        self.pull([ev(up_tie, dt=0, st="app:edge"), ev(ch_early, dt=0, st="app:backend")])
+        fs_tie = self.mod.findings(self.ed)
+        self.assertEqual(len(fs_tie), 1)
+        self.assertIn("unknown", fs_tie[0]["title"].lower())
+        self.assertNotIn("failed at edge", fs_tie[0]["title"].lower())
+
+    def test_r2_a5_fanout_topological_sort_uses_heap_not_quadratic(self):
+        # A5 (#118): 2000-node fan-out must scale near-linearly (heapq, not O(N^2) sort inside loop)
+        import time
+        from voyager.analyzers.tracing import _order_and_link
+
+        def make_fanout(k):
+            hops = [{"t": float(k), "tier": "root", "span_id": "0000000000000001",
+                     "parent_span_id": None, "rec": "r0", "occ": 0}]
+            for i in range(1, k):
+                hops.append({"t": float(k - i), "tier": f"c{i}", "span_id": f"{i + 1:016x}",
+                             "parent_span_id": "0000000000000001", "rec": f"r{i}", "occ": 0})
+            return hops
+
+        hops2000 = make_fanout(2000)
+        t0 = time.perf_counter()
+        ordered, edges, missing = _order_and_link(hops2000)
+        dt = time.perf_counter() - t0
+        self.assertEqual(len(ordered), 2000)
+        self.assertEqual(len(edges), 1999)
+        self.assertEqual(missing, [])
+        self.assertLess(dt, 0.05, f"2000-node fan-out took {dt:.3f}s (expected < 0.05s with heapq)")
 
 
 if __name__ == "__main__":

@@ -19,6 +19,7 @@ elastic/integrations 3b8ed43).
 from __future__ import annotations
 
 import hashlib
+import heapq
 import ipaddress
 import json
 import re
@@ -37,27 +38,31 @@ from voyager.families.trace_ids import read_trace_ids
 
 _SEP = "\x1f"
 
-# Strict inline prefilter & unread_hint: ONLY records carrying a W3C traceparent, B3 single/multi header,
-# or explicit trace_id / trace.id / request_id / X-Request-ID / correlation_id / X-Correlation-ID / transaction_id.
-SHAPE = "|".join((
+# Strict inline prefilter & unread_hint (A3 #116): matches every trace, B3, request and correlation key that
+# trace_ids.read_trace_ids reads (including dotted trace.id, http.request.id and nested trace/id, http/request/id),
+# case-insensitively across plain, URL and Base64 via Analyzer.may_keep's shared decoder.
+SHAPE = "(?i)(?:" + "|".join((
     r"\btraceparent\b\s*[:=]",
     r'\\?"traceparent\\?"\s*:',
     r"\bx-b3-(?:traceid|spanid)\b\s*[:=]",
     r'\\?"x-b3-(?:traceid|spanid)\\?"\s*:',
     r"(?:^|[\s,{])(?:\\?[\"'])?b3(?:\\?[\"'])?\s*[:=]\s*(?:\\?[\"'])?[0-9a-fA-F]{16}",
-    r"\b(?:trace_id|trace\.id|request_id|x-request-id|correlation_id|x-correlation-id|transaction_id|transaction\.id)\b\s*[:=]",
-    r'\\?"(?:trace_id|trace|request_id|x-request-id|correlation_id|x-correlation-id|transaction_id|transaction)\\?"\s*:',
-))
+    r"\b(?:trace_id|trace\.id|request_id|x-request-id|http\.request\.id|correlation_id|x-correlation-id)\b\s*[:=]",
+    r'\\?"(?:trace_id|trace\.id|request_id|x-request-id|http\.request\.id|correlation_id|x-correlation-id)\\?"\s*:',
+    r'^(?s:(?=.*\\?"trace\\?"\s*:\s*\{)(?=.*\\?"id\\?"\s*:))',
+    r'^(?s:(?=.*\\?"http\\?"\s*:\s*\{)(?=.*\\?"request\\?"\s*:\s*\{)(?=.*\\?"id\\?"\s*:))',
+)) + ")"
 
 _KV_META_RE = re.compile(
-    r"""(?<![\w.-])(peer|upstream|upstream_addr|duration_ms|latency_ms|request_time|rt|urt|service|tier|operation|outcome|status|tenant|env|environment)\s*=\s*(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s,;\]\)]+))""",
+    r"""(?<![\w.-])(peer|upstream|upstream_addr|duration_ms|latency_ms|request_time|rt|urt|service|tier|operation|outcome|result|status|success|ok|failed|error|tenant|env|environment)\s*=\s*(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s,;\]\)]+))""",
     re.I,
 )
 _OUTCOME_MAP = {
     "success": "success", "succeeded": "success", "ok": "success", "allow": "success", "allowed": "success",
+    "true": "success",
     "failure": "failure", "failed": "failure", "fail": "failure", "denied": "failure", "deny": "failure",
-    "error": "failure", "timeout": "failure",
-    "partial": "partial",
+    "error": "failure", "timeout": "failure", "false": "failure",
+    "partial": "partial", "unclear": "unclear",
 }
 _WRAPPER_KEYS = frozenset({"metadata", "meta", "wrapper", "envelope", "collector", "ingest", "agent"})
 
@@ -112,6 +117,18 @@ def _extract_meta(r, text: str) -> dict:
     payload, head = envelope(text)
     payload_s = payload.strip()
     meta: dict = {}
+    signals: set[str] = set()
+    is_5xx = False
+
+    def add_bool(val, *, true_out="success", false_out="failure"):
+        if isinstance(val, bool):
+            signals.add(true_out if val else false_out)
+        elif isinstance(val, str):
+            low = val.strip().lower()
+            if low == "true":
+                signals.add(true_out)
+            elif low == "false":
+                signals.add(false_out)
 
     if payload_s.startswith("{"):
         try:
@@ -120,6 +137,7 @@ def _extract_meta(r, text: str) -> dict:
             obj = None
         if isinstance(obj, dict):
             flat: dict = {}
+            bools: dict[str, bool] = {}
 
             def walk(node: dict, prefix: str, depth: int):
                 if depth > 3:
@@ -131,7 +149,9 @@ def _extract_meta(r, text: str) -> dict:
                     path = f"{prefix}.{kl}" if prefix else kl
                     if isinstance(v, dict):
                         walk(v, path, depth + 1)
-                    elif isinstance(v, (str, int, float)) and not isinstance(v, bool):
+                    elif isinstance(v, bool):
+                        bools.setdefault(path, v)
+                    elif isinstance(v, (str, int, float)):
                         flat.setdefault(path, v)
 
             walk(obj, "", 0)
@@ -150,9 +170,19 @@ def _extract_meta(r, text: str) -> dict:
             st_raw = flat.get("status") if "status" in flat else flat.get("http.response.status_code")
             if st_raw is not None and str(st_raw).strip().isdigit():
                 meta["status"] = int(str(st_raw).strip())
-            out_raw = _str(flat.get("event.outcome")) or _str(flat.get("outcome"))
-            if out_raw and (mapped := _OUTCOME_MAP.get(out_raw.lower())):
-                meta["outcome"] = mapped
+            for ok_key in ("event.outcome", "outcome", "result"):
+                if (out_raw := _str(flat.get(ok_key))) and (mapped := _OUTCOME_MAP.get(out_raw.lower())):
+                    signals.add(mapped)
+            for bk in ("success", "ok", "event.success"):
+                if bk in bools:
+                    add_bool(bools[bk])
+                elif bk in flat:
+                    add_bool(flat[bk])
+            for fk in ("failed", "is_error"):
+                if fk in bools:
+                    add_bool(bools[fk], true_out="failure", false_out="success")
+            if _str(flat.get("error")) or _str(flat.get("error.message")) or _str(flat.get("error.code")):
+                signals.add("failure")
             for key, div in (("duration_ms", 1.0), ("latency_ms", 1.0), ("request_time", 0.001),
                              ("event.duration", 1_000_000.0)):
                 if (d := _num_ms(flat.get(key), div)) is not None:
@@ -174,8 +204,16 @@ def _extract_meta(r, text: str) -> dict:
         meta["operation"] = _mask(kv.get("operation"))
         if (st_s := kv.get("status")) and st_s.isdigit():
             meta["status"] = int(st_s)
-        if (out_s := kv.get("outcome")) and (mapped := _OUTCOME_MAP.get(out_s.lower())):
-            meta["outcome"] = mapped
+        for ok_key in ("outcome", "result"):
+            if (out_s := kv.get(ok_key)) and (mapped := _OUTCOME_MAP.get(out_s.lower())):
+                signals.add(mapped)
+        for bk in ("success", "ok"):
+            if bk in kv:
+                add_bool(kv[bk])
+        if "failed" in kv:
+            add_bool(kv["failed"], true_out="failure", false_out="success")
+        if _str(kv.get("error")):
+            signals.add("failure")
         for key, div in (("duration_ms", 1.0), ("latency_ms", 1.0), ("request_time", 0.001),
                          ("rt", 0.001), ("urt", 0.001)):
             if (d := _num_ms(kv.get(key), div)) is not None:
@@ -195,13 +233,29 @@ def _extract_meta(r, text: str) -> dict:
     if not meta.get("tier"):
         meta["tier"] = _mask(f.get("component") or (head.get("program") if head else None)
                              or _str(r.get("st")).split(":")[-1] or _str(r.get("host")))
-    if "outcome" not in meta and "status" in meta:
+    # Conservative status/outcome conflict resolution (A4 #117): 5xx is ALWAYS failure; any non-5xx conflict is unclear.
+    if "status" in meta:
         code = meta["status"]
-        if 400 <= code <= 599:
-            meta["outcome"] = "failure"
+        if 500 <= code <= 599:
+            is_5xx = True
+            signals.add("failure")
+        elif 400 <= code <= 499:
+            signals.add("failure")
         elif 100 <= code < 400:
-            meta["outcome"] = "success"
-    if "outcome" not in meta:
+            signals.add("success")
+    if is_5xx:
+        meta["outcome"] = "failure"
+    elif "success" in signals and (signals - {"success"}):
+        meta["outcome"] = "unclear"
+    elif "failure" in signals:
+        meta["outcome"] = "failure"
+    elif "unclear" in signals:
+        meta["outcome"] = "unclear"
+    elif "partial" in signals:
+        meta["outcome"] = "partial"
+    elif "success" in signals:
+        meta["outcome"] = "success"
+    else:
         meta["outcome"] = "unknown"
     if not meta.get("native_time"):
         meta["native_time"] = _str(f.get("time"))
@@ -209,60 +263,116 @@ def _extract_meta(r, text: str) -> dict:
 
 
 def _order_and_link(hops: list[dict]):
-    """Order hops causally using positive span parent->child links (falling back to time/tier/rec for unlinked hops).
+    """Order hops causally using explicit local span ownership (`span_id`) and explicit parent evidence
+    (`parent_span_id`) ONLY (A1 #114), rejecting any cycle edges, using O(N log N) heapq sort (A5 #118).
     Returns (ordered_hops, causal_edges, missing_parents)."""
     n = len(hops)
     provider_by_span: dict[str, list[int]] = defaultdict(list)
     for i, h in enumerate(hops):
-        if h["span_id"]:
+        if h.get("span_id"):
             provider_by_span[h["span_id"]].append(i)
-        elif h["remote_span_id"]:
-            provider_by_span[h["remote_span_id"]].append(i)
+
+    parent_of: dict[int, int] = {}
+    missing_parents: list[tuple[str, str]] = []
+    seen_missing: set[tuple[str, str]] = set()
+
+    for child_i, h in enumerate(hops):
+        pref = h.get("parent_span_id")
+        if not pref or pref == h.get("span_id"):
+            continue
+        cands = [p for p in provider_by_span.get(pref, ()) if p != child_i]
+        if len(cands) == 1:
+            parent_of[child_i] = cands[0]
+        elif len(cands) == 0:
+            if (pref, h["tier"]) not in seen_missing:
+                seen_missing.add((pref, h["tier"]))
+                missing_parents.append((pref, h["tier"]))
+
+    # O(N) 3-color walk over parent pointers to detect cycles and exclude all cycle edges from causality.
+    state = [0] * n   # 0=unvisited, 1=visiting, 2=done
+    cycle_nodes: set[int] = set()
+    for start in range(n):
+        if state[start] != 0 or start not in parent_of:
+            continue
+        path: list[int] = []
+        pos_in_path: dict[int, int] = {}
+        cur = start
+        while cur is not None and state[cur] == 0:
+            state[cur] = 1
+            pos_in_path[cur] = len(path)
+            path.append(cur)
+            cur = parent_of.get(cur)
+        if cur is not None and state[cur] == 1:
+            cycle_nodes.update(path[pos_in_path[cur]:])
+        for node in path:
+            state[node] = 2
 
     adj: dict[int, list[int]] = defaultdict(list)
     indeg = [0] * n
     causal_edges: list[tuple[int, int]] = []
-    missing_parents: list[tuple[str, str]] = []
-    seen_edges: set[tuple[int, int]] = set()
-    seen_missing: set[tuple[str, str]] = set()
-
-    for child_i, h in enumerate(hops):
-        parent_refs = []
-        for field in ("parent_span_id", "remote_parent_span_id", "transaction_id"):
-            val = h.get(field)
-            if val and val != h.get("span_id") and val not in parent_refs:
-                parent_refs.append(val)
-        for pref in parent_refs:
-            cands = [p for p in provider_by_span.get(pref, ()) if p != child_i]
-            if len(cands) == 1:
-                p_i = cands[0]
-                if (p_i, child_i) not in seen_edges:
-                    seen_edges.add((p_i, child_i))
-                    adj[p_i].append(child_i)
-                    indeg[child_i] += 1
-                    causal_edges.append((p_i, child_i))
-            elif len(cands) == 0:
-                if (pref, h["tier"]) not in seen_missing:
-                    seen_missing.add((pref, h["tier"]))
-                    missing_parents.append((pref, h["tier"]))
+    for child_i, p_i in parent_of.items():
+        if p_i in cycle_nodes or child_i in cycle_nodes:
+            continue
+        adj[p_i].append(child_i)
+        indeg[child_i] += 1
+        causal_edges.append((p_i, child_i))
 
     def sort_key(i: int):
         h = hops[i]
-        return (h["t"], h["tier"], h["span_id"] or h["remote_span_id"] or "", h["rec"], h["occ"])
+        return (h["t"], h["tier"], h.get("span_id") or "", h["rec"], h["occ"])
 
-    ready = sorted((i for i in range(n) if indeg[i] == 0), key=sort_key)
+    heap = [(sort_key(i), i) for i in range(n) if indeg[i] == 0]
+    heapq.heapify(heap)
     order: list[int] = []
-    while ready:
-        cur = ready.pop(0)
+    while heap:
+        _, cur = heapq.heappop(heap)
         order.append(cur)
         for nxt in adj.get(cur, ()):
             indeg[nxt] -= 1
             if indeg[nxt] == 0:
-                ready.append(nxt)
-                ready.sort(key=sort_key)
+                heapq.heappush(heap, (sort_key(nxt), nxt))
     if len(order) < n:
-        order.extend(sorted((i for i in range(n) if i not in set(order)), key=sort_key))
+        seen_ord = set(order)
+        order.extend(sorted((i for i in range(n) if i not in seen_ord), key=sort_key))
     return [hops[i] for i in order], causal_edges, missing_parents
+
+
+def _format_topology(hops: list[dict], causal_edges: list[tuple[int, int]]) -> str:
+    """Render acyclic causal edges as a call graph (branches as `parent -> [b1, b2]`, never sibling -> sibling)
+    and separate any unlinked hops seen in the same trace (A2 #115)."""
+    if not causal_edges:
+        return ""
+    children: dict[int, list[int]] = defaultdict(list)
+    has_parent: set[int] = set()
+    involved: set[int] = set()
+    for p_i, c_i in causal_edges:
+        children[p_i].append(c_i)
+        has_parent.add(c_i)
+        involved.add(p_i)
+        involved.add(c_i)
+
+    def _node_key(i: int):
+        return (hops[i]["tier"], hops[i]["t"], hops[i].get("span_id") or "", hops[i]["rec"], hops[i]["occ"])
+
+    def _render(i: int) -> str:
+        tier = hops[i]["tier"]
+        ch = sorted(children.get(i, ()), key=_node_key)
+        if not ch:
+            return tier
+        sub = [_render(c) for c in ch]
+        sub_dedup = list(dict.fromkeys(sub))
+        if len(sub_dedup) == 1:
+            return sub_dedup[0] if sub_dedup[0] == tier else f"{tier} -> {sub_dedup[0]}"
+        return f"{tier} -> [{', '.join(sub_dedup)}]"
+
+    roots = sorted((i for i in involved if i not in has_parent), key=_node_key)
+    parts = list(dict.fromkeys(_render(r) for r in roots))
+    topo = "; ".join(parts)
+    unlinked_tiers = sorted({hops[i]["tier"] for i in range(len(hops)) if i not in involved}
+                            - {hops[i]["tier"] for i in involved})
+    if unlinked_tiers:
+        topo += f"; also seen in same trace: {', '.join(unlinked_tiers)}"
+    return topo
 
 
 def _proof(what: str, hops: list[dict]):
@@ -366,7 +476,8 @@ class Tracing(Analyzer):
         return True
 
     def _collect_groups(self, entities_dir):
-        """Disk-backed bounded SQLite deduplication and cross-tier grouping (streaming, no caps)."""
+        """Disk-backed bounded SQLite deduplication and streaming cross-tier grouping (A5 #118: no caps, no
+        whole-table fetchall or Python sort over group keys)."""
         with tempfile.TemporaryDirectory(prefix="sv-tracing-join-") as tmpdir:
             db = sqlite3.connect(str(Path(tmpdir) / "join.db"))
             try:
@@ -374,11 +485,13 @@ class Tracing(Analyzer):
                     "CREATE TABLE hop(k TEXT PRIMARY KEY, t REAL, hop_json TEXT);"
                     "CREATE TABLE evt(k TEXT, eid BLOB, n INTEGER NOT NULL, PRIMARY KEY (k, eid));"
                     "CREATE TABLE prf(k TEXT, eid TEXT, ref TEXT, PRIMARY KEY (k, eid, ref));"
-                    "CREATE TABLE grp(gk TEXT, k TEXT, PRIMARY KEY (gk, k));"
+                    "CREATE TABLE grp(ns_rank INTEGER NOT NULL, gk TEXT NOT NULL, k TEXT NOT NULL, PRIMARY KEY (gk, k));"
                     "CREATE TABLE emitted(sig TEXT PRIMARY KEY);"
                     "CREATE TABLE opq_trace(ok TEXT, trace_id TEXT, PRIMARY KEY (ok, trace_id));"
-                    "CREATE TABLE opq_hop(ok TEXT, k TEXT, PRIMARY KEY (ok, k));"
-                    "CREATE INDEX grp_by_gk ON grp(gk);"
+                    "CREATE TABLE opq_hop(ok TEXT, ns_rank INTEGER NOT NULL, k TEXT, PRIMARY KEY (ok, k));"
+                    "CREATE TABLE ambig(ok TEXT PRIMARY KEY);"
+                    "CREATE TABLE opq_single(ok TEXT PRIMARY KEY, trace_id TEXT NOT NULL);"
+                    "CREATE INDEX grp_by_rank_gk ON grp(ns_rank, gk);"
                     "CREATE INDEX opq_hop_by_ok ON opq_hop(ok);"
                 )
                 any_rows = False
@@ -399,63 +512,69 @@ class Tracing(Analyzer):
                     boundary = f"{b.get('tenant') or ''}\x1f{b.get('env') or ''}"
                     if b.get("trace_id"):
                         gk = f"{boundary}\x1ftrace\x1f{b['trace_id']}"
-                        db.execute("INSERT OR IGNORE INTO grp(gk, k) VALUES (?,?)", (gk, k))
-                    for ns, val in (("request_id", b.get("request_id")), ("correlation_id", b.get("correlation_id"))):
+                        db.execute("INSERT OR IGNORE INTO grp(ns_rank, gk, k) VALUES (0,?,?)", (gk, k))
+                    for ns_rank, ns, val in (
+                        (1, "request_id", b.get("request_id")),
+                        (2, "correlation_id", b.get("correlation_id")),
+                    ):
                         if not val:
                             continue
                         ok = f"{boundary}\x1f{ns}\x1f{val}"
-                        db.execute("INSERT OR IGNORE INTO opq_hop(ok, k) VALUES (?,?)", (ok, k))
+                        db.execute("INSERT OR IGNORE INTO opq_hop(ok, ns_rank, k) VALUES (?,?,?)", (ok, ns_rank, k))
                         if b.get("trace_id"):
                             db.execute("INSERT OR IGNORE INTO opq_trace(ok, trace_id) VALUES (?,?)", (ok, b["trace_id"]))
 
                 if not any_rows:
                     return
 
+                db.execute(
+                    "INSERT INTO ambig(ok) SELECT ok FROM opq_trace GROUP BY ok HAVING count(DISTINCT trace_id) > 1"
+                )
+                db.execute(
+                    "INSERT INTO opq_single(ok, trace_id) "
+                    "SELECT ok, min(trace_id) FROM opq_trace GROUP BY ok HAVING count(DISTINCT trace_id) = 1"
+                )
+                # Merge unambiguous single-trace opaque IDs into their trace group, and zero-trace opaque IDs into grp.
+                wcur = db.cursor()
+                for ok, trace_id in db.execute("SELECT ok, trace_id FROM opq_single"):
+                    tenant, env, _, _ = ok.split("\x1f", 3)
+                    gk = f"{tenant}\x1f{env}\x1ftrace\x1f{trace_id}"
+                    wcur.execute(
+                        "INSERT OR IGNORE INTO grp(ns_rank, gk, k) SELECT 0, ?, k FROM opq_hop WHERE ok = ?",
+                        (gk, ok),
+                    )
+                wcur.execute(
+                    "INSERT OR IGNORE INTO grp(ns_rank, gk, k) "
+                    "SELECT h.ns_rank, h.ok, h.k FROM opq_hop h "
+                    "LEFT JOIN opq_trace t ON t.ok = h.ok WHERE t.ok IS NULL"
+                )
+
+                qcur = db.cursor()
+
                 def load_hops(keys_rows):
                     loaded = []
                     for (k,) in keys_rows:
-                        row = db.execute("SELECT hop_json FROM hop WHERE k = ?", (k,)).fetchone()
+                        row = qcur.execute("SELECT hop_json FROM hop WHERE k = ?", (k,)).fetchone()
                         if not row:
                             continue
                         base = json.loads(row[0])
-                        max_n = db.execute("SELECT max(n) FROM evt WHERE k = ?", (k,)).fetchone()[0] or 1
-                        refs = tuple(db.execute("SELECT eid, ref FROM prf WHERE k = ? ORDER BY eid, ref", (k,)).fetchall())
+                        max_n = qcur.execute("SELECT max(n) FROM evt WHERE k = ?", (k,)).fetchone()[0] or 1
+                        refs = tuple(qcur.execute("SELECT eid, ref FROM prf WHERE k = ? ORDER BY eid, ref", (k,)))
                         for occ in range(max_n):
                             loaded.append(dict(base, refs=refs, occ=occ))
                     return loaded
 
-                ambiguous_ok = set()
-                for (ok, _) in db.execute(
-                    "SELECT ok, count(DISTINCT trace_id) FROM opq_trace GROUP BY ok HAVING count(DISTINCT trace_id) > 1"
-                ).fetchall():
-                    ambiguous_ok.add(ok)
+                for (ok,) in db.execute("SELECT ok FROM ambig ORDER BY ok"):
                     _, _, ns, val = ok.split("\x1f", 3)
-                    traces = [r[0] for r in db.execute("SELECT trace_id FROM opq_trace WHERE ok = ? ORDER BY trace_id", (ok,))]
-                    hops = load_hops(db.execute("SELECT k FROM opq_hop WHERE ok = ? ORDER BY k", (ok,)).fetchall())
+                    traces = [r[0] for r in qcur.execute("SELECT trace_id FROM opq_trace WHERE ok = ? ORDER BY trace_id", (ok,))]
+                    hops = load_hops(qcur.execute("SELECT k FROM opq_hop WHERE ok = ? ORDER BY k", (ok,)))
                     yield "ambiguous_id", {"namespace": ns, "id": val, "traces": traces, "hops": hops}
 
-                for (ok,) in db.execute("SELECT DISTINCT ok FROM opq_hop ORDER BY ok").fetchall():
-                    if ok in ambiguous_ok:
-                        continue
-                    linked_traces = [r[0] for r in db.execute("SELECT trace_id FROM opq_trace WHERE ok = ?", (ok,))]
-                    hop_keys = db.execute("SELECT k FROM opq_hop WHERE ok = ?", (ok,)).fetchall()
-                    if len(linked_traces) == 1:
-                        tenant, env, _, _ = ok.split("\x1f", 3)
-                        gk = f"{tenant}\x1f{env}\x1ftrace\x1f{linked_traces[0]}"
-                        for (k,) in hop_keys:
-                            db.execute("INSERT OR IGNORE INTO grp(gk, k) VALUES (?,?)", (gk, k))
-                    elif len(linked_traces) == 0:
-                        for (k,) in hop_keys:
-                            db.execute("INSERT OR IGNORE INTO grp(gk, k) VALUES (?,?)", (ok, k))
-
-                grp_rows = db.execute("SELECT DISTINCT gk FROM grp ORDER BY gk").fetchall()
-                ns_rank = {"trace": 0, "request_id": 1, "correlation_id": 2}
-                grp_rows.sort(key=lambda row: (ns_rank.get(row[0].split("\x1f", 3)[2], 9), row[0]))
-                for (gk,) in grp_rows:
+                for _, gk in db.execute("SELECT DISTINCT ns_rank, gk FROM grp ORDER BY ns_rank, gk"):
                     tenant, env, ns, val = gk.split("\x1f", 3)
-                    k_rows = db.execute("SELECT k FROM grp WHERE gk = ? ORDER BY k", (gk,)).fetchall()
+                    k_rows = list(qcur.execute("SELECT k FROM grp WHERE gk = ? ORDER BY k", (gk,)))
                     sig = hashlib.sha1("\x1f".join(r[0] for r in k_rows).encode("utf-8")).hexdigest()
-                    if db.execute("SELECT 1 FROM emitted WHERE sig = ?", (sig,)).fetchone():
+                    if qcur.execute("SELECT 1 FROM emitted WHERE sig = ?", (sig,)).fetchone():
                         continue
                     hops = load_hops(k_rows)
                     if len(hops) < 2:
@@ -463,36 +582,68 @@ class Tracing(Analyzer):
                     distinct_tiers = {(h["tier"], h["st"], h["host"]) for h in hops}
                     if len(distinct_tiers) < 2:
                         continue
-                    db.execute("INSERT OR IGNORE INTO emitted(sig) VALUES (?)", (sig,))
+                    wcur.execute("INSERT OR IGNORE INTO emitted(sig) VALUES (?)", (sig,))
                     yield "chain", {"namespace": ns, "id": val, "tenant": tenant, "env": env, "hops": hops}
             finally:
                 db.close()
 
     def _chain_finding(self, info: dict) -> dict:
-        ordered, _, missing = _order_and_link(info["hops"])
-        tiers = []
-        for h in ordered:
-            if not tiers or tiers[-1] != h["tier"]:
-                tiers.append(h["tier"])
-        path_str = " -> ".join(tiers)
+        hops = info["hops"]
+        ordered, causal_edges, missing = _order_and_link(hops)
+        topo = _format_topology(hops, causal_edges)
+        tier_list = list(dict.fromkeys(h["tier"] for h in ordered))
         failed_hops = [h for h in ordered if h["outcome"] == "failure"]
+        has_unclear = any(h["outcome"] == "unclear" for h in ordered)
+
+        # A4 (#117): attribute first failing tier ONLY from timestamps (never call/traversal order); ties -> unknown.
+        first_fail_tier = None
+        first_fail_op = None
+        tied_fail_tiers: list[str] = []
+        if failed_hops:
+            min_t = min(h["t"] for h in failed_hops)
+            earliest_hops = [h for h in failed_hops if h["t"] == min_t]
+            earliest_tiers = sorted({h["tier"] for h in earliest_hops})
+            if len(earliest_tiers) == 1:
+                first_fail_tier = earliest_tiers[0]
+                ops_at_fail = [h["operation"] for h in earliest_hops if h["operation"]]
+                first_fail_op = ops_at_fail[0] if ops_at_fail else None
+            else:
+                tied_fail_tiers = earliest_tiers
+
         if failed_hops:
             rule, sev, outcome = "tracing.failure", "medium", "failure"
-            first_fail = failed_hops[0]
-            title = f"Transaction failed at {first_fail['tier']} ({path_str})"
+            if causal_edges:
+                if first_fail_tier:
+                    title = f"Transaction failed at {first_fail_tier} ({topo})"
+                else:
+                    title = f"Transaction failed across {', '.join(tied_fail_tiers)} (first failing tier unknown; {topo})"
+            else:
+                if first_fail_tier:
+                    title = f"Failure observed in shared {info['namespace']} context at {first_fail_tier} ({', '.join(tier_list)})"
+                else:
+                    title = f"Failure observed in shared {info['namespace']} context (first failing tier unknown; {', '.join(tier_list)})"
         else:
             rule, sev = "tracing.chain", "low"
             outs = {h["outcome"] for h in ordered}
-            outcome = "success" if outs == {"success"} else "unknown"
-            title = f"Traced transaction across {path_str}"
+            outcome = "unclear" if has_unclear else ("success" if outs == {"success"} else "unknown")
+            if causal_edges:
+                title = f"Traced transaction across {topo}"
+            else:
+                title = f"Shared {info['namespace']} context across {', '.join(tier_list)}"
 
         parts = [f"{info['namespace']} {ev_mask.mask(info['id'])}"]
         if info.get("tenant"):
             parts.append(f"tenant {ev_mask.mask(info['tenant'])}")
+        if not causal_edges:
+            parts.append(f"seen in the same {info['namespace']} without causal parent->child span links")
         if failed_hops:
-            f0 = failed_hops[0]
-            op_txt = f" ({f0['operation']})" if f0["operation"] else ""
-            parts.append(f"failed at {f0['tier']}{op_txt}")
+            if first_fail_tier:
+                op_txt = f" ({first_fail_op})" if first_fail_op else ""
+                parts.append(f"failed at {first_fail_tier}{op_txt}")
+            else:
+                parts.append(f"failing tiers tied at earliest timestamp ({', '.join(tied_fail_tiers)}); first failing tier unknown")
+        elif has_unclear:
+            parts.append("conflicting status and outcome signals (outcome unclear)")
         durs = [(h["tier"], h["duration_ms"]) for h in ordered if h["duration_ms"] is not None]
         if durs:
             parts.append("durations: " + ", ".join(f"{t} {d:.1f} ms" for t, d in durs))
@@ -526,7 +677,9 @@ class Tracing(Analyzer):
             "hosts": [],
             "idx": idxs[0] if len(idxs) == 1 else "",
             "st": sts[0] if len(sts) == 1 else "",
-            "criterion": "HTTP and application records joined across tiers by normalized trace, request or correlation IDs",
+            "criterion": ("HTTP and application spans linked by explicit parent->child span IDs"
+                          if causal_edges else
+                          "HTTP and application records observed sharing the same trace, request or correlation ID"),
             "detail": "; ".join(parts),
             "proof": _proof("traced transaction records", ordered),
         }

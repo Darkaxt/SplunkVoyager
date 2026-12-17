@@ -35,7 +35,7 @@ def _is_unconfirmed_attempt(step):
     if (f.get("rule") or "") == "unix.sudo":
         return True
     outcome = str(f.get("outcome") or "").strip().lower()
-    return outcome in ("failure", "failed", "attempt", "partial", "unknown")
+    return outcome in ("failure", "failed", "attempt", "partial", "unknown", "unclear")
 
 
 _RAW_EVENT_HDR_RE = re.compile(r"\bEventID\s*=\s*.*\b(?:Channel|SystemTime|EventRecordID)\s*=", re.I)
