@@ -17,7 +17,9 @@ STATE = {}
 def reset(proxy_auth=None):
     """proxy_auth: (user, password) the proxy demands, or None for no proxy check."""
     STATE.clear()
-    STATE.update(issues={}, files={}, commits=0, requests=[], proxy_auth=proxy_auth, rate_limit=[], bare_limit=0, fail=None, fail_comments=None, fail_labels=None, fail_contents=None, next=1)
+    STATE.update(issues={}, files={}, commits=0, requests=[], proxy_auth=proxy_auth, rate_limit=[], bare_limit=0,
+                 fail=None, fail_comments=None, fail_labels=None, fail_labels_for={}, redirect_issues={},
+                 fail_contents=None, next=1)
 
 
 def add_issue(title, body):
@@ -97,19 +99,26 @@ class H(BaseHTTPRequestHandler):
             STATE["issues"][int(m.group(1))]["comments"].append(body["body"])
             return self.reply(201, {"id": len(STATE["issues"][int(m.group(1))]["comments"])})
         m = re.fullmatch(r"/repos/[^/]+/[^/]+/issues/(\d+)(/labels(?:/([^/]+))?)?", path)
+        if m and int(m.group(1)) in STATE.get("redirect_issues", {}):
+            loc = STATE["redirect_issues"][int(m.group(1))]
+            return self.reply(301, {"message": "Moved Permanently"}, {"Location": loc})
         if m and int(m.group(1)) in STATE["issues"]:
             issue = STATE["issues"][int(m.group(1))]
-            if m.group(2) and STATE["fail_labels"]:
-                return self.reply(STATE["fail_labels"], {"message": "labels failed"})
+            num = int(m.group(1))
+            lbl_err = STATE["fail_labels_for"].get(num) if m.group(2) else None
+            if m.group(2) and (lbl_err or STATE["fail_labels"]):
+                return self.reply(lbl_err or STATE["fail_labels"], {"message": "labels failed"})
             if method == "PATCH" and not m.group(2):
                 issue["body"] = body["body"]
                 return self.reply(200, {"number": issue["number"]})
             if method == "GET" and not m.group(2):
                 return self.reply(200, {
                     "number": issue["number"],
+                    "title": issue["title"],
                     "state": issue.get("state", "open"),
                     "body": issue["body"],
                     "labels": [{"name": n} for n in issue["labels"]],
+                    **issue.get("extra", {}),
                 })
             if method == "POST" and m.group(2) and not m.group(3):
                 issue["labels"] += [n for n in body["labels"] if n not in issue["labels"]]

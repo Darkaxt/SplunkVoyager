@@ -381,10 +381,11 @@ class BeaconTickTest(_MockGitHub):
     def test_beacon_tick_kicks_poster_for_non_stale_pending(self):
         import unittest.mock
         from voyager import families, secret_store
+        from voyager.sources.store import PROFILE_VERSION
         self.vs.save({"posting_enabled": True, "source_repo": "owner/shapes"})
         secret_store.set_secret(self.data, "github_token", TOKEN)
-        self.profile("ready_src", {"v": 3, "family": {"name": "app", "version": families.versions()["app"],
-                                                      "versions": families.versions()},
+        self.profile("ready_src", {"v": PROFILE_VERSION, "family": {"name": "app", "version": families.versions()["app"],
+                                                                    "versions": families.versions()},
                                    "families": {"app": {"events": 10, "recognised": 10}}})
         with unittest.mock.patch.object(self.wb.sources, "start_poster") as kick:
             n = self.wb.beacon_tick(active=True, gh=self.gh())

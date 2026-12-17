@@ -66,21 +66,32 @@ def build_ledger(*, families_list=None, analyzers=None) -> dict:
     for fam in fams:
         typed: list[str] = []
         legacy: list[str] = []
+        undeclared_fields: list[str] = []
         used: set[str] = set()
         for a in ans:
             if fam.name in (getattr(a, "consumes", None) or {}):
                 typed.append(a.name)
-                used.update((getattr(a, "reads_fields", None) or {}).get(fam.name, ()))
+                declared = (getattr(a, "reads_fields", None) or {}).get(fam.name)
+                if declared:
+                    used.update(declared)
+                else:
+                    undeclared_fields.append(a.name)
             if fam.name in (getattr(a, "legacy_consumes", None) or {}):
                 legacy.append(a.name)
-                used.update((getattr(a, "legacy_consumes", None) or {}).get(fam.name, ()))
+                declared = (getattr(a, "legacy_consumes", None) or {}).get(fam.name)
+                if declared:
+                    used.update(declared)
+                else:
+                    undeclared_fields.append(a.name)
         typed_t = tuple(sorted(set(typed)))
         legacy_t = tuple(sorted(set(legacy)))
         all_t = tuple(sorted(set(typed_t) | set(legacy_t)))
+        undeclared_t = tuple(sorted(set(undeclared_fields)))
         analyzed = bool(all_t)
         all_fields = set(getattr(fam, "fields", ()))
         fields_used = tuple(sorted(used & all_fields))
-        fields_unused = tuple(sorted(all_fields - used))
+        remaining = tuple(sorted(all_fields - used))
+        field_usage_complete = not undeclared_t
         rows.append({
             "name": fam.name,
             "version": getattr(fam, "version", 1),
@@ -91,8 +102,11 @@ def build_ledger(*, families_list=None, analyzers=None) -> dict:
             "typed_analyzers": typed_t,
             "legacy_analyzers": legacy_t,
             "analyzers": all_t,
+            "field_usage_complete": field_usage_complete,
+            "undeclared_field_analyzers": undeclared_t,
             "fields_used": fields_used,
-            "fields_unused": fields_unused,
+            "fields_unused": remaining if field_usage_complete else (),
+            "fields_unknown_usage": () if field_usage_complete else remaining,
         })
     return {
         "families": rows,

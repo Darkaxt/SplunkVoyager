@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import json
 import re
 import sys
 import time
@@ -35,6 +36,9 @@ CONTINUED = "<!-- splunktego:continued -->\n"
 COVERAGE_LABEL = "coverage:"             # the share of events the family reads, in V7 bands
 FAMILY_LABEL = "family:"                 # M3: issue labels, so unsupported sources list themselves
 ANALYZER_LABEL = "analyzer:"             # M0: whether the source's family has a compatible analyzer
+ANALYZER_LABELS = frozenset({f"{ANALYZER_LABEL}yes", f"{ANALYZER_LABEL}none"})
+SOURCE_PREFIX = "st-"
+MAX_LABEL_SYNC_ATTEMPTS = 5
 UNSUPPORTED = "unsupported"
 
 
@@ -173,14 +177,16 @@ class GitHub:
     def labels(self, number: int) -> list:
         return [str(x.get("name")) for x in self.issue_info(number).get("labels") or [] if isinstance(x, dict)]
 
-    def add_labels(self, number: int, names: list):
-        self._call("POST", f"/repos/{self.repo}/issues/{int(number)}/labels", json={"labels": list(names)})
+    def add_labels(self, number: int, names: list, *, strict: bool = False):
+        self._call("POST", f"/repos/{self.repo}/issues/{int(number)}/labels", strict=strict,
+                   json={"labels": list(names)})
 
-    def remove_label(self, number: int, name: str):
+    def remove_label(self, number: int, name: str, *, strict: bool = False):
         try:
-            self._call("DELETE", f"/repos/{self.repo}/issues/{int(number)}/labels/{quote(name, safe='')}")
+            self._call("DELETE", f"/repos/{self.repo}/issues/{int(number)}/labels/{quote(name, safe='')}",
+                       strict=strict)
         except PostError as x:
-            if x.status != 404:
+            if strict or x.status != 404:
                 raise
 
     def comment(self, number: int, body: str):
@@ -224,14 +230,23 @@ def strip_continued(part: str) -> str:
     return part[len(CONTINUED):] if part.startswith(CONTINUED) else part
 
 
+def _known_family(name) -> str | None:
+    if not isinstance(name, str) or not name:
+        return None
+    from voyager import families
+    return name if families.get(name) is not None else None
+
+
 def family_label(name) -> str:
-    return f"{FAMILY_LABEL}{name}" if name else UNSUPPORTED
+    known = _known_family(name)
+    return f"{FAMILY_LABEL}{known}" if known else UNSUPPORTED
 
 
 def analyzer_label(name) -> str:
     """Whether the source's family currently has at least one compatible analyzer."""
+    known = _known_family(name)
     from voyager.families import ledger
-    return f"{ANALYZER_LABEL}{'yes' if name and ledger.is_analyzed(name) else 'none'}"
+    return f"{ANALYZER_LABEL}{'yes' if known and ledger.is_analyzed(known) else 'none'}"
 
 
 def coverage_label(share) -> str | None:
@@ -243,7 +258,112 @@ def coverage_label(share) -> str | None:
 
 
 def _ours(label: str) -> bool:
-    return label.startswith((FAMILY_LABEL, COVERAGE_LABEL, ANALYZER_LABEL)) or label == UNSUPPORTED
+    return label.startswith((FAMILY_LABEL, COVERAGE_LABEL)) or label == UNSUPPORTED or label in ANALYZER_LABELS
+
+
+def _is_source_st(ps) -> bool:
+    return isinstance(ps, str) and ps.startswith(SOURCE_PREFIX)
+
+
+def _issue_matches_source(info, ps: str) -> bool:
+    if not isinstance(info, dict) or "pull_request" in info:
+        return False
+    if info.get("title") != f"Source {ps}":
+        return False
+    return f"<!-- splunktego:{ps} -->" in (info.get("body") or "")
+
+
+def _labels_from_info(info: dict) -> list[str]:
+    return [str(x.get("name")) for x in info.get("labels") or [] if isinstance(x, dict) and x.get("name")]
+
+
+def _source_want_labels(store, ps: str, name, *, full: bool) -> list[str]:
+    if not full:
+        return [analyzer_label(name)]
+    return [x for x in (family_label(name), coverage_label(store.coverage_of(ps)), analyzer_label(name)) if x]
+
+
+def _cur_analyzer_state() -> dict[str, bool]:
+    from voyager import families
+    from voyager.families import ledger
+    return {f.name: ledger.is_analyzed(f.name) for f in families.FAMILIES}
+
+
+def _load_json_meta(store, key: str) -> dict | None:
+    raw = store.get_meta(key)
+    if not raw:
+        return None
+    try:
+        val = json.loads(raw)
+        return val if isinstance(val, dict) else None
+    except ValueError:
+        return None
+
+
+def _load_pending(store) -> dict[str, dict]:
+    raw = _load_json_meta(store, "analyzer_labels_pending") or {}
+    out = {}
+    for ps, info in raw.items():
+        if not _is_source_st(ps) or not isinstance(info, dict):
+            continue
+        try:
+            issue = int(info["issue"])
+            attempts = int(info.get("attempts") or 0)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if issue <= 0 or attempts < 0 or attempts >= MAX_LABEL_SYNC_ATTEMPTS:
+            continue
+        out[ps] = {"issue": issue, "attempts": attempts, "full": bool(info.get("full"))}
+    return out
+
+
+def _save_pending(store, pending: dict[str, dict]) -> None:
+    store.set_meta("analyzer_labels_pending", json.dumps(pending, sort_keys=True))
+
+
+def _enqueue_label_retry(store, ps: str, number: int, *, full: bool = False) -> None:
+    if not _is_source_st(ps):
+        return
+    pending = _load_pending(store)
+    prev = pending.get(ps) or {}
+    pending[ps] = {
+        "issue": int(number),
+        "attempts": 0,
+        "full": bool(full or prev.get("full")),
+    }
+    _save_pending(store, pending)
+
+
+def _clear_label_retry(store, ps: str) -> None:
+    pending = _load_pending(store)
+    if ps in pending:
+        pending.pop(ps, None)
+        _save_pending(store, pending)
+
+
+def _changed_families(prev: dict | None, cur: dict[str, bool]) -> set[str] | None:
+    if prev is None:
+        return None
+    changed = {name for name, val in cur.items() if prev.get(name) != val}
+    changed |= {name for name in prev if name not in cur}
+    return changed
+
+
+def _delta_sources(store, changed: set[str] | None) -> list[tuple[str, int]]:
+    rows = store.db.execute(
+        "SELECT pseudonym, issue FROM reports WHERE issue IS NOT NULL ORDER BY issue"
+    ).fetchall()
+    out = []
+    for ps, number in rows:
+        if not _is_source_st(ps):
+            continue
+        name = store.family_of(ps)
+        if name is False:
+            continue
+        if changed is not None and _known_family(name) not in changed:
+            continue
+        out.append((ps, int(number)))
+    return out
 
 
 INVESTIGATION = "inv"                 # F4: an investigation's digest (voyager/sources/digest.py)
@@ -263,81 +383,122 @@ def set_investigation_label(gh: GitHub, ps: str, number: int, log) -> None:
         log(f"{ps}: issue #{number} posted, its label not set ({x.category})")
 
 
-def set_family_label(store, gh: GitHub, ps: str, number: int, log) -> bool:
+def set_family_label(store, gh: GitHub, ps: str, number: int, log, _stopped=None) -> bool:
     """M3/M0: the issue's labels say which family read the source (`family:http`), or `unsupported`, how much of
     it (`coverage:80-100`), and whether a compatible analyzer covers it (`analyzer:yes` / `analyzer:none`); earlier
-    such labels go, labels set by hand stay. A failure is logged and the post stands. Returns True on success."""
+    owned labels go after desired ones are added, labels set by hand stay. A failure is logged, queued for retry,
+    and the post stands. Returns True on success."""
+    if not _is_source_st(ps):
+        return True
     name = store.family_of(ps)
     if name is False:
         return True
-    want = [x for x in (family_label(name), coverage_label(store.coverage_of(ps)), analyzer_label(name)) if x]
+    want = _source_want_labels(store, ps, name, full=True)
     try:
-        have = gh.labels(number)
-        for old in have:
-            if old not in want and _ours(old):
-                gh.remove_label(number, old)
-        if missing := [x for x in want if x not in have]:
-            gh.add_labels(number, missing)
+        info = gh.issue_info(number, strict=True)
+        if not _issue_matches_source(info, ps):
+            log(f"{ps}: issue #{number} skipped for labelling (not a matching Source issue)")
+            _clear_label_retry(store, ps)
+            return False
+        have = _labels_from_info(info)
+        missing = [x for x in want if x not in have]
+        stale = [old for old in have if old not in want and _ours(old)]
+        if missing:
+            gh.add_labels(number, missing, strict=True)
+        for old in stale:
+            gh.remove_label(number, old, strict=True)
+        _clear_label_retry(store, ps)
         return True
     except PostError as x:
+        _enqueue_label_retry(store, ps, number, full=True)
+        if _stopped is not None and x.stop:
+            _stopped.append(True)
         log(f"{ps}: issue #{number} posted, its label not set ({x.category})")
         return False
 
 
 def analyzer_labels_need_sync(store) -> bool:
-    """Whether existing Source issues need an analyzer:* label sync after an analyzer coverage change."""
-    from voyager.families import ledger
-    if store.get_meta("analyzer_labels_sig") == ledger.analyzer_signature():
+    """Whether any existing `st-*` Source issue needs an analyzer/label sync or has a pending bounded retry."""
+    if _load_pending(store):
+        return True
+    cur = _cur_analyzer_state()
+    prev = _load_json_meta(store, "analyzer_labels_state")
+    changed = _changed_families(prev, cur)
+    if changed is not None and not changed:
         return False
-    rows = store.db.execute("SELECT pseudonym FROM reports WHERE issue IS NOT NULL").fetchall()
-    return any(not ps.startswith(INVESTIGATION + "-") and store.family_of(ps) is not False for (ps,) in rows)
+    return bool(_delta_sources(store, changed))
 
 
 def sync_analyzer_labels(store, gh: GitHub, pause_s: float = 0, log=None) -> dict:
-    """Signature-gated sync of `analyzer:yes` / `analyzer:none` labels on existing Source issues.
+    """Per-family delta and bounded-retry sync of `analyzer:yes` / `analyzer:none` on verified `st-*` issues.
 
-    Runs zero GitHub calls when `ledger.analyzer_signature()` matches `meta['analyzer_labels_sig']`.
-    Persists the signature only when every existing Source issue updates cleanly.
+    Runs zero GitHub calls when `analyzer_labels_state` matches and `analyzer_labels_pending` is empty.
+    Never follows redirects, never removes non-owned labels, and never forgets issue bindings on error.
     """
     log = log or (lambda m: None)
-    from voyager.families import ledger
-    sig = ledger.analyzer_signature()
-    if store.get_meta("analyzer_labels_sig") == sig:
+    cur = _cur_analyzer_state()
+    prev = _load_json_meta(store, "analyzer_labels_state")
+    changed = _changed_families(prev, cur)
+    pending = _load_pending(store)
+
+    if changed is None or changed:
+        for ps, number in _delta_sources(store, changed):
+            prev_item = pending.get(ps) or {}
+            pending[ps] = {"issue": int(number), "attempts": 0, "full": bool(prev_item.get("full"))}
+        _save_pending(store, pending)
+        store.set_meta("analyzer_labels_state", json.dumps(cur, sort_keys=True))
+
+    if not pending:
         return {"synced": 0, "failed": 0, "skipped": True}
-    rows = store.db.execute(
-        "SELECT pseudonym, issue FROM reports WHERE issue IS NOT NULL ORDER BY issue"
-    ).fetchall()
-    synced = failed = 0
-    for ps, number in rows:
-        if ps.startswith(INVESTIGATION + "-"):
+
+    synced = failed = tried = 0
+    items = sorted(pending.items(), key=lambda kv: (kv[1]["issue"], kv[0]))
+    for ps, entry in items:
+        number = store.issue_of(ps)
+        name = store.family_of(ps) if number is not None else False
+        if number is None or name is False or not _is_source_st(ps):
+            pending.pop(ps, None)
+            _save_pending(store, pending)
             continue
-        name = store.family_of(ps)
-        if name is False:
-            continue
-        want = [x for x in (family_label(name), coverage_label(store.coverage_of(ps)), analyzer_label(name)) if x]
+        full = bool(entry.get("full"))
+        want = _source_want_labels(store, ps, name, full=full)
+        if tried and pause_s:
+            gh.sleep(pause_s)
+        tried += 1
         try:
-            have = gh.labels(int(number))
-            stale = [old for old in have if old not in want and _ours(old)]
+            info = gh.issue_info(int(number), strict=True)
+            if not _issue_matches_source(info, ps):
+                log(f"{ps}: issue #{number} skipped for analyzer label sync (not a matching Source issue)")
+                pending.pop(ps, None)
+                _save_pending(store, pending)
+                continue
+            have = _labels_from_info(info)
             missing = [x for x in want if x not in have]
-            if not stale and not missing:
-                continue
-            if synced and pause_s:
-                gh.sleep(pause_s)
-            for old in stale:
-                gh.remove_label(int(number), old)
+            if full:
+                stale = [old for old in have if old not in want and _ours(old)]
+            else:
+                stale = [old for old in have if old not in want and old in ANALYZER_LABELS]
             if missing:
-                gh.add_labels(int(number), missing)
-            synced += 1
+                gh.add_labels(int(number), missing, strict=True)
+            for old in stale:
+                gh.remove_label(int(number), old, strict=True)
+            pending.pop(ps, None)
+            _save_pending(store, pending)
+            if missing or stale:
+                synced += 1
         except PostError as x:
-            if x.status in (404, 410):
-                store.forget_issue(ps, int(number))
-                continue
+            attempts = entry["attempts"] + 1
+            if attempts >= MAX_LABEL_SYNC_ATTEMPTS:
+                pending.pop(ps, None)
+                log(f"{ps}: issue #{number} analyzer label sync gave up after "
+                    f"{MAX_LABEL_SYNC_ATTEMPTS} attempts ({x.category})")
+            else:
+                pending[ps] = {"issue": int(number), "attempts": attempts, "full": full}
+                log(f"{ps}: issue #{number} analyzer label sync failed ({x.category})")
+            _save_pending(store, pending)
             failed += 1
-            log(f"{ps}: issue #{number} analyzer label sync failed ({x.category})")
             if x.stop:
                 break
-    if failed == 0:
-        store.set_meta("analyzer_labels_sig", sig)
     return {"synced": synced, "failed": failed, "skipped": False}
 
 
@@ -429,7 +590,7 @@ def publish_investigation(gh: GitHub, ps: str, body: str) -> tuple:
     return text, note
 
 
-def post_pending(store, gh: GitHub, pause_s: float = 10, log=None, frozen=None) -> dict:
+def post_pending(store, gh: GitHub, pause_s: float = 10, log=None, frozen=None, _stopped=None) -> dict:
     """Post every pending entry with a body, oldest first. Returns {"posted", "failed"}. `frozen(slug)`: whether
     that investigation is archived; its digest stays pending, unposted, until it is unarchived."""
     log = log or (lambda m: None)
@@ -508,7 +669,7 @@ def post_pending(store, gh: GitHub, pause_s: float = 10, log=None, frozen=None) 
             if ps.startswith(INVESTIGATION + "-"):
                 set_investigation_label(gh, ps, number, log)
             else:
-                set_family_label(store, gh, ps, number, log)
+                set_family_label(store, gh, ps, number, log, _stopped=_stopped)
             if store.mark_posted(e["id"], body, number):
                 counts["posted"] += 1
                 log(f"{ps}: report unavailable notice posted to issue #{number}" if unavailable
@@ -520,6 +681,8 @@ def post_pending(store, gh: GitHub, pause_s: float = 10, log=None, frozen=None) 
             counts["failed"] += 1
             log(f"{ps}: not posted ({x.category}); it stays pending for the next run")
             if x.stop:
+                if _stopped is not None:
+                    _stopped.append(True)
                 break
     if waiting:
         log(f"{waiting} report(s) made by an earlier version wait for the re-profile with the current parsers")
@@ -582,8 +745,10 @@ def post_after_job(a, log):
             with jobrun.locked(lock, timeout=5):
                 store = open_sources(a.data_dir)
                 try:
-                    counts = post_pending(store, gh, a.pause_s, log, _archived_cases(a))
-                    sync_analyzer_labels(store, gh, pause_s=a.pause_s, log=log)
+                    stopped = []
+                    counts = post_pending(store, gh, a.pause_s, log, _archived_cases(a), _stopped=stopped)
+                    if not stopped:
+                        sync_analyzer_labels(store, gh, pause_s=a.pause_s, log=log)
                 finally:
                     store.close()
         except TimeoutError:

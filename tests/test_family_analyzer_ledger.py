@@ -200,13 +200,16 @@ class ShapesLabelAndBeaconTest(unittest.TestCase):
         self.assertTrue(res2["skipped"])
         self.assertEqual(mock_github.STATE["requests"], [])
 
-        # Failed label sync must NOT persist the new signature (so next run retries)
-        self.st.set_meta("analyzer_labels_sig", "stale-sig")
+        # Failed label sync must keep the issue in the bounded retry queue (and stop retrying past MAX_LABEL_SYNC_ATTEMPTS)
+        self.st.set_meta("analyzer_labels_state", "{}")
         mock_github.STATE["issues"][n_dir]["labels"] = ["family:directory"]
-        mock_github.STATE["fail_labels"] = 500
+        mock_github.STATE["fail_labels_for"][n_dir] = 500
         res3 = github.sync_analyzer_labels(self.st, self.gh(), pause_s=0)
         self.assertGreater(res3["failed"], 0)
-        self.assertEqual(self.st.get_meta("analyzer_labels_sig"), "stale-sig")
+        self.assertTrue(github.analyzer_labels_need_sync(self.st))
+        for _ in range(github.MAX_LABEL_SYNC_ATTEMPTS - 1):
+            github.sync_analyzer_labels(self.st, self.gh(), pause_s=0)
+        self.assertFalse(github.analyzer_labels_need_sync(self.st))
 
     def test_beacon_two_line_analyzer_readout_uses_fixed_words_and_counts_only(self):
         def mk(fname, evs, rec):
@@ -223,6 +226,179 @@ class ShapesLabelAndBeaconTest(unittest.TestCase):
         self.assertIn("Analyzer coverage: 2 of 4 family-matched source(s) have a compatible analyzer.", body)
         self.assertIn("Parsed, no analyzer yet: 2 source(s) (directory 1, mail 1).", body)
         self.assertNotIn(secret_src, body)
+
+    def test_a1_sync_strict_source_identity_no_redirects_owned_labels_only_and_404_preserves_bindings(self):
+        # A1 (#143):
+        # 1) Unrelated feedback issue (no marker / wrong title) bound in reports must NOT be relabelled or stripped.
+        ps_bad = self.st.pseudonym("sourcetype", "misbound")
+        n_fb = mock_github.add_issue("User feedback thread", "Plain text with no marker")
+        mock_github.STATE["issues"][n_fb]["labels"] = ["family:http", "coverage:80-100", "feedback"]
+        self.st.queue(ps_bad, "sourcetype", "x", "h-fb", "pending", "", {"family": {"name": "http", "version": 5}}, "saved")
+        self.st.set_status(self.st.outbox()[0]["id"], "posted", issue=n_fb)
+
+        # 2) ix-* index issue must be skipped entirely.
+        ps_ix = self.st.pseudonym("index", "idx_one")
+        n_ix = mock_github.add_issue(f"Source {ps_ix}", f"<!-- splunktego:{ps_ix} -->\nix")
+        mock_github.STATE["issues"][n_ix]["labels"] = ["index-tag"]
+        self.st.queue(ps_ix, "index", "x", "h-ix", "pending", "", {"family": {"name": "http", "version": 5}}, "saved")
+        self.st.set_status(self.st.outbox()[0]["id"], "posted", issue=n_ix)
+
+        # 3) Legitimate Source st-* issue with custom analyzer:needs-review and family/coverage labels:
+        #    sync must preserve analyzer:needs-review and family/coverage labels, touching only analyzer:yes/none.
+        ps_ok = self.st.pseudonym("sourcetype", "src_ok")
+        n_ok = mock_github.add_issue(f"Source {ps_ok}", f"<!-- splunktego:{ps_ok} -->\nok")
+        mock_github.STATE["issues"][n_ok]["labels"] = ["family:http", "coverage:50-79", "analyzer:needs-review"]
+        self.st.queue(ps_ok, "sourcetype", "x", "h-ok", "pending", "",
+                      {"family": {"name": "directory", "version": 2}}, "saved")
+        self.st.set_status(self.st.outbox()[0]["id"], "posted", issue=n_ok)
+
+        # 4) Redirected issue must not be followed or relabelled.
+        ps_red = self.st.pseudonym("sourcetype", "src_red")
+        n_red = mock_github.add_issue(f"Source {ps_red}", f"<!-- splunktego:{ps_red} -->\nred")
+        n_target = mock_github.add_issue(f"Source {ps_red}", f"<!-- splunktego:{ps_red} -->\nred")
+        mock_github.STATE["issues"][n_target]["labels"] = ["untouched"]
+        mock_github.STATE["redirect_issues"][n_red] = f"/repos/owner/shapes/issues/{n_target}"
+        self.st.queue(ps_red, "sourcetype", "x", "h-red", "pending", "", {"family": {"name": "http", "version": 5}}, "saved")
+        self.st.set_status(self.st.outbox()[0]["id"], "posted", issue=n_red)
+
+        res = github.sync_analyzer_labels(self.st, self.gh(), pause_s=0)
+        self.assertEqual(mock_github.STATE["issues"][n_fb]["labels"], ["family:http", "coverage:80-100", "feedback"])
+        self.assertEqual(mock_github.STATE["issues"][n_ix]["labels"], ["index-tag"])
+        self.assertEqual(
+            sorted(mock_github.STATE["issues"][n_ok]["labels"]),
+            ["analyzer:needs-review", "analyzer:none", "coverage:50-79", "family:http"],
+        )
+        self.assertEqual(mock_github.STATE["issues"][n_target]["labels"], ["untouched"])
+        self.assertEqual(res["failed"], 1)  # redirect counted as failure
+
+        # 5) Global 404 across 10 bound issues must NOT forget any bindings, must report failure and stop immediately.
+        self.setUp()
+        bound = []
+        for i in range(10):
+            ps = self.st.pseudonym("sourcetype", f"s404_{i}")
+            n = mock_github.add_issue(f"Source {ps}", f"<!-- splunktego:{ps} -->\nbody")
+            self.st.queue(ps, "sourcetype", "x", f"h404-{i}", "pending", "",
+                          {"family": {"name": "http", "version": 5}}, "saved")
+            self.st.set_status(self.st.outbox()[0]["id"], "posted", issue=n)
+            bound.append((ps, n))
+        mock_github.STATE["fail"] = 404
+        mock_github.STATE["requests"].clear()
+        res404 = github.sync_analyzer_labels(self.st, self.gh(), pause_s=0)
+        self.assertGreater(res404["failed"], 0)
+        self.assertEqual(len(mock_github.STATE["requests"]), 1)  # stopped on first stop=True 404
+        for ps, n in bound:
+            self.assertEqual(self.st.issue_of(ps), n, f"binding for {ps} was wrongly forgotten on 404")
+
+    def test_a2_partial_failure_retries_only_failed_with_pause_and_new_post_label_failure_enqueues_retry(self):
+        # A2 (#144): 10 issues, issue #10 fails with 500 -> pass 1 updates 9 and persists only #10 as pending;
+        # pass 2 sends only 1 GET + 1 POST (not 10 GETs), honours pause_s, and retries bounded.
+        sleeps = []
+        gh = github.GitHub("owner/shapes", TOKEN, base=self.base, sleep=sleeps.append)
+        issues = []
+        for i in range(10):
+            ps = self.st.pseudonym("sourcetype", f"batch_{i}")
+            n = mock_github.add_issue(f"Source {ps}", f"<!-- splunktego:{ps} -->\nbody")
+            mock_github.STATE["issues"][n]["labels"] = ["family:http"]
+            self.st.queue(ps, "sourcetype", "x", f"hb-{i}", "pending", "",
+                          {"family": {"name": "http", "version": 5}}, "saved")
+            self.st.set_status(self.st.outbox()[0]["id"], "posted", issue=n)
+            issues.append((ps, n))
+
+        fail_n = issues[-1][1]
+        mock_github.STATE["fail_labels_for"][fail_n] = 500
+        res1 = github.sync_analyzer_labels(self.st, gh, pause_s=2)
+        self.assertEqual(res1["synced"], 9)
+        self.assertEqual(res1["failed"], 1)
+        self.assertEqual(len(sleeps), 9)  # paused before items 2..10
+
+        # Pass 2: only the 1 failed issue is fetched (1 GET + 1 POST), NOT all 10!
+        mock_github.STATE["fail_labels_for"].clear()
+        mock_github.STATE["requests"].clear()
+        res2 = github.sync_analyzer_labels(self.st, gh, pause_s=2)
+        self.assertEqual(res2["synced"], 1)
+        self.assertEqual(res2["failed"], 0)
+        gets = [r for r in mock_github.STATE["requests"] if r["method"] == "GET"]
+        self.assertEqual(len(gets), 1, f"expected 1 GET on retry pass, got {len(gets)}")
+        self.assertIn("analyzer:yes", mock_github.STATE["issues"][fail_n]["labels"])
+
+        # After a clean state, a newly posted issue whose label call fails must be persisted pending for retry!
+        mock_github.STATE["fail_labels"] = 500
+        ps_new, _ = self._queue("brand_new", {"family": {"name": "http", "version": 5}})
+        counts = github.post_pending(self.st, gh, pause_s=0)
+        self.assertEqual(counts["posted"], 1)
+        n_new = self.st.issue_of(ps_new)
+        self.assertTrue(github.analyzer_labels_need_sync(self.st))
+
+        mock_github.STATE["fail_labels"] = None
+        mock_github.STATE["requests"].clear()
+        res3 = github.sync_analyzer_labels(self.st, gh, pause_s=0)
+        self.assertEqual(res3["synced"], 1)
+        self.assertEqual(res3["failed"], 0)
+        self.assertIn("analyzer:yes", mock_github.STATE["issues"][n_new]["labels"])
+        self.assertFalse(github.analyzer_labels_need_sync(self.st))
+
+    def test_a2_only_changed_families_resynced(self):
+        import json
+        ps_http = self.st.pseudonym("sourcetype", "keep_http")
+        n_http = mock_github.add_issue(f"Source {ps_http}", f"<!-- splunktego:{ps_http} -->\nh")
+        mock_github.STATE["issues"][n_http]["labels"] = ["family:http", "analyzer:yes"]
+        self.st.queue(ps_http, "sourcetype", "x", "hh", "pending", "",
+                      {"family": {"name": "http", "version": 5}}, "saved")
+        self.st.set_status(self.st.outbox()[0]["id"], "posted", issue=n_http)
+
+        ps_dir = self.st.pseudonym("sourcetype", "flip_dir")
+        n_dir = mock_github.add_issue(f"Source {ps_dir}", f"<!-- splunktego:{ps_dir} -->\nd")
+        mock_github.STATE["issues"][n_dir]["labels"] = ["family:directory", "analyzer:yes"]
+        self.st.queue(ps_dir, "sourcetype", "x", "hd", "pending", "",
+                      {"family": {"name": "directory", "version": 2}}, "saved")
+        self.st.set_status(self.st.outbox()[0]["id"], "posted", issue=n_dir)
+
+        # Previous state had directory=True and http=True; now directory=False while http stayed True ->
+        # sync must ONLY touch directory issues, zero GETs for http!
+        from voyager.families import ledger
+        prev = {f.name: ledger.is_analyzed(f.name) for f in families.FAMILIES}
+        prev["directory"] = True
+        self.st.set_meta("analyzer_labels_state", json.dumps(prev, sort_keys=True))
+
+        mock_github.STATE["requests"].clear()
+        res = github.sync_analyzer_labels(self.st, self.gh(), pause_s=0)
+        self.assertEqual(res["synced"], 1)
+        paths = [r["path"] for r in mock_github.STATE["requests"]]
+        self.assertFalse(any(f"/issues/{n_http}" in p for p in paths), f"unchanged family http was queried: {paths}")
+        self.assertEqual(sorted(mock_github.STATE["issues"][n_dir]["labels"]), ["analyzer:none", "family:directory"])
+
+    def test_a3_unregistered_family_name_never_emitted_in_beacon_or_family_label(self):
+        # A3 (#145): unregistered stored family names must never leak into beacon metrics/text or GitHub family labels.
+        rogue = "private_custom_family_leak"
+        ps = self.st.pseudonym("sourcetype", "rogue_src")
+        self.st.queue(
+            ps, "sourcetype", f"<!-- splunktego:{ps} -->\nbody", "h-rogue", "pending", "",
+            {"family": {"name": rogue, "version": 1}, "families": {rogue: {"events": 100, "recognised": 60}}},
+            "saved",
+        )
+        snap = beacon.snapshot(self.st, self.data)
+        body = beacon.render(snap)
+        self.assertNotIn(rogue, body)
+        self.assertNotIn(rogue, snap["coverage"]["no_analyzer"])
+        self.assertFalse(any(f == rogue for _, f, _ in snap["coverage"]["under"]))
+        self.assertEqual(github.family_label(rogue), github.UNSUPPORTED)
+
+    def test_a4_ledger_distinguishes_unused_from_unknown_usage(self):
+        # A4 (#146): dns consumes network without declaring reads_fields, so network.domain must NOT be reported unused.
+        from voyager.families import ledger
+
+        snap = ledger.build_ledger()
+        by_name = {row["name"]: row for row in snap["families"]}
+        net = by_name["network"]
+        self.assertFalse(net["field_usage_complete"])
+        self.assertIn("dns", net["undeclared_field_analyzers"])
+        self.assertNotIn("domain", net["fields_unused"])
+        self.assertIn("domain", net["fields_unknown_usage"])
+
+        # Families with zero analyzers (directory, mail) honestly have complete usage and all fields unused.
+        self.assertTrue(by_name["directory"]["field_usage_complete"])
+        self.assertIn("dn", by_name["directory"]["fields_unused"])
+        self.assertEqual(by_name["directory"]["fields_unknown_usage"], ())
 
 
 if __name__ == "__main__":

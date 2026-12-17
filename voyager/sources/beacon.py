@@ -192,6 +192,7 @@ def coverage(store) -> dict:
     """V7 per source: read (its family recognises at least 80% of the events), under the bar, no family, or a
     profile without parser metrics (made by a run older than Release 7), plus analyzer coverage counts (M0)."""
     import json
+    from voyager import families
     from voyager.families import ledger
     no_analyzer: Counter = Counter()
     out = {"read": 0, "under": [], "no_family": [], "no_metrics": 0, "analyzed": 0, "no_analyzer": {}}
@@ -204,11 +205,13 @@ def coverage(store) -> dict:
         if not isinstance(fam, dict) or not fams:
             out["no_metrics"] += 1
             continue
-        fname = fam.get("name")
-        m = fams.get(fname) if fname else None
-        if not m:
+        raw_name = fam.get("name")
+        fam_obj = families.get(raw_name) if isinstance(raw_name, str) and raw_name else None
+        m = fams.get(fam_obj.name) if fam_obj is not None else None
+        if not isinstance(m, dict):
             out["no_family"].append(ps)
             continue
+        fname = fam_obj.name
         if ledger.is_analyzed(fname):
             out["analyzed"] += 1
         else:
@@ -503,7 +506,9 @@ def render(snap: dict) -> str:
               f"{total} profiled: {c['read']} read (at least {round(BAR * 100)}% of events recognised), "
               f"{len(c['under'])} under that, {len(c['no_family'])} with no family, "
               f"{c['no_metrics']} without parser metrics yet."]
-    no_an = c.get("no_analyzer") or {}
+    from voyager import families
+    known_fams = {f.name for f in families.FAMILIES}
+    no_an = {fn: int(cnt) for fn, cnt in (c.get("no_analyzer") or {}).items() if fn in known_fams and int(cnt) > 0}
     no_an_total = sum(no_an.values())
     fam_matched = int(c.get("analyzed") or 0) + no_an_total
     if fam_matched:
@@ -516,8 +521,9 @@ def render(snap: dict) -> str:
             lines.append(f"Parsed, no analyzer yet: {no_an_total} source(s) ({by_fam}).")
         else:
             lines.append("Parsed, no analyzer yet: 0 sources.")
-    if c["under"]:
-        lines += ["", "Under the bar: " + ", ".join(f"`{ps}` ({fam} {pct}%)" for ps, fam, pct in sorted(c["under"]))]
+    under_known = [(ps, fam, pct) for ps, fam, pct in c["under"] if fam in known_fams]
+    if under_known:
+        lines += ["", "Under the bar: " + ", ".join(f"`{ps}` ({fam} {pct}%)" for ps, fam, pct in sorted(under_known))]
     if c["no_family"]:
         lines += ["", "No family: " + ", ".join(f"`{ps}`" for ps in sorted(c["no_family"]))]
     gaps = snap.get("coverage_gaps") or []
