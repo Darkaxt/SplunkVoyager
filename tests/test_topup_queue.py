@@ -96,3 +96,14 @@ def test_the_badge_says_updating_and_counts_windows_cut_short(root):
     assert (st["topup"], st["job"], st["module"], st["short"]) == (True, jid, "the example module", 1)
     js = (Path(__file__).parent.parent / "app" / "static" / "js" / "workbench.js").read_text(encoding="utf-8")
     assert "Updating for ${rbd.module}" in js
+
+
+def test_an_archived_case_gets_no_top_up(root):
+    """An archived case is frozen: no top-up job is made for it, none is started."""
+    from voyager import archive
+    d = case(root, "case-a")
+    archive.mark(d, {"at": "2026-01-02T00:00:00", "report_version": None, "token": "t"})
+    assert reports.queue_topup(d) is None
+    assert not list((d / "jobs").iterdir()) and not wb.jobs._spawn.called
+    assert report_scope.rebuilds(d)[str(V)]["state"] == "needed"
+
