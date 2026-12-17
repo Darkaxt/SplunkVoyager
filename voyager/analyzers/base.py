@@ -44,7 +44,8 @@ OBS_TABLES = ("""CREATE TABLE IF NOT EXISTS an_obs(
               # the committed windows a typed analyzer measured, empty ones included: a window of window_parsers
               # with no row here was read without it (not measured)
               """CREATE TABLE IF NOT EXISTS an_win(
-    analyzer TEXT NOT NULL, run TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (analyzer, run, n)) WITHOUT ROWID""",
+    analyzer TEXT NOT NULL, run TEXT NOT NULL, n INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (analyzer, run, n)) WITHOUT ROWID""",
               # the investigation's key for scoped references (scoped()): random, made once, never leaves mapper.db
               "CREATE TABLE IF NOT EXISTS an_key(id INTEGER PRIMARY KEY CHECK (id = 1), k BLOB NOT NULL)")
 MODULE_TABLES = ("an_obs", "an_cov", "an_win")       # rows per run; an_evidence goes with the last citation
@@ -180,6 +181,7 @@ class Analyzer:
     consumes = {}           # 4i: {family: event type names, or None for all}; set: a typed analyzer (no ingest)
     joins = ()              # 4i: scoped keys a joins-only analyzer links observations by; set: it receives no events
     keeps = ()              # 4i: the observation kinds its findings, facts or joins read: the only ones kept
+    selection_version = 1   # bumped when a typed module changes its selection/prefilter or kept fields (an_win.ver)
     prefilter = None        # #49: text every record it could keep holds as written (regex, case-insensitive); None: any
     lacking = UNREAD["lacking"]  # coverage: what its own records observe() returned "lacking" for were without
     unread_hint = None      # #49: text of its own records' format (regex): one no family reads is "not measured"
@@ -271,6 +273,9 @@ class Analyzer:
         if self.module:
             for q in OBS_TABLES:
                 con.execute(q)
+            cols = {r[1] for r in con.execute("PRAGMA table_info(an_win)")}
+            if cols and "ver" not in cols:
+                con.execute("ALTER TABLE an_win ADD COLUMN ver INTEGER NOT NULL DEFAULT 1")
             return
         con.execute(EVENT_TABLE)
         con.execute(EVENT_INDEX)
@@ -431,19 +436,34 @@ class Analyzer:
         if not self.consumes:
             return None
         db = Path(entities_dir) / "mapper.db"
-        rows, windows, measured, pulled = [], set(), set(), set()
+        rows, windows, measured, stale, pulled = [], set(), set(), set(), set()
+        cur_ver = int(getattr(self, "selection_version", 1))
         if db.is_file():
             con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
             try:
                 # each table on its own: a store from before window_parsers (or an_win) has run_parsers only
-                for q, out in (("SELECT run, n FROM window_parsers", windows), ("SELECT run, n FROM an_win WHERE "
-                               "analyzer = ?", measured), ("SELECT run FROM run_parsers", pulled)):
+                for q, out in (("SELECT run, n FROM window_parsers", windows), ("SELECT run FROM run_parsers", pulled)):
                     try:
-                        out.update(tuple(r) if len(r) > 1 else r[0]
-                                   for r in con.execute(q, (self.name,) if "?" in q else ()))
+                        out.update(tuple(r) if len(r) > 1 else r[0] for r in con.execute(q))
                     except sqlite3.OperationalError as e:
                         if not _no_tables(e):
                             raise
+                try:
+                    aw_cols = {r[1] for r in con.execute("PRAGMA table_info(an_win)")}
+                    if aw_cols:
+                        if "ver" in aw_cols:
+                            wrows = con.execute("SELECT run, n, ver FROM an_win WHERE analyzer = ?", (self.name,))
+                        else:
+                            wrows = ((r[0], r[1], 1) for r in con.execute(
+                                "SELECT run, n FROM an_win WHERE analyzer = ?", (self.name,)))
+                        for run_id, wn, wver in wrows:
+                            if int(wver) == cur_ver:
+                                measured.add((run_id, wn))
+                            else:
+                                stale.add((run_id, wn))
+                except sqlite3.OperationalError as e:
+                    if not _no_tables(e):
+                        raise
                 try:
                     rows = con.execute("SELECT run, view, sum(n) FROM an_cov WHERE analyzer = ? GROUP BY run, view",
                                        (self.name,)).fetchall()
@@ -456,14 +476,20 @@ class Analyzer:
         unread = {k: sum(n for _, v, n in rows if v == k) for k in UNREAD}
         failed_runs = {r for r, v, _ in rows if v == "failed"}
         legacy_runs = pulled - {r for r, _ in windows}             # pulls with no window rows (older stores)
-        missing = {w for w in windows - measured if w[0] not in failed_runs}
+        stale_active = {w for w in stale & windows if w[0] not in failed_runs}
+        missing = {w for w in windows - measured - stale_active if w[0] not in failed_runs}
         missing_runs = {r for r, _ in missing} | (legacy_runs - failed_runs - {r for r, _ in measured})
-        skipped = len(missing) + len(legacy_runs - failed_runs - {r for r, _ in measured})
+        stale_runs = {r for r, _ in stale_active}
+        skipped = len(missing) + len(stale_active) + len(legacy_runs - failed_runs - {r for r, _ in measured})
         parts = [f"failed in {len(failed_runs):,} pull(s)"] if failed_runs else []
         parts += [f"{n:,} event(s) could not be read ({self.lacking if k == 'lacking' else UNREAD[k]})"
                   for k, n in unread.items() if n]
-        if skipped:
-            parts.append(f"not measured in {skipped:,} window(s) of {len(missing_runs):,} pull(s) read while "
+        if stale_active:
+            parts.append(f"not measured under current selection (v{cur_ver}) in {len(stale_active):,} window(s) "
+                         f"of {len(stale_runs):,} pull(s)")
+        unmeasured = len(missing) + len(legacy_runs - failed_runs - {r for r, _ in measured})
+        if unmeasured:
+            parts.append(f"not measured in {unmeasured:,} window(s) of {len(missing_runs):,} pull(s) read while "
                          f"{self.name} was not installed")
         return cv.make(self.name, eligible=seen, scanned=seen - sum(unread.values()), skipped=skipped,
                        failed=len(failed_runs), found=found, reason="; ".join(parts))

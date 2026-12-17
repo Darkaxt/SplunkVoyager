@@ -403,7 +403,10 @@ class _Sink(WindowSink):
                             "view) DO UPDATE SET n = n + excluded.n",
                             [(a, run, f, et, v, n) for (a, f, et, v), n in self.cov.items()])
         if self.typed:
-            con.executemany("INSERT OR IGNORE INTO an_win VALUES (?,?,?)", [(a.name, run, int(w["n"])) for a in self.typed])
+            con.executemany(
+                "INSERT OR REPLACE INTO an_win(analyzer, run, n, ver) VALUES (?,?,?,?)",
+                [(a.name, run, int(w["n"]), int(getattr(a, "selection_version", 1))) for a in self.typed],
+            )
         self.cov = Counter()
 
     def _each(self, hook, *args):
