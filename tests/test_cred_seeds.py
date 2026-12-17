@@ -299,6 +299,47 @@ class SeedSearchTest(unittest.TestCase):
             case = json.loads((ed / "case.json").read_text())
             self.assertTrue(all(s.get("done") for s in case["seeds"]))
 
+    def test_a_group_made_before_searches_were_recorded_clips_to_its_stage1_bounds(self):
+        """A group made before Release 19.1 keeps only its relative bounds ("-7d"); resuming it clips the raw
+        windows to the bounds its stage 1 recorded, never to "-7d" read again now (which would drop them)."""
+        from datetime import datetime, timezone
+        from voyager import pivot_graph
+        t = int(datetime(2026, 11, 16, 10, tzinfo=timezone.utc).timestamp())
+        with tempfile.TemporaryDirectory() as tmp:
+            ed = Path(tmp) / "inv" / "entities"
+            gid = "g01_legacy"
+            write(ed / "case.json", {
+                "seeds": [{"value": "203.0.113.9", "slug": "01_ip", "group": gid, "gi": 0,
+                           "earliest": "-7d", "latest": "now"}],
+                "groups": {gid: {"values": ["203.0.113.9"], "earliest": "-7d", "latest": "now"}},
+            })
+            s1 = ed / "groups" / gid / "stage1"
+            s1.mkdir(parents=True)
+            write(s1 / "manifest.json", {"query_sha256": "old", "earliest": t + 1800, "latest": t + 7200,
+                                         "windows": [{"state": "done"}]})
+            (s1 / "part-0001.jsonl").write_text(json.dumps(
+                {"index": "net", "sourcetype": "proxy", "_time": "2026-11-16T10:00:00Z", "s0": "5"}) + "\n",
+                encoding="utf-8")
+            seen = []
+
+            def fake_export(args, query, out_dir, earliest, latest, chunk, fmt, masks=(), **kw):
+                seen.append(kw.get("windows"))
+                Path(out_dir).mkdir(parents=True, exist_ok=True)
+                return 0
+
+            ns = pivot_graph.argparse.Namespace(
+                case=str(ed), base_search="", earliest="-7d", latest="now", chunk_stage1="1d",
+                no_variants=True, dry_run=False, stage1_only=False, include=[], max_events=500000,
+                min_window_events=1, max_window_events=50000, gap_hours=4,
+            )
+            out = io.StringIO()
+            with mock.patch.object(pivot_graph, "_manifest_state", return_value="done"), \
+                    mock.patch.object(pivot_graph, "run_export", fake_export), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                rc = pivot_graph.run_group(ns, gid)
+            self.assertEqual(rc, 0, out.getvalue())
+            self.assertEqual(seen, [[(t + 1800, t + 3600)]])
+
 
 class WorkbenchTest(unittest.TestCase):
     """Y1, Y2: the step ends the entities jobs; the page names a credential by its tag; unmapping works by it."""

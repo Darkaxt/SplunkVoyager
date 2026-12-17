@@ -1349,6 +1349,22 @@ def _group_members(case, gid):
     return out
 
 
+def _searched_span(o, stage1):
+    """(start, end) epoch seconds the stage-1 counts were searched over: the recorded search's bounds; for a group
+    made before searches were recorded (Release 19.1), whose bounds may be relative ("-7d"), the bounds its stage 1
+    recorded. None when neither is known: the windows are then not clipped (read again now, "-7d" would move the
+    span and could drop every window)."""
+    try:
+        return int(o["earliest"]), int(o["latest"])
+    except (KeyError, TypeError, ValueError):
+        pass
+    try:
+        m = json.loads((Path(stage1) / "manifest.json").read_text(encoding="utf-8"))
+        return int(m["earliest"]), int(m["latest"])
+    except (OSError, KeyError, TypeError, ValueError):
+        return None
+
+
 def run_group(args, gid):
     progress.stage(f"Searching group {gid}")
     case = case_load(args.case)
@@ -1399,6 +1415,7 @@ def run_group(args, gid):
     if not keys:
         print("\nStage 1 found no events for these values in the range.")
     failed = 0
+    span = _searched_span(o, gdir / "stage1")
     for idx, st in sorted(keys, key=lambda k: sum(per[i].get(k, {}).get("count", 0) for i in per)):
         forced = any(f.lower() in f"{idx}/{st}".lower() for f in o["include"])
         take = [i for i in sorted(per) if (idx, st) in per[i] and not o["stage1_only"]
@@ -1414,7 +1431,7 @@ def run_group(args, gid):
                 bins[b] += c
         rngs, sizes = pack_windows(bins, o["min_window_events"], o["max_window_events"], o["gap_hours"])
         # Stage 1 bins are whole hours, but the original search can begin or end inside an hour.
-        start, end = int(o["earliest"]), int(o["latest"])
+        start, end = span or (float("-inf"), float("inf"))
         clipped = [(max(a, start), min(b, end), n) for (a, b), n in zip(rngs, sizes)
                    if max(a, start) < min(b, end)]
         if not clipped:
