@@ -73,7 +73,7 @@ __all__ = ["actions", "_AFTER_MASK", "_AKID", "_amount", "ANALYZER", "_asset", "
 
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 93                       # Cross-application transaction tracing typed module (module 6)
+REPORT_VERSION = 94                       # Cross-application transaction tracing typed module (module 6)
 # What each bump applies to (voyager/report_scope.py): only investigations holding records it reads are written
 # again. EVERY bump adds its own entry here: "families" (the families whose records its change reads, an analyzer
 # built on them included), "network": True when it changes the network-run analysis, "unread": True when a family
@@ -89,6 +89,8 @@ REPORT_SCOPE = {
     92: "all",
     # Cloud & SaaS Activity analyzer reads app; App v23 also admits previously unread native cloud/Records batches
     93: {"families": {"app"}, "unread": True},
+    # Cross-application transaction tracing analyzer reads http and app
+    94: {"families": {"http", "app"}},
 }
 
 
