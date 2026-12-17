@@ -5,6 +5,7 @@ A masked "password=****" cannot be checked: a hash, a redaction or a variable re
 report masks is collected here from the event text, with the account the record names, the field that carried it
 and a verdict with its reason. Only values in clear are leaks.
 """
+import json
 import re
 
 from voyager import pivot_graph
@@ -295,21 +296,63 @@ def _clean_value(raw, next_ch=""):
 
 # sudo's working-directory column (#95), in the grammar families/unix.py reads:
 #   [<syslog envelope naming sudo> | sudo[pid]: ] <invoker> : [<error> ; ] TTY=.. ; PWD=<dir> ; USER=.. ; COMMAND=..
-# Its PWD (or CWD) before COMMAND= is a path, never a password. A record not marked as sudo's (no envelope program,
-# no sudo prefix) counts only when its first column is TTY=; a PWD= after COMMAND= is the command's own text.
+# Its PWD (or CWD) before COMMAND= is a path, never a password. A record whose envelope names another program is
+# never sudo's; one naming no program and without the sudo prefix counts only when its first column is TTY=. A PWD=
+# after COMMAND= is the command's own text. A container runtime's JSON record is read through its log field only.
 _SUDO_PREFIX = re.compile(r"\s*sudo(?:\[\d+\])?:\s+", re.I)
 _SUDO_INVOKER = re.compile(r"\s*[^\s:;()]+\s*:\s")
 _SUDO_COL = re.compile(r"\s*(TTY|PWD|CWD|USER|GROUP|TSID|ENV|CHROOT|ROLE|TYPE)=", re.I)
 
 
+_LOG_KEY = re.compile(r'"log"\s*:\s*(?=")')
+
+
+def _json_string_at(text, i):
+    """(value, [the index in text of each of its characters, then of its closing quote]) of the JSON string literal
+    opening at text[i], else None."""
+    try:
+        value, end = json.JSONDecoder().raw_decode(text, i)
+    except ValueError:
+        return None
+    if not isinstance(value, str):
+        return None
+    at, j = [], i + 1
+    while j < end - 1:
+        at.append(j)
+        if text[j] != "\\":
+            j += 1
+        elif text[j + 1] != "u":
+            j += 2
+        elif (0xD800 <= int(text[j + 2:j + 6], 16) < 0xDC00 and text[j + 6:j + 8] == "\\u"
+              and 0xDC00 <= int(text[j + 8:j + 12], 16) < 0xE000):
+            j += 12                                     # a surrogate pair is one character
+        else:
+            j += 6
+    at.append(end - 1)
+    return (value, at) if len(at) == len(value) + 1 else None
+
+
 def _sudo_pwd_spans(text):
     """The (start, end) spans in text of a sudo record's working-directory values; [] for any other record."""
-    from voyager.families.envelope import envelope
+    from voyager.families.envelope import _container, envelope
+    if text.startswith("{"):
+        got = _container(text)
+        if got is None:
+            return []
+        for km in _LOG_KEY.finditer(text):           # the spans of the log field's own value, in the wrapper's text
+            lit = _json_string_at(text, km.end())
+            if lit and lit[0].rstrip("\r\n") == got[0]:
+                log, at = lit
+                return [(at[a], at[b]) for a, b in _sudo_pwd_spans(log)]
+        return []
     payload, head = envelope(text)
     if not text.endswith(payload):
         return []
     off = len(text) - len(payload)
-    marked = bool(head and str(head.get("program") or "").lower() == "sudo")
+    program = str((head or {}).get("program") or "").lower()
+    if program and program != "sudo":
+        return []
+    marked = program == "sudo"
     pm = _SUDO_PREFIX.match(payload)
     pos = pm.end() if pm else 0
     marked = marked or bool(pm)

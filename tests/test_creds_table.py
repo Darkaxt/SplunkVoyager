@@ -614,6 +614,35 @@ class SudoWorkingDirectoryTest(unittest.TestCase):
                 with self.subTest(line=line, form=form):
                     self.assertIn("ExampleMarker", [c["value"] for c in cr.collect_event(stored, decoded=True)])
 
+    @staticmethod
+    def fixture():
+        return json.loads((Path(__file__).parent / "fixtures" / "linux" / "records.json")
+                          .read_text(encoding="utf-8"))["sudo"]
+
+    def test_a_container_wrapped_sudo_working_directory_is_no_credential(self):
+        """#95 round 3 (A1): the sudo record as a container runtime's JSON log field is still sudo's; only that
+        field's working directory is left out, a credential elsewhere in the wrapper is still found."""
+        from voyager.analyzers.incident import creds as cr
+        wrapped = json.dumps({"log": self.fixture() + "\n", "stream": "stdout", "time": "2026-03-05T07:02:02Z"})
+        tail = json.dumps({"log": self.fixture(), "stream": "stdout", "note": "PWD=ExampleMarker"})
+        for form, stored in self.forms(wrapped).items():
+            with self.subTest(form=form):
+                self.assertEqual([c["value"] for c in cr.collect_event(stored, decoded=True)], [])
+        for form, stored in self.forms(tail).items():
+            with self.subTest(form=form, case="other field"):
+                found = [c["value"] for c in cr.collect_event(stored, decoded=True)]
+                self.assertIn("ExampleMarker", found)
+                self.assertNotIn("/home/alice", found)
+
+    def test_another_named_program_never_takes_the_sudo_path(self):
+        """#95 round 3 (A2): an RFC record naming another program, TTY= first, keeps its PWD value."""
+        from voyager.analyzers.incident import creds as cr
+        line = self.fixture().replace(" sudo 412 ", " dbsync 412 ").replace("PWD=/home/alice", "PWD=ExampleMarker")
+        assert " dbsync 412 " in line and "PWD=ExampleMarker" in line
+        for form, stored in self.forms(line).items():
+            with self.subTest(form=form):
+                self.assertIn("ExampleMarker", [c["value"] for c in cr.collect_event(stored, decoded=True)])
+
     def test_a_command_credential_and_a_pwd_field_elsewhere_are_kept(self):
         line = ("sudo[4242]: alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; "
                 "COMMAND=/usr/bin/mysql -u root --password=Hunter2x9")

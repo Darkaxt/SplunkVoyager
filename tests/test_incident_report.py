@@ -1124,7 +1124,8 @@ class SudoWorkingDirectoryReportTest(unittest.TestCase):
         line = json.loads((Path(__file__).parent / "fixtures" / "linux" / "records.json")
                           .read_text(encoding="utf-8"))["sudo"]
         raw = {"plain": line, "url": quote(line, safe=""),
-               "base64": "base64:" + base64.b64encode(line.encode()).decode("ascii")}[form]
+               "base64": "base64:" + base64.b64encode(line.encode()).decode("ascii"),
+               "container": json.dumps({"log": line + "\n", "stream": "stdout"})}[form]
         t0 = common.to_epoch("2026-03-05T07:02:02Z")
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp, True)
@@ -1146,7 +1147,7 @@ class SudoWorkingDirectoryReportTest(unittest.TestCase):
         return (out / "incident_report.md").read_text(encoding="utf-8")
 
     def test_the_fixture_sudo_working_directory_is_no_credential(self):
-        for form in ("plain", "url", "base64"):
+        for form in ("plain", "url", "base64", "container"):
             with self.subTest(form=form):
                 md = self.report(form)
                 self.assertNotIn("K1", md)
