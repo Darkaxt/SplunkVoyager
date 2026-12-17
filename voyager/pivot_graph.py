@@ -1365,6 +1365,25 @@ def _searched_span(o, stage1):
         return None
 
 
+def _legacy_group_search(args, case, g, members, stage1):
+    """The search of a group made before Release 19.1, which kept only its seeds' bounds (often relative, "-7d"):
+    the definition legacy_definition recovers (stage-1 bounds and the options of the job that made it), else this
+    job's options over the bounds its stage 1 recorded, else, never searched, over its bounds read now, as it is
+    searched now. Kept with the group (saved before any reset), so a stage 1 reset later (members changed) searches
+    the same span again. A stage 1 that recorded no bounds leaves its span unknown: nothing is kept, as before."""
+    o, _ = legacy_definition(args.case, case, members[0])
+    if o is None:
+        span = _searched_span({}, stage1)
+        if span:
+            o = {**search_definition(args, None, None), "earliest": span[0], "latest": span[1]}
+        elif not (Path(stage1) / "manifest.json").exists():
+            o = search_definition(args, g["earliest"], g["latest"])
+        else:
+            return {**search_definition(args, None, None), "earliest": g["earliest"], "latest": g["latest"]}
+    g["search"] = o
+    return o
+
+
 def run_group(args, gid):
     progress.stage(f"Searching group {gid}")
     case = case_load(args.case)
@@ -1375,7 +1394,7 @@ def run_group(args, gid):
     members = [sd for _, sd in pairs]
     by_gi = {gi: sd for gi, sd in pairs}
     gdir = Path(args.case) / "groups" / gid
-    o = g.get("search") or {**search_definition(args, None, None), "earliest": g["earliest"], "latest": g["latest"]}
+    o = g.get("search") or _legacy_group_search(args, case, g, members, gdir / "stage1")
     var = {}
     for gi, sd in pairs:
         var[gi] = [("as given", sd["value"])] if o["no_variants"] else list(variants(sd["value"]))

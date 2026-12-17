@@ -340,6 +340,60 @@ class SeedSearchTest(unittest.TestCase):
             self.assertEqual(rc, 0, out.getvalue())
             self.assertEqual(seen, [[(t + 1800, t + 3600)]])
 
+    def _legacy_group(self, tmp, stage1=None):
+        """A group made before Release 19.1: relative bounds and no recorded search."""
+        ed = Path(tmp) / "inv" / "entities"
+        gid = "g01_legacy"
+        write(ed / "case.json", {
+            "seeds": [{"value": "203.0.113.9", "slug": "01_ip", "group": gid, "gi": 0,
+                       "earliest": "-7d", "latest": "now"}],
+            "groups": {gid: {"values": ["203.0.113.9"], "earliest": "-7d", "latest": "now"}},
+        })
+        if stage1 is not None:
+            write(ed / "groups" / gid / "stage1" / "manifest.json", stage1)
+        return ed, gid
+
+    def _run_group(self, ed, gid, rc=0):
+        from voyager import pivot_graph
+        calls = []
+
+        def fake_export(args, query, out_dir, earliest, latest, chunk, fmt, masks=(), **kw):
+            calls.append((Path(out_dir).name, earliest, latest))
+            return rc
+
+        ns = pivot_graph.argparse.Namespace(
+            case=str(ed), base_search="", earliest="-7d", latest="now", chunk_stage1="1d",
+            no_variants=True, dry_run=False, stage1_only=False, include=[], max_events=500000,
+            min_window_events=1, max_window_events=50000, gap_hours=4,
+        )
+        out = io.StringIO()
+        with mock.patch.object(pivot_graph, "run_export", fake_export), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            pivot_graph.run_group(ns, gid)
+        return calls, json.loads((ed / "case.json").read_text())["groups"][gid].get("search")
+
+    def test_a_legacy_group_whose_stage1_is_reset_searches_its_original_span_again(self):
+        """Its members changed while stage 1 was unfinished: the fresh stage 1 covers the span the group was
+        first searched over (its manifest's bounds), not "-7d" read again now, and that span is kept."""
+        with tempfile.TemporaryDirectory() as tmp:
+            ed, gid = self._legacy_group(tmp, {"query_sha256": "old", "earliest": 1795300000,
+                                               "latest": 1795900000,
+                                               "windows": [{"state": "done"}, {"state": "pending"}]})
+            calls, search = self._run_group(ed, gid, rc=1)
+            self.assertEqual(calls, [("stage1", "1795300000", "1795900000")])
+            self.assertEqual((search["earliest"], search["latest"]), (1795300000, 1795900000))
+            calls, _ = self._run_group(ed, gid, rc=1)               # the manifest is gone: the kept span is used
+            self.assertEqual(calls, [("stage1", "1795300000", "1795900000")])
+
+    def test_a_legacy_group_never_searched_keeps_the_span_of_its_first_search(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ed, gid = self._legacy_group(tmp)
+            first, search = self._run_group(ed, gid, rc=1)
+            self.assertIsInstance(search["earliest"], int)
+            self.assertEqual(first[0], ("stage1", str(search["earliest"]), str(search["latest"])))
+            later, _ = self._run_group(ed, gid, rc=1)
+            self.assertEqual(later, first)
+
 
 class WorkbenchTest(unittest.TestCase):
     """Y1, Y2: the step ends the entities jobs; the page names a credential by its tag; unmapping works by it."""
