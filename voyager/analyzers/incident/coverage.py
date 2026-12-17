@@ -214,7 +214,10 @@ class DiskBackedEventSpool:
             "SELECT lbl, t, eid, src, ep, host, svc FROM ev WHERE kind = ? AND grp = ? ORDER BY t",
             (kind, grp),
         )
-        yield from cur
+        # A partial reader can outlive the spool. Don't delegate generator.close() to a cursor
+        # whose connection the spool has already closed.
+        for row in cur:
+            yield row
 
     def close(self):
         self._mem = None
