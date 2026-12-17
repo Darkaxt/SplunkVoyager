@@ -835,7 +835,7 @@ def api_job_action(slug, jid, action):
             if need:
                 return need
         if action == "stop":
-            wb.stop_job(slug, jid)
+            wb.stop_job(slug, jid, owner=True)
         elif action == "resume":
             wb.start_job(slug, jid)
         elif action == "delete":

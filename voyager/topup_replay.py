@@ -1,0 +1,356 @@
+"""The top-up's runner (round 4): one attempt reads the case's group pulls again for the named typed modules.
+
+The attempt is admitted once, at dispatch, under its locks and after every wait (run): the case available, its
+Splunk instance the one its searches went to (topup.check_instance), each module positively wanted. Before each
+pull's export the pull's own app is checked too (pull). Each attempt exports into a fresh folder of its own
+(<pull>/.topup/<attempt>) that it alone ever reads; the searches it leaves running are kept in its record before
+the folder goes, so the owner's Stop can still cancel them (topup.Record.drop). Nothing of another attempt is
+adopted or swept. A unit that committed reaches the report through the store's top-up revision: the runner writes
+the report itself when the revision moved, and a later refresh does when it died first (ADD-1)."""
+import json
+import os
+import sys
+import uuid
+from pathlib import Path
+
+from voyager import topup
+
+
+# ---------------------------------------------------------------------------------------------- the replay
+class ReplayFiles:
+    """The export's sink for a replay: each window of the pull written to a file of its own (r<replay n>-w<pull n>
+    .jsonl, through a .part file replaced whole at the window's end), outside SQLite. `owner` maps the bounds of
+    each pull window exported to its number in the pull; `on_commit()` is told of every window durably written."""
+
+    def __init__(self, rdir, owner, on_commit=None):
+        self.dir = Path(rdir)
+        self.owner = {(float(e), float(lt)): int(n) for (e, lt), n in owner.items()}
+        self.on_commit = on_commit
+        self.fh = self.part = None
+
+    def file(self, pulln):
+        got = sorted(self.dir.glob(f"r*-w{int(pulln)}.jsonl"))
+        return got[0] if got else None
+
+    def begin(self, w):
+        key = (float(w["earliest"]), float(w["latest"]))
+        if key not in self.owner:
+            raise ValueError(f"window {w.get('n')} is none of the pull's windows")
+        self.close()
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.part = self.dir / f"r{int(w['n'])}.part"
+        self.fh = open(self.part, "w", encoding="utf-8", newline="\n")
+
+    def rows(self, rows):
+        for r in rows or ():
+            self.fh.write(json.dumps(r, separators=(",", ":"), ensure_ascii=False) + "\n")
+
+    def commit(self, w, records=None):
+        self.fh.flush()
+        os.fsync(self.fh.fileno())
+        self.fh.close()
+        self.fh = None
+        pulln = self.owner[(float(w["earliest"]), float(w["latest"]))]
+        os.replace(self.part, self.dir / f"r{int(w['n'])}-w{pulln}.jsonl")
+        self.part = None
+        if self.on_commit is not None:
+            self.on_commit()
+
+    def abort(self, w=None):
+        self.close()
+        if self.part is not None:
+            try:
+                self.part.unlink()
+            except FileNotFoundError:
+                pass
+            self.part = None
+
+    def close(self):
+        if self.fh is not None:
+            self.fh.close()
+            self.fh = None
+
+
+def batches(path, size=500):
+    """The rows of a replay file, `size` at a time."""
+    batch = []
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            if line.strip():
+                batch.append(json.loads(line))
+                if len(batch) >= size:
+                    yield batch
+                    batch = []
+    if batch:
+        yield batch
+
+
+def _pull_state(out):
+    """(done windows {n: (earliest, latest)}, query hash, node.json text) of a pull, None when unreadable."""
+    out = Path(out)
+    try:
+        m = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+        done = {int(w["n"]): (float(w["earliest"]), float(w["latest"])) for w in m.get("windows") or []
+                if w.get("state") == "done"}
+        return done, m.get("query_sha256"), (out / "node.json").read_text(encoding="utf-8")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def still_of(out):
+    """The pull as it is now (its manifest's done windows and bounds, its search, its node.json); the callable
+    says whether a later reading is still the same pull (D5)."""
+    first = _pull_state(out)
+    return lambda: first is not None and _pull_state(out) == first
+
+
+# ---------------------------------------------------------------------------------------------- the attempt
+class Attempt:
+    """One attempt of a top-up job: its id (`<job>-<8 hex>`), modules, plan ({run: [module]}), record, the
+    dispatch check of a pull's app (`check(app)`: a reason refuses), the stop reason (`halt()`) and how the
+    modules still wanted for a pull are found again right before its export (`rederive(run, names)`)."""
+
+    def __init__(self, ed, jid, names, plan, record, check, halt, rederive=None):
+        self.ed, self.names, self.plan, self.record = Path(ed), list(names), plan, record
+        self.attempt = f"{jid}-{uuid.uuid4().hex[:8]}"
+        self.check, self.halt = check, halt
+        self.rederive = rederive or self._rederive
+
+    def _rederive(self, run, names):
+        keep = []
+        for n in names:
+            w = topup.wanted(self.ed.parent, n)
+            if w is None:
+                raise topup.Refused(f"whether {n} still needs this cannot be known")
+            if w and n in (topup.plan(self.ed, [n]).get(run) or ()):
+                keep.append(n)
+        return keep
+
+
+def _export(args, query, rdir, earliest, latest, windows, masks, sink, app):
+    """The replay's export: one window per range, newest first, into the attempt's own folder."""
+    from voyager import pivot_graph as pg
+    from voyager import pull as _pull
+    print(f"\n>>> top-up -> {rdir}\n    {(pg.mask_all(query, masks) if masks else query)[:300]}", flush=True)
+    se, sp = pg.exporter(args)
+    Path(rdir).mkdir(parents=True, exist_ok=True)
+    return _pull.run_pull((se, sp), query, rdir, earliest, latest, sink, chunk=None, windows=windows,
+                          max_jobs=args.max_jobs, app=app, poll=int(args.poll or 15),
+                          masks=[v for sec in masks for _, v in pg.variants(sec)], search_level="fast",
+                          retry_failed=True)
+
+
+def _valid(args, q, out, run):
+    """(held windows, the pull's app) of a pull a top-up may read, or (None, why) when it may not."""
+    from voyager import mapper_store as ms
+    from voyager import splunk_export, topup_unit
+    if not (out / "node.json").is_file() or ms.legacy_parts(out):
+        return None, "not read: the pull is unfinished or holds an earlier version's files"
+    man = splunk_export.Manifest(out)
+    try:
+        man.load()
+    except (OSError, ValueError):
+        return None, "not read: the pull's manifest cannot be read"
+    if man.data.get("query_sha256") != splunk_export.query_hash(q):
+        return None, "not read: the pull's search changed since it was made"
+    held = topup_unit.pull_windows(args.case, run)
+    try:
+        done = {int(w["n"]): (float(w["earliest"]), float(w["latest"])) for w in man.data.get("windows") or []
+                if w.get("state") == "done"}
+    except (KeyError, TypeError, ValueError):
+        done = None
+    if not held or done != held or len(set(held.values())) != len(held):
+        return None, "not read: the pull's windows and its records disagree"
+    return (held, man.data.get("app")), None
+
+
+def pull(args, top, q, out, earliest, latest, masks, meta):
+    """One finished raw pull of a group search read again for the attempt's modules (run_group's top-up hook):
+    the stop reason and the modules still wanted asked again, the pull checked, its app checked (a reason refuses,
+    raised), its committed windows exported once into the attempt's own folder, then read locally once per module
+    (topup_unit), and the folder removed after its last unit, whatever happened. Returns the export's exit code."""
+    from voyager import mapper_store as ms
+    from voyager import exportfiles, topup_unit
+    out, rec = Path(out), top.record
+    run = ms.run_of(args.case, out)
+    names = list(top.plan.get(run) or ())
+    why = top.halt() if names else None
+    if why:
+        raise topup.Stopped(why)
+    names = top.rederive(run, names) if names else []
+    if not names:
+        return 0
+    got, why = _valid(args, q, out, run)
+    if why:
+        print(f"         top-up: {why}; what the pull holds is kept")
+        if not getattr(args, "dry_run", False):
+            topup_unit.topup_gap(args.case, out, names, why)
+            for n in names:
+                rec.unit(run, n, f"not updated: {why}")
+        return 0
+    held, app = got
+    why = top.check(app) if app else "its search's Splunk app is not recorded"
+    if why:
+        raise topup.Refused(why)
+    if getattr(args, "dry_run", False):
+        print(f"         top-up for {', '.join(names)}: {len(held)} window(s) to read again")
+        return 0
+    rdir = out / exportfiles.REPLAY_DIR / top.attempt
+    still = still_of(out)
+    rec.pull(run, rdir, held)
+    try:
+        files = ReplayFiles(rdir, {b: n for n, b in held.items()}, on_commit=lambda: rec.window(run))
+        print(f"         top-up for {', '.join(names)}: {len(held)} window(s) read again")
+        try:
+            rc = _export(args, q, rdir, earliest, latest, sorted(held.values()), masks, files, app)
+        except OSError as e:                        # a full disk: this attempt's folder goes, what was held stays
+            print(f"  !! top-up export stopped ({e})", file=sys.stderr)
+            return 1
+        finally:
+            files.close()
+        if rc or not all(files.file(n) for n in held):
+            return rc or 1
+        (rdir / "exported.json").write_text(json.dumps({"attempt": top.attempt}), encoding="utf-8")
+        rec.data["pulls"][run]["exported"] = True
+        rec.save()
+        for name in names:
+            wins = [({"n": n, "earliest": e, "latest": lt}, batches(files.file(n)))
+                    for n, (e, lt) in sorted(held.items())]
+            status, why = topup_unit.topup_unit(args.case, out, meta, name, wins, still=still)
+            said = status if why is None else f"{status}: {why}"
+            rec.unit(run, name, said)
+            print(f"         top-up {name}: {said}")
+        return 0
+    finally:
+        rec.drop(run)
+
+
+def cleanup(jd):
+    """The replay folders a dead attempt of this job left, removed (its own record lists them); a live one is
+    left alone (Busy)."""
+    rec = topup.Record(Path(jd) / topup.RECORD)
+    if not any(p.get("dir") for p in rec.data["pulls"].values()):
+        return
+    try:
+        with topup.attempt_lock(jd):
+            for run in list(rec.data["pulls"]):
+                rec.drop(run)
+    except topup.Busy:
+        pass
+
+
+# ---------------------------------------------------------------------------------------------- the runner
+def _argv(args):
+    return (["--base", args.base or "", "--locale", args.locale or ""]
+            + (["--app", args.app] if args.app else []))
+
+
+def _admit(args, d, ed, names, rec, halt):
+    """The attempt's one admission, under its locks: the Attempt, or None when no module wants a top-up."""
+    from voyager import common, rebuild
+    try:
+        rebuild.require_available(d)
+    except (RuntimeError, OSError, ValueError) as e:
+        raise topup.Refused(str(e)) from e
+    if (common.read_json(ed / "case.json", {}) or {}).get("recreate"):
+        raise topup.Refused("a discard-and-search-again run has not finished yet")
+    argv = _argv(args)
+    why = topup.check_instance(d, argv)
+    if why:
+        raise topup.Refused(why)
+    keep = []
+    for n in names:
+        w = topup.wanted(d, n)
+        if w is None:
+            raise topup.Refused(f"whether {n} needs this cannot be known")
+        if w:
+            keep.append(n)
+    pl = topup.plan(ed, keep) if keep else {}
+    wins = topup.windows(ed, list(pl))
+    rec.save(admitted=True, names=keep, plan={r: len(wins.get(r) or ()) for r in pl})
+    if not pl:
+        return None
+    att = Attempt(ed, args.job, keep, pl, rec, check=lambda app: topup.check_instance(d, argv, app), halt=halt)
+    rec.save(attempt=att.attempt)
+    return att
+
+
+def _report(d):
+    """The incident report written again from the store (in this process, the case still locked)."""
+    from voyager import common
+    from voyager.analyzers import run as arun
+    name = (common.read_json(d / "investigation.json", {}) or {}).get("name") or d.name
+    try:
+        arun.main(["incident", str(d), "--title", f"{name}: Incident report"])
+    except (Exception, SystemExit) as e:           # the next refresh writes it (its revision is not published)
+        print(f"  !! the report was not written ({e}); the next refresh writes it", file=sys.stderr)
+
+
+def _attempt(args, d, ed, rec, halt):
+    """Admission, then the case's group searches, under the locks; the outcome and the exit code."""
+    from voyager import common
+    from voyager import pivot_graph as pg
+    names = [n.strip() for n in (args.analyzers or "").split(",") if n.strip()]
+    att = _admit(args, d, ed, names, rec, halt)
+    if att is None:
+        print("Nothing to read again.")
+        return "ok", "nothing to read", 0
+    args.topup = att
+    groups = (common.read_json(ed / "case.json", {}) or {}).get("groups") or {}
+    gids = sorted({r.split("/")[1] for r in att.plan if r.count("/") >= 3} & set(groups))
+    failed = sum(pg.run_group(args, gid) for gid in gids)
+    if failed:
+        return "failed", f"{failed} group search(es) did not finish their top-up", 1
+    units = [u for p in rec.data["pulls"].values() for u in (p.get("units") or {}).values()]
+    return ("partial" if any(str(u).startswith("not updated") for u in units) else "ok"), None, 0
+
+
+def run(args):
+    """The top-up job's one step (pivot_graph topup): the exit code (0 done, stopped or archived; 1 failed; 2
+    refused)."""
+    from voyager import archive
+    ed = Path(args.case)
+    d, jid = ed.parent, args.job
+    jd = d / "jobs" / jid
+    try:
+        with topup.attempt_lock(jd):
+            rec = topup.Record(jd / topup.RECORD)
+            for run_ in list(rec.data["pulls"]):          # an earlier launch's folders: never adopted
+                rec.drop(run_)
+            rec.data["pulls"] = {}
+            rec.save(attempt=None, rev0=topup.revision(ed), outcome=None, reason=None, admitted=False, waiting=None)
+
+            def halt():
+                if topup.stopped(jd):
+                    return "stopped by the owner"
+                return "the investigation was archived" if archive.frozen(d) else None
+            try:
+                locks = topup.acquire(d, jid, halt, waiting=lambda why: rec.save(waiting=why))
+            except topup.Stopped as e:
+                rec.save(outcome="stopped" if topup.stopped(jd) else "archived", reason=str(e), waiting=None)
+                return 0
+            try:
+                return _locked(args, d, ed, jd, rec, halt, locks)
+            finally:
+                topup.release(locks)
+    except topup.Busy:
+        print("Another runner of this top-up is still alive.", file=sys.stderr)
+        return 1
+
+
+def _locked(args, d, ed, jd, rec, halt, locks):
+    rec.save(waiting=None)
+    try:
+        outcome, reason, rc = _attempt(args, d, ed, rec, halt)
+    except topup.Refused as e:
+        outcome, reason, rc = "refused", str(e), 2
+    except topup.Stopped as e:
+        outcome, reason, rc = ("stopped" if topup.stopped(jd) else "archived"), str(e), 0
+    except Exception as e:                              # StoreFailed and any other: failed, never a success
+        outcome, reason, rc = "failed", f"{type(e).__name__}: {e}", 1
+    rec.save(outcome=outcome, reason=reason)
+    print(f"\nTop-up {outcome}" + (f": {reason}" if reason else "") + ".")
+    topup.release(locks, 0)                             # the machine's lock: another case may go on
+    if outcome not in ("stopped", "archived") and topup.revision(ed) != rec.data.get("rev0"):
+        _report(d)
+    return rc

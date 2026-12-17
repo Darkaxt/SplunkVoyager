@@ -35,7 +35,7 @@ def render_html(title, res, model):
     from voyager.analyzers.incident import doc
     targets = (res.get("kerberos_analysis") or {}).get("explicit_targets") or ()
     return page_of(title, doc.to_html(report_blocks(title, res, model, html_out=True)),
-                   launch_gap=any(r.get("launch_history_gap") for r in targets))
+                   launch_gap=any(r.get("launch_history_gap") for r in targets), evidence_rev=res.get("evidence_rev"))
 
 
 def _report_version():
@@ -43,11 +43,12 @@ def _report_version():
     return incident.REPORT_VERSION
 
 
-def page_of(title, body, css="", tail="", *, launch_gap=False):
+def page_of(title, body, css="", tail="", *, launch_gap=False, evidence_rev=None):
     """The report file around its body: style and script inside, nothing fetched (it opens offline)."""
     return "\n".join(["<!DOCTYPE html>", '<html lang="en"><head><meta charset="utf-8">',
                       f'<meta name="voyager-report" content="{_report_version()}">',
                       '<meta name="voyager-command-history" content="incomplete">' if launch_gap else '',
+                      f'<meta name="voyager-evidence" content="{int(evidence_rev)}">' if evidence_rev else '',
                       f"<title>{_e(title)}</title>",
                       f"<style>{CSS}{css}</style></head><body>", body, f"<script>{timechart.SCRIPT}</script>",
                       tail, "</body></html>"]) + "\n"

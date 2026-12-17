@@ -1,15 +1,26 @@
-"""Auto top-up (round 3): which pulls of a case's group searches the named typed modules read again (a module added,
-or its selection changed since), what is left after, and the replay a top-up reads. One unit is a pull and a
-module, read again all or nothing (mapper_store.topup_unit): the pull's committed windows are exported once into a
-replay of their own (ReplayFiles, outside SQLite), then read locally once per module. The job's record (Record)
-holds the replays, the transport and each unit's outcome."""
+"""Auto top-up (round 4): the store is the only truth of what a top-up still has to read, and the one admission.
+
+Which pulls of a case's group searches the named typed modules read again (a module added, or its selection changed
+since: plan), what is left after (left, reasons), whether a module positively wants it (wanted), and whether the
+case's own Splunk instance carries it (check_instance). Nothing here is saved by a reader: every answer is computed
+from the store (mapper.db), the case's files and the settings. The store's top-up revision (revision, topup_rev)
+counts every committed change of evidence or completeness a top-up made; the published report says which revision
+it was written from (published_rev), so a committed unit reaches the report through a local refresh only.
+
+The job's record (Record, jobs/<id>/topup.json) is the attempt's own: its transport, its replay folders and their
+progress, its outcome. A job-control Stop marker (stop.json beside it) is written by the owner's Stop before the
+job is revoked or ended. One case at a time: the runner holds an attempt lock (its own job), then the machine's
+top-up lock, then the case's entities lock, never waiting while it holds a case lock (acquire)."""
 import json
 import os
 import sqlite3
+import time
+from contextlib import contextmanager
 from pathlib import Path
 
 UNREAD = ("error", "oversized", "not_read", "lacking")      # analyzers.base.UNREAD's views
 KINDS = ("windows", "pulls", "not_updated", "unread", "failed")
+REV_TABLE = "CREATE TABLE IF NOT EXISTS topup_rev(id INTEGER PRIMARY KEY CHECK (id = 1), n INTEGER NOT NULL)"
 
 
 def _rows(con, q, args=()):
@@ -35,17 +46,14 @@ def _versions(con, name):
 
 def _open(ed):
     db = Path(ed) / "mapper.db"
-    return sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True) if db.is_file() else None
+    return sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=5) if db.is_file() else None
 
 
-def _modules(names):
-    """The named modules a top-up can read for: installed, working, typed."""
+def module(name):
+    """The installed typed module of that name (working, typed), or None: an unavailable module is unknown."""
     from voyager import analyzers
-    installed = analyzers.installed()
-    for name in names:
-        a = installed.get(name)
-        if a is not None and not getattr(a, "broken", False) and getattr(a, "consumes", None):
-            yield a
+    a = analyzers.installed().get(name)
+    return a if a is not None and not getattr(a, "broken", False) and getattr(a, "consumes", None) else None
 
 
 def _state(con, name):
@@ -58,16 +66,20 @@ def _state(con, name):
 
 def plan(ed, names):
     """{run: [module, ...]}: the pulls of group searches (groups/<gid>/raw/<pull>) with a committed window a named
-    module did not measure under its current selection, and those modules. A pull the module failed in or could not
-    update (an_gap) is not planned again (no automatic retry: the owner's rebuild reads it); single-value searches
-    (seeds/) and pulls without window records stay to be rebuilt."""
+    module did not measure under its current selection, and those modules: the pull is the unit, its current
+    windows read again with it. A pull the module failed in or could not update (an_gap) is not planned again (left
+    counts it); single-value searches (seeds/) and pulls without window records are never a top-up's. An unavailable
+    module plans nothing (unknown, never done: left says so)."""
     con = _open(ed)
     if con is None:
         return {}
     out = {}
     try:
         windows = [(r, int(n)) for r, n in _rows(con, "SELECT run, n FROM window_parsers WHERE run LIKE 'groups/%'")]
-        for a in _modules(names):
+        for name in names:
+            a = module(name)
+            if a is None:
+                continue
             cur = int(getattr(a, "selection_version", 1))
             ver = _versions(con, a.name)
             failed, gaps = _state(con, a.name)
@@ -99,16 +111,23 @@ def left(ed, names):
     - "not_updated": pulls a top-up could not update (an_gap; reasons()), what they held kept;
     - "unread": records the modules hold as not read (a family failed, too large, no family, lacking fields);
     - "failed": pulls a module failed in.
-    All zero when nothing is left."""
+    All zero when nothing is left. None when it cannot be known (#149): a named module unavailable here, or no
+    store to read: never zero."""
     out = dict.fromkeys(KINDS, 0)
-    con = _open(ed)
+    mods = [module(n) for n in names]
+    if any(a is None for a in mods):
+        return None
+    try:
+        con = _open(ed)
+    except sqlite3.Error:
+        return None
     if con is None:
-        return out
+        return None
     win, pulls, gap, bad, unread = set(), set(), set(), set(), 0
     try:
         every = [(r, int(n)) for r, n in _rows(con, "SELECT run, n FROM window_parsers")]
         legacy = {r for (r,) in _rows(con, "SELECT run FROM run_parsers")} - {r for r, _ in every}
-        for a in _modules(names):
+        for a in mods:
             cur = int(getattr(a, "selection_version", 1))
             ver = _versions(con, a.name)
             failed, gaps = _state(con, a.name)
@@ -120,6 +139,8 @@ def left(ed, names):
             unread += sum(n for (n,) in _rows(
                 con, f"SELECT coalesce(sum(n), 0) FROM an_cov WHERE analyzer = ? AND view IN ({','.join('?' * len(UNREAD))})",
                 (a.name, *UNREAD)))
+    except sqlite3.Error:
+        return None
     finally:
         con.close()
     out.update(windows=len(win), pulls=len(pulls), not_updated=len(gap), unread=int(unread), failed=len(bad))
@@ -133,8 +154,8 @@ def reasons(ed, names):
         return {}
     got = set()
     try:
-        for a in _modules(names):
-            got |= set(_state(con, a.name)[1].items())
+        for name in names:
+            got |= set(_state(con, name)[1].items())
     finally:
         con.close()
     out = {}
@@ -143,170 +164,355 @@ def reasons(ed, names):
     return out
 
 
-# ---------------------------------------------------------------------------------------------- the replay
-class ReplayFiles:
-    """The export's sink for a replay: each window of the pull written to a file of its own (r<replay n>-w<pull n>
-    .jsonl, through a .part file replaced whole at the window's end), outside SQLite. `owner` maps the bounds of
-    each pull window exported to its number in the pull."""
-
-    def __init__(self, rdir, owner):
-        self.dir = Path(rdir)
-        self.owner = {(float(e), float(lt)): int(n) for (e, lt), n in owner.items()}
-        self.fh = self.part = None
-
-    def done(self, rn):
-        return any(self.dir.glob(f"r{int(rn)}-w*.jsonl"))
-
-    def file(self, pulln):
-        got = sorted(self.dir.glob(f"r*-w{int(pulln)}.jsonl"))
-        return got[0] if got else None
-
-    def begin(self, w):
-        key = (float(w["earliest"]), float(w["latest"]))
-        if key not in self.owner:
-            raise ValueError(f"window {w.get('n')} is none of the pull's windows")
-        self.close()
-        self.dir.mkdir(parents=True, exist_ok=True)
-        self.part = self.dir / f"r{int(w['n'])}.part"
-        self.fh = open(self.part, "w", encoding="utf-8", newline="\n")
-
-    def rows(self, rows):
-        for r in rows or ():
-            self.fh.write(json.dumps(r, separators=(",", ":"), ensure_ascii=False) + "\n")
-
-    def commit(self, w, records=None):
-        self.fh.flush()
-        os.fsync(self.fh.fileno())
-        self.fh.close()
-        self.fh = None
-        pulln = self.owner[(float(w["earliest"]), float(w["latest"]))]
-        os.replace(self.part, self.dir / f"r{int(w['n'])}-w{pulln}.jsonl")
-        self.part = None
-
-    def abort(self, w=None):
-        self.close()
-        if self.part is not None:
-            try:
-                self.part.unlink()
-            except FileNotFoundError:
-                pass
-            self.part = None
-
-    def close(self):
-        if self.fh is not None:
-            self.fh.close()
-            self.fh = None
+# ---------------------------------------------------------------------------------------------- the revision
+def revision(ed):
+    """The store's top-up revision (ADD-1): 0 without a store, a table or a row."""
+    try:
+        con = _open(ed)
+        if con is None:
+            return 0
+        try:
+            row = _rows(con, "SELECT n FROM topup_rev WHERE id = 1")
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return 0
+    return int(row[0][0]) if row else 0
 
 
-def batches(path, size=500):
-    """The rows of a replay file, `size` at a time."""
-    batch = []
-    with open(path, encoding="utf-8") as fh:
-        for line in fh:
-            if line.strip():
-                batch.append(json.loads(line))
-                if len(batch) >= size:
-                    yield batch
-                    batch = []
-    if batch:
-        yield batch
+def bump(con):
+    """One more committed change of report-visible evidence or completeness, in the caller's transaction."""
+    con.execute(REV_TABLE)
+    con.execute("INSERT INTO topup_rev (id, n) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET n = n + 1")
+
+
+def published_rev(ed):
+    """The top-up revision the published report was written from (its header): 0 when it says none."""
+    import re
+    from voyager import published
+    try:
+        with published.path(ed, "incident_report.html").open("rb") as fh:
+            m = re.search(rb'<meta name="voyager-evidence" content="(\d+)">', fh.read(4096))
+    except OSError:
+        return 0
+    return int(m[1]) if m else 0
+
+
+# ---------------------------------------------------------------------------------------------- admission
+def endpoint(base):
+    """An instance's endpoint as compared (R6, A2): scheme and host case-insensitive; port and path as written."""
+    from urllib.parse import urlsplit
+    u = urlsplit(str(base).strip())
+    return f"{u.scheme.lower()}://{u.netloc.lower()}{u.path.rstrip('/')}"
+
+
+def _arg(argv, name):
+    from voyager import rebuild
+    return rebuild._arg(list(argv or ()), name)
+
+
+def recorded(d):
+    """{(endpoint, locale, app or None)}: where the case's own searches went, as their jobs' argv and its groups'
+    saved transports say (an app left out is the one each pull's manifest records)."""
+    from voyager import common
+    d, out = Path(d), set()
+    jobs = d / "jobs"
+    for jd in (sorted(p for p in jobs.iterdir() if p.is_dir()) if jobs.is_dir() else ()):
+        job = common.read_json(jd / "job.json", {}) or {}
+        if job.get("kind") != "entities" or (job.get("meta") or {}).get("topup"):
+            continue
+        for step in job.get("steps") or []:
+            argv = step.get("argv") or []
+            if "voyager.pivot_graph" in argv and _arg(argv, "--base"):
+                out.add((endpoint(_arg(argv, "--base")), _arg(argv, "--locale"), _arg(argv, "--app")))
+    groups = (common.read_json(d / "entities" / "case.json", {}) or {}).get("groups") or {}
+    for g in groups.values():
+        t = g.get("rebuild_transport") if isinstance(g, dict) else None
+        if isinstance(t, dict) and t.get("base"):
+            out.add((endpoint(t["base"]), t.get("locale"), t.get("app")))
+    return out
+
+
+def transport(d):
+    """The top-up's --base/--locale/--max-jobs[/--app] argv for the case's own instance, found by its exact name in
+    Settings (never the default instance), or None when it is not there."""
+    from voyager import common, voyager_settings
+    s = voyager_settings.load()
+    name = (common.read_json(Path(d) / "investigation.json", {}) or {}).get("instance")
+    inst = next((i for i in s.get("instances") or [] if name and i.get("name") == name), None)
+    if inst is None or not inst.get("base"):
+        return None
+    argv = ["--base", inst["base"], "--locale", inst.get("locale") or "en-US",
+            "--max-jobs", str(s.get("max_jobs") or 2)]
+    return argv + (["--app", inst["app"]] if inst.get("app") else [])
+
+
+def check_instance(d, argv, app=None):
+    """Why the top-up's search may not go where `argv` (--base/--locale/--app) sends it, or None (D3): the case's
+    instance (by exact name) must still be in Settings and be what argv says; the searches the case recorded must
+    have gone to that one endpoint and locale; and the app must be the pull's own (`app`: its manifest's effective
+    app, read for a search whose argv left the app out). Missing or conflicting evidence refuses; nothing falls
+    back to a default. With `app` None (the page's preview) the recorded apps are compared with argv's only."""
+    from voyager import common, voyager_settings
+    try:
+        name = (common.read_json(Path(d) / "investigation.json", {}) or {}).get("instance")
+        inst = next((i for i in voyager_settings.load().get("instances") or []
+                     if name and i.get("name") == name), None)
+        if inst is None or not inst.get("base"):
+            return "its Splunk instance is no longer in Settings"
+        base, locale, want = _arg(argv, "--base"), _arg(argv, "--locale"), _arg(argv, "--app")
+        if not base or endpoint(base) != endpoint(inst["base"]) or locale != (inst.get("locale") or "en-US") \
+                or want != (inst.get("app") or None):
+            return "its Splunk instance or options changed since it was queued"
+        got = recorded(d)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as e:
+        return f"its searches' instance cannot be read ({e})"
+    if not got:
+        return "its searches recorded no Splunk endpoint"
+    if {(e, lo) for e, lo, _ in got} != {(endpoint(base), locale)}:
+        return "its Splunk instance now points elsewhere than its searches went"
+    apps = {a or app for _, _, a in got}
+    if app is not None and (apps != {app} or (want and want != app)):
+        return "its searches used another Splunk app"
+    if app is None and want and apps - {None} - {want}:
+        return "its searches used another Splunk app"
+    return None
+
+
+def wanted(d, name):
+    """Whether a top-up for module `name` is positively wanted (#152): a typed version of it applies to the case's
+    records, which hold its evidence, and it has windows it did not measure under its current selection. True or
+    False; None when any of it cannot be known (an unavailable module, unreadable records): never a search."""
+    from voyager import report_scope
+    from voyager.analyzers import incident
+    scopes = [s for s in incident.REPORT_SCOPE.values() if report_scope.valid(s) and s.get("analyzer") == name]
+    if not scopes:
+        return False
+    try:
+        got = report_scope.facts(d)
+        if got is None:
+            return None
+        scopes = [s for s in scopes if report_scope._applies(got, s)]
+        if not scopes:
+            return False
+        a = module(name)
+        if a is None:
+            return None
+        ev = [report_scope._evidence(d, s) for s in scopes]
+        if True not in ev:
+            return None if None in ev else False
+        return report_scope._unmeasured(d, a)
+    except (OSError, ValueError, TypeError, sqlite3.Error):
+        return None
 
 
 # ---------------------------------------------------------------------------------------------- the job's record
-TERMINAL = ("committed", "not updated")
+RECORD, STOP = "topup.json", "stop.json"
 
 
 class Record:
-    """The top-up job's own record (R3, R5): its transport, and per pull its replay folder, windows, modules,
-    whether the export finished and each unit's outcome ("committed" or "not updated: why"). Written whole (a new
-    file replaced), so an interruption leaves the last one. `path` None keeps it in memory."""
+    """The attempt's own record (jobs/<id>/topup.json), written whole (a new file replaced) by the app when it
+    queues the job (names, selections, transport) and then by the runner alone: "attempt" (its unique id), "rev0"
+    (the store's revision at admission), "admitted", "plan" ({run: windows}), "pulls" ({run: {"dir", "windows",
+    "done", "exported", "units"}}), "sids" (searches still running when a replay was removed), "outcome" ("ok",
+    "partial", "refused", "failed", "stopped", "archived"; None while it runs or when it died) and "reason".
+    "rev" grows with every save: the page's revision of its progress."""
 
-    def __init__(self, path=None):
-        self.path = Path(path) if path else None
-        self.data = {"transport": {}, "pulls": {}}
-        if self.path is not None and self.path.is_file():
-            try:
-                got = json.loads(self.path.read_text(encoding="utf-8"))
-                if isinstance(got, dict):
-                    self.data.update(got)
-                    self.data.setdefault("pulls", {})
-            except (OSError, ValueError):
-                pass
+    def __init__(self, path):
+        self.path = Path(path)
+        self.data = {}
+        try:
+            got = json.loads(self.path.read_text(encoding="utf-8"))
+            self.data = got if isinstance(got, dict) else {}
+        except (OSError, ValueError):
+            pass
+        self.data.setdefault("pulls", {})
 
-    def save(self):
-        if self.path is None:
-            return
+    def save(self, **kv):
+        self.data.update(kv)
+        self.data["rev"] = int(self.data.get("rev") or 0) + 1
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_name(self.path.name + ".tmp")
         tmp.write_text(json.dumps(self.data, indent=1, sort_keys=True), encoding="utf-8")
         os.replace(tmp, self.path)
 
-    def plan(self, pl, wins):
-        for run, names in pl.items():
-            p = self.data["pulls"].setdefault(run, {"dir": None, "exported": False, "units": {}})
-            p.update(names=sorted(names), windows=sorted(wins.get(run, [])))
+    def pull(self, run, rdir, wins):
+        self.data["pulls"][run] = {"dir": str(rdir), "windows": len(wins), "done": 0, "exported": False, "units": {}}
         self.save()
 
-    def pull(self, run, rdir):
-        self.data["pulls"].setdefault(run, {"units": {}})["dir"] = str(rdir)
-        self.save()
-
-    def exported(self, run):
-        self.data["pulls"].setdefault(run, {"units": {}})["exported"] = True
+    def window(self, run):
+        """One more window of the pull's replay durably written (its file whole): progress as it is exported."""
+        p = self.data["pulls"][run]
+        p["done"] = min(int(p.get("done") or 0) + 1, int(p.get("windows") or 0))
         self.save()
 
     def unit(self, run, name, status):
         self.data["pulls"].setdefault(run, {}).setdefault("units", {})[name] = status
         self.save()
 
-    def done(self, run, name):
-        return str(self.data["pulls"].get(run, {}).get("units", {}).get(name, "")).startswith(TERMINAL)
-
-    def reconcile(self, ed, pl):
-        """Units an interruption left open, of pulls no longer planned, settled from the store: a gap is "not
-        updated" with its reason, a failure marker "not updated", anything else committed (a committed unit is never
-        called failed)."""
-        con = _open(ed)
+    def _live(self, folder):
+        m = Path(folder) / "manifest.json"
         try:
-            for run, p in self.data["pulls"].items():
-                if run in pl:
-                    continue
-                for name in p.get("names", ()):
-                    if self.done(run, name):
-                        continue
-                    failed, gaps = _state(con, name) if con is not None else (set(), {})
-                    p.setdefault("units", {})[name] = (
-                        f"not updated: {gaps[run]}" if run in gaps
-                        else "not updated: it failed in this pull when it was made" if run in failed else "committed")
-        finally:
-            if con is not None:
-                con.close()
+            return [str(w["sid"]) for w in json.loads(m.read_text(encoding="utf-8")).get("windows") or []
+                    if w.get("sid") and w.get("state") in ("running", "downloading")]
+        except (OSError, ValueError, AttributeError, TypeError):
+            return []
+
+    def drop(self, run):
+        """The pull's replay removed after its last consumer: the searches its manifest still says are running are
+        kept first (sids), so a Stop can still cancel them."""
+        import shutil
+        p = self.data["pulls"].get(run) or {}
+        if p.get("dir"):
+            live = self._live(p["dir"])
+            if live:
+                self.data["sids"] = sorted(set(self.data.get("sids") or []) | set(live))
+                self.save()
+            shutil.rmtree(p["dir"], ignore_errors=True)
+            parent = Path(p["dir"]).parent
+            if parent.is_dir() and not any(parent.iterdir()):
+                parent.rmdir()
+        p["dir"] = None
         self.save()
 
     def sids(self):
-        """[sid]: the searches of the record's replays still running on Splunk (their manifests)."""
-        out = []
+        """[sid]: the searches of this attempt's own replays still running on Splunk (its manifests, and the ones
+        kept when a replay was removed)."""
+        out = list(self.data.get("sids") or [])
         for p in self.data["pulls"].values():
-            m = Path(p["dir"]) / "manifest.json" if p.get("dir") else None
-            if m is None or not m.is_file():
-                continue
-            try:
-                for w in json.loads(m.read_text(encoding="utf-8")).get("windows") or []:
-                    if w.get("sid") and w.get("state") in ("running", "downloading"):
-                        out.append(str(w["sid"]))
-            except (OSError, ValueError, AttributeError):
-                continue
-        return out
+            if p.get("dir"):
+                out += self._live(p["dir"])
+        return sorted(set(out))
 
     def progress(self):
-        """(done, total): windows exported and units read, of the record's plan."""
+        """(done, total): windows durably exported and units read, of the attempt's plan."""
         done = total = 0
-        for run, p in self.data["pulls"].items():
-            wins, names = p.get("windows") or [], p.get("names") or []
-            total += len(wins) + len(names)
-            if p.get("exported"):
-                done += len(wins)
-            elif p.get("dir") and Path(p["dir"]).is_dir():
-                done += min(len(wins), len(list(Path(p["dir"]).glob("r*-w*.jsonl"))))
-            done += sum(1 for n in names if self.done(run, n))
+        for run, n in (self.data.get("plan") or {}).items():
+            p = self.data["pulls"].get(run) or {}
+            names = len(self.data.get("names") or ())
+            total += int(n) + names
+            done += int(p.get("done") or 0) + len(p.get("units") or {})
         return done, total
+
+
+def stopped(jd):
+    """The owner's Stop of this job (its job-control marker)."""
+    return (Path(jd) / STOP).is_file()
+
+
+def mark_stop(jd):
+    """Record the owner's Stop before the job is revoked or ended (ADD-2): durable, never waiting on SQLite."""
+    p = Path(jd) / STOP
+    tmp = p.with_name(STOP + ".tmp")
+    tmp.write_text(json.dumps({"by": "owner", "at": time.time()}), encoding="utf-8")
+    os.replace(tmp, p)
+
+
+# ---------------------------------------------------------------------------------------------- the locks
+class Busy(RuntimeError):
+    """The lock is held by a live process."""
+
+
+class Stopped(RuntimeError):
+    """The attempt was stopped (the owner's Stop, the case archived) while it waited or before an export."""
+
+
+class Refused(RuntimeError):
+    """Dispatch refused the attempt (its instance, app or module): it latches until the owner resumes it."""
+
+
+class StoreFailed(RuntimeError):
+    """The store could not record what the attempt found (a gap it could not write): failed, never a success."""
+
+
+def _lock_fd(path):
+    from voyager import jobrun
+    fd = os.open(path, os.O_CREAT | os.O_RDWR)
+    if not jobrun._try_lock(fd):
+        os.close(fd)
+        return None
+    return fd
+
+
+def _free(fd, note=None):
+    from voyager import jobrun
+    try:
+        if note is None:
+            os.ftruncate(fd, 0)
+        jobrun._unlock(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _note(fd, text):
+    os.lseek(fd, 0, os.SEEK_SET)
+    os.ftruncate(fd, 0)
+    os.write(fd, text.encode())
+
+
+@contextmanager
+def attempt_lock(jd):
+    """The attempt's own lock (jobs/<id>/topup.lock), held by its runner for its whole life: free means no process
+    of it is alive (the system releases it at exit, a forced kill included). Busy when it is held."""
+    fd = _lock_fd(Path(jd) / "topup.lock")
+    if fd is None:
+        raise Busy("a runner of this attempt is still alive")
+    try:
+        yield
+    finally:
+        _free(fd, note=False)
+
+
+def alive(jd):
+    """Whether a process of the attempt still holds its lock (a probe: the lock is released at once)."""
+    p = Path(jd) / "topup.lock"
+    if not p.is_file():
+        return False
+    fd = _lock_fd(p)
+    if fd is None:
+        return True
+    _free(fd, note=False)
+    return False
+
+
+def acquire(d, jid, stop, waiting=None, pause=1.0):
+    """The machine's top-up lock (<investigations>/.topup.lock), then the case's entities lock, each tried without
+    waiting: a busy case lock releases the machine's lock and tries again later, so a ready case is never kept
+    waiting behind a busy one and no case lock is held while waiting (Risk 3). `stop()` is asked before every try
+    and after the last: a reason raises Stopped. `waiting(why)` is told once. Returns the two locks (release)."""
+    d = Path(d)
+    told = False
+    while True:
+        why = stop()
+        if why:
+            raise Stopped(why)
+        g = _lock_fd(d.parent / ".topup.lock")
+        if g is not None:
+            c = _lock_fd(d / ".entities.lock")
+            if c is not None:
+                why = stop()
+                if why:
+                    _free(c)
+                    _free(g)
+                    raise Stopped(why)
+                _note(g, f"{os.getpid()} {d.name}/{jid}")
+                _note(c, f"{os.getpid()} {jid}")
+                return [g, c]
+            _free(g, note=False)
+            reason = "waiting for another job of this investigation"
+        else:
+            reason = "waiting behind another investigation's update"
+        if waiting is not None and not told:
+            waiting(reason)
+            told = True
+        time.sleep(pause)
+
+
+def release(locks, which=None):
+    """Release the locks acquire() returned (`which`: 0 the machine's only, keeping the case's)."""
+    for i, fd in enumerate(list(locks)):
+        if fd is not None and (which is None or which == i):
+            _free(fd)
+            locks[i] = None

@@ -18,7 +18,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).parent))
 from test_analyzer_interface import T0, Typed  # noqa: E402
 
-from voyager import analyzers, mapper_store  # noqa: E402
+from voyager import analyzers, mapper_store, topup_unit  # noqa: E402
 
 W1 = {"n": 1, "earliest": int(T0 - 3600), "latest": int(T0 + 3600)}
 W2 = {"n": 2, "earliest": int(T0 + 3600), "latest": int(T0 + 7200)}
@@ -64,7 +64,7 @@ class _Store(unittest.TestCase):
             sink.close()
 
     def unit(self, name, *windows, still=None, meta=META):
-        return mapper_store.topup_unit(self.ed, self.folder, meta, name,
+        return topup_unit.topup_unit(self.ed, self.folder, meta, name,
                                        [(w, [list(evs)]) for w, evs in windows], still=still)
 
     def q(self, sql, *args):
@@ -242,7 +242,7 @@ class TopUpUnit(_Store):
             raise KeyboardInterrupt
         with self.install(self.typed), mock.patch.object(Typed, "selection_version", 2), \
                 self.assertRaises(KeyboardInterrupt):
-            mapper_store.topup_unit(self.ed, self.folder, META, "typed_t", [(W1, batches())])
+            topup_unit.topup_unit(self.ed, self.folder, META, "typed_t", [(W1, batches())])
         self.assertEqual(self.held(), held)
         self.assertFalse(self.q("SELECT name FROM sqlite_master WHERE name = 'an_gap'") and self.gaps())
 
@@ -460,7 +460,7 @@ class TopUpLeftTest(_Group):
             self.window(W1, [logon("alice", T0)])
             self.assertEqual(topup.left(self.ed, ["typed_t"]),
                              {"windows": 0, "pulls": 0, "not_updated": 0, "unread": 0, "failed": 0})
-        self.assertEqual(topup.left(self.ed / "missing", ["typed_t"])["windows"], 0)
+        self.assertIsNone(topup.left(self.ed / "missing", ["typed_t"]))          # unknown, never a zero
 
     def test_what_is_left_is_counted_by_kind(self):
         from voyager import topup
@@ -492,30 +492,31 @@ class ReplayFilesTest(unittest.TestCase):
     done, by its own bounds."""
 
     def test_a_window_is_done_only_once_its_file_is_whole(self):
-        from voyager import topup
+        from voyager import topup_replay
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp, True)
-        s = topup.ReplayFiles(tmp, {(W1["earliest"], W1["latest"]): 7})
+        told = []
+        s = topup_replay.ReplayFiles(tmp, {(W1["earliest"], W1["latest"]): 7}, on_commit=lambda: told.append(1))
         w = {"n": 1, "earliest": W1["earliest"], "latest": W1["latest"]}
         s.begin(w)
         s.rows([{"_raw": "a"}, {"_raw": "b"}])
-        self.assertFalse(s.done(1))
+        self.assertIsNone(s.file(7))
         s.abort(w)
-        self.assertEqual(list(tmp.iterdir()), [])
+        self.assertEqual((list(tmp.iterdir()), told), ([], []))
         s.begin(w)
         s.rows([{"_raw": "a"}])
         s.rows([{"_raw": "b"}])
         s.commit(w, 2)
-        self.assertTrue(s.done(1))
-        self.assertEqual([sum(map(len, topup.batches(p))) for p in [s.file(7)]], [2])
+        self.assertEqual(told, [1])
+        self.assertEqual([sum(map(len, topup_replay.batches(p))) for p in [s.file(7)]], [2])
         with self.assertRaises(ValueError):
             s.begin({"n": 2, "earliest": 1, "latest": 2})               # none of the pull's windows
 
 
 class TopUpPullTest(_Group):
-    """#150/R1/R5: the pull's windows are exported once into a replay of their own (<pull>/.topup/<key>) and read
-    locally once per module; the pull's manifest, window records, export coverage, enumerations and resume state
-    are the same whatever happened; the replay is removed after its last unit."""
+    """#150/R1/R5/D4: the pull's windows are exported once into the attempt's own folder (<pull>/.topup/<attempt>)
+    and read locally once per module; the pull's manifest, window records, export coverage, enumerations and resume
+    state are the same whatever happened; the folder is removed after its last unit, and never adopted."""
     Q = 'index=main sourcetype="corp:sec" ("alice") | eval voyager_seeds=if(searchmatch("alice"),"1",null())'
 
     def manifest(self, query, w2="done"):
@@ -524,7 +525,8 @@ class TopUpPullTest(_Group):
               "attempts": 1, "records": 1, "file": None, "notes": [], "outcome": "complete"}
              for n, x, st in ((1, W1, "done"), (2, W2, w2))]
         (self.folder / "manifest.json").write_text(json.dumps(
-            {"version": 1, "query": query, "query_sha256": splunk_export.query_hash(query), "windows": w}))
+            {"version": 1, "query": query, "query_sha256": splunk_export.query_hash(query), "windows": w,
+             "app": "search"}))
         (self.folder / "node.json").write_text(json.dumps({"index": "main", "sourcetype": "corp:sec"}))
 
     def state(self):
@@ -550,17 +552,19 @@ class TopUpPullTest(_Group):
         return self._rec
 
     def pull(self, names, events=None, mode="ok"):
-        """_topup_pull with an exporter that plans and keeps its manifest as splunk_export does, giving each window
+        """topup_replay.pull with an exporter that plans and keeps its manifest as splunk_export does, giving each window
         the events of its bounds: "reject" (Splunk refuses the search before any window), "stop" (killed in the
         first window), "full" (the disk fills while writing)."""
         import argparse
         from voyager import pivot_graph as pg
         from voyager import pull as _pull
         from voyager import splunk_export as se
+        from voyager import topup_replay
         events = events if events is not None else {}
         args = argparse.Namespace(case=str(self.ed), dry_run=False, max_jobs=1, app="search", poll=1)
-        top = {"names": sorted(names), "plan": {self.rid: sorted(names)}, "record": self.record()}
-        self.record().plan(top["plan"], {self.rid: [1, 2]})
+        top = topup_replay.Attempt(self.ed, "topup-20260101-000000", sorted(names), {self.rid: sorted(names)},
+                                   self.record(), check=lambda app: None, halt=lambda: None,
+                                   rederive=lambda run, ns: ns)
         seen = []
 
         def run_pull(se_sp, query, out_dir, earliest, latest, sink, *, windows=None, **kw):
@@ -577,7 +581,7 @@ class TopUpPullTest(_Group):
             if mode == "reject":
                 return 1
             for w in man.windows:
-                if w["state"] == "done" or sink.done(w["n"]):
+                if w["state"] == "done":
                     w["state"] = "done"
                     continue
                 w.update(state="running", sid=f"replay-{w['n']}")
@@ -599,8 +603,8 @@ class TopUpPullTest(_Group):
                 mock.patch.object(_pull, "run_pull", side_effect=run_pull), \
                 mock.patch.object(pg, "run_export") as old, \
                 mock.patch.object(pg, "_reset_export_dir") as reset:
-            rc = pg._topup_pull(args, top, self.Q, self.folder, str(W1["earliest"]), str(W2["latest"]), [],
-                                {"index": "main", "sourcetype": "corp:sec"})
+            rc = topup_replay.pull(args, top, self.Q, self.folder, str(W1["earliest"]), str(W2["latest"]), [],
+                                   {"index": "main", "sourcetype": "corp:sec"})
         self.assertFalse(reset.called)
         self.assertFalse(old.called)
         return rc, seen
@@ -631,7 +635,7 @@ class TopUpPullTest(_Group):
         p = self.record().data["pulls"][self.rid]
         self.assertEqual((p["exported"], p["units"]), (True, {"other_t": "committed", "typed_t": "committed"}))
 
-    def test_a_rejected_or_stopped_export_leaves_the_pull_and_resumes_its_own_replay(self):
+    def test_a_rejected_or_stopped_export_leaves_the_pull_and_a_new_attempt_reads_it_in_its_own_folder(self):
         self.held()
         before = self.state()
         with self.install(self.typed), mock.patch.object(Typed, "selection_version", 2):
@@ -643,7 +647,9 @@ class TopUpPullTest(_Group):
             self.assertEqual(self.record().data["pulls"][self.rid]["units"], {})
             rc, again = self.pull(["typed_t"], self.EV)
         self.assertEqual(rc, 0)
-        self.assertEqual({x[0]["dir"] for x in (first, second, again)}, {first[0]["dir"]})   # the same replay
+        dirs = [x[0]["dir"] for x in (first, second, again)]
+        self.assertEqual(len(set(dirs)), 3)                                     # each attempt its own, never adopted
+        self.assertFalse(any(p.exists() for p in dirs))
         self.assertEqual(self.state(), before)
         self.assertEqual(self.q("SELECT DISTINCT ver FROM an_win WHERE analyzer = 'typed_t'"), [(2,)])
 
@@ -658,7 +664,7 @@ class TopUpPullTest(_Group):
     def held_rows(self):
         return {t: self.q(s) for t, s in HELD.items()}
 
-    def test_an_old_replay_is_removed_and_never_resumed(self):
+    def test_another_attempts_folder_is_never_read_nor_swept(self):
         from voyager import exportfiles
         self.held()
         old = self.folder / exportfiles.REPLAY_DIR / "0123456789abcdef"
@@ -667,7 +673,7 @@ class TopUpPullTest(_Group):
         with self.install(self.typed), mock.patch.object(Typed, "selection_version", 2):
             rc, seen = self.pull(["typed_t"], self.EV)
         self.assertEqual(rc, 0)
-        self.assertFalse(old.exists())
+        self.assertTrue(old.exists())                   # not this attempt's: its own job's record removes it
         self.assertNotEqual(seen[0]["dir"], old)
 
     def test_windows_that_disagree_with_their_records_are_not_read(self):
@@ -709,24 +715,6 @@ class TopUpPullTest(_Group):
         with mock.patch.object(exportfiles, "pack_done", return_value=0) as packed:
             exportfiles.sweep(self.ed)
         self.assertFalse(packed.called)
-
-
-class RecordTest(_Group):
-    """R3: the job's own record reconciles units an interruption left open from the store, never marking a
-    committed unit failed."""
-
-    def test_open_units_are_settled_from_the_store(self):
-        from voyager import topup
-        with self.install():
-            self.window(W1, [logon("alice", T0)])
-        rec = topup.Record(self.ed.parent / "topup.json")
-        rec.plan({self.rid: ["other_t", "typed_t"]}, {self.rid: [1]})
-        with self.install(self.typed, Typed("other_t")):
-            self.unit("typed_t", (W1, [logon("alice", T0)]))                 # committed, never recorded
-            self.x(f"INSERT INTO an_gap VALUES ('other_t', '{self.rid}', 'why', NULL)")
-            rec.reconcile(self.ed, {})
-        self.assertEqual(topup.Record(rec.path).data["pulls"][self.rid]["units"],
-                         {"other_t": "not updated: why", "typed_t": "committed"})
 
 
 if __name__ == "__main__":

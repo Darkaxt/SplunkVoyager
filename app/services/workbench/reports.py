@@ -7,6 +7,7 @@ from voyager import rebuild
 from app.config import logger
 from .core import _case_writer, _cred_step, _read
 from . import core as _core, entities as _entities, jobs as _jobs, summaries as _summaries
+from .topups import cleanup as topups_cleanup, queue_topup, resume_topup, topup_state  # noqa: F401
 
 
 _REFRESH_LOCKS_GUARD = threading.Lock()
@@ -77,6 +78,12 @@ def _report_is_valid_current(d, target_version):
         return False
 
 
+def _rev(d):
+    """The store's top-up revision, read only for a case a top-up ever ran on (no SQLite otherwise); 0 for none."""
+    from voyager import topup
+    return topup.revision(Path(d) / "entities") if any((Path(d) / "jobs").glob("*/topup.json")) else 0
+
+
 def _report_current(d, evaluate=True, *, stamp=None):
     """The one rule both the background refresh and opening a case use: the report is complete and either written
     at REPORT_VERSION, or written earlier by a format whose later bumps none apply to this case's records
@@ -89,6 +96,10 @@ def _report_current(d, evaluate=True, *, stamp=None):
         # a rebuild a new module needs is recorded first, from what mapped the records, whatever the report file
         # says: a missing or cut-short report is written again and must never hide it (#111)
         report_scope.flag_rebuild(d, incident.REPORT_VERSION, incident.REPORT_SCOPE)
+    from voyager import topup
+    rev = _rev(d)
+    if rev and rev != topup.published_rev(Path(d) / "entities"):
+        return False            # a top-up committed evidence the report has not read (ADD-1): a local refresh
     try:
         version, complete, _ = stamp or workspace.report_file_stamp(Path(d) / "entities")
     except OSError:
@@ -103,292 +114,31 @@ def _report_current(d, evaluate=True, *, stamp=None):
     return report_scope.skips(d, version, incident.REPORT_VERSION, incident.REPORT_SCOPE)
 
 
-def _settle(d):
-    """Settle the rebuild records whose job finished, whoever reads them (the page or a background refresh): a
-    finished rebuild "done"; a finished top-up settles each version from its own module only (R7): "done" when
-    nothing is left for it, otherwise "partial" with what is left by kind ("left", topup.left; "count": its windows;
-    "reasons": why pulls were not updated), which only the owner's rebuild reads. Returns (records, [(record, its
-    job's status), ...] of the ones still open)."""
-    from voyager import report_scope, topup as _topup
-    from voyager.analyzers import incident
-    rec = report_scope.rebuilds(d)
-    open_, settled = [], False
-    for r in rec.values():
-        if not isinstance(r, dict) or r.get("state") in ("done", "partial") or not isinstance(r.get("version"), int):
-            continue
-        st = _jobs.job_status(d, r["job"], tail=0) if r.get("job") else {}
-        if st.get("status") != "done":
-            open_.append((r, st))
-            continue
-        job = _read(Path(d) / "jobs" / r["job"] / "job.json", {}) or {}
-        name = (incident.REPORT_SCOPE.get(r["version"]) or {}).get("analyzer") \
-            if (job.get("meta") or {}).get("topup") else None
-        got = _topup.left(Path(d) / "entities", [name]) if name else {}
-        left = {k: int(n) for k, n in got.items() if n}
-        for k in ("count", "left", "reasons"):
-            r.pop(k, None)
-        if left:                    # anything it could not read or confirm, never "done" (#149); never retried
-            r.update(state="partial", count=int(got.get("windows") or 0), left=left)
-            if left.get("not_updated"):
-                r["reasons"] = _topup.reasons(Path(d) / "entities", [name])
-        else:
-            r["state"] = "done"
-        settled = True
-    if settled:
-        report_scope.save_rebuilds(d, rec)
-    return rec, open_
-
-
 def _rebuild_status(d):
     """The rebuild this case still needs for a new module: {"version", "module", "job", "state", "error"} (job and
     live state of the rebuild the owner started for it, if any); None when none is needed. Driven by the record
     (rebuild_check.json), never by the report's version; a completed rebuild job settles every version it was
-    started for (_settle). "partial": a top-up left "count" windows only a rebuild reads; "refused": why an
-    automatic top-up did not start."""
+    started for."""
     from voyager import report_scope
     from voyager.analyzers import incident
 
-    rec, open_ = _settle(d)
-    pending = [(r["version"], r, st) for r, st in open_]
-    pending += [(r["version"], r, {"status": "partial"}) for r in rec.values()
-                if isinstance(r, dict) and r.get("state") == "partial" and isinstance(r.get("version"), int)]
+    rec = report_scope.rebuilds(d)
+    pending, settled = [], False
+    for r in rec.values():
+        if not isinstance(r, dict) or r.get("state") == "done" or not isinstance(r.get("version"), int):
+            continue
+        st = _jobs.job_status(d, r["job"], tail=0) if r.get("job") else {}
+        if st.get("status") == "done":
+            r["state"], settled = "done", True
+        else:
+            pending.append((r["version"], r, st))
+    if settled:
+        report_scope.save_rebuilds(d, rec)
     if not pending:
         return None
     version, r, st = max(pending, key=lambda x: x[0])
-    partial = r.get("state") == "partial"
-    job = (_read(Path(d) / "jobs" / r["job"] / "job.json", {}) or {}) if r.get("job") else {}
-    topup = bool((job.get("meta") or {}).get("topup")) and not partial
-    error = st.get("error")
-    if topup and st.get("status") == "interrupted" and int(r.get("resumes") or 0) >= TOPUP_RESUMES:
-        error = f"it stopped {int(r['resumes']) + 1} times without finishing"
-    out = {"version": version, "module": report_scope.module(incident.REPORT_SCOPE, version), "job": r.get("job"),
-           "state": st.get("status"), "error": error, "topup": topup}
-    if partial:
-        out["count"] = int(r.get("count") or 0)
-        out["left"] = r.get("left") or {}
-        if r.get("reasons"):
-            out["reasons"] = r["reasons"]
-    if r.get("refused"):
-        out["refused"] = r["refused"]
-    return out
-
-
-def _topup_elsewhere():
-    """Whether a top-up job of any case is still active: one case at a time."""
-    if not _core.INV_ROOT.is_dir():
-        return False
-    for c in _core.INV_ROOT.iterdir():
-        for jd in (c / "jobs").glob("entities-*") if (c / "jobs").is_dir() else ():
-            job = _read(jd / "job.json", {}) or {}
-            if (job.get("meta") or {}).get("topup") and job.get("status") in ("queued", "running", "waiting") \
-                    and _jobs.job_status(c, jd.name, tail=0)["status"] in ("queued", "running", "waiting"):
-                return True
-    return False
-
-
-def _endpoint(base):
-    """An instance's endpoint as compared (R6, A2): scheme and host case-insensitive; port and path as written."""
-    from urllib.parse import urlsplit
-    u = urlsplit(str(base).strip())
-    return f"{u.scheme.lower()}://{u.netloc.lower()}{u.path.rstrip('/')}"
-
-
-def _topup_transport(d):
-    """The exporter options of the case's own Splunk instance for an automatic search (#151): the instance it names,
-    by exact name, only while it points where the case's searches went. ValueError (the reason) when it was removed,
-    now points elsewhere, or the searches recorded no endpoint or several: never another instance or the default."""
-    from voyager import voyager_settings
-    d = Path(d)
-    name = (_read(d / "investigation.json", {}) or {}).get("instance")
-    s = voyager_settings.load()
-    inst = next((i for i in s.get("instances") or [] if name and i.get("name") == name), None)
-    if inst is None or not inst.get("base"):
-        raise ValueError("its Splunk instance is no longer in Settings")
-    used = set()
-    jobs = d / "jobs"
-    for jd in (sorted(p for p in jobs.iterdir() if p.is_dir()) if jobs.is_dir() else ()):
-        job = _read(jd / "job.json", {}) or {}
-        if job.get("kind") != "entities" or (job.get("meta") or {}).get("topup"):
-            continue
-        for step in job.get("steps") or []:
-            argv = step.get("argv") or []
-            base = rebuild._arg(argv, "--base") if "voyager.pivot_graph" in argv else None
-            if base:
-                used.add(_endpoint(base))
-    groups = (_read(d / "entities" / "case.json", {}) or {}).get("groups") or {}
-    used |= {_endpoint(g["rebuild_transport"]["base"]) for g in groups.values()
-             if isinstance(g, dict) and isinstance(g.get("rebuild_transport"), dict)
-             and g["rebuild_transport"].get("base")}
-    if not used:
-        raise ValueError("its searches recorded no Splunk endpoint")
-    if used != {_endpoint(inst["base"])}:
-        raise ValueError("its Splunk instance now points elsewhere than its searches went")
-    args = ["--base", inst["base"], "--locale", inst.get("locale") or "en-US",
-            "--max-jobs", str(s.get("max_jobs") or 2)]
-    return args + (["--app", inst["app"]] if inst.get("app") else [])
-
-
-TOPUP_RESUMES = 3                       # automatic resumes of an interrupted top-up making no progress (#153)
-_ACTIVE = ("queued", "running", "waiting")
-_TOPUP_ADMISSION = threading.RLock()    # one start or resume decision at a time, across every case (#153)
-_BINDING = ("--base", "--locale", "--app")
-
-
-def _binding(argv):
-    """The instance a top-up's search goes to, as its argv says: (endpoint, locale, app)."""
-    base = rebuild._arg(argv, "--base")
-    return (_endpoint(base) if base else None, rebuild._arg(argv, "--locale"), rebuild._arg(argv, "--app"))
-
-
-def _transport_record(argv):
-    """The non-secret transport a top-up records for its own Stop (R5): base, locale, app as given."""
-    return {k[2:]: rebuild._arg(argv, k) for k in _BINDING if rebuild._arg(argv, k)}
-
-
-def topup_admit(d, jid):
-    """Admission of a top-up job's start or resume (R6, A2, A3), the same rule as its queueing: its search step runs
-    only for the modules a version still positively wants, only while no other case's top-up is active, and only
-    through the case's own instance with the argv it was queued with. A module that dropped out is planned out of
-    the argv; nothing left, another instance or another argv pauses it with the reason (RuntimeError "paused: ...",
-    said on the badge). A report-only continuation (a later step) needs none of it."""
-    from voyager import report_scope
-    from voyager.analyzers import incident
-    d = Path(d)
-    jd = d / "jobs" / jid
-    job = _read(jd / "job.json", {}) or {}
-    if not (job.get("meta") or {}).get("topup") or int(job.get("step") or 0) >= 1:
-        return
-    with _TOPUP_ADMISSION:
-        rec = report_scope.rebuilds(d)
-        mine = [r for r in rec.values() if isinstance(r, dict) and r.get("job") == jid
-                and r.get("state") not in ("done", "partial") and isinstance(r.get("version"), int)]
-
-        def pause(why):
-            for r in mine:
-                r["refused"] = why
-            report_scope.save_rebuilds(d, rec)
-            raise RuntimeError(f"paused: {why}")
-
-        names = sorted({incident.REPORT_SCOPE[r["version"]]["analyzer"] for r in mine if _wanted(d, r)})
-        if not names:
-            pause("its module has nothing it can read now")
-        if _topup_elsewhere():
-            pause("another investigation's update is running")
-        try:
-            common = _topup_transport(d)
-        except (ValueError, TypeError, KeyError, OSError) as e:
-            pause(str(e))
-        argv = list(job["steps"][0].get("argv") or [])
-        if _binding(argv) != _binding(common):
-            pause("its Splunk instance or options changed since it was queued")
-        if rebuild._arg(argv, "--analyzers") != ",".join(names):
-            def replan(job):
-                a = job["steps"][0]["argv"]
-                a[a.index("--analyzers") + 1] = ",".join(names)
-            _jobs._modify_job(jd, replan)
-        for r in mine:
-            r.pop("refused", None)
-        report_scope.save_rebuilds(d, rec)
-
-
-def _wanted(d, r):
-    """An automatic search for this need only on current positive facts (#152): its version is an installed typed
-    module's, the case's records are known and of its scope, and the module positively has windows to measure.
-    Unknown facts, an obsolete need, or a coverage that says nothing start nothing."""
-    import sqlite3
-    from voyager import report_scope
-    from voyager.analyzers import incident
-    scope = incident.REPORT_SCOPE.get(r["version"])
-    if not report_scope.valid(scope):
-        return False
-    a = report_scope._typed(scope.get("analyzer"))
-    if a is None:
-        return False
-    try:
-        got = report_scope.facts(d)
-        return got is not None and report_scope._applies(got, scope) and report_scope._evidence(d, scope) is True \
-            and report_scope._unmeasured(d, a) is True
-    except (OSError, ValueError, TypeError, sqlite3.Error):
-        return False
-
-
-def queue_topup(d):
-    """Auto top-up: a rebuild a new typed module needs (rebuild_check.json, state "needed") becomes a background job
-    that reads the case's pulls again for that module only (pivot_graph topup), then writes the report: no button,
-    no confirm, one case at a time, low priority (every runner is), never on a case the rebuild guard refuses (an
-    archived case, a rebuild, a discard), only on current positive facts and the case's own instance. Each record
-    is settled and decided on its own: a finished job settles here too; a stopped, failed or "partial" one stays
-    paused (Jobs resumes it, or the owner's rebuild) and holds back no other need. An interrupted top-up is resumed,
-    at most TOPUP_RESUMES times without progress. A version that is not a typed module's keeps the owner's Rebuild.
-    Returns the job id it queued or resumed."""
-    with _TOPUP_ADMISSION:
-        return _queue_topup(Path(d))
-
-
-def _queue_topup(d):
-    from voyager import report_scope
-    from voyager.analyzers import incident
-    rec, open_ = _settle(d)
-    if any(st.get("status") in _ACTIVE for _, st in open_):
-        return None                                     # this case's update is under way
-    by_job = {}
-    for r, st in open_:
-        if r.get("job"):
-            by_job.setdefault(r["job"], (st, []))[1].append(r)
-    for jid, (st, rs) in by_job.items():
-        job = _read(d / "jobs" / jid / "job.json", {}) or {}
-        if not (job.get("meta") or {}).get("topup") or st.get("status") != "interrupted":
-            continue                                    # stopped, failed, cancelled: paused for the owner
-        progress = st.get("progress")
-        tries = int(rs[0].get("resumes") or 0) if rs[0].get("progress") == progress else 0
-        if tries >= TOPUP_RESUMES:
-            continue                                    # it keeps stopping: Jobs shows it, the owner resumes it
-        if _topup_elsewhere():
-            return None
-        for r in rs:
-            r.update(resumes=tries + 1, progress=progress)
-        report_scope.save_rebuilds(d, rec)
-        try:
-            _jobs.start_job(d.name, jid)
-        except (RuntimeError, ValueError, OSError) as e:
-            logger.info("top-up of %s not resumed: %s", d.name, e)
-            return None
-        return jid
-    want = [r for r, _ in open_ if not r.get("job") and _wanted(d, r)]   # a "refused" record is asked again
-    if not want or _topup_elsewhere():
-        return None
-    try:
-        rebuild.require_available(d)
-    except (RuntimeError, ValueError, TypeError, KeyError):
-        return None
-    try:
-        common = _topup_transport(d)
-    except (ValueError, TypeError, KeyError, OSError) as e:     # refused, said on the badge; nothing falls back
-        for r in want:
-            r["refused"] = str(e)
-        report_scope.save_rebuilds(d, rec)
-        return None
-    version = max(r["version"] for r in want)
-    names = sorted({incident.REPORT_SCOPE[r["version"]]["analyzer"] for r in want})
-    title = f"Update for {report_scope.module(incident.REPORT_SCOPE, version)}"
-    ed = d / "entities"
-    steps = [{"name": title, "argv": [_core.PY, "-m", "voyager.pivot_graph", "topup", str(ed),
-                                      "--analyzers", ",".join(names), *common],
-              "progress": []},                  # its own record shows its progress (jobs._progress), R5
-             _core._report_step(d)]
-    jid = _jobs._new_job(d, "entities", title, steps, lock="entities", meta={"topup": version, "analyzers": names})
-    from voyager import topup as _topup
-    rec_path = d / "jobs" / jid / "topup.json"
-    tr = _topup.Record(rec_path)
-    tr.data["transport"] = _transport_record(common)
-    tr.save()
-    _jobs._modify_job(d / "jobs" / jid, lambda job: job["steps"][0]["argv"].extend(["--record", str(rec_path)]))
-    for r in want:
-        r.update(job=jid, state="queued")
-        r.pop("refused", None)
-    report_scope.save_rebuilds(d, rec)
-    _jobs._spawn(d / "jobs" / jid)
-    return jid
+    return {"version": version, "module": report_scope.module(incident.REPORT_SCOPE, version), "job": r.get("job"),
+            "state": st.get("status"), "error": st.get("error")}
 
 
 def note_rebuild(d, jid):
@@ -413,6 +163,7 @@ def report_status(slug):
     except OSError:
         stamp, history_gap = [None, False, None], False
     current = has_input and _report_current(d, evaluate=False, stamp=stamp)
+    rev = _rev(d) if has_input else 0
     active = False
     auto_failed = 0
     last_error = ""
@@ -423,7 +174,7 @@ def report_status(slug):
             meta = job.get("meta") or {}
             # A detached report can outlive an app update. Show it, but never charge a previous
             # version's failures against this version's retry budget.
-            same = meta.get("report") == incident.REPORT_VERSION
+            same = meta.get("report") == incident.REPORT_VERSION and meta.get("rev", 0) == rev
             if not same and not (meta.get("report") and job.get("status") in ("queued", "running", "waiting")
                                  and job.get("kind") == "entities" and job.get("title") == "Incident report"):
                 continue
@@ -454,7 +205,16 @@ def report_status(slug):
         "needs_manual_retry": retry,
         "last_error": last_error,
         "rebuild": _rebuild_status(d),
+        "topup": _topup_status(d),
     }
+
+
+def _topup_status(d):
+    try:
+        return topup_state(d)
+    except Exception as e:                  # the page still shows the report; the top-up's state is not known
+        logger.warning("top-up state of %s not read: %s", Path(d).name, e)
+        return [{"state": "unknown", "reason": "its state could not be read", "module": None}]
 
 
 @_case_writer
@@ -519,9 +279,10 @@ def refresh_report(slug, include_creds=True):
             if job.get("lock") == "entities" and job.get("status") in ("queued", "running", "waiting") and \
                     _jobs.job_status(d, jd.name, tail=0)["status"] in ("queued", "running", "waiting"):
                 return None
-        topup = queue_topup(d)                  # a new module's records: read again in the background (auto top-up)
-        if topup:
-            return topup
+        topups_cleanup(d)
+        jid = queue_topup(d)                    # a new module's records read again in the background (auto top-up)
+        if jid:
+            return jid
         if inc_tags and not inc_tried:
             return _entities.start_entities(slug, [], include_incomplete=True,
                                   title=f"Search {len(inc)} incomplete value(s)",
@@ -529,11 +290,11 @@ def refresh_report(slug, include_creds=True):
                                               "report": incident.REPORT_VERSION})
         if current:
             return None
-        auto_attempts = 0
+        auto_attempts, rev = 0, _rev(d)
         for jd in (sorted(p for p in jobs.iterdir() if p.is_dir()) if jobs.is_dir() else ()):
             job = _read(jd / "job.json", {}) or {}
             meta = job.get("meta") or {}
-            if meta.get("report") != incident.REPORT_VERSION:
+            if meta.get("report") != incident.REPORT_VERSION or meta.get("rev", 0) != rev:
                 continue
             st = _jobs.job_status(d, jd.name, tail=0)["status"]
             if st in ("queued", "running", "waiting"):
@@ -542,7 +303,8 @@ def refresh_report(slug, include_creds=True):
                 auto_attempts += 1
         if auto_attempts >= REPORT_AUTO_RETRIES:
             return None
-        return _entities._report_job(d, meta={"report": incident.REPORT_VERSION}, include_creds=False)
+        return _entities._report_job(d, meta={"report": incident.REPORT_VERSION, **({"rev": rev} if rev else {})},
+                                     include_creds=False)
 
 
 def _wait_for_job(d, jid, stop_event):

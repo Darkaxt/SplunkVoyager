@@ -1,0 +1,64 @@
+// The automatic top-up's two notices (round 4, D6): the command-history line and the update badge, from the
+// computed states report_status() gives as rs.topup ([{state, module, reason, progress, left, reasons}]).
+// No state is no promise: an empty list gives no text. Loaded before workbench.js, which uses it.
+(function () {
+  'use strict';
+  const why = (s) => (s.reason ? ` (${s.reason})` : '');
+
+  const LINE = {
+    eligible: () => 'The automatic top-up will fetch the missing launch records.',
+    waiting: (s) => `The automatic top-up is waiting${why(s)}.`,
+    fetching: () => 'The automatic top-up is fetching the missing launch records.',
+    paused: (s) => `The automatic top-up is paused${why(s)}; resume it in Jobs.`,
+    ineligible: (s) => `The automatic top-up cannot fetch them${why(s)}.`,
+    unknown: (s) => `Whether the automatic top-up can fetch them is not known${why(s)}.`,
+    gaps: () => 'The automatic top-up finished with gaps; the update notice says what it could not read.',
+  };
+
+  const LEFT = [
+    ['windows', 'window(s) not read'],
+    ['pulls', 'pull(s) not read'],
+    ['not_updated', 'pull(s) not updated'],
+    ['unread', 'record(s) not read'],
+    ['failed', 'pull(s) failed'],
+  ];
+
+  function gaps(s) {
+    const left = s.left || {};
+    const parts = LEFT.filter(([k]) => left[k]).map(([k, w]) => `${left[k]} ${w}`);
+    const reasons = Object.keys(s.reasons || {});
+    return (parts.join(', ') || 'some records not read') + (reasons.length ? ` (${reasons.join('; ')})` : '');
+  }
+
+  const BADGE = {
+    eligible: (m) => `An update for ${m} will fetch the records it lacks.`,
+    waiting: (m, s) => `The update for ${m} is waiting${why(s)}.`,
+    fetching: (m, s) => {
+      const p = s.progress;
+      return `Updating for ${m}${p && p.total ? ` (${p.done}/${p.total})` : ''}. `
+        + 'The current report stays until the update finishes.';
+    },
+    paused: (m, s) => `The update for ${m} is paused${why(s)}; resume it in Jobs. The current report is kept.`,
+    ineligible: (m, s) => `The update for ${m} cannot run${why(s)}. The current report is kept.`,
+    unknown: (m, s) => `The update for ${m} cannot be checked${why(s)}.`,
+    gaps: (m, s) => `The update for ${m} finished with gaps: ${gaps(s)}. `
+      + 'What was held is kept; the report says where it is incomplete.',
+  };
+
+  const known = (states) => (Array.isArray(states) ? states : []).filter((s) => s && BADGE[s.state]);
+
+  // The command-history line: the first module's state (the report's own wording says which records lack).
+  function line(states) {
+    const s = known(states)[0];
+    return s ? LINE[s.state](s) : null;
+  }
+
+  // The update badge: every module the top-up concerns, one sentence each.
+  function badge(states) {
+    const all = known(states);
+    return all.length ? all.map((s) => BADGE[s.state](s.module || 'a module', s)).join(' ') : null;
+  }
+
+  window.Voyager = window.Voyager || {};
+  window.Voyager.topup = { line, badge };
+}());

@@ -737,6 +737,11 @@ def investigation_etag(slug):
         if job.get("kind") == "compact":
             for name in ("yield.json", "outcome.json", "recovered.json"):
                 _stat_into(h, jd / name)
+        if (job.get("meta") or {}).get("topup"):        # its attempt's progress revision, and the owner's Stop (A12)
+            rec = _read(jd / "topup.json", {}) or {}
+            h.update(f"topup|{jid}|{rec.get('attempt')}|{rec.get('rev')}\n".encode())
+            _stat_into(h, jd / "topup.json")
+            _stat_into(h, jd / "stop.json")
         status = job.get("status")
         if status in ("running", "waiting", "queued"):
             rk = ("runner_worker" if job.get("runner_worker") else "runner") if status == "queued" else "pid"

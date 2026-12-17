@@ -422,12 +422,8 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       if (gap) {
         const affected = groups ? ` for ${groups.toLocaleString()} destination group${groups === 1 ? '' : 's'}` : '';
         parts.push(`Kerberos commands: incomplete process launch history${affected}. Earlier searches did not keep all launch evidence. A local report refresh cannot recover it.`);
-        // what the automatic top-up does about it, from its own state (rs.rebuild); never an instruction to the owner
-        const tu = rs.rebuild;
-        if (!tu) parts.push('The automatic top-up will fetch the missing launch records.');
-        else if (tu.state === 'partial') parts.push('The automatic top-up finished with gaps; the update notice says what it could not read.');
-        else if (tu.topup && ['queued', 'running', 'waiting'].includes(tu.state)) parts.push('The automatic top-up is fetching the missing launch records.');
-        else if (tu.topup || tu.refused) parts.push(`The automatic top-up is paused (${tu.refused || tu.error || tu.state}).`);
+        const tl = window.Voyager?.topup?.line(rs.topup || []);   // the top-up's own state (topup.js)
+        if (tl) parts.push(tl);
       } else if (groups == null && rs.report_version === 95 && !reportInfo.rebuilding) {
         parts.push(last?.summaries_loading ? 'Checking saved Kerberos command coverage…'
           : 'Kerberos command coverage unavailable here. See Kerberos & Auth in the workspace.');
@@ -548,6 +544,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
         if (rrec) {
           const rs = s.report_status || {};
           const rbd = rs.rebuild;
+          const tu = window.Voyager?.topup?.badge(rs.topup || []);
           if (rbd) {
             // A new module needs records only a rebuild brings back. Never started from here by itself: the
             // owner's click opens the rebuild's own confirmation.
@@ -555,36 +552,17 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
             rrec.replaceChildren();
             const txt = document.createElement('span');
             const running = ['queued', 'running', 'waiting'].includes(rbd.state);
-            // the automatic top-up of a new module: nothing to start or confirm; Jobs pauses and resumes it
-            // a finished top-up that could not read or confirm everything (#149): what is left, by kind, described
-            // and never prescribed; the owner's Rebuild stays offered beside it
-            const GAP = {
-              windows: (n) => `${n} window(s) not read for it`,
-              pulls: (n) => `${n} pull(s) from an earlier version not read for it`,
-              not_updated: (n) => `${n} pull(s) not updated (${Object.keys(rbd.reasons || {}).join('; ') || 'reason not recorded'})`,
-              unread: (n) => `${n} record(s) it could not read`,
-              failed: (n) => `it failed while reading ${n} pull(s)`,
-            };
-            const gaps = Object.entries(rbd.left || {}).filter(([k, n]) => n && GAP[k]).map(([k, n]) => GAP[k](n));
-            txt.textContent = rbd.state === 'partial'
-              ? `The update for ${rbd.module} finished with gaps: ${gaps.join('; ')}. What was held is kept; the report says where it is incomplete. `
-              : rbd.refused
-              ? `The update for ${rbd.module} cannot run by itself: ${rbd.refused}. The current report is kept. `
-              : rbd.topup
-              ? (running
-                ? `Updating for ${rbd.module}. The current report stays until the update finishes.`
-                : `The update for ${rbd.module} is paused (${rbd.error || rbd.state}); resume it in Jobs. The current report is kept.`)
-              : running
+            txt.textContent = running
               ? `Rebuilding for ${rbd.module}. The current report stays until the rebuild finishes. `
               : (rbd.state && rbd.state !== 'done')
                 ? `The rebuild for ${rbd.module} did not finish (${rbd.error || rbd.state}); the current report is kept. `
                 : `Rebuild needed for ${rbd.module}: it reads records this investigation did not keep. The current report stays until the rebuild finishes. `;
             rrec.append(txt);
+            if (tu) rrec.append(Object.assign(document.createElement('span'), {textContent: tu + ' '}));
             const start = $('#inv-rebuild');
-            // an archived case offers no Rebuild (#142): the page's archived flag, as the toolbar's button follows;
-            // the investigation render shows or hides it again on Archive and Unarchive (data-rebuild-action)
+            // an archived case offers no Rebuild (#142): the page's archived flag, as the toolbar's button follows
             const archived = last ? !!last.archived : !!(start && start.hidden);
-            if (!running && start && !rbd.topup) {
+            if (!running && start) {
               const b = document.createElement('button');
               b.type = 'button';
               b.textContent = 'Rebuild investigation…';
@@ -593,6 +571,9 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
               b.onclick = () => start.click();
               rrec.append(b);
             }
+          } else if (tu) {
+            rrec.hidden = false;
+            rrec.replaceChildren(Object.assign(document.createElement('span'), {textContent: tu}));
           } else if (rs.needs_manual_retry) {
             rrec.hidden = false;
             rrec.replaceChildren();
@@ -1528,7 +1509,6 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
         }
       }
       for (const id of ['#inv-rebuild', '#inv-maint-sep', '#edit-range', '#edit-range-wrap']) { const el = $(id); if (el) el.hidden = !!arch; }
-      // a rebuild notice already shown follows at once (#142), from this same read: no storage read of its own
       document.querySelectorAll('#inv-report-recovery [data-rebuild-action]').forEach(b => { b.hidden = !!arch; });
       const runBadge = $('#inv-running');
       if (runBadge) {

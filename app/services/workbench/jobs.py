@@ -125,9 +125,9 @@ def start_job(slug, jid):
             return _queue_rebuild(d, jid)
         if st["status"] in ("running", "waiting") or (st["kind"] == "compact" and st["status"] == "queued"):
             raise RuntimeError("job is already running")
-        if (st.get("meta") or {}).get("topup"):         # every start and resume of a top-up's search (R6)
-            from . import reports as _reports
-            _reports.topup_admit(d, jid)
+        if (st.get("meta") or {}).get("topup"):          # the owner's Resume: a new attempt, admitted at dispatch
+            from . import topups
+            return topups.resume_topup(d, jid)
         if st["kind"] == "compact":
             reason = _busy_reason(d)
             if reason:
@@ -192,9 +192,10 @@ def _refresh_analysis_steps(d, job):
     job["step"] = step
 
 
-def stop_job(slug, jid, d=None, expect=None):
+def stop_job(slug, jid, d=None, expect=None, owner=False):
     """`d`: the jobs' folder when they are not an investigation's (the source profiler's). `expect(job)`: checked
-    under the case's admission, at the moment of the Stop; when it says no, nothing is stopped (returns None)."""
+    under the case's admission, at the moment of the Stop; when it says no, nothing is stopped (returns None).
+    `owner`: the owner's Stop, which a top-up records before anything is revoked or ended (it latches)."""
     inv = Path(d or _core.inv_dir(slug))
     jd = inv / "jobs" / jid
 
@@ -206,6 +207,13 @@ def stop_job(slug, jid, d=None, expect=None):
         job = _read(jd / "job.json", {})
         if expect is not None and not expect(job):
             return None
+        top = None
+        if (job.get("meta") or {}).get("topup"):
+            from voyager import topup
+            if owner:
+                topup.mark_stop(jd)
+            top = topup.Record(jd / topup.RECORD)
+            top_sids = top.sids()                # its own searches, kept before its runner is ended
         if job.get("kind") == "discard" and job.get("status") != "queued":
             raise RuntimeError("Cleanup has already started. Check its result in Jobs.")
         if job.get("kind") == "compact":
@@ -275,21 +283,16 @@ def stop_job(slug, jid, d=None, expect=None):
             pass
     # cancel the Splunk searches the stopped export had running (they'd otherwise run on until they expire)
     sids, transport = [], []
-    if (job.get("meta") or {}).get("topup"):
-        # a top-up cancels only its own replays' searches, through the transport it recorded (R5, A1): no record,
-        # no SID or no transport, no cancel
-        from voyager import topup
-        rec = topup.Record(jd / "topup.json") if (jd / "topup.json").is_file() else None
-        tr = (rec.data.get("transport") or {}) if rec is not None else {}
-        if rec is not None and tr.get("base"):
-            sids = rec.sids()
-            transport = [x for k in ("base", "locale") if tr.get(k) for x in (f"--{k}", str(tr[k]))]
-    else:
-        st = (job.get("steps") or [{}])[min(job.get("step", 0), max(len(job.get("steps") or [1]) - 1, 0))]
-        for g in st.get("progress", []):
-            for m in glob.glob(g):
-                sids += [w["sid"] for w in (_read(m, {}) or {}).get("windows", [])
-                         if w.get("sid") and w.get("state") in ("running", "downloading")]
+    st = (job.get("steps") or [{}])[min(job.get("step", 0), max(len(job.get("steps") or [1]) - 1, 0))]
+    if top is not None:     # a top-up: only its own attempt's searches, through the transport it recorded
+        tr = top.data.get("transport") or {}
+        transport = [x for k in ("base", "locale") if tr.get(k) for x in (f"--{k}", str(tr[k]))]
+        sids = sorted(set(top_sids) | set(top.sids())) if tr.get("base") else []
+        st = {}
+    for g in st.get("progress", []):
+        for m in glob.glob(g):
+            sids += [w["sid"] for w in (_read(m, {}) or {}).get("windows", [])
+                     if w.get("sid") and w.get("state") in ("running", "downloading")]
     if sids:
         kw = {"cwd": str(ROOT), "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
         if os.name == "nt":
@@ -373,11 +376,10 @@ def _ended(jd):
 
 
 def _progress(job, jd=None):
-    """Windows done / total across the exporter manifests of the current step. A top-up's search step: windows
-    exported and units read, from its own record only (R5)."""
-    if (job.get("meta") or {}).get("topup") and not job.get("step") and jd is not None:
+    """Windows done / total across the exporter manifests of the current step; a top-up's from its own record."""
+    if (job.get("meta") or {}).get("topup") and jd is not None:
         from voyager import topup
-        done, total = topup.Record(Path(jd) / "topup.json").progress()
+        done, total = topup.Record(Path(jd) / topup.RECORD).progress()
         return {"done": done, "total": total} if total else None
     st = job["steps"][min(job.get("step", 0), len(job["steps"]) - 1)] if job.get("steps") else {}
     done = total = 0

@@ -322,11 +322,14 @@ class _Sink(WindowSink):
         super().__init__(path(cdir), run_of(cdir, folder))
         self.con.execute("PRAGMA cache_size = -32768")     # 32 MB of pages at most: the dedupe lookups stay in memory
         self.con.executescript(SCHEMA)
-        self.analyzers = _open_analyzers(self.con)
+        self.analyzers = self._opened()
         failed = self._failed_before()
         self.dead = [a for a in self.analyzers if a.name in failed]      # a resumed pull a module failed in: it
         self.analyzers = [a for a in self.analyzers if a.name not in failed]  # stays out (the marker holds)
         self._dispatch()
+
+    def _opened(self):
+        return _open_analyzers(self.con)
 
     def _failed_before(self):
         """The modules this pull already failed in (an_cov 'failed', committed before a stop): a resumed pull keeps
@@ -490,6 +493,7 @@ class RawSink(_Sink):
     """A raw pull (_time, _raw, index, sourcetype, host[, voyager_seeds]): graph facts for the pull's values and
     the authentication events, per window."""
     record_parsers = True           # the window's parser record and the store's mapping stamp (not in a top-up)
+
     def __init__(self, cdir, folder, meta, case=None):
         super().__init__(cdir, folder)
         self.fields = _analyzers.allowlist_setting()     # sourcetypes whose Splunk fields analyzers may see (P5)
@@ -869,187 +873,6 @@ def _orphans(con):
 
 def raw_sink(cdir, folder, meta, case=None):
     return RawSink(cdir, folder, meta, case)
-
-
-class TopUpSink(RawSink):
-    """One top-up unit (round 3): one pull read again for one typed module, from its replay files, through the
-    ordinary window hooks (begin, observe, commit and their own coverage writes), all in ONE transaction. Nothing
-    else is read: no graph facts, no parser record, no other module, no window record. topup_unit() swaps the
-    module's rows of the pull for what the replay kept, or rolls everything back."""
-    record_parsers = False
-
-    def __init__(self, cdir, folder, meta, name, case=None):
-        super().__init__(cdir, folder, meta, case)
-        self.failed_before = any(a.name == name for a in self.dead)       # its marker stays; never read again
-        self.analyzers = [a for a in self.analyzers if a.name == name and a.consumes]
-        self.dead = []
-        self._dispatch()
-        self.tags, self.alone = {}, False
-        self.hook_failed = None
-
-    def _fail(self, a, hook, e):
-        """A hook failing in a top-up: the module stops reading; the unit rolls back (no marker, nothing kept)."""
-        sys.stderr.write(f"analyzer {a.name}: {hook} failed in a top-up ({type(e).__name__}: {e}); this pull keeps "
-                         f"what it held\n")
-        self.analyzers = []
-        self._dispatch()
-        self.hook_failed = hook
-
-    def unit(self, windows, still=None):
-        """("committed", None) or ("not updated", why). `windows`: [(window {n, earliest, latest}, row batches)],
-        every committed window of the pull. A rollback writes the pull's gap (an_gap) in a transaction of its own;
-        an exception (a crash, a Stop) rolls back and writes nothing."""
-        if self.failed_before:
-            return "not updated", "it failed in this pull when it was made"
-        a, con = self.typed[0], self.con
-        con.execute("BEGIN IMMEDIATE")
-        try:
-            why = self._read(a, list(windows), still)
-            if why is None:
-                con.execute("COMMIT")
-                return "committed", None
-            con.execute("ROLLBACK")
-        except BaseException:
-            if con.in_transaction:
-                con.execute("ROLLBACK")
-            raise
-        write_gap(con, [a.name], self.run, why)
-        return "not updated", why
-
-    def _read(self, a, windows, still):
-        con, run = self.con, self.run
-        held = {int(n): (e, lt, r) for n, e, lt, r in con.execute(
-            "SELECT n, earliest, latest, records FROM pull_window WHERE run = ?", (run,))}
-        got = {int(w["n"]): (float(w["earliest"]), float(w["latest"])) for w, _ in windows}
-        if len(got) != len(windows) or set(got) != set(held) or any(
-                None in held[n][:2] or (float(held[n][0]), float(held[n][1])) != b for n, b in got.items()):
-            return "not read: the pull's windows changed"
-        if still is not None and not still():
-            return "not read: the pull's search changed"
-        mark = con.execute("SELECT coalesce(max(rowid), 0) FROM an_obs").fetchone()[0]
-        before = self._cov(a)
-        short = unknown = 0
-        for w, batches in windows:
-            self.on_begin(w)
-            count = 0
-            for rows in batches:
-                count += len(rows)
-                self.rows(rows)
-            self.on_commit(w)
-            records = held[int(w["n"])][2]
-            if records is None:
-                unknown += 1
-            elif count < int(records):
-                short += 1
-        if self.hook_failed:
-            return "it failed while reading them again"
-        if unknown:
-            return "a window's held record count is not known"
-        if short:
-            return f"{short:,} window(s) returned fewer records than they held"
-        new = self._cov(a) - before                 # additive writes: what this reading counted
-        for v in _analyzers.base.UNREAD:            # an input held unread, not read again as unread (A4)
-            if sum(n for k, n in new.items() if k[2] == v) < sum(n for k, n in before.items() if k[2] == v):
-                return "previous unread inputs not confirmed"
-        lost = self._unmatched(a, mark)
-        if lost:
-            return f"{lost:,} observation(s) held were not found again"
-        con.execute("DELETE FROM an_obs WHERE analyzer = ? AND run = ? AND rowid <= ?", (a.name, run, mark))
-        con.execute("DELETE FROM an_cov WHERE analyzer = ? AND run = ? AND view != 'failed'", (a.name, run))
-        con.executemany("INSERT INTO an_cov VALUES (?,?,?,?,?,?)",
-                        [(a.name, run, *k, n) for k, n in sorted(new.items()) if n > 0])
-        con.execute("DELETE FROM an_gap WHERE analyzer = ? AND run = ?", (a.name, run))
-        return None
-
-    def _cov(self, a):
-        return Counter({(f, et, v): n for f, et, v, n in self.con.execute(
-            "SELECT family, event_type, view, n FROM an_cov WHERE analyzer = ? AND run = ? AND view != 'failed'",
-            (a.name, self.run))})
-
-    _COLS = ("kind", "t", "eid", "ref", "view", "principal", "session", "request", "object", "cites")
-
-    def _unmatched(self, a, mark):
-        """How many of the module's held observations of the pull (rowid <= mark) the replay did not keep again,
-        each held occurrence needing one occurrence of its own (time, event, references, citation and body
-        alike, NULL as NULL), compared on disk. The module's `topup_added` fields (a field its current selection
-        adds, absent from what it held) are left out of a second pass only, for held rows without them."""
-        con, cols = self.con, ", ".join(self._COLS)
-        on = " AND ".join(f"h.{c} IS g.{c}" for c in self._COLS)
-        for t in ("tu_h", "tu_g", "tu_m"):
-            con.execute(f"DROP TABLE IF EXISTS temp.{t}")
-        con.execute(f"CREATE TEMP TABLE tu_h AS SELECT rowid AS rid, {cols}, body FROM an_obs WHERE analyzer = ? AND "
-                    f"run = ? AND rowid <= ?", (a.name, self.run, mark))
-        con.execute(f"CREATE TEMP TABLE tu_g AS SELECT rowid AS rid, {cols}, body FROM an_obs WHERE rowid > ? AND "
-                    f"+analyzer = ? AND +run = ?", (mark, a.name, self.run))
-        passes = [("body", "body", "")] + [
-            (f"json(body)", f"CASE WHEN json_valid(body) THEN json_remove(body, '$.{f}') END",
-             f"WHERE json_valid(body) AND json_type(body, '$.{f}') IS NULL")
-            for f in getattr(a, "topup_added", ()) if re.fullmatch(r"[a-z_]+", f)]
-        try:
-            for hb, gb, where in passes:
-                con.execute(
-                    f"CREATE TEMP TABLE tu_m AS SELECT h.rid AS hr, g.rid AS gr FROM "
-                    f"(SELECT rid, {cols}, {hb} AS b, row_number() OVER (PARTITION BY {cols}, {hb} ORDER BY rid) AS k "
-                    f"FROM temp.tu_h {where}) h JOIN "
-                    f"(SELECT rid, {cols}, {gb} AS b, row_number() OVER (PARTITION BY {cols}, {gb} ORDER BY rid) AS k "
-                    f"FROM temp.tu_g) g ON {on} AND h.b IS g.b AND h.k = g.k")
-                con.execute("DELETE FROM temp.tu_h WHERE rid IN (SELECT hr FROM temp.tu_m)")
-                con.execute("DELETE FROM temp.tu_g WHERE rid IN (SELECT gr FROM temp.tu_m)")
-                con.execute("DROP TABLE temp.tu_m")
-            return con.execute("SELECT count(*) FROM temp.tu_h").fetchone()[0]
-        finally:
-            for t in ("tu_h", "tu_g", "tu_m"):
-                con.execute(f"DROP TABLE IF EXISTS temp.{t}")
-
-
-def write_gap(con, names, run, reason):
-    """The pull `run` is not updated for the modules `names`, and why (an_gap), in a transaction of its own."""
-    from datetime import datetime
-    at = datetime.now().isoformat(timespec="seconds")
-    con.execute("BEGIN IMMEDIATE")
-    try:
-        con.execute(_analyzers.base.GAP_TABLE)
-        con.executemany("INSERT OR REPLACE INTO an_gap (analyzer, run, reason, at) VALUES (?,?,?,?)",
-                        [(n, run, str(reason), at) for n in names])
-        con.execute("COMMIT")
-    except BaseException:
-        if con.in_transaction:
-            con.execute("ROLLBACK")
-        raise
-
-
-def topup_gap(cdir, folder, names, reason):
-    """write_gap for a pull no unit could read (its search or windows changed): nothing else is written."""
-    con = sqlite3.connect(path(cdir), isolation_level=None, timeout=300)
-    try:
-        con.execute("PRAGMA busy_timeout=300000")
-        write_gap(con, names, run_of(cdir, folder), reason)
-    finally:
-        con.close()
-
-
-def pull_windows(cdir, run):
-    """{n: (earliest, latest)}: the pull's committed windows (pull_window), read only."""
-    db = path(cdir)
-    if not db.is_file():
-        return {}
-    con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=300)
-    try:
-        return {int(n): (float(e), float(lt)) for n, e, lt in con.execute(
-            "SELECT n, earliest, latest FROM pull_window WHERE run = ?", (run,)) if e is not None and lt is not None}
-    except sqlite3.OperationalError:
-        return {}
-    finally:
-        con.close()
-
-
-def topup_unit(cdir, folder, meta, name, windows, still=None):
-    """One top-up unit: the pull `folder` read again for the module `name` (TopUpSink.unit)."""
-    s = TopUpSink(cdir, folder, meta, name)
-    try:
-        return s.unit(windows, still)
-    finally:
-        s.close()
 
 
 # ---------------------------------------------------------------------- runs

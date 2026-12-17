@@ -356,7 +356,7 @@ def flag_rebuild(d, current, table):
         due = _due_all(d, stored, current, table)    # a read that fails is not recorded as checked (A2): the
         writes = []                                     # next ordinary pass reads it again
         rec = rebuilds(d)
-        new = [v for v in due if str(v) not in rec]
+        new = [v for v in due if str(v) not in rec and not table[v].get("analyzer")]   # typed: the top-up's
         for v in new:                                   # every due version gets its own record (#152)
             rec[str(v)] = {"version": v, "job": None, "state": "needed"}
         if new:

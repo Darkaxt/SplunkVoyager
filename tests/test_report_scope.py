@@ -378,8 +378,7 @@ class RebuildBadge(unittest.TestCase):
         with mock.patch.object(self.wb.jobs, "start_rebuild", side_effect=AssertionError("queued by itself")):
             self.assertEqual(self.background(), ["case-unix", "case-windows"])    # 90 is "all"
             self.opened("case-windows")
-        want = {"version": 91, "module": "Kerberos commands", "job": None, "state": None, "error": None,
-                "topup": False}
+        want = {"version": 91, "module": "Kerberos commands", "job": None, "state": None, "error": None}
         self.assertEqual(self.status("case-windows"), want)
         self.assertIsNone(self.status("case-unix"))
         self.assertFalse(any(p.name.startswith("rebuild") for p in (d / "jobs").iterdir()) if (d / "jobs").is_dir()
@@ -395,8 +394,7 @@ class RebuildBadge(unittest.TestCase):
         cut = make_case(self.root, "case-cut", ["windows"])
         (cut / "entities" / "incident_report.html").write_text(_report(88)[:120], encoding="utf-8")
         self.assertEqual(self.background(), ["case-cut", "case-gone"])
-        want = {"version": 91, "module": "Kerberos commands", "job": None, "state": None, "error": None,
-                "topup": False}
+        want = {"version": 91, "module": "Kerberos commands", "job": None, "state": None, "error": None}
         for slug in ("case-gone", "case-cut"):
             (self.root / slug / "entities" / "incident_report.html").write_text(_report(91), encoding="utf-8")
             self.assertEqual(self.status(slug), want, slug)
@@ -567,8 +565,14 @@ class RebuildFromAnalyzerEvidence(unittest.TestCase):
     def test_the_scope_may_name_its_analyzer(self):
         self.assertTrue(report_scope.valid(self.table[91]))
 
+    def due(self, d):
+        """The need as the analyzer's own window record decides it (round 4: a typed version is the top-up's, never
+        a rebuild record)."""
+        return report_scope.rebuild_due(d, 91, 91, self.table)
+
     def test_windows_the_analyzer_never_measured_need_it_whatever_the_stamp(self):
-        self.assertEqual(self.flagged(self.case("case-a", stamp=91)), ["91"])
+        d = self.case("case-a", stamp=91)
+        self.assertEqual((self.flagged(d), self.due(d)), ([], 91))
 
     def test_windows_it_measured_do_not_need_it_even_in_a_store_from_before_the_stamp(self):
         self.assertEqual(self.flagged(self.case("case-b", measured=True)), [])
@@ -582,8 +586,9 @@ class RebuildFromAnalyzerEvidence(unittest.TestCase):
             self.assertEqual(self.flagged(d), [])
         self.assertEqual(self.typed.calls, 0)
         add_pull(d, "windows")                     # a new window, never measured: checked again, and due
-        self.assertEqual(self.flagged(d), ["91"])
+        self.assertEqual(self.flagged(d), [])
         self.assertGreater(self.typed.calls, 0)
+        self.assertEqual(self.due(d), 91)
 
     def test_a_failed_coverage_read_is_not_taken_for_no_need(self):
         """A2 (#111): a read that failed proves nothing; the check is not recorded, the next ordinary pass reads it
@@ -592,7 +597,8 @@ class RebuildFromAnalyzerEvidence(unittest.TestCase):
         with mock.patch.object(self.typed, "coverage", side_effect=sqlite3.OperationalError("locked (example)")):
             self.assertEqual(self.flagged(d), [])
         self.assertFalse((d / "entities" / report_scope.REBUILD_MARK).exists())
-        self.assertEqual(self.flagged(d), ["91"])
+        self.assertEqual((self.flagged(d), self.due(d)), ([], 91))
+        self.assertTrue((d / "entities" / report_scope.REBUILD_MARK).exists())
 
 
 class ActionsTopUpRegistration(unittest.TestCase):

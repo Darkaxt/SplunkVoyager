@@ -651,7 +651,7 @@ def test_the_rebuild_badge_offers_no_rebuild_on_an_archived_case():
     js = (Path(__file__).parent.parent / "app" / "static" / "js" / "workbench.js").read_text(encoding="utf-8")
     block = js[js.index("const rbd = rs.rebuild;"):js.index("} else if (rs.needs_manual_retry)")]
     assert "const archived = last ? !!last.archived : !!(start && start.hidden);" in block
-    assert "if (!running && start && !rbd.topup) {" in block          # rendered whatever the flag ...
+    assert "if (!running && start) {" in block                        # rendered whatever the flag ...
     assert "b.dataset.rebuildAction = '1';" in block
     assert "b.hidden = archived;" in block                             # ... and shown by it
     render = js[js.index("const arch = inv.archived;"):js.index("const runBadge = $('#inv-running');")]

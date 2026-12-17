@@ -157,7 +157,10 @@ class Incident(Analyzer):
         plog = _make_plog(options.get("log"))
         plog.emit("Starting incident report generation...", stage="Incident report: starting")
         auth_handoff = {}
+        from voyager import topup
+        rev = topup.revision(ed)                 # the store's top-up revision this report reads (ADD-1)
         res, model, wins, lg_facts = prepare(ed, log=plog, auth_handoff=auth_handoff)
+        res["evidence_rev"] = rev
         title = options.get("title") or self.title
         out = Path(out_dir)
         from voyager import cred_seeds
