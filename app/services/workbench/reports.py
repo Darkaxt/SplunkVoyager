@@ -77,12 +77,30 @@ def _report_is_valid_current(d, target_version):
         return False
 
 
+def _report_current(d):
+    """The one rule both the background refresh and opening a case use: the report is complete and either written
+    at REPORT_VERSION, or written earlier by a format whose later bumps none apply to this case's records
+    (report_scope). False regenerates it."""
+    from voyager import report_scope
+    from voyager.analyzers import incident
+    from voyager.analyzers.incident import workspace
+
+    try:
+        version, complete, _ = workspace.report_file_stamp(Path(d) / "entities")
+    except OSError:
+        return False
+    if not complete or version is None:
+        return False
+    return version >= incident.REPORT_VERSION or \
+        report_scope.skips(d, version, incident.REPORT_VERSION, incident.REPORT_SCOPE)
+
+
 def report_status(slug):
     """Report freshness and bounded-retry recovery status for one investigation."""
     from voyager.analyzers import incident
     d = _core.inv_dir(slug)
     has_input = _entities._has_report_input(d)
-    current = _report_is_valid_current(d, incident.REPORT_VERSION) if has_input else False
+    current = _report_current(d) if has_input else False
     active = False
     auto_failed = 0
     last_error = ""
@@ -143,7 +161,7 @@ def refresh_report(slug, include_creds=True):
             return None
         if not _entities._has_report_input(d) or storage_compact.is_compaction_locked(d):
             return None         # compaction first: the report is regenerated once it finishes
-        current = _report_is_valid_current(d, incident.REPORT_VERSION)
+        current = _report_current(d)
         # Release 18.9: if an update just ruled one or more auto-added credential seeds unconditionally invalid
         # (e.g. auth-scheme tokens, bare hashes, plain words), stop any active entity search wasting Splunk time on
         # them, cancel its Splunk SIDs, prune/blacklist the invalid seeds, and immediately resume the valid ones.
@@ -211,7 +229,8 @@ def _wait_for_job(d, jid, stop_event):
 
 
 def refresh_stale_reports(wait=True, stop_event=None, log=None):
-    """Regenerate every investigation whose report is older than REPORT_VERSION in the background (local disk only,
+    """Regenerate every investigation whose report is older than REPORT_VERSION, and a bump since applies to
+    (report_scope), in the background (local disk only,
     no Splunk queries), one at a time so CPU stays light. Called shortly after startup/auto-update so investigations
     open instantaneously when the analyst connects later."""
     from voyager import archive

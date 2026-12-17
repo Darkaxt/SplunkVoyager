@@ -656,7 +656,7 @@ def prepare(inv):
     marks = _baselines(ed)
     files = _database_files(ed, "mapper.db") + [ed / name for name in (
         "incident_report.html", "incident_report.md", "incident_events.xlsx", "incident_events.xlsx.tmp",
-        "incident_facts.json", "credentials_found.json",
+        "incident_facts.json", "credentials_found.json", "report_check.json",
     )]
     for root in entity_roots:
         files += owned.search_files(root)

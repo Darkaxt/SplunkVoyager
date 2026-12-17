@@ -74,6 +74,15 @@ __all__ = ["actions", "_AFTER_MASK", "_AKID", "_amount", "ANALYZER", "_asset", "
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
 REPORT_VERSION = 90                       # base64-wrapped record shown as the record it wraps
+# What each bump applies to (voyager/report_scope.py): only investigations holding records it reads are written
+# again. EVERY bump adds its own entry here: "families" (the families whose records its change reads, an analyzer
+# built on them included), "network": True when it changes the network-run analysis, "unread": True when a family
+# learns to read records it did not read before. A version without an entry, or with "all", rewrites every
+# investigation (the behaviour before scopes), so a forgotten entry costs time, never a stale report.
+REPORT_SCOPE = {
+    89: {"families": {"unix"}},           # the Linux analyzer and unix v5 sudo/su fields read unix records only
+    90: "all",                            # a wrapped record of any family shown as the record it wraps
+}
 
 
 class Incident(Analyzer):

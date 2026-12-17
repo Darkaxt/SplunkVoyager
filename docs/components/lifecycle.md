@@ -114,3 +114,24 @@ Jobs run detached in `voyager.jobrun`; this package creates, queues, launches, s
   holds its lock (`jobrun.locked`), so a read never meets a file being replaced. A file that still cannot be read is
   damaged: admission refuses it (`archive.UNREADABLE`) and the schedulers skip the case, but a job already running
   stops only on a flag positively read (`archive.archived`), never on a read error.
+
+## Scoped report refresh (`voyager/report_scope.py`)
+
+- A report-format bump (`incident.REPORT_VERSION`) rewrites only the investigations it applies to. Both the
+  background refresh after a start or update (`refresh_stale_reports`) and opening a case (`refresh_report` from
+  the page, `report_status`) decide through the same `reports._report_current`.
+- **Every bump adds its own `incident.REPORT_SCOPE` entry**: `"families"` (the families whose records the change
+  reads, analyzers built on them included), `"network": True` (the network-run analysis changed), `"unread": True`
+  (a family learns to read records it did not read before). A version with no entry, `"all"`, or an entry the rule
+  cannot read rewrites every investigation, as before scopes.
+- A case is regenerated when the union of the entries in (its report's version, current] matches the SOURCE
+  RECORDS it holds, never its earlier findings: the families its mapped kinds were read as (`mapper.db`
+  `kind_fam`), records no family read (`kind` rows without `kind_fam`), and network runs. These are read from
+  table rows and file stats only; no event, parser run or Splunk query. Facts that cannot be read regenerate the
+  case: a mapping from before `kind_fam`, an unreadable `mapper.db`, mapped seeds without one.
+- A case out of scope keeps its report, which opens as current, and gets `entities/report_check.json`:
+  `{"checked": current, "from": report version, "state": fingerprint}`. The fingerprint covers the mapper's kind,
+  `kind_fam`, `run_parsers` and `window_parsers` row counts and latest times, each network run's `stream.db` and
+  manifests (size, mtime), and `families.versions()`. A new pull or extension, a re-parse or a family version
+  change invalidates it, and the next start or open checks again; otherwise nothing is evaluated again. A later
+  bump in scope regenerates the case. A rebuild discards the mark with the report.
