@@ -73,7 +73,7 @@ __all__ = ["actions", "_AFTER_MASK", "_AKID", "_amount", "ANALYZER", "_asset", "
 
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 98                       # per-pull launch coverage and PID/time evidence
+REPORT_VERSION = 99                       # account pairs from explicit credential attempts
 # What each bump applies to (voyager/report_scope.py): only investigations holding records it reads are written
 # again. EVERY bump adds its own entry here: "families" (the families whose records its change reads, an analyzer
 # built on them included), "network": True when it changes the network-run analysis, "unread": True when a family
@@ -107,6 +107,7 @@ REPORT_SCOPE = {
     # only from this version on, and its top-up writes the report itself
     97: {"legacy": True, "explicit": True},
     98: {"launch_proof": True},
+    99: {"account_use": True},
 }
 
 
@@ -164,7 +165,11 @@ class Incident(Analyzer):
         res["evidence_rev"] = rev
         title = options.get("title") or self.title
         out = Path(out_dir)
-        from voyager import cred_seeds
+        from voyager import common, cred_seeds, explicit_accounts
+        ka = res.get("kerberos_analysis") or {}
+        model["explicit_accounts"] = explicit_accounts.rows(common.read_json(Path(ed) / "case.json", {}), ka)
+        ka.pop("account_uses", None)  # only the eligible pairs go into the local report
+        _write(out / explicit_accounts.FOUND, json.dumps(model["explicit_accounts"]))
         from voyager.analyzers.incident import creds as cr
         t_ren = time.perf_counter()
         plog.emit(f"Stage 5/7: rendering Markdown & HTML reports ({len(model['steps'])} steps, "

@@ -248,6 +248,12 @@ def report_blocks(title, res, model, secret=None, examples=True, html_out=False)
             rows.append([[("id", f"cred-{c[0]}", c[0])], [("code", c[1])]] + [str(x) for x in c[2:]])
         B += [("h", 2, "Credentials found", None), ("p", f"{CRED_NOTE[0].upper()}{CRED_NOTE[1:]}."),
               ("table", CRED_HEAD, rows, None)]
+    if secret is None and model.get("explicit_accounts"):
+        if not model.get("creds"):
+            B.append(("h", 2, "Credentials found", None))
+        B.append(("table", ["Caller", "Account supplied", "Evidence"],
+                  [[r["subject"], r["account"], "4648: explicit-credential use (attempt, not proof of success or disclosure)"]
+                   for r in model["explicit_accounts"]], None))
     B.append(("h", 2, "Logons", None))
     lg = res.get("logons")
     if lg and lg["rows"]:

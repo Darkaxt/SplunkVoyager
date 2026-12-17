@@ -521,6 +521,8 @@ def cmd_seeds(args):
     if getattr(args, "incomplete", False):
         for s in case["seeds"]:
             v = (s.get("value") or "").strip()
+            if getattr(args, "automatic_resume", False) and s.get("kind") == "explicit_account":
+                continue
             if v and not s.get("done") and v not in vals:
                 vals.append(v)
     if getattr(args, "credentials", False):
@@ -2636,6 +2638,7 @@ def main():
                                       "and tagged in Splunk with the values it matches (resumable)")
     ss.add_argument("case", help="case folder (created if missing)")
     ss.add_argument("iocs", nargs="*", help="IOCs to search for")
+    ss.add_argument("--automatic-resume", action="store_true", help=argparse.SUPPRESS)
     ss.add_argument("--incomplete", action="store_true",
                     help="also search every unfinished seed already in case.json together in one combined search")
     ss.add_argument("--credentials", action="store_true",
@@ -2661,6 +2664,11 @@ def main():
     ex.add_argument("iocs", nargs="*", help="optional values (or password tags) to extend (default: all searches)")
     _exec_options(ex)
 
+    ac = sub.add_parser("explicit-accounts", help="search accounts named by key callers in event 4648")
+    ac.add_argument("case")
+    ac.add_argument("--scope", required=True)
+    _exec_options(ac)
+
     tp = sub.add_parser("topup", help="read the group searches' finished pulls again for the named typed modules")
     tp.add_argument("case")
     tp.add_argument("--analyzers", required=True, help="comma-separated typed module names")
@@ -2676,6 +2684,9 @@ def main():
             a.iocs = list(a.iocs) + rest[1:]
         else:
             ap.error("unrecognized arguments: " + " ".join(rest))
+    if a.cmd == "explicit-accounts":
+        from voyager import explicit_accounts
+        return explicit_accounts.search(a)
     {"seed": cmd_seed, "seeds": cmd_seeds, "recreate": cmd_recreate, "extend": cmd_extend, "topup": cmd_topup,
      "status": cmd_status}[a.cmd](a)
 

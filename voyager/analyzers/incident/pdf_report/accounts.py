@@ -19,7 +19,8 @@ def _sec_credentials(creds, snap=None, mask_creds=False):
       4.2 API Keys, Session Tokens, JWTs & Private Keys
       4.3 Password Hashes, Redacted & Placeholders (verification ledger)"""
     rows = list(creds or [])
-    if not rows:
+    uses = (snap or {}).get("explicit_accounts") or []
+    if not rows and not uses:
         return "", (0, 0, 0)
     assess_by_ref = {
         c["ref"]: c for c in (((snap or {}).get("assessment") or {}).get("credentials") or [])
@@ -39,6 +40,12 @@ def _sec_credentials(creds, snap=None, mask_creds=False):
         + f'<span class="pdf-badge b-low">{len(oth_rows)} Hash(es) / Redacted / Other</span>'
         + '</div>'
     )
+
+    if uses:
+        out.append("<p>4648: explicit-credential use (attempt, not proof of success or disclosure).</p>"
+                   "<table><tr><th>Caller</th><th>Account supplied</th></tr>")
+        out.extend(f'<tr><td>{_e(r["subject"])}</td><td>{_e(r["account"])}</td></tr>' for r in uses)
+        out.append("</table>")
 
     def render_table(title_txt, badge_cls, items, show_samples=True):
         if not items:

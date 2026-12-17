@@ -338,6 +338,8 @@ def priority_topup(p):
         if cred_seeds.auto_added(p / "entities", prune_stale=False):
             return None  # the normal refresh must remove invalid automatic seeds before another search
         jid = _reports.queue_topup(p)
+        if not jid and not compact:
+            return _reports.queue_accounts(p)
         if jid and _jobs._launch_live(_read(p / "jobs" / jid / "job.json", {}), jid):
             for jd in compact:
                 _request_compact_yield(jd, TOPUP_YIELD_REASON)

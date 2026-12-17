@@ -39,6 +39,8 @@ def start_entities(slug, values, earliest=None, latest=None, include="", max_eve
         argv.append("--reset-range")   # a value already mapped with another range is searched again
     if include_incomplete:
         argv.append("--incomplete")
+        if (extra_meta or {}).get("resume_incomplete"):
+            argv.append("--automatic-resume")
     # values come from the logs: after "--" a value such as "--base-search=... | delete" stays a value
     if values:
         argv += ["--", *values]
@@ -183,13 +185,15 @@ def delete_entities(slug, values=None, include_creds=True, blacklist=None):
     ed = d / "entities"
     from voyager import cred_seeds
     case, gone, stay, dirs, _, detach_groups = _entities_plan(d, None if values is None else set(values))
+    if blacklist is not False:
+        cred_seeds.dismiss(ed, [s["value"].casefold() for s in gone if s.get("kind") == "explicit_account"])
     if blacklist is True:
         cred_seeds.dismiss(ed, [s["value"] for s in gone])
     elif blacklist is False:
         cred_seeds.undismiss(ed, [s["value"] for s in gone])
         include_creds = False
     else:
-        cred_seeds.dismiss(ed, [s["value"] for s in gone if s.get("kind") == "credential" or s.get("expanded")])
+        cred_seeds.dismiss(ed, [s["value"] for s in gone if s.get("kind") in ("credential", "explicit_account") or s.get("expanded")])
     # (a password or an entity the report expanded to, Z3: not searched again unless cleared without blacklisting)
     if values is None:
         shutil.rmtree(ed, ignore_errors=True)

@@ -725,6 +725,7 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
     target_rows_by_id = []
     encryption = defaultdict(lambda: Counter())
     spns, targets, failures, accounts = {}, {}, {}, {}
+    account_uses = {}
     packages, types = defaultdict(Counter), defaultdict(Counter)
 
     # Bounded online finding accumulators & disk-backed event spool (zero O(N) Python containers)
@@ -942,6 +943,8 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
                 _span(s, t)
                 if acct:
                     accounts[acct]["top_spns"][service] += 1
+            if eid == "4648" and f["target_account"] and f["subject_account"]:
+                account_uses[f["subject_account"], f["subject_domain"], f["target_account"], f["target_domain"]] = None
             if eid == "4648" and f["target_server"]:
                 key = (f["target_server"], f["target_account"], f["subject_account"], f["process"])
                 x = targets.setdefault(key, {"target_server": f["target_server"], "target_info": f["target_info"],
@@ -1200,6 +1203,7 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
             "risk": decode_enc_type(code)[1], "tgt": counts["tgt"], "tgs": counts["tgs"],
             "total": counts["tgt"] + counts["tgs"]} for code, counts in encryption.items()),
             key=lambda x: -x["total"]),
+        "account_uses": list(account_uses),
         "spn_targets": spn_rows, "explicit_targets": target_rows, "kerb_failures": failure_rows,
         "auth_packages": sorted(({"package": package, "ok": c["ok"], "fail": c["fail"],
             "total": c["ok"] + c["fail"], "pct": round(100 * (c["ok"] + c["fail"]) /

@@ -446,6 +446,7 @@ def snapshot(res, model, title=None, ed=None, log=None, ev_out=None, *, auth_pro
         "http_analysis": http_analysis,
         "windows_analysis": windows_analysis,
         "kerberos_analysis": kerberos_analysis,
+        "explicit_accounts": model.get("explicit_accounts", []),
         "coverage": cov_map,
         "behaviour": beh_summary,
         "claims": cl["claims"],

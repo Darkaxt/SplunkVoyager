@@ -221,8 +221,15 @@ class ScopedRegeneration(unittest.TestCase):
         self.version(98, {98: SCOPE[98]})
         self.assertEqual(self.background(), ["case-target"])
 
+    def test_account_scope_does_not_need_a_server_or_missing_launch_measurement(self):
+        make_case(self.root, "case-other", ["windows"], stored=98)
+        self.sampled(make_case(self.root, "case-target", ["windows"], stored=98),
+                     'EventCode=4648 SubjectUserName="alice" TargetUserName="bob"', ver=2)
+        self.version(99, {99: SCOPE[99]})
+        self.assertEqual(self.background(), ["case-target"])
+
     def test_the_legacy_and_explicit_facts_and_their_span(self):
-        self.assertEqual(VERSION, 98)
+        self.assertEqual(VERSION, 99)
         self.assertEqual(report_scope.span(96, 97, SCOPE),
                          {"families": set(), "network": False, "unread": False, "legacy": True, "explicit": True})
         self.assertTrue(report_scope.valid({"legacy": True}))
@@ -758,7 +765,8 @@ class RebuildPublishesOneSet(unittest.TestCase):
         self.assertEqual(rebuild.replace_report(self.inv), {"e1"})
         got = self.published()
         self.assertEqual(sorted(got), sorted(rebuild.PUBLISHED))
-        self.assertTrue(all(got[n] != self.old[n] for n in got))
+        self.assertTrue(all(got[n] != self.old[n] for n in self.old))
+        self.assertEqual(json.loads(got["explicit_accounts.json"]), [])
         self.assertEqual(json.loads(got["credentials_found.json"])[0]["ref"], "K1")
         # its labels come from the set it publishes, never the old one
         self.assertIn("password of jdoe (K1)", got["incident_report.html"])

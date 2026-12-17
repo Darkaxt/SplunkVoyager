@@ -232,7 +232,7 @@ def _stage1_done(ed, s):
     return bool(ws) and all(w.get("state") == "done" for w in ws)
 
 
-def _incomplete_seeds(ed):
+def _incomplete_seeds(ed, *, automatic=False):
     """Mapped values in case.json whose Stage-1 search has not completed yet (no done flag, no Stage-1 rows,
     and no completed Stage-1 manifest)."""
     case = _read(Path(ed) / "case.json", {"seeds": []})
@@ -241,6 +241,8 @@ def _incomplete_seeds(ed):
     out = []
     for s in seeds:
         v = (s.get("value") or "").strip()
+        if automatic and s.get("kind") == "explicit_account":
+            continue
         if not v or s.get("done") or v in stats or _stage1_done(ed, s):
             continue
         out.append(v)
@@ -271,6 +273,8 @@ def _page_seed(s, ed, stats=None, searching=False, case=None):
     if s.get("kind") == "credential":
         from voyager import cred_seeds
         out.update(credential=True, note=cred_seeds.label(s["value"], ed))
+    elif s.get("kind") == "explicit_account":
+        out["note"] = "explicit-credential use"
     return out
 
 

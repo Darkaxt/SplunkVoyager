@@ -229,6 +229,34 @@ def retry_report(slug):
         return _entities._report_job(d, meta={"report": incident.REPORT_VERSION, "manual_retry": True}, include_creds=False)
 
 
+def queue_accounts(d):
+    """Called under case admission, after other entity work and evidence recovery."""
+    from voyager import archive, explicit_accounts, published, storage_compact, topup
+    ed = d / "entities"
+    if (not published.path(ed, explicit_accounts.FOUND).is_file() or archive.frozen(d) is not None
+            or storage_compact.is_compaction_locked(d) or _jobs._entities_busy(d)):
+        return None
+    try:
+        rebuild.require_available(d)
+        argv = topup.transport(d)
+        pending = explicit_accounts.plan(ed, argv)
+    except (RuntimeError, ValueError, OSError, TypeError, KeyError) as e:
+        logger.warning("Cannot plan explicit account search for %s: %s", d.name, e)
+        return None
+    if not pending or not _report_current(d, evaluate=False):
+        return None
+    scope = pending[0]
+    for path in (d / "jobs").glob("entities-*/job.json"):
+        if ((_read(path, {}) or {}).get("meta") or {}).get("account_scope") == scope:
+            return None  # never auto-retry a stopped or failed batch
+    title = "Search accounts: explicit-credential use"
+    command = [_core.PY, "-m", "voyager.pivot_graph", "explicit-accounts", str(ed), "--scope", scope, *argv]
+    steps = [{"name": title, "argv": command, "progress": _core._entity_progress(ed)}, _core._report_step(d)]
+    jid = _jobs._new_job(d, "entities", title, steps, lock="entities", meta={"account_scope": scope})
+    _jobs._spawn(d / "jobs" / jid)
+    return jid
+
+
 def refresh_report(slug, include_creds=True):
     """L6: regenerate an investigation's report when missing or written by an older report format, from the results
     already on disk (no remap). Serialized per slug so concurrent page loads and startup background
@@ -267,7 +295,7 @@ def refresh_report(slug, include_creds=True):
         # Release 18.48: detected clear passwords and high-signal attacker IPs wait in the Suggested Entities
         # confirmation queue instead of triggering automatic Splunk searches.
         # Auto-resume any already-mapped incomplete seeds in ONE combined Splunk search once per set.
-        inc = _summaries._incomplete_seeds(d / "entities") if (include_creds and _cred_step(d) is not None) else []
+        inc = _summaries._incomplete_seeds(d / "entities", automatic=True) if (include_creds and _cred_step(d) is not None) else []
         inc_tags = sorted(cred_seeds.tag(v) for v in inc)
         if _jobs._entities_busy(d):
             return None
@@ -291,7 +319,7 @@ def refresh_report(slug, include_creds=True):
                                   extra_meta={"resume_incomplete": inc_tags,
                                               "report": incident.REPORT_VERSION})
         if current:
-            return None
+            return queue_accounts(d)
         auto_attempts, rev = 0, _rev(d)
         for jd in (sorted(p for p in jobs.iterdir() if p.is_dir()) if jobs.is_dir() else ()):
             job = _read(jd / "job.json", {}) or {}

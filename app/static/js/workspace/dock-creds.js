@@ -373,8 +373,15 @@
     }
     host.appendChild(tb);
 
+    const uses = (S.snap && S.snap.explicit_accounts) || [];
+    if (uses.length) {
+      host.appendChild(el("p", { text: "4648: explicit-credential use (attempt, not proof of success or disclosure)." }));
+      const pairs = el("table", {}, el("tr", {}, el("th", { text: "Caller" }), el("th", { text: "Account supplied" })));
+      for (const r of uses) pairs.appendChild(el("tr", {}, el("td", { text: r.subject }), el("td", { text: r.account })));
+      host.appendChild(pairs);
+    }
     if (!all.length) {
-      host.appendChild(el("div", { class: "dk-empty", text: "No credentials found in this investigation." }));
+      if (!uses.length) host.appendChild(el("div", { class: "dk-empty", text: "No credentials found in this investigation." }));
       return;
     }
 

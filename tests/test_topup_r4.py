@@ -966,6 +966,8 @@ def test_highest_value_admit_commit_crash_local_publication_no_second_export(tmp
     from voyager.analyzers import run
     from voyager.analyzers.incident import workspace
     d, ed, sp = _stored(tmp_path, monkeypatch)
+    from voyager import cred_seeds
+    cred_seeds.dismiss(ed, ["bob"])  # isolate recovery from a separate first search for this account
     incident.ANALYZER.analyze(iter(()), ed, {"entities_dir": str(ed)})
     first = published.path(ed, "incident_report.html").read_text(encoding="utf-8")
     assert 'voyager-command-history" content="incomplete"' in first and "voyager-evidence" not in first

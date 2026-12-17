@@ -321,7 +321,7 @@ def impact(slug, action, jid=None, values=None, earliest=None, latest=None):
         lines.append("Getting them back means searching Splunk again. This cannot be undone.")
         if values is not None:
             lines.append("The values: " + ", ".join(s["value"] for s in gone))
-        has_auto = any(s.get("kind") == "credential" or s.get("expanded") for s in gone)
+        has_auto = any(s.get("kind") in ("credential", "explicit_account") or s.get("expanded") for s in gone)
         return {"title": f"Remove {len(gone)} mapped value(s) and their results?", "type": "delete", "token": "delete",
                 "label": "Clear & Blacklist" if has_auto else "Clear", "lines": lines,
                 "choice": {
