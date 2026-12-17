@@ -192,6 +192,8 @@ def _topup_lines(case):
         if not attempts:
             return []
         rev = topup.revision(case / "entities")
+        # Bounded header of the currently published HTML, independent of the last attempt and later local retries.
+        published = topup.published_rev(case / 'entities') or "unknown"
         lines = []
         for name in sorted(topups._typed()):  # names exclusively from installed report scopes
             rec = next((r for _, r in reversed(attempts) if name in r.get("names", [])), None)
@@ -220,9 +222,14 @@ def _topup_lines(case):
                         reasons.add(_reason(unit))
             if outcome in ("refused", "failed") or not reasons:
                 reasons.add(_reason(rec.get("reason")))
+            result = rec.get('report_result')
+            if result not in ('published', 'deferred', 'failed'):
+                result = 'unknown'
+            error = rec.get('report_error')
+            category = f' ({error})' if result == 'failed' and isinstance(error, str) and error in ERROR_CLASSES else ''
             lines.append(f"- Top-up {name}: {outcome}; planned {planned}; fetched {fetched}; gapped {gapped}; "
                          f"reason {','.join(sorted(reasons))}; topup_rev {rev if type(rev) is int else 'unknown'}"
-                         f"; missing-node {missing}; legacy {legacy}")
+                         f"; missing-node {missing}; legacy {legacy}; attempt local report {result}{category}; report_rev {published}")
         return lines
     except (OSError, ValueError, TypeError, AttributeError):
         return ["- Top-up: unknown"]

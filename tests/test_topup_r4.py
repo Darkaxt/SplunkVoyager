@@ -1304,3 +1304,25 @@ def test_phase_transition_releases_machine_before_local_report(tmp_path, monkeyp
     assert _run_topup(d, jid) == 0
     assert [name for name, _ in stages] == ['export', 'local report']
     assert 0 < stages[0][1] <= stages[1][1]
+
+
+@pytest.mark.parametrize('error', [OSError('private-alice'), SystemExit('private-alice')])
+def test_local_publish_failure_is_not_a_success_or_a_second_fetch(tmp_path, monkeypatch, error):
+    from app.services.workbench.status import _topup_lines
+    from voyager import published
+    from voyager.analyzers import run
+    d, ed, sp = _stored(tmp_path, monkeypatch)
+    jid = reports.queue_topup(d)
+    with mock.patch.object(published, 'commit', side_effect=error):
+        rc = _run_topup(d, jid)
+    assert rc == 1
+    rec = rec_of(d, jid).data
+    assert rec['outcome'] == 'ok' and rec['report_result'] == 'failed'
+    line, = _topup_lines(d)
+    assert 'local report failed' in line and 'private-alice' not in line
+    assert 'report_rev unknown' in line and not reports.queue_topup(d)
+    _set(d, jid, status='failed', pid=None, rc=rc)
+    rep = reports.refresh_report(d.name, False)
+    assert rep and jobrun.read(d / 'jobs' / rep / 'job.json')['meta']['rev'] == 1
+    run.main(jobrun.read(d / 'jobs' / rep / 'job.json')['steps'][0]['argv'][3:])
+    assert 'report_rev 1' in _topup_lines(d)[0] and sp.created == [('raw', 'search')]

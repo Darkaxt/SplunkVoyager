@@ -403,12 +403,7 @@ def _report(d):
     from voyager import common
     from voyager.analyzers import run as arun
     name = (common.read_json(d / "investigation.json", {}) or {}).get("name") or d.name
-    try:
-        arun.main(["incident", str(d), "--title", f"{name}: Incident report"])
-    except _Deferred:
-        raise
-    except (Exception, SystemExit) as e:           # the next refresh writes it (its revision is not published)
-        print(f"  !! the report was not written ({e}); the next refresh writes it", file=sys.stderr)
+    arun.main(["incident", str(d), "--title", f"{name}: Incident report"])
 
 
 def group(args, gid):
@@ -500,7 +495,8 @@ def _locked(args, d, ed, jd, rec, halt, locks):
     print(f"\nTop-up {outcome}" + (f": {reason}" if reason else "") + ".")
     topup.release(locks, 0)                             # the machine's lock: another case may go on
     if outcome not in ('stopped', 'archived') and (rec.data.get('follows') or topup.revision(ed) != rec.data.get('rev0')):
-        _local_report(d, jd, rec)
+        if not _local_report(d, jd, rec):
+            return rc or 1  # job failure, not a failed fetch: only the local revision remains due
     return rc
 
 
@@ -529,7 +525,14 @@ def _local_report(d, jd, rec):
     try:
         _report(d)
     except _Deferred:
-        rec.save(deferred=True)
+        rec.save(deferred=True, report_result='deferred')
         print('Report deferred to the next top-up.')
+    except (Exception, SystemExit) as exc:
+        rec.save(report_result='failed', report_error=type(exc).__name__)
+        print(f'Local report failed ({type(exc).__name__}); the next refresh checks its revision.', file=sys.stderr)
+        return False
+    else:
+        rec.save(report_result='published')
     finally:
         progress.report_check.reset(token)
+    return True
