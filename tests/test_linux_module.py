@@ -811,6 +811,150 @@ class LinuxModuleTests(_LinuxCase):
         f81 = min(exec_f, key=lambda f: f["t0"])
         self.assertEqual(len(f81["proof"][0]["records"]), 2)
 
+    def test_a1_round3_sudo_user_secret_backslash_and_quoted_space_all_forms(self):
+        import re
+        from voyager.analyzers.incident import creds as cr
+
+        # Verify creds.py group contract and numeric uid:gid exemption directly
+        c_bs = cr.collect(r'sudo: alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=example -u alice:part\MarkerJ')
+        self.assertTrue(any(r["value"] == r"part\MarkerJ" and r["account"] == "alice" and r["field"] == "-u option" for r in c_bs), c_bs)
+        c_qs = cr.collect('sudo: alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=example -u "alice:part MarkerK"')
+        self.assertTrue(any(r["value"] == "part MarkerK" and r["account"] == "alice" and r["field"] == "-u option" for r in c_qs), c_qs)
+        self.assertEqual(cr.collect("example -u 1000:1000"), [])
+        self.assertEqual(cr.collect('example -u "1000:1000"'), [])
+
+        uid_line = "2026-12-10T10:00:06Z exec.example.net sudo: alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=chown -u 1000:1000 /tmp/file"
+        cases = (
+            ("MarkerJ", r"2026-12-10T10:00:05Z exec.example.net sudo: alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=example -u alice:part\MarkerJ"),
+            ("MarkerK", '2026-12-10T10:00:05Z exec.example.net sudo: alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=example -u "alice:part MarkerK"'),
+        )
+        for marker, line in cases:
+            for form in FORMS:
+                with self.subTest(marker=marker, form=form):
+                    self.setUp()
+                    self.pull([ev(line, dt=0, st="corp:auth", form=form), ev(uid_line, dt=1, st="corp:auth", form=form)])
+                    out, md = self.report_out()
+                    # 1) Stored observations must not contain clear marker
+                    obs_dump = json.dumps([o["body"] for o in self.mod.observations(self.ed)])
+                    self.assertNotIn(marker, obs_dump)
+                    # 2) Findings must not contain clear marker, while numeric uid:gid stays unmasked
+                    fs = self.mod.findings(self.ed)
+                    self.assertTrue(fs)
+                    self.assertNotIn(marker, json.dumps(fs))
+                    self.assertTrue(any("1000:1000" in f["detail"] for f in fs), fs)
+                    # 3) Markdown outside K rows must not contain clear marker
+                    non_k = "\n".join(ln for ln in md.splitlines() if not re.match(r"^\|\s*K\d+\b", ln))
+                    self.assertNotIn(marker, non_k)
+                    # 4) Workbook XML must not contain clear marker
+                    xlsx = out / "incident_events.xlsx"
+                    self.assertTrue(xlsx.exists(), f"workbook missing for {marker}/{form}")
+                    with zipfile.ZipFile(xlsx) as zf:
+                        xml_all = "\n".join(zf.read(n).decode("utf-8", errors="replace") for n in zf.namelist() if n.endswith(".xml"))
+                    self.assertNotIn(marker, xml_all)
+
+    def test_a2_round3_ambiguous_session_boundaries_and_addr_unknown_invalidation(self):
+        def exec_rows(serial, ts_str, dt_off):
+            return [
+                ev(RECORDS["syscall"].replace("1772694100.012:81", f"{ts_str}:{serial}").replace("items=1", "items=0"), dt=dt_off),
+                ev(f"node=exec.example.net type=EOE msg=audit({ts_str}:{serial}):", dt=dt_off),
+            ]
+
+        # (a) Login (:71) and successful USER_END (:72) at the SAME timestamp -> later exec (:81) gets NO origin;
+        #     only a strictly later clean reopening (:73) restores an origin for a later exec (:82)
+        login_71 = ('node=exec.example.net type=USER_LOGIN msg=audit(1772694090.000:71): pid=400 uid=0 auid=1001 '
+                    'ses=7 msg=\'op=login acct="alice" exe="/usr/sbin/sshd" addr=203.0.113.17 terminal=ssh res=success\'')
+        end_72 = ('node=exec.example.net type=USER_END msg=audit(1772694090.000:72): pid=400 uid=0 auid=1001 '
+                  'ses=7 msg=\'op=PAM:session_close acct="alice" exe="/usr/sbin/sshd" addr=? terminal=ssh res=success\'')
+        reopen_73 = ('node=exec.example.net type=USER_LOGIN msg=audit(1772694110.000:73): pid=405 uid=0 auid=1001 '
+                     'ses=7 msg=\'op=login acct="alice" exe="/usr/sbin/sshd" addr=203.0.113.29 terminal=ssh res=success\'')
+        self.pull([
+            ev(login_71, dt=-10), ev(end_72, dt=-10),
+            *exec_rows(81, "1772694100.012", 0),
+            ev(reopen_73, dt=10),
+            *exec_rows(82, "1772694120.012", 20),
+        ])
+        fs = sorted((f for f in self.mod.findings(self.ed) if f["rule"] == "linux.exec"), key=lambda f: f["t0"])
+        self.assertEqual(len(fs), 2)
+        self.assertEqual(fs[0]["addresses"], [])
+        self.assertNotIn("203.0.113.17", fs[0]["detail"])
+        self.assertEqual(fs[1]["addresses"], ["203.0.113.29"])
+
+        # (b) USER_END at the exec's exact timestamp -> NO origin
+        self.setUp()
+        end_same = ('node=exec.example.net type=USER_END msg=audit(1772694100.012:74): pid=400 uid=0 auid=1001 '
+                    'ses=7 msg=\'op=PAM:session_close acct="alice" exe="/usr/sbin/sshd" addr=? terminal=ssh res=success\'')
+        self.pull([ev(login_71, dt=-10), ev(end_same, dt=0), *exec_rows(81, "1772694100.012", 0)])
+        f_end_same = [f for f in self.mod.findings(self.ed) if f["rule"] == "linux.exec"]
+        self.assertEqual(len(f_end_same), 1)
+        self.assertEqual(f_end_same[0]["addresses"], [])
+
+        # (c) Different login at the exec's exact timestamp -> NO origin
+        self.setUp()
+        login_diff = ('node=exec.example.net type=USER_LOGIN msg=audit(1772694100.012:75): pid=406 uid=0 auid=1001 '
+                      'ses=7 msg=\'op=login acct="alice" exe="/usr/sbin/sshd" addr=203.0.113.44 terminal=ssh res=success\'')
+        self.pull([ev(login_71, dt=-10), ev(login_diff, dt=0), *exec_rows(81, "1772694100.012", 0)])
+        f_diff_same = [f for f in self.mod.findings(self.ed) if f["rule"] == "linux.exec"]
+        self.assertEqual(len(f_diff_same), 1)
+        self.assertEqual(f_diff_same[0]["addresses"], [])
+
+        # (d) New successful USER_LOGIN with addr=? invalidates old origin without inventing an IP
+        self.setUp()
+        login_unk = ('node=exec.example.net type=USER_LOGIN msg=audit(1772694095.000:76): pid=407 uid=0 auid=1001 '
+                     'ses=7 msg=\'op=login acct="alice" exe="/usr/sbin/sshd" addr=? terminal=ssh res=success\'')
+        self.pull([ev(login_71, dt=-10), ev(login_unk, dt=-5), *exec_rows(81, "1772694100.012", 0)])
+        f_unk = [f for f in self.mod.findings(self.ed) if f["rule"] == "linux.exec"]
+        self.assertEqual(len(f_unk), 1)
+        self.assertEqual(f_unk[0]["addresses"], [])
+        self.assertNotIn("203.0.113.17", f_unk[0]["detail"])
+
+    def test_a6_round3_tied_ips_do_not_copy_cohorts_or_scale_quadratically(self):
+        def count_nodes(obj):
+            if isinstance(obj, dict):
+                if "kind" in obj and "body" in obj:
+                    return 1
+                return len(obj) + sum(count_nodes(v) for v in obj.values())
+            if isinstance(obj, (list, tuple, set, frozenset)):
+                return sum(count_nodes(x) for x in obj)
+            return 1
+
+        def max_set_len(obj):
+            if isinstance(obj, dict):
+                if "kind" in obj and "body" in obj:
+                    return 0
+                return max((max_set_len(v) for v in obj.values()), default=0)
+            if isinstance(obj, (set, frozenset)):
+                return len(obj)
+            if isinstance(obj, (list, tuple)):
+                return max((max_set_len(x) for x in obj), default=0)
+            return 0
+
+        stored_nodes = {}
+        for k in (16, 64, 192):
+            others = [
+                {
+                    "kind": "session_auth",
+                    "body": {
+                        "source_kind": "audit_session", "audit_type": "USER_LOGIN",
+                        "host": "exec.example.net", "t": float(T0),
+                        "user": "alice", "auid": 1001, "audit_ses": 7,
+                        "src_ip": f"198.51.100.{i + 1}", "outcome": "success",
+                        "idx": "main", "st": "corp:audit", "rec": f"rec{i}",
+                    },
+                    "refs": ((f"e{i}", f"r{i}"),),
+                }
+                for i in range(k)
+            ]
+            ix = self.mod._build_session_index(others)
+            bucket = ix[("exec.example.net", 7)]
+            stored_nodes[k] = count_nodes(bucket)
+            self.assertEqual(max_set_len(bucket), 0, f"tied cohort stored an IP set of size {max_set_len(bucket)} for k={k}")
+            for j in range(k):
+                got = self.mod._lookup_session_origin(ix, "exec.example.net", 7, float(T0 + 1 + j), e_auid=1001, e_user="alice")
+                self.assertIsNone(got)
+        # Constant stored nodes across k=16, 64, 192 (proves O(1) cohort & O(N) total lookup work, never O(N*k))
+        self.assertEqual(stored_nodes[16], stored_nodes[64], stored_nodes)
+        self.assertEqual(stored_nodes[64], stored_nodes[192], stored_nodes)
+
 
 if __name__ == "__main__":
     unittest.main()

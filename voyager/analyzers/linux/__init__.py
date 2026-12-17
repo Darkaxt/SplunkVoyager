@@ -19,7 +19,7 @@ import ipaddress
 import json
 import posixpath
 import re
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import Counter, OrderedDict, defaultdict
 
 from voyager import common, pivot_graph
@@ -456,9 +456,10 @@ class Linux(Analyzer):
             sess = _parse_audit_session_line(text)
             if sess is None:
                 return "lacking"
-            # USER_END closes a session regardless of addr (?, hostname, or IP); only starts require valid IP if addr set
+            # Record lacking if a non-USER_END record has a non-IP hostname addr, but still keep the observation
+            # (with src_ip=None) so new logins invalidate prior origins without inventing an IP.
             if sess["kind"] != "USER_END" and sess["raw_addr"] and sess["src_ip"] is None:
-                return "lacking"
+                self._record_lacking(con, run)
             host = sess["node"] or r["fields"].get("host") or r["host"] or ""
             body = {
                 "source_kind": "audit_session", "audit_type": sess["kind"], "host": host, "t": sess["t"],
@@ -736,35 +737,43 @@ class Linux(Analyzer):
 
     @staticmethod
     def _build_start_timeline(rows):
-        """Build a compact sorted start timeline (times, [(frozenset(ips), rep), ...]): O(k log k) time, O(k) space."""
+        """Build a compact sorted start timeline (times, [(ip_or_None, rep_or_None), ...]): O(k log k) time, O(k) space.
+        Any timestamp with 2+ distinct IPs or an addr=? USER_LOGIN collapses immediately to (None, None) so lookups
+        never store or copy tied IP sets."""
         by_t = defaultdict(list)
         for o in rows:
             by_t[o["body"]["t"]].append(o)
         times = sorted(by_t)
         cohorts = []
         for t in times:
-            ips = set()
+            chosen = ""
             rep = None
             for o in by_t[t]:
-                ips.add(o["body"]["src_ip"])
-                if rep is None:
-                    rep = o
-            cohorts.append((frozenset(ips), rep))
+                ip = o["body"].get("src_ip")
+                if not ip:
+                    chosen, rep = None, None
+                    break
+                if chosen == "":
+                    chosen, rep = ip, o
+                elif chosen != ip:
+                    chosen, rep = None, None
+                    break
+            cohorts.append((None if chosen == "" else chosen, rep))
         return times, cohorts
 
     @staticmethod
     def _query_start_timeline(tl, t_ev):
-        """Return (before_cohort, same_cohort) as (t, frozenset(ips), rep) or None in O(log k)."""
+        """Return (before_cohort, same_cohort) as (t, ip_or_None, rep_or_None) or None in O(log k)."""
         times, cohorts = tl
         lo = bisect_left(times, t_ev)
         before = None
         if lo > 0:
-            ips, rep = cohorts[lo - 1]
-            before = (times[lo - 1], ips, rep)
+            ip, rep = cohorts[lo - 1]
+            before = (times[lo - 1], ip, rep)
         same = None
         if lo < len(times) and times[lo] == t_ev:
-            ips, rep = cohorts[lo]
-            same = (t_ev, ips, rep)
+            ip, rep = cohorts[lo]
+            same = (t_ev, ip, rep)
         return before, same
 
     @classmethod
@@ -781,7 +790,7 @@ class Linux(Analyzer):
             if b.get("audit_ses") is None or b.get("outcome") != "success":
                 continue
             at = b.get("audit_type")
-            if at == "USER_END" or (at in ("USER_LOGIN", "USER_START") and b.get("src_ip")):
+            if at in ("USER_END", "USER_LOGIN") or (at == "USER_START" and b.get("src_ip")):
                 by_hs[((b.get("host") or "").lower(), int(b["audit_ses"]))].append(o)
         index = {}
         for k, rows in by_hs.items():
@@ -842,10 +851,25 @@ class Linux(Analyzer):
             }
         return index
 
+    @staticmethod
+    def _merge_singletons(cands):
+        """Merge singleton cohort entries (t, ip_or_None, rep_or_None) without copying sets.
+        Returns (ip, rep, ambiguous)."""
+        ip, rep = None, None
+        for _, c_ip, c_rep in cands:
+            if c_ip is None:
+                return None, None, True
+            if ip is None:
+                ip, rep = c_ip, c_rep
+            elif ip != c_ip:
+                return None, None, True
+        return ip, rep, False
+
     @classmethod
     def _lookup_session_origin(cls, sess_ix, host, ses_id, t_ev, e_auid=None, e_user=None):
         """Return (ip, relation, obs) for an explicit, active, actor-compatible audit session match on the same
-        trusted host. Strictly earlier unique origin returns 'before'; ties or closed sessions return None."""
+        trusted host. Strictly earlier unique origin returns 'before'; ambiguous boundaries, ties, addr=? logins,
+        or closed sessions (including same-timestamp login+end or end at t_ev) return None."""
         if ses_id is None or not host:
             return None
         bucket = sess_ix.get((host.lower(), int(ses_id)))
@@ -878,9 +902,29 @@ class Linux(Analyzer):
         last_end = None
         for end_ts in end_lists:
             if end_ts:
-                idx = bisect_left(end_ts, t_ev)
+                idx = bisect_right(end_ts, t_ev)
                 if idx > 0 and (last_end is None or end_ts[idx - 1] > last_end):
                     last_end = end_ts[idx - 1]
+
+        def _eff_end(c_rep):
+            eff = last_end
+            if c_rep is None:
+                return eff
+            if e_auid is None and eu is not None:
+                c_auid = c_rep["body"].get("auid")
+                extra = bucket["e_auid_anon"].get(c_auid) if c_auid is not None else None
+                if extra:
+                    ix = bisect_right(extra, t_ev)
+                    if ix > 0 and (eff is None or extra[ix - 1] > eff):
+                        eff = extra[ix - 1]
+            elif eu is None and e_auid is not None:
+                c_user = (c_rep["body"].get("user") or "").lower() or None
+                extra = bucket["e_user_anon"].get(c_user) if c_user else None
+                if extra:
+                    ix = bisect_right(extra, t_ev)
+                    if ix > 0 and (eff is None or extra[ix - 1] > eff):
+                        eff = extra[ix - 1]
+            return eff
 
         befores, sames = [], []
         for tl in start_tls:
@@ -892,45 +936,29 @@ class Linux(Analyzer):
             if s_c is not None:
                 sames.append(s_c)
 
-        valid_before = []
-        for c in befores:
-            t_c, _, c_rep = c
-            eff_end = last_end
-            if e_auid is None and eu is not None:
-                c_auid = c_rep["body"].get("auid")
-                extra = bucket["e_auid_anon"].get(c_auid) if c_auid is not None else None
-                if extra:
-                    ix = bisect_left(extra, t_ev)
-                    if ix > 0 and (eff_end is None or extra[ix - 1] > eff_end):
-                        eff_end = extra[ix - 1]
-            elif eu is None and e_auid is not None:
-                c_user = (c_rep["body"].get("user") or "").lower() or None
-                extra = bucket["e_user_anon"].get(c_user) if c_user else None
-                if extra:
-                    ix = bisect_left(extra, t_ev)
-                    if ix > 0 and (eff_end is None or extra[ix - 1] > eff_end):
-                        eff_end = extra[ix - 1]
-            if eff_end is None or t_c >= eff_end:
-                valid_before.append(c)
+        # Require strictly later than any compatible USER_END (<= t_ev); same-timestamp login+end or end at t_ev clears.
+        valid_before = [c for c in befores if (eff := _eff_end(c[2])) is None or c[0] > eff]
+        valid_same = [c for c in sames if (eff := _eff_end(c[2])) is None or c[0] > eff]
+
+        b_ip, b_rep, b_ambig = None, None, False
         if valid_before:
             best_t = max(c[0] for c in valid_before)
-            ips, rep = set(), None
-            for t_c, c_ips, c_rep in valid_before:
-                if t_c == best_t:
-                    ips.update(c_ips)
-                    if rep is None:
-                        rep = c_rep
-            if len(ips) == 1 and rep is not None:
-                return next(iter(ips)), "before", rep
-            return None
+            b_ip, b_rep, b_ambig = cls._merge_singletons([c for c in valid_before if c[0] == best_t])
+
+        if valid_same:
+            s_ip, s_rep, s_ambig = cls._merge_singletons(valid_same)
+            if s_ambig or s_ip is None:
+                return None
+            if valid_before:
+                if b_ambig or b_ip != s_ip:
+                    return None
+                return b_ip, "before", b_rep
+            return s_ip, "same", s_rep
         if sames:
-            ips, rep = set(), None
-            for _, c_ips, c_rep in sames:
-                ips.update(c_ips)
-                if rep is None:
-                    rep = c_rep
-            if len(ips) == 1 and rep is not None:
-                return next(iter(ips)), "same", rep
+            # A start existed at t_ev but was closed by an end at t_ev -> ambiguous boundary
+            return None
+        if valid_before and not b_ambig and b_ip is not None and b_rep is not None:
+            return b_ip, "before", b_rep
         return None
 
     def findings(self, entities_dir):

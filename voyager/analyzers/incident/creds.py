@@ -253,7 +253,7 @@ _USER_FIELD = re.compile(
     r"""(?:user(?:_?name)?|login|account|principal(?:_?id)?|upn|actor|email)["']?\s*[=:]\s*["']?"""
     r"""((?:(?!\\+(?:[rnt"']|u00(?:26|22|27|20|3[ce]|0[ad]|09)))[^\s"'`&,;{}\[\]()<>])+)"""
 )
-_OPT = re.compile(r"""^(?:-u|--user)(?:\s+|=|,\s*)['"]?""")
+_OPT = re.compile(r"""^(?:-u|--user)(?:\s+|=|\\?["']?,\s*)\\?['"]?""")
 _ESC_BREAK = re.compile(r"\\+(?:[rnt]|u00(?:26|22|27|20|3[ce]|0[ad]|09))", re.I)
 _NON_ACCOUNTS = frozenset({
     "pass", "passwd", "password", "pwd", "secret", "token", "key", "apikey", "api_key", "auth",

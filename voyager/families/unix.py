@@ -372,18 +372,24 @@ class Unix(Family):
         out = []
         at = f.get("audit_type")
         prog = str(f.get("program") or "").lower()
+        proc = str(f.get("process") or "").rsplit("/", 1)[-1].lower()
         act = f.get("action")
-        is_auth = (at in ("USER_LOGIN", "USER_AUTH", "USER_START")) if at else (prog not in ("sudo", "cron", "crond"))
-        if is_auth and act in ("accepted", "opened"):
+        is_sudo = prog in ("sudo", "sudo-i") or proc in ("sudo", "sudoedit")
+        is_cron = prog in ("cron", "crond") or proc in ("cron", "crond")
+        is_auth = (at in ("USER_LOGIN", "USER_AUTH", "USER_START")) if at else True
+        if is_auth and not is_sudo and not is_cron and act in ("accepted", "opened"):
             if host:
                 out.append(("account", user, "logged-on-to", "host", host.lower()))
             if ip:
                 out.append(("ip", ip, "logged-on-as", "account", user))
         if f.get("command") and host:
-            if at:
+            if at == "SYSCALL":
                 if act == "accepted":
                     out.append(("account", user, "ran-command-on", "host", host.lower()))
-            elif act == "command":
-                rel = "requested-sudo-on" if prog == "sudo" else "ran-command-on"
+            elif at == "USER_CMD":
+                if act == "accepted" and is_sudo:
+                    out.append(("account", user, "requested-sudo-on", "host", host.lower()))
+            elif not at and act == "command":
+                rel = "requested-sudo-on" if is_sudo else "ran-command-on"
                 out.append(("account", user, rel, "host", host.lower()))
         return out

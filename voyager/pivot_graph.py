@@ -1537,12 +1537,96 @@ KNOWN_SYSTEM_ACCOUNTS = frozenset({
 JUNK_ENTITY_WORDS = frozenset((NOT_ACCOUNTS | PROSE) - KNOWN_SYSTEM_ACCOUNTS)
 STACK_LINE = re.compile(r"^\s*(?:at\s+[\w$.]+\(|\.\.\.\s*\d+\s+more|Caused by:)")
 # a user:password given to a command's -u/--user option (curl, field digest v9); a numeric uid:gid is not one.
-# Also matches JSON array element boundaries ("-u","alice:secret" and \"-u\",\"alice:secret\").
-# Group 1 is the option and the user, group 2 the password.
-RE_USEROPT = re.compile(
-    r"""((?<![\w-])(?:-u|--user)(?:\s+|=|\\?["']?,\s*\\?["']?)['"]?(?!\d+:\d+(?![^\s'",]))[^\s:'"]+:)"""
-    r"""(?!\*{3}|REDACTED)([^\s'",\\]+)"""
+# Quote- and escape-aware across plain, shell-quoted ("...", '...'), JSON-escaped (\"...\", \'...\'), and JSON array
+# boundaries ("-u","alice:secret"), exposing standard group(1) (option + user:) and group(2) (whole password).
+_RE_USEROPT_RAW = re.compile(
+    r"""(?P<p1>(?<![\w-])(?:-u|--user)(?:\s+|=|\\["']?,\s*)\\"(?!\d+:\d+\\")(?:[^\s:'"\\]|\\(?!["']))+:)"""
+    r"""(?!\*{3}|REDACTED)(?P<s1>(?:\\\\|\\[^"\r\n]|[^"\\\r\n])+)(?=\\"|[\r\n]|$)"""
+    r"""|(?P<p2>(?<![\w-])(?:-u|--user)(?:\s+|=|\\["']?,\s*)\\'(?!\d+:\d+\\')(?:[^\s:'"\\]|\\(?!["']))+:)"""
+    r"""(?!\*{3}|REDACTED)(?P<s2>(?:\\\\|\\[^'\r\n]|[^'\\\r\n])+)(?=\\'|[\r\n]|$)"""
+    r"""|(?P<p3>(?<![\w-])(?:-u|--user)(?:\s+|=|["']?,\s*)"(?!\d+:\d+")(?:[^\s:'"\\]|\\(?!["']))+:)"""
+    r"""(?!\*{3}|REDACTED)(?P<s3>(?:\\.|[^"\\\r\n])+)(?="|[\r\n]|$)"""
+    r"""|(?P<p4>(?<![\w-])(?:-u|--user)(?:\s+|=|["']?,\s*)'(?!\d+:\d+')(?:[^\s:'"\\]|\\(?!["']))+:)"""
+    r"""(?!\*{3}|REDACTED)(?P<s4>[^'\r\n]+)(?='|[\r\n]|$)"""
+    r"""|(?P<p5>(?<![\w-])(?:-u|--user)(?:\s+|=|,\s*)(?!\d+:\d+(?:$|[\s'",;|&]|\\[rn"']))(?:[^\s:'"\\]|\\(?!["']))+:)"""
+    r"""(?!\*{3}|REDACTED)(?P<s5>(?:\\\\|\\(?![rn"'\r\n]).|[^\s'",;|&\\\r\n])+\\?)"""
 )
+_USEROPT_BRANCHES = (("p1", "s1"), ("p2", "s2"), ("p3", "s3"), ("p4", "s4"), ("p5", "s5"))
+_USEROPT_SUB_REF = re.compile(r"\\(?:([012])|g<([012])>)")
+
+
+class _UserOptMatch:
+    """Match proxy normalizing the quote-aware branches of RE_USEROPT to groups 1 (prefix + user:) and 2 (secret)."""
+    __slots__ = ("_m", "_p", "_s")
+
+    def __init__(self, m):
+        self._m = m
+        for p, s in _USEROPT_BRANCHES:
+            if m.group(p) is not None:
+                self._p, self._s = p, s
+                break
+
+    def _key(self, idx):
+        return 0 if idx == 0 else (self._p if idx == 1 else (self._s if idx == 2 else idx))
+
+    def group(self, *args):
+        if not args:
+            return self._m.group(0)
+        if len(args) == 1:
+            return self._m.group(self._key(args[0]))
+        return tuple(self._m.group(self._key(a)) for a in args)
+
+    def groups(self, default=None):
+        return (self._m.group(self._p), self._m.group(self._s))
+
+    def start(self, g=0):
+        return self._m.start(self._key(g))
+
+    def end(self, g=0):
+        return self._m.end(self._key(g))
+
+    def span(self, g=0):
+        return self._m.span(self._key(g))
+
+    @property
+    def string(self):
+        return self._m.string
+
+    def expand(self, template):
+        return _USEROPT_SUB_REF.sub(lambda r: self.group(int(r.group(1) or r.group(2))), template)
+
+
+class _UserOptPattern:
+    """Compiled-regex interface over _RE_USEROPT_RAW keeping exact group 1 / group 2 semantics."""
+    __slots__ = ("_rx",)
+
+    def __init__(self, rx):
+        self._rx = rx
+
+    @property
+    def pattern(self):
+        return self._rx.pattern
+
+    def finditer(self, text, pos=0, endpos=None):
+        it = self._rx.finditer(text, pos) if endpos is None else self._rx.finditer(text, pos, endpos)
+        for m in it:
+            yield _UserOptMatch(m)
+
+    def search(self, text, pos=0, endpos=None):
+        m = self._rx.search(text, pos) if endpos is None else self._rx.search(text, pos, endpos)
+        return _UserOptMatch(m) if m is not None else None
+
+    def match(self, text, pos=0, endpos=None):
+        m = self._rx.match(text, pos) if endpos is None else self._rx.match(text, pos, endpos)
+        return _UserOptMatch(m) if m is not None else None
+
+    def sub(self, repl, string, count=0):
+        if callable(repl):
+            return self._rx.sub(lambda m: repl(_UserOptMatch(m)), string, count=count)
+        return self._rx.sub(lambda m: _UserOptMatch(m).expand(repl), string, count=count)
+
+
+RE_USEROPT = _UserOptPattern(_RE_USEROPT_RAW)
 _USER_CRED_FLAG = re.compile(r"^(?:-u|--user)$", re.I)
 _UID_GID = re.compile(r"^\d+:\d+$")
 

@@ -71,8 +71,10 @@ class UnixTest(unittest.TestCase):
                  action="accepted"),
         ])
         rows = events("unix_audit_enriched.log")
-        self.assertIn(("account", "jdoe", "ran-command-on", "host", "node.example.org"),
-                      UNIX.facts(read(rows[3]["_raw"])))
+        row4_facts = UNIX.facts(read(rows[3]["_raw"]))
+        self.assertIn(("account", "jdoe", "requested-sudo-on", "host", "node.example.org"), row4_facts)
+        self.assertNotIn(("account", "jdoe", "ran-command-on", "host", "node.example.org"), row4_facts)
+        self.assertNotIn(("account", "jdoe", "logged-on-to", "host", "node.example.org"), row4_facts)
 
     def test_audit_text_without_names_keeps_the_numeric_ids(self):
         f = read('type=SYSCALL msg=audit(1796810400.125:421): pid=642 auid=4294967295 uid=0 exe="/usr/bin/id" '
@@ -210,3 +212,38 @@ class UnixTest(unittest.TestCase):
         edges = UNIX.facts(f_ok)
         self.assertIn(("account", "alice", "ran-command-on", "host", "exec.example.net"), edges)
         self.assertNotIn(("account", "alice", "logged-on-to", "host", "exec.example.net"), edges)
+
+    def test_a3_round3_sudo_audit_user_cmd_and_user_auth_facts(self):
+        # Audit USER_CMD from sudo is a request, NEVER execution or logon
+        sudo_cmd = (
+            'node=exec.example.net type=USER_CMD msg=audit(1796810460.500:430): pid=700 uid=1001 auid=1001 ses=3 '
+            'msg=\'cwd="/home/alice" cmd=2F7573722F62696E2F6964 exe="/usr/bin/sudo" terminal=pts/0 res=success\' '
+            'UID="alice" AUID="alice"'
+        )
+        cmd_edges = UNIX.facts(read(sudo_cmd))
+        self.assertIn(("account", "alice", "requested-sudo-on", "host", "exec.example.net"), cmd_edges)
+        self.assertNotIn(("account", "alice", "ran-command-on", "host", "exec.example.net"), cmd_edges)
+        self.assertNotIn(("account", "alice", "logged-on-to", "host", "exec.example.net"), cmd_edges)
+
+        # Audit USER_AUTH / USER_START from sudo is privilege auth, NEVER a host logon
+        sudo_auth = (
+            'node=exec.example.net type=USER_AUTH msg=audit(1796810459.500:429): pid=700 uid=1001 auid=1001 ses=3 '
+            'msg=\'op=PAM:authentication acct="alice" exe="/usr/bin/sudo" addr=198.51.100.5 terminal=pts/0 res=success\' '
+            'AUID="alice"'
+        )
+        self.assertEqual(UNIX.facts(read(sudo_auth)), [])
+        sudo_start = (
+            'node=exec.example.net type=USER_START msg=audit(1796810460.000:431): pid=700 uid=0 auid=1001 ses=3 '
+            'msg=\'op=PAM:session_open acct="root" exe="/usr/bin/sudo" terminal=pts/0 res=success\' AUID="alice"'
+        )
+        self.assertEqual(UNIX.facts(read(sudo_start)), [])
+
+        # Audit USER_AUTH from sshd IS a real logon
+        sshd_auth = (
+            'node=exec.example.net type=USER_AUTH msg=audit(1796810450.000:420): pid=500 uid=0 auid=1001 ses=3 '
+            'msg=\'op=PAM:authentication acct="alice" exe="/usr/sbin/sshd" addr=198.51.100.5 terminal=ssh res=success\' '
+            'AUID="alice"'
+        )
+        sshd_edges = UNIX.facts(read(sshd_auth))
+        self.assertIn(("account", "alice", "logged-on-to", "host", "exec.example.net"), sshd_edges)
+        self.assertIn(("ip", "198.51.100.5", "logged-on-as", "account", "alice"), sshd_edges)
