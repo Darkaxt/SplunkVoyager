@@ -279,7 +279,7 @@ class App(Family):
         '(?i)\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z][\\w.-]*\\".*\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:]',
         '(?i)\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:].*\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z]',
     )
-    version = 22                # cloud control-plane and SaaS audit fields (native, OCSF, SaaS)
+    version = 23                # SaaS Records batches, logon-only cloud/SaaS facts, and conflict-safe outcome resolution
     explicit_json_paths = True
     fields = ("time", "level", "thread", "component", "message", "user", "client_ip", "url", "session", "error",
               "action", "object", "outcome", "event", "external_session", "audit_phase", "request_id", "auth_method",

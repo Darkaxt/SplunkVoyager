@@ -196,6 +196,7 @@ class AppTest(unittest.TestCase):
             dict(action="AssumeRole", user="svc-sync", client_ip=None),
         ])
         app = families.get("app")
+        self.assertEqual(app.version, 23)
         rows = events("app_cloud_api_activity.log")
         self.assertEqual(app.facts(self.parse(rows[0]["_raw"])), [])          # GetObject is a read, not a logon
         self.assertEqual(app.facts(self.parse(rows[1]["_raw"])), [])
