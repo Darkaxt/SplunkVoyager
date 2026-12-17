@@ -8,7 +8,9 @@ files in entities/ are read until its next report publishes one.
 
 Everything is on the case's own volume and nothing is copied. Clearing never follows a link and removes only the
 report's own files from a generation that is not published; anything else in it is kept, and so is the folder then.
-Report runs are serialized by the case's entities lock, so a generation that is not published belongs to no one."""
+Report runs are serialized by the case's entities lock, so a generation that is not published belongs to no one.
+A pointer that is there but cannot be read (a reader holding it, a damaged file, a generation that is missing) makes
+the published generation unknown, not absent: nothing is cleared then, and the one just published never is."""
 import json
 import os
 import re
@@ -37,22 +39,37 @@ def _plain_dir(p):
     return stat.S_ISDIR(st.st_mode) and not linked(st)
 
 
-def current(ed):
-    """The published generation's folder; None for a case with none (its flat files are the published set)."""
+UNKNOWN = object()
+
+
+def _pointer(ed):
+    """The published generation's folder; None when the case has no pointer (its flat files are the published set);
+    UNKNOWN when a pointer is there but cannot be read now or names no usable generation."""
     d = Path(ed) / DIR
-    if not _plain_dir(d):
+    if not os.path.lexists(d):
         return None
+    if not _plain_dir(d):
+        return UNKNOWN
     ptr = d / POINTER
     try:
         if linked(ptr.lstat()):
-            return None
+            return UNKNOWN
         gen = json.loads(ptr.read_text(encoding="utf-8")).get("gen")
+    except FileNotFoundError:
+        return None
     except (OSError, ValueError, AttributeError):
-        return None
+        return UNKNOWN
     if not isinstance(gen, str) or not _GEN.fullmatch(gen):
-        return None
+        return UNKNOWN
     g = d / gen
-    return g if _plain_dir(g) else None
+    return g if _plain_dir(g) else UNKNOWN
+
+
+def current(ed):
+    """The published generation's folder; None for a case with none (its flat files are the published set) or one
+    whose pointer cannot be read now."""
+    g = _pointer(ed)
+    return None if g is UNKNOWN else g
 
 
 def folder(ed):
@@ -87,7 +104,7 @@ def commit(ed, g):
     """Publish generation `g`: the pointer moves in one replace; then the set it replaced is cleared."""
     common.write_json_atomic(Path(ed) / DIR / POINTER, {"gen": Path(g).name})
     _clear_flat(ed)
-    sweep(ed)
+    sweep(ed, keep=g)                               # kept whatever the pointer reads back as now
 
 
 def _remove(p):
@@ -104,14 +121,18 @@ def _clear_flat(ed):
         _remove(Path(ed) / name)
 
 
-def sweep(ed):
-    """Clear the generations that are not published: the report's own files only; a folder left empty goes."""
+def sweep(ed, keep=None):
+    """Clear the generations that are not published: the report's own files only; a folder left empty goes. Nothing
+    is cleared while the pointer cannot be read (it may name any of them); `keep` (the one just published) never."""
     d = Path(ed) / DIR
     if not _plain_dir(d):
         return
-    cur = current(ed)
+    cur = _pointer(ed)
+    if cur is UNKNOWN:
+        return
+    kept = {p.name for p in (cur, keep) if p is not None}
     for g in list(d.iterdir()):
-        if g == cur or not _GEN.fullmatch(g.name) or not _plain_dir(g):
+        if g.name in kept or not _GEN.fullmatch(g.name) or not _plain_dir(g):
             continue
         for f in list(g.iterdir()):
             if f.name in NAMES or _TMP.fullmatch(f.name):

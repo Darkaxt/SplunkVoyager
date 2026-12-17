@@ -148,22 +148,27 @@ def rebuild_due(d, stored, current, table):
     whatever the store's stamp; any other version while it is after `stored`, the version that mapped the store's
     oldest records. Never raises."""
     try:
-        if not isinstance(stored, int) or not isinstance(current, int):
-            return None
-        wanted = sorted((v for v, s in table.items() if isinstance(v, int) and v <= current and valid(s)
-                         and s.get("rebuild")), reverse=True)
-        got = None
-        for v in wanted:
-            a = _typed(table[v].get("analyzer"))
-            need = _unmeasured(d, a) if a is not None else None
-            if not (need if need is not None else v > stored):
-                continue
-            got = facts(d) if got is None else got
-            if got is None or _applies(got, table[v]):
-                return v
-        return None
+        return _due(d, stored, current, table)
     except (OSError, ValueError, TypeError, sqlite3.Error):
         return None
+
+
+def _due(d, stored, current, table):
+    """rebuild_due, raising when what it reads cannot be read: a failed read is no answer."""
+    if not isinstance(stored, int) or not isinstance(current, int):
+        return None
+    wanted = sorted((v for v, s in table.items() if isinstance(v, int) and v <= current and valid(s)
+                     and s.get("rebuild")), reverse=True)
+    got = None
+    for v in wanted:
+        a = _typed(table[v].get("analyzer"))
+        need = _unmeasured(d, a) if a is not None else None
+        if not (need if need is not None else v > stored):
+            continue
+        got = facts(d) if got is None else got
+        if got is None or _applies(got, table[v]):
+            return v
+    return None
 
 
 def module(table, version):
@@ -231,11 +236,11 @@ def flag_rebuild(d, current, table):
         stored = mapped_by(d)
         if stored is None:
             return
-        due = rebuild_due(d, stored, current, table)
-        if due is not None and str(due) not in rebuilds(d):
+        due = _due(d, stored, current, table)        # a read that fails is not recorded as checked (A2): the
+        if due is not None and str(due) not in rebuilds(d):     # next ordinary pass reads it again
             record_rebuild(d, due, None, "needed")
         common.write_json_atomic(mark_path, key)
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, sqlite3.Error):
         pass
 
 

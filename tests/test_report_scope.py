@@ -501,6 +501,15 @@ class RebuildFromAnalyzerEvidence(unittest.TestCase):
         self.assertEqual(self.flagged(d), ["91"])
         self.assertGreater(self.typed.calls, 0)
 
+    def test_a_failed_coverage_read_is_not_taken_for_no_need(self):
+        """A2 (#111): a read that failed proves nothing; the check is not recorded, the next ordinary pass reads it
+        again (and only flags; nothing is rebuilt)."""
+        d = self.case("case-d", stamp=91)
+        with mock.patch.object(self.typed, "coverage", side_effect=sqlite3.OperationalError("locked (example)")):
+            self.assertEqual(self.flagged(d), [])
+        self.assertFalse((d / "entities" / report_scope.REBUILD_MARK).exists())
+        self.assertEqual(self.flagged(d), ["91"])
+
 
 class RebuildPublishesOneSet(unittest.TestCase):
     """#109, #113: each report is written whole into a generation folder of its own (entities/report/<gen>) and
@@ -615,6 +624,60 @@ class RebuildPublishesOneSet(unittest.TestCase):
         self.assertEqual(rebuild.replace_report(self.inv), {"e1"})
         self.assertEqual(sorted(self.published()), sorted(rebuild.PUBLISHED))
         self.assertEqual(self.generations(), [self.folder().name])
+
+    def publish(self, text):
+        from voyager import published
+        g = published.begin(self.ed)
+        for n in published.NAMES:
+            (g / n).write_text(f"{text} {n}", encoding="utf-8")
+        published.commit(self.ed, g)
+        return g
+
+    def whole(self, g):
+        from voyager import published
+        return all((g / n).is_file() for n in published.NAMES)
+
+    def test_a_pointer_that_cannot_be_read_never_clears_a_generation(self):
+        """A1 (#109): a reader holding current.json (or any read failure) makes the published generation unknown,
+        not absent: nothing is cleared, before a run or after its commit; the generation just published is kept."""
+        from voyager import published
+        g = self.publish("one")
+        real = Path.read_text
+
+        def held(p, *a, **kw):
+            if p.name == published.POINTER:
+                raise PermissionError(13, "in use by another process (example)")
+            return real(p, *a, **kw)
+        with mock.patch.object(Path, "read_text", held):
+            g2 = published.begin(self.ed)          # the next run starts while the pointer is held
+        self.assertTrue(self.whole(g))
+        self.assertEqual(published.current(self.ed), g)
+        for n in published.NAMES:
+            (g2 / n).write_text(f"two {n}", encoding="utf-8")
+        with mock.patch.object(Path, "read_text", held):
+            published.commit(self.ed, g2)          # published; its cleanup cannot read the pointer back
+        self.assertEqual(published.current(self.ed), g2)
+        self.assertTrue(self.whole(g2) and self.whole(g))
+        published.sweep(self.ed)                   # readable again: the older generation goes
+        self.assertTrue(self.whole(g2))
+        self.assertFalse(g.exists())
+
+    def test_a_pointer_held_open_exclusively_keeps_the_published_set(self):
+        """A1 (#109), the Auditor's probe: current.json open with share mode 0 while the next run begins."""
+        try:
+            import _winapi
+        except ImportError:
+            self.skipTest("Windows share modes")
+        from voyager import published
+        g = self.publish("one")
+        h = _winapi.CreateFile(str(self.ed / published.DIR / published.POINTER), _winapi.GENERIC_READ, 0, 0,
+                               _winapi.OPEN_EXISTING, 0, 0)
+        try:
+            published.begin(self.ed)
+        finally:
+            _winapi.CloseHandle(h)
+        self.assertTrue(self.whole(g))
+        self.assertEqual(published.current(self.ed), g)
 
     def test_an_unknown_file_in_an_old_generation_is_kept(self):
         """A4 (#113): only the report's own files are cleared from a generation that is not published."""
