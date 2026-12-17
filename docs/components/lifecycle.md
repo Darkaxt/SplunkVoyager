@@ -74,14 +74,22 @@ Jobs run detached in `voyager.jobrun`; this package creates, queues, launches, s
   confirmation (`impact(slug, "archive")`); Unarchive asks nothing.
 - Archive writes `"archived": {"at", "report_version", "token"}` into the case's `investigation.json` first
   (atomic, under the file's own lock only, never the case's admission: a rebuild inventory or a discard may hold
-  that for long), then stops every job of the case through its own Stop (`_stop_archived`, in the background for
-  the route). It never refuses because the case is busy.
+  that for long), then stops every job of the case through its own Stop and compacts it (`_after_archive`, in the
+  background for the route). It never refuses because the case is busy.
 - The stops target the job launches active when the flag was written (job id plus its queuing and start stamps),
   each only while the same archive (`token`) is still read positively: a late stop never touches a case unarchived
-  or archived anew meanwhile, nor a job launched after that. At a start, `resume_archives` stops the jobs still
-  active on an archived case (an archive cut short by the last stop).
+  or archived anew meanwhile, nor a job launched after that.
 - A Stop whose processes have not exited after its wait keeps the job's pid and status, logs the survivors and
   says so (`stop_job` raises): "stopped" means the processes exited.
+- Once every stopped job's processes have actually exited (the runner and its children, taken before the Stop;
+  `psutil.Process` identity, not the number), no job is active and nothing writes the case, the case is compacted
+  once through the existing Compact (`compaction.compact_archived`): the job id goes into the flag (`"job"`) before
+  the job is launched, and that job alone passes the freeze. Unarchiving (or archiving anew) meanwhile cancels it.
+  When it cannot start or fails, the flag keeps the case archived and the page shows it (`"compaction": "failed"`,
+  with its reason); nothing reopens. A process still there after 30 s is shown on the flag (`"waiting"`) while the
+  wait goes on. Every change to the record names its archive's token.
+- At a start, `resume_archives` re-drives an archive cut short by the last stop, from the flag on disk: it stops the
+  jobs still active and, when the compaction never started, waits for their exit and compacts.
 - `archive.frozen(inv)` is the one guard. `rebuild.require_available` calls it, so every admission point refuses with
   `archive.REFUSED`: queue entry (`_new_job`), launch (`_spawn`), Resume (`start_job`), Rebuild, case writers
   (`_case_writer`), and the runner's claim at dequeue (a job queued before the archive ends `stopped` without

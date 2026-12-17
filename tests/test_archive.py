@@ -3,6 +3,7 @@ import json
 import subprocess
 import sys
 import threading
+import time
 from contextlib import closing
 from unittest import mock
 
@@ -42,6 +43,7 @@ def root(tmp_path, monkeypatch):
     r = tmp_path / "investigations"
     r.mkdir()
     monkeypatch.setattr(wb.core, "INV_ROOT", r)
+    monkeypatch.setattr(wb.jobs, "_spawn", mock.Mock())    # no runner is ever launched (the archive's compaction)
     return r
 
 
@@ -70,7 +72,8 @@ def test_archiving_a_busy_case_freezes_it_first_then_stops_every_job(root):
         assert flag(a) and flag(a)["at"]
         assert frozen_at_stop == [True, True]               # the flag was durable before the first Stop
         assert proc.wait(timeout=30) is not None
-        assert {wb.job_status(a, j.name, tail=0)["status"] for j in (a / "jobs").iterdir()} == {"stopped"}
+        assert {wb.job_status(a, j.name, tail=0)["status"] for j in (a / "jobs").iterdir()
+                if not j.name.startswith("compact-")} == {"stopped"}
         assert jobrun.read(b / "jobs" / "entities-20260101-000002" / "job.json")["status"] == "queued"
         assert flag(b) is None
     finally:
@@ -213,9 +216,10 @@ def test_unarchive_restores_the_actions_and_starts_nothing(root):
     r = c.post("/api/inv/case-a/archive", json={})
     assert r.status_code == 409 and r.json["status"] == "confirm"      # the existing confirm dialog first
     assert flag(a) is None
-    with mock.patch.object(wb.jobs, "_spawn") as spawn, mock.patch.object(wb.jobs, "_queue_job") as queue:
+    with mock.patch.object(wb.investigations, "_after_archive"):
         r = c.post("/api/inv/case-a/archive", json={"confirm": r.json["confirm"]["token"]})
-        assert r.status_code == 200 and flag(a)
+    assert r.status_code == 200 and flag(a)
+    with mock.patch.object(wb.jobs, "_spawn") as spawn, mock.patch.object(wb.jobs, "_queue_job") as queue:
         assert c.post("/api/inv/case-a/unarchive", json={}).status_code == 200
         spawn.assert_not_called()
         queue.assert_not_called()
@@ -252,6 +256,84 @@ def test_an_unreadable_flag_never_stops_a_running_job_on_a_live_case(root):
     assert jobrun.read(two / "job.json")["status"] == "done"
 
 
+def test_the_archive_compacts_only_after_its_stopped_jobs_have_exited(root):
+    from voyager import rebuild
+    a = make_case(root, "case-a")
+    jid = "entities-20260101-000000"
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", "jobrun", jid])
+    try:
+        add_job(a, jid, "running", pid=proc.pid)
+
+        def stop_without_exit(slug, j, **kw):                 # the job is marked stopped, its process lingers
+            wb._modify_job(a / "jobs" / j, lambda job: job.update(status="stopped", pid=None))
+        with mock.patch.object(wb.jobs, "stop_job", side_effect=stop_without_exit):
+            with mock.patch.object(wb.investigations, "_after_archive") as later:
+                wb.archive_investigation("case-a")
+            t = threading.Thread(target=wb.investigations._after_archive, args=later.call_args.args,
+                                 kwargs={"poll": 0.05, "grace": 0.2})
+            t.start()
+            time.sleep(1.0)
+            assert t.is_alive() and not wb.jobs._spawn.called            # still exiting: no compaction yet
+            assert not list((a / "jobs").glob("compact-*"))
+            assert wb.get_investigation("case-a")["archived"]["waiting"]  # the survivor is shown
+            proc.kill()
+            proc.wait(timeout=30)
+            t.join(timeout=30)
+        assert not t.is_alive()
+        (cj,) = (a / "jobs").glob("compact-*")
+        wb.jobs._spawn.assert_called_once_with(cj)
+        assert "voyager.storage_compact" in jobrun.read(cj / "job.json")["steps"][0]["argv"]
+        assert flag(a)["job"] == cj.name and not flag(a).get("waiting")
+        rebuild.require_available(a, cj.name)                # the archive's own compaction alone may run
+        with pytest.raises(RuntimeError, match="archived"):
+            rebuild.require_available(a)
+    finally:
+        proc.kill()
+
+
+def test_a_compaction_failure_keeps_the_case_frozen_and_is_shown(root):
+    a = make_case(root, "case-a")
+    wb.jobs._spawn.side_effect = OSError("example launch failure")
+    wb.archive_investigation("case-a", wait=True)
+    assert flag(a) and flag(a)["compaction"] == "failed"
+    with pytest.raises(RuntimeError, match="archived"):
+        wb._new_job(a, "entities", "Another search", [])
+    c = client()
+    r = c.get("/api/inv/case-a")
+    assert r.json["archived"]["compaction"] == "failed"
+    b = make_case(root, "case-b")                             # a compaction job that failed later is shown too
+    wb.jobs._spawn.side_effect = None
+    wb.archive_investigation("case-b", wait=True)
+    cj = b / "jobs" / flag(b)["job"]
+    wb._modify_job(cj, lambda job: job.update(status="failed", error="example failure"))
+    (inv,) = [i for i in wb.list_investigations() if i["slug"] == "case-b"]
+    assert inv["archived"]["compaction"] == "failed"
+    assert wb.get_investigation("case-b")["archived"]["compaction"] == "failed"
+    with pytest.raises(RuntimeError, match="archived"):
+        wb._new_job(b, "entities", "Another search", [])
+
+
+def test_unarchiving_while_jobs_still_exit_starts_no_compaction(root):
+    a = make_case(root, "case-a")
+    jid = "entities-20260101-000000"
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", "jobrun", jid])
+    try:
+        add_job(a, jid, "running", pid=proc.pid)
+        with mock.patch.object(wb.jobs, "stop_job"), mock.patch.object(wb.investigations, "_after_archive") as later:
+            wb.archive_investigation("case-a")
+        t = threading.Thread(target=wb.investigations._after_archive, args=later.call_args.args,
+                             kwargs={"poll": 0.05})
+        with mock.patch.object(wb.jobs, "stop_job"):
+            t.start()
+            time.sleep(0.5)
+            wb.unarchive_investigation("case-a")
+            t.join(timeout=30)
+        assert not t.is_alive()
+        assert not list((a / "jobs").glob("compact-*")) and not wb.jobs._spawn.called
+    finally:
+        proc.kill()
+
+
 def test_the_freeze_does_not_wait_for_the_case_admission(root):
     from voyager import rebuild
     a = make_case(root, "case-a")
@@ -265,7 +347,7 @@ def test_the_freeze_does_not_wait_for_the_case_admission(root):
     h.start()
     try:
         assert held.wait(10)
-        with mock.patch.object(wb.investigations, "_stop_archived"):
+        with mock.patch.object(wb.investigations, "_after_archive"):
             t = threading.Thread(target=wb.archive_investigation, args=("case-a",))
             t.start()
             t.join(5)
@@ -281,7 +363,7 @@ def test_a_reloading_step_of_an_archived_case_is_not_restarted(root):
     child = mock.Mock()
 
     def archive_meanwhile():
-        with mock.patch.object(wb.investigations, "_stop_archived"):
+        with mock.patch.object(wb.investigations, "_after_archive"):
             wb.archive_investigation("case-a")
         return jobrun.RELOAD_CODE                          # the step asks to be respawned on updated code
     child.wait.side_effect = archive_meanwhile
@@ -296,7 +378,7 @@ def test_a_reloading_step_of_an_archived_case_is_not_restarted(root):
 def test_the_direct_conversion_discard_refuses_an_archived_case(root):
     a = make_case(root, "case-a")
     (a / "network" / "network-20260101-000000").mkdir(parents=True)
-    with mock.patch.object(wb.investigations, "_stop_archived"):
+    with mock.patch.object(wb.investigations, "_after_archive"):
         wb.archive_investigation("case-a")
     with pytest.raises(RuntimeError, match="archived"):
         wb.compaction.discard_convert_stage("case-a", "network-20260101-000000")
@@ -323,7 +405,7 @@ def test_a_delayed_stop_leaves_jobs_alone_once_unarchived(root):
     a = make_case(root, "case-a")
     old = add_job(a, "entities-20260101-000000", "queued", runner=None, queued_at="2999-01-01T00:00:00")
     pending = []
-    with mock.patch.object(wb.investigations, "_stop_archived", side_effect=lambda *x, **k: pending.append((x, k))):
+    with mock.patch.object(wb.investigations, "_after_archive", side_effect=lambda *x, **k: pending.append((x, k))):
         wb.archive_investigation("case-a")
     (args, kw), = pending
     wb.unarchive_investigation("case-a")
@@ -332,7 +414,7 @@ def test_a_delayed_stop_leaves_jobs_alone_once_unarchived(root):
     assert jobrun.read(old / "job.json")["status"] == "queued"
     assert jobrun.read(new / "job.json")["status"] == "queued"
     first = (args, kw)
-    with mock.patch.object(wb.investigations, "_stop_archived", side_effect=lambda *x, **k: pending.append((x, k))):
+    with mock.patch.object(wb.investigations, "_after_archive", side_effect=lambda *x, **k: pending.append((x, k))):
         wb.archive_investigation("case-a")                 # archived again: only the jobs it found are its targets
     (args, kw) = pending[-1]
     later = add_job(a, "entities-20260101-000002", "queued", runner=None, queued_at="2999-01-01T00:00:00")
@@ -374,7 +456,7 @@ def _export(case):
 def test_the_export_packer_leaves_an_archived_case_alone(root):
     a, b = make_case(root, "case-a"), make_case(root, "case-b")
     xa, xb = _export(a), _export(b)
-    with mock.patch.object(wb.investigations, "_stop_archived"):
+    with mock.patch.object(wb.investigations, "_after_archive"):
         wb.archive_investigation("case-a")
     wb.pack_finished_windows(lambda m: None)
     assert (xa / "part-0001.jsonl").is_file() and not (xa / "part-0001.jsonl.zip").exists()
@@ -383,7 +465,7 @@ def test_the_export_packer_leaves_an_archived_case_alone(root):
 
 def test_metadata_writes_refuse_an_archived_case(root):
     a = make_case(root, "case-a")
-    with mock.patch.object(wb.investigations, "_stop_archived"):
+    with mock.patch.object(wb.investigations, "_after_archive"):
         wb.archive_investigation("case-a")
     with pytest.raises(RuntimeError, match="archived"):
         wb.update_investigation("case-a", name="renamed")
@@ -393,7 +475,7 @@ def test_metadata_writes_refuse_an_archived_case(root):
 
 def test_no_report_refresh_thread_starts_for_an_archived_case(root):
     make_case(root, "case-a")
-    with mock.patch.object(wb.investigations, "_stop_archived"):
+    with mock.patch.object(wb.investigations, "_after_archive"):
         wb.archive_investigation("case-a")
     with mock.patch.object(wb.reports.threading, "Thread") as thread:
         assert wb.reports.refresh_report_async("case-a") is False
@@ -408,7 +490,7 @@ def test_the_published_report_stays_readable_past_a_stopped_rebuild_checkpoint(r
                                                          encoding="utf-8")
     (a / "entities" / "incident_events.xlsx").write_bytes(b"PK")
     jobrun.write(a / rebuild.MARK, {"phase": "search", "job": "rebuild-20260101-000000"})
-    with mock.patch.object(wb.investigations, "_stop_archived"):
+    with mock.patch.object(wb.investigations, "_after_archive"):
         wb.archive_investigation("case-a")
     c = client()
     r = c.get("/inv/case-a/files/entities/incident_report.html")
@@ -420,7 +502,32 @@ def test_the_published_report_stays_readable_past_a_stopped_rebuild_checkpoint(r
 
 def test_a_confirmed_delete_removes_an_archived_case(root):
     a = make_case(root, "case-a")
-    with mock.patch.object(wb.investigations, "_stop_archived"):
+    with mock.patch.object(wb.investigations, "_after_archive"):
         wb.archive_investigation("case-a")
     wb.delete_investigation("case-a")
     assert not a.exists()
+
+
+def test_a_restart_compacts_an_archive_whose_compaction_never_started(root):
+    from voyager import archive
+    a, b = make_case(root, "case-a"), make_case(root, "case-b")
+    archive.mark(a, {"at": "2026-01-01T00:00:00", "report_version": None, "token": "t-a"})   # stopped right here
+    archive.mark(b, {"at": "2026-01-01T00:00:00", "report_version": None, "token": "t-b",
+                     "job": "compact-20260101-000000"})                                      # already compacting
+    wb.resume_archives(wait=True)
+    (cj,) = (a / "jobs").glob("compact-*")
+    assert flag(a)["job"] == cj.name
+    wb.jobs._spawn.assert_called_once_with(cj)
+    assert not list((b / "jobs").glob("compact-*"))
+
+
+def test_a_late_compaction_step_of_a_superseded_archive_does_nothing(root):
+    a = make_case(root, "case-a")
+    with mock.patch.object(wb.investigations, "_after_archive") as later:
+        wb.archive_investigation("case-a")
+    stale = later.call_args.args
+    wb.unarchive_investigation("case-a")
+    with mock.patch.object(wb.investigations, "_after_archive"):
+        wb.archive_investigation("case-a")                 # archived anew: its own step compacts it
+    assert wb.investigations._after_archive(*stale, poll=0.05) is None
+    assert not list((a / "jobs").glob("compact-*")) and not flag(a).get("job")

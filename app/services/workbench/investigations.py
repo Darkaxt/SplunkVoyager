@@ -25,7 +25,7 @@ def list_investigations():
         jobs = [_jobs.job_status(f.parent, j.name, tail=0) for j in sorted((f.parent / "jobs").glob("*")) if j.is_dir()]
         inv["jobs_running"] = sum(j["status"] in ("running", "waiting", "queued") for j in jobs)
         inv["jobs_total"] = len(jobs)
-        out.append(inv)
+        out.append(_archive_view(f.parent, inv))
     return sorted(out, key=lambda x: x.get("created", ""), reverse=True)
 
 
@@ -56,6 +56,7 @@ def get_investigation(slug):
     jobs = [_jobs.job_status(d, j.name) for j in (d / "jobs").glob("*") if j.is_dir()]
     jobs.sort(key=lambda j: (j.get("created") or "", j["id"]), reverse=True)   # newest first
     inv["jobs"] = jobs
+    _archive_view(d, inv)
     inv["keepalive"] = _keepalive(d)
     inv["keepalive_url"] = _keepalive_url(d)
     try:
@@ -201,6 +202,7 @@ def investigation_shell(slug):
         raise FileNotFoundError(slug)
     common.check_version(inv, "This investigation")
     inv.setdefault("slug", slug)
+    _archive_view(d, inv)
     ed = d / "entities"
     inv["report"] = (ed / "incident_report.html").is_file() and "entities/incident_report.html"
     inv["workbook"] = (ed / "incident_events.xlsx").is_file() and "entities/incident_events.xlsx"
@@ -351,7 +353,8 @@ def impact(slug, action, jid=None, values=None, earliest=None, latest=None):
 
 def archive_investigation(slug, wait=False):
     """Archive: the flag is written first (from then on nothing starts on the case), then every job of the case is
-    stopped through its own Stop, in the background unless `wait`. Returns the archive record."""
+    stopped through its own Stop and, once they have exited, the case is compacted (`_after_archive`), in the
+    background unless `wait`. Returns the archive record."""
     from voyager import archive
     from voyager.analyzers.incident import workspace
     d = _core.inv_dir(slug)
@@ -367,10 +370,10 @@ def archive_investigation(slug, wait=False):
     rec = archive.mark(d, {"at": _now(), "report_version": version, "token": secrets.token_hex(8)})
     targets = _stop_targets(d)
     if wait:
-        _stop_archived(slug, d, rec.get("token"), targets)
+        _after_archive(slug, d, rec.get("token"), targets)
     else:
         import threading
-        threading.Thread(target=_stop_archived, args=(slug, d, rec.get("token"), targets), daemon=True,
+        threading.Thread(target=_after_archive, args=(slug, d, rec.get("token"), targets), daemon=True,
                          name=f"archive-{slug[:24]}").start()
     return rec
 
@@ -385,42 +388,142 @@ def _stop_targets(d):
     return [[st["id"], _launch(d, st["id"])] for st in _jobs._active_jobs(d)]
 
 
+def _job_processes(d, jid):
+    """The processes of a job, its runner and everything under it, taken before its Stop: what to see exit.
+    psutil.Process knows its own start time: a number reused later is never taken for it."""
+    import psutil
+    from voyager import jobrun
+    job = _read(d / "jobs" / jid / "job.json", {}) or {}
+    out = []
+    for pid in {job.get("pid"), job.get("runner_worker"), job.get("runner")}:
+        if pid and jobrun.job_process(pid, jid):
+            try:
+                p = psutil.Process(int(pid))
+                out += [p, *p.children(recursive=True)]
+            except psutil.Error:
+                pass
+    return out
+
+
+def _running(p):
+    import psutil
+    try:
+        return p.is_running() and p.status() != psutil.STATUS_ZOMBIE
+    except psutil.Error:
+        return False
+
+
+def _in_force(d, token):
+    """This archive's record when it is still in force (read positively, same token); else None."""
+    from voyager import archive
+    rec = archive.archived(d)
+    return rec if rec is not None and rec.get("token") == token else None
+
+
 def _stop_archived(slug, d, token, targets):
     """Stop the job launches the archive found active (`targets`: [job id, launch]), each only while this same
     archive (`token`) is still in force, read positively: a late stop never touches a case unarchived (or archived
-    anew) meanwhile, nor a job launched after that."""
-    from voyager import archive
+    anew) meanwhile, nor a job launched after that. Returns the processes of the jobs it stopped, taken before each
+    Stop, to see them exit."""
     from app.config import logger
+    procs = []
     for jid, launch in targets:
-        rec = archive.archived(d)
-        if rec is None or rec.get("token") != token:
-            return
+        if _in_force(d, token) is None:
+            break
         if _launch(d, jid) != launch:
             continue
+        procs += _job_processes(d, jid)
         try:
             _jobs.stop_job(slug, jid)
-        except (RuntimeError, ValueError, OSError) as e:      # a cleanup already under way finishes on its own
+        except (RuntimeError, ValueError, OSError) as e:      # a survivor, or a cleanup finishing on its own
             logger.warning("archive of %s: job %s not stopped: %s", slug, jid, e)
+    return procs
+
+
+def _after_archive(slug, d, token, targets, poll=1.0, grace=30.0):
+    """After the flag: stop the archive's targets, wait until their processes have actually exited (the processes
+    themselves, not the jobs' status) and nothing writes the case, then compact it once through the existing
+    Compact, as the archive's own job. Ends without compacting when this archive is no longer in force. A process
+    still there after `grace` seconds is shown on the flag ("waiting") while the wait goes on; a failure is recorded
+    in the flag. The case stays archived either way."""
+    from voyager import archive, storage_compact
+    from app.config import logger
+    from . import compaction as _compaction
+    procs = _stop_archived(slug, d, token, targets)
+    start, shown = time.monotonic(), None
+    while True:
+        try:
+            rec = archive.state(d)
+        except (OSError, ValueError):       # unreadable now: still archived as far as we know; look again
+            rec = {"token": token}
+        if rec is None or rec.get("token") != token or rec.get("job") or rec.get("compaction"):
+            return None                     # unarchived or archived anew, or its compaction started or failed
+        procs = [p for p in procs if _running(p)]
+        active = [st["id"] for st in _jobs._active_jobs(d)]
+        if rec.get("at") is not None and not procs and not active and not storage_compact.is_compaction_locked(d):
+            break
+        if time.monotonic() - start >= grace:
+            why = (f"{len(procs)} process(es) of stopped jobs still running" if procs
+                   else f"job(s) still active: {', '.join(active)[:200]}" if active else "storage compaction running")
+            if why != shown:
+                try:
+                    archive.amend(d, token, waiting=why)
+                    shown = why
+                except (OSError, ValueError):
+                    pass
+        time.sleep(poll)
+    if shown:
+        try:
+            archive.amend(d, token, waiting=None)
+        except (OSError, ValueError):
+            pass
+    try:
+        return _compaction.compact_archived(d, token)
+    except (RuntimeError, ValueError, OSError) as e:
+        logger.warning("archive of %s: compaction not started: %s", slug, e)
+        try:
+            archive.amend(d, token, compaction="failed", compaction_error=str(e)[:300])
+        except (OSError, ValueError):
+            pass
+        return None
 
 
 def resume_archives(wait=False):
-    """At a start: an archive interrupted before its stops finished (the flag is on disk first) stops the jobs of
-    the case still active now. Each case in the background unless `wait`."""
+    """At a start, from the flag on disk: an archive cut short by the last stop stops the jobs of the case still
+    active now and, when its compaction never started, waits for their exit and compacts. Each case in the
+    background unless `wait`."""
     from voyager import archive
     if not _core.INV_ROOT.is_dir():
         return
     for d in sorted(p for p in _core.INV_ROOT.iterdir() if (p / "investigation.json").is_file()):
         rec = archive.archived(d)
-        targets = _stop_targets(d) if rec is not None else None
-        if not targets:
+        if rec is None:
             continue
+        targets = _stop_targets(d)
+        compacted = rec.get("job") or rec.get("compaction")
+        if compacted and not targets:
+            continue
+        fn, args = ((_stop_archived, (d.name, d, rec.get("token"), targets)) if compacted
+                    else (_after_archive, (d.name, d, rec.get("token"), targets)))
         if wait:
-            _stop_archived(d.name, d, rec.get("token"), targets)
+            fn(*args)
         else:
             import threading
-            threading.Thread(target=_stop_archived, args=(d.name, d, rec.get("token"), targets), daemon=True,
-                             name=f"archive-{d.name[:24]}").start()
+            threading.Thread(target=fn, args=args, daemon=True, name=f"archive-{d.name[:24]}").start()
 
+
+def _archive_view(d, inv):
+    """The archive record as the page shows it: with its compaction's state (running, done, stopped, failed)."""
+    rec = inv.get("archived")
+    if not isinstance(rec, dict) or not rec.get("job") or rec.get("compaction"):
+        return inv
+    st = _jobs.job_status(d, rec["job"], tail=0)
+    s = st.get("status")
+    rec["compaction"] = ("running" if s in ("queued", "running", "waiting") else s if s in ("done", "stopped")
+                         else "failed")
+    if rec["compaction"] == "failed" and st.get("error"):
+        rec["compaction_error"] = str(st["error"])[:300]
+    return inv
 
 def unarchive_investigation(slug):
     """Clear the flag; nothing is started (the next open or action decides)."""

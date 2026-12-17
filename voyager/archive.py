@@ -94,11 +94,17 @@ def mark(inv, record):
     return _update(inv, put)
 
 
-def amend(inv, **fields):
-    """Add fields to the archive record of a case that is still archived (the compaction's job and outcome)."""
+_ANY = object()
+
+
+def amend(inv, token=_ANY, **fields):
+    """Set fields of the archive record of a case that is still archived (the compaction's job, outcome, what it
+    waits for); a field set to None is removed. With `token`, only that same archive's record is changed."""
     def put(meta):
-        if isinstance(meta.get(KEY), dict):
+        if isinstance(meta.get(KEY), dict) and (token is _ANY or meta[KEY].get("token") == token):
             meta[KEY].update(fields)
+            for k in [k for k, v in fields.items() if v is None]:
+                meta[KEY].pop(k, None)
             return meta[KEY]
         return None
     return _update(inv, put)

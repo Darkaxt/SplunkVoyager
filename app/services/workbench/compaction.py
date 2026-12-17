@@ -90,6 +90,31 @@ def start_compact(slug, convert=False):
         return _spawn_compact(d, automatic=False, convert=bool(convert)).name
 
 
+def compact_archived(d, token=None):
+    """The archive's own compaction: one ordinary Compact job, recorded in the archive flag before it is launched,
+    so that it alone passes the freeze (archive.frozen's owner). Refused, like Compact, while a job writes the case
+    or a kept undo waits for the owner. Returns the job id (the one already recorded, when there is one)."""
+    from voyager import archive, storage_compact
+    with rebuild.admission(d):
+        rec = archive.state(d)
+        if rec is None or rec.get("token") != token:
+            return None                     # unarchived (or archived anew) meanwhile
+        if rec.get("job"):
+            return rec["job"]
+        reason = _jobs._busy_reason(d)
+        if reason:
+            raise RuntimeError(f"Compact is unavailable while {reason}.")
+        rec_pending, rec_reason = storage_compact._recovery_status(d / "entities")
+        if rec_pending and not storage_compact.interrupted_undo(d):
+            raise RuntimeError(f"Compaction blocked: {rec_reason}")
+        argv = [PY, "-m", "voyager.storage_compact", "compact", str(d)]
+        jid = _jobs._allocate_job(d, "compact", "Compact storage (archived investigation)",
+                                  [{"name": "Compact storage", "argv": argv}], meta={"compact": True, "by": "Archive"})
+        archive.amend(d, token, job=jid)
+        _jobs._spawn(d / "jobs" / jid)
+    return jid
+
+
 def queue_discard(slug, run, stamp):
     """One confirmation, one detached job. Claim priority before asking other work to yield."""
     from voyager import network_stream, storage_compact

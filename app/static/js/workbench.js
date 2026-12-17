@@ -47,7 +47,9 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
   }
   const fmt = t => t ? String(t).replace('T', ' ') : '';
   const badge = s => `<span class="badge ${esc(s)}">${esc(s)}</span>`;
-  const archivedText = a => `Archived ${fmt(a.at)}${a.report_version ? ` · report v${a.report_version}` : ''}`;
+  const archivedText = a => `Archived ${fmt(a.at)}${a.report_version ? ` · report v${a.report_version}` : ''}` +
+    (a.compaction === 'running' ? ' · compacting' : a.compaction === 'failed' ? ' · compaction failed'
+      : a.waiting ? ' · waiting for stopped jobs to exit' : '');
 
   // ---------------------------------------------------------------- list page
   function listPage() {
@@ -1367,7 +1369,12 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       const archBadge = $('#inv-archived');
       if (archBadge) {
         archBadge.hidden = !arch;
-        if (arch) archBadge.textContent = archivedText(arch);
+        if (arch) {
+          archBadge.textContent = archivedText(arch);
+          archBadge.title = arch.compaction === 'failed'
+            ? `Archived; its storage compaction did not finish (${arch.compaction_error || 'see Jobs'}). It stays archived.`
+            : arch.waiting ? `Archived; compaction waits: ${arch.waiting}` : 'Archived: kept for review; nothing runs on it until Unarchive';
+        }
       }
       for (const id of ['#inv-rebuild', '#edit-range']) { const el = $(id); if (el) el.hidden = !!arch; }
       renderSuggested(inv, force);
