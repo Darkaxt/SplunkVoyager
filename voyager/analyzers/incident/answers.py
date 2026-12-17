@@ -24,6 +24,7 @@ def _seen(where):
 _NON_COMMAND_RULES = frozenset({
     "win.group", "win.account", "win.service", "win.task", "secrets.grant",
     "linux.persistence", "linux.privilege", "unix.sudo",
+    "cloud.console_signin", "cloud.delegation", "cloud.api_change", "cloud.saas_change",
 })
 
 

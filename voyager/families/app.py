@@ -267,6 +267,8 @@ class App(Family):
         '\\b(?:Db|In|No|Wa|Er|Cr|Al|Em)\\(\\d+\\)',
         '(?i)[\\"\'](?:level(?:_?name)?|@l|severity|error_severity|log\\.level)[\\"\']\\s*:',
         '[\\"\']class_uid[\\"\']\\s*:\\s*\\d.*[\\"\']operation[\\"\']\\s*:|[\\"\']operation[\\"\']\\s*:.*[\\"\']class_uid[\\"\']\\s*:\\s*\\d',
+        '[\\"\']eventName[\\"\']\\s*:.*[\\"\']eventSource[\\"\']\\s*:|[\\"\']eventSource[\\"\']\\s*:.*[\\"\']eventName[\\"\']\\s*:',
+        '[\\"\']CreationTime[\\"\']\\s*:.*[\\"\']Operation[\\"\']\\s*:|[\\"\']Operation[\\"\']\\s*:.*[\\"\']CreationTime[\\"\']\\s*:',
         '\\bACTION\\s*:\\s*\\[\\d+\\]|\\bACTION_NAME=|\\bOPERATION_TYPE=\\"',
         '\\[\\[(?:ACTIVE|STANDBY|STUCK|HOGGING)\\]\\s+[^\\]]*queue:',
         '\\]\\s+action\\s+\\"[^\\"]+\\".*\\bIP=',
@@ -277,11 +279,13 @@ class App(Family):
         '(?i)\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z][\\w.-]*\\".*\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:]',
         '(?i)\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:].*\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z]',
     )
-    version = 21                # an audit device's phase, request id, outcome, sign-in method, lease and accessor
+    version = 22                # cloud control-plane and SaaS audit fields (native, OCSF, SaaS)
     explicit_json_paths = True
     fields = ("time", "level", "thread", "component", "message", "user", "client_ip", "url", "session", "error",
               "action", "object", "outcome", "event", "external_session", "audit_phase", "request_id", "auth_method",
-              "lease_id", "accessor", "role", "target_account", "store_path", "audit_time")
+              "lease_id", "accessor", "role", "target_account", "store_path", "audit_time",
+              "actor_kind", "invoking_service", "mfa", "resource_type", "resource_id", "region", "account", "tenant",
+              "user_agent", "grantee", "old_role", "new_role", "granted_permission")
     identity_fields = ("user", "client_ip")
     aliases = {
         "time": ("time", "timestamp", "@timestamp", "@t", "msg@time", "event@timestamp", "ts", "timestamp_iso",
@@ -371,6 +375,8 @@ class App(Family):
         payload, pfmt, ppairs, envelope_head = unwrap(raw, fmt, pairs)
         if pfmt == "json" and (audit := _json_record_change(payload)):
             return audit, dict.fromkeys(audit, "text: audit record"), ()
+        if pfmt == "json" and (cloud := _cloud_saas_audit(payload)):
+            return dict(cloud), dict.fromkeys(cloud, "text: audit record"), ()
         f, src, unmapped = super().parse(raw, fmt, pairs)
         if src.get("action") == "text: audit record":      # an audit record has no level; its action says what
             f.pop("level", None)
@@ -477,7 +483,9 @@ class App(Family):
         return f.get("action") or f.get("level")
 
     def facts(self, f):
-        if f.get("action") and f.get("user") and f.get("client_ip") and not f.get("error"):
+        out = str(f.get("outcome") or "").lower()
+        if (f.get("action") and f.get("user") and f.get("client_ip") and not f.get("error")
+                and out not in ("failure", "failed", "denied", "deny", "unknown")):
             return [("ip", f["client_ip"], "logged-on-as", "account", f["user"])]
         return []
 
@@ -670,8 +678,8 @@ def _json_record_change(raw):
 def _json_audit(raw):
     if ('"request"' in raw and '"type"' in raw or '"original"' in raw) and (got := _api_audit(raw)):
         return got
-    if '"class_uid"' in raw and '"operation"' in raw:
-        return _cloud_api(raw)
+    if cloud := _cloud_saas_audit(raw):
+        return tuple(("audit record", k, v) for k, v in cloud.items())
     if "\\\\" in raw and (got := _file_audit(raw)):         # a JSON-escaped backslash: maybe a Windows path
         return got
     if _ADDR_HINT.search(raw):
@@ -795,30 +803,230 @@ def _obj(v) -> dict:
     return v if isinstance(v, dict) else {}
 
 
+def _str_val(v):
+    if isinstance(v, str) and (s := v.strip()) and s.lower() not in SKIP:
+        return s
+    return None
+
+
+def _valid_ip(v):
+    if isinstance(v, str) and (s := v.strip()):
+        try:
+            return str(ip_address(s))
+        except ValueError:
+            return None
+    return None
+
+
+def _bool_val(v):
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, str):
+        low = v.strip().lower()
+        if low == "true":
+            return True
+        if low == "false":
+            return False
+    return None
+
+
+_OUTCOME_WORDS = {
+    "success": "success", "succeeded": "success", "ok": "success", "allow": "success", "allowed": "success",
+    "true": "success",
+    "failure": "failure", "failed": "failure", "fail": "failure", "denied": "failure", "deny": "failure",
+    "error": "failure", "false": "failure",
+    "partial": "partial", "partiallysucceeded": "partial", "partialsuccess": "partial",
+}
+
+
+def _norm_outcome(v):
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, int):
+        return "success" if v == 1 else "failure" if v == 2 else None
+    if isinstance(v, str):
+        return _OUTCOME_WORDS.get(v.strip().lower().replace("_", "").replace("-", "").replace(" ", ""))
+    return None
+
+
+def _keep_audit(pairs):
+    out = {}
+    for k, v in pairs:
+        if isinstance(v, bool):
+            out[k] = v
+        elif isinstance(v, str) and (s := v.strip()) and s.lower() not in SKIP:
+            out[k] = s
+    return out
+
+
+def _cloud_api_obj(ev: dict) -> dict:
+    """API activity records of a cloud control plane's audit trail in the OCSF schema: operation, service, actor,
+    session/MFA, request ID, resource, region/account/tenant, validated source IP, user agent, error and outcome."""
+    if "class_uid" not in ev:
+        return {}
+    api = _obj(ev.get("api"))
+    op = _str_val(api.get("operation"))
+    if not op:
+        return {}
+    actor = _obj(ev.get("actor"))
+    user = _obj(actor.get("user"))
+    sess = _obj(actor.get("session"))
+    resp = _obj(api.get("response"))
+    resp_data = _obj(resp.get("data"))
+    cloud = _obj(ev.get("cloud"))
+    res_list = ev.get("resources")
+    res0 = _obj(res_list[0]) if isinstance(res_list, list) and res_list else {}
+    err = _str_val(resp.get("error"))
+    outcome = ("failure" if err
+               else _norm_outcome(ev.get("status_id"))
+               or _norm_outcome(ev.get("status"))
+               or _norm_outcome(resp_data.get("result"))
+               or _norm_outcome(resp_data.get("status")))
+    return _keep_audit((
+        ("action", op),
+        ("component", _obj(api.get("service")).get("name")),
+        ("user", _str_val(user.get("name")) or _str_val(user.get("uid"))),
+        ("actor_kind", user.get("type")),
+        ("invoking_service", actor.get("invoked_by")),
+        ("session", sess.get("uid")),
+        ("mfa", _bool_val(sess.get("is_mfa"))),
+        ("client_ip", _valid_ip(_obj(ev.get("src_endpoint")).get("ip"))),
+        ("user_agent", _obj(ev.get("http_request")).get("user_agent")),
+        ("request_id", _obj(api.get("request")).get("uid")),
+        ("error", err),
+        ("outcome", outcome),
+        ("time", ev.get("time_dt")),
+        ("region", _str_val(cloud.get("region")) or _str_val(ev.get("region"))),
+        ("account", _str_val(_obj(cloud.get("account")).get("uid")) or _str_val(_obj(cloud.get("account")).get("name"))),
+        ("tenant", _str_val(_obj(cloud.get("org")).get("uid")) or _str_val(_obj(cloud.get("org")).get("name"))),
+        ("resource_type", res0.get("type")),
+        ("resource_id", _str_val(res0.get("uid")) or _str_val(res0.get("name"))),
+    ))
+
+
+def _native_cloud_obj(ev: dict) -> dict:
+    """Native control-plane JSON audit record (eventName + eventSource + eventTime/userIdentity)."""
+    op = _str_val(ev.get("eventName"))
+    svc = _str_val(ev.get("eventSource"))
+    if not (op and svc and ("eventTime" in ev or isinstance(ev.get("userIdentity"), dict))):
+        return {}
+    uid = _obj(ev.get("userIdentity"))
+    sctx = _obj(uid.get("sessionContext"))
+    issuer = _obj(sctx.get("sessionIssuer"))
+    attrs = _obj(sctx.get("attributes"))
+    resp = _obj(ev.get("responseElements"))
+    reqp = _obj(ev.get("requestParameters"))
+    res_list = ev.get("resources")
+    res0 = (_obj(res_list[0]) if isinstance(res_list, list) and res_list
+            else _obj(reqp.get("resource")) or _obj(resp.get("resource")))
+    err = _str_val(ev.get("errorCode")) or _str_val(ev.get("errorMessage"))
+    outcome = ("failure" if err
+               else _norm_outcome(resp.get("result"))
+               or _norm_outcome(resp.get("status"))
+               or _norm_outcome(resp.get("outcome"))
+               or _norm_outcome(resp.get(op)))
+    user = (_str_val(uid.get("userName"))
+            or _str_val(sctx.get("sourceIdentity"))
+            or _str_val(issuer.get("userName"))
+            or _str_val(uid.get("principalId")))
+    return _keep_audit((
+        ("action", op),
+        ("component", svc),
+        ("time", ev.get("eventTime")),
+        ("user", user),
+        ("actor_kind", uid.get("type")),
+        ("invoking_service", uid.get("invokedBy")),
+        ("mfa", _bool_val(attrs.get("mfaAuthenticated"))),
+        ("client_ip", _valid_ip(ev.get("sourceIPAddress"))),
+        ("user_agent", ev.get("userAgent")),
+        ("request_id", _str_val(ev.get("requestID")) or _str_val(ev.get("eventID"))),
+        ("region", ev.get("region")),
+        ("account", _str_val(ev.get("recipientAccountId")) or _str_val(uid.get("accountId"))),
+        ("error", err),
+        ("outcome", outcome),
+        ("resource_type", res0.get("type")),
+        ("resource_id", _str_val(res0.get("id")) or _str_val(res0.get("uid")) or _str_val(res0.get("ARN")) or _str_val(res0.get("name"))),
+    ))
+
+
+def _saas_audit_obj(ev: dict) -> dict:
+    """SaaS admin/activity JSON audit record (CreationTime + Operation + Workload/OrganizationId)."""
+    when = _str_val(ev.get("CreationTime"))
+    op = _str_val(ev.get("Operation"))
+    workload = _str_val(ev.get("Workload"))
+    tenant = _str_val(ev.get("OrganizationId"))
+    if not (when and op and (workload or tenant)):
+        return {}
+    user = _str_val(ev.get("UserId"))
+    if not user and isinstance(ev.get("Actor"), list):
+        user = next((u for a in ev["Actor"] if isinstance(a, dict) and (u := _str_val(a.get("ID")))), None)
+    ip = (_valid_ip(ev.get("SourceAddress"))
+          or _valid_ip(ev.get("ClientIP"))
+          or _valid_ip(ev.get("ClientIPAddress")))
+    grantee = _str_val(ev.get("TargetUserOrGroupName"))
+    if not grantee and isinstance(ev.get("Target"), list):
+        grantee = next((t for item in ev["Target"] if isinstance(item, dict) and (t := _str_val(item.get("ID")))), None)
+    old_role = new_role = granted_perm = None
+    if isinstance(ev.get("ModifiedProperties"), list):
+        for prop in ev["ModifiedProperties"]:
+            if not isinstance(prop, dict):
+                continue
+            pname = (_str_val(prop.get("Name")) or "").lower()
+            if pname == "role" or pname.endswith(".role"):
+                old_role = old_role or _str_val(prop.get("OldValue"))
+                new_role = new_role or _str_val(prop.get("NewValue"))
+            elif "permission" in pname or "scope" in pname or "consent" in pname:
+                granted_perm = granted_perm or _str_val(prop.get("NewValue"))
+    return _keep_audit((
+        ("action", op),
+        ("time", when),
+        ("component", workload),
+        ("user", user),
+        ("client_ip", ip),
+        ("resource_id", ev.get("ObjectId")),
+        ("tenant", tenant),
+        ("request_id", ev.get("Id")),
+        ("outcome", _norm_outcome(ev.get("ResultStatus"))),
+        ("grantee", grantee),
+        ("old_role", old_role),
+        ("new_role", new_role),
+        ("granted_permission", granted_perm),
+    ))
+
+
 @lru_cache(maxsize=8)
-def _cloud_api(raw):
-    """API activity records of a cloud control plane's audit trail in the OCSF schema: api.operation and its service,
-    the actor's user (its name, else its id), src_endpoint.ip when it is an address, api.response.error, time_dt."""
+def _cloud_saas_audit(raw: str) -> dict:
+    """Read normalized OCSF API activity, native control-plane audit, Records batch (first child alone, never wrapper
+    or sibling fields), or SaaS admin audit JSON."""
+    has_batch = '"Records"' in raw
+    has_ocsf = '"class_uid"' in raw and '"operation"' in raw
+    has_native = '"eventName"' in raw and '"eventSource"' in raw
+    has_saas = '"CreationTime"' in raw and '"Operation"' in raw
+    if not (has_batch or has_ocsf or has_native or has_saas):
+        return {}
     try:
         ev = json.loads(raw)
-    except ValueError:
-        return ()
-    if not isinstance(ev, dict) or "class_uid" not in ev:
-        return ()
-    api = _obj(ev.get("api"))
-    if not isinstance(api.get("operation"), str):
-        return ()
-    user = _obj(_obj(ev.get("actor")).get("user"))
-    ip = _obj(ev.get("src_endpoint")).get("ip")
-    try:
-        ip_address(ip)
-    except ValueError:
-        ip = None
-    return tuple(("audit record", k, v) for k, v in (
-        ("action", api["operation"]), ("component", _obj(api.get("service")).get("name")),
-        ("user", user.get("name") or user.get("uid")), ("client_ip", ip),
-        ("error", _obj(api.get("response")).get("error")), ("time", ev.get("time_dt")))
-        if isinstance(v, str) and v.strip().lower() not in SKIP)
+    except (ValueError, RecursionError):
+        return {}
+    if not isinstance(ev, dict):
+        return {}
+    if has_batch and isinstance(ev.get("Records"), list):
+        first = {}
+        for child in ev["Records"]:
+            if isinstance(child, dict):
+                got = _cloud_api_obj(child) or _native_cloud_obj(child)
+                if got:
+                    if got.get("user") or got.get("client_ip"):
+                        return got
+                    first = first or got
+        return first
+    if has_ocsf and (got := _cloud_api_obj(ev)):
+        return got
+    if has_native and (got := _native_cloud_obj(ev)):
+        return got
+    if has_saas and (got := _saas_audit_obj(ev)):
+        return got
+    return {}
 
 
 def _audit_shape(ev):

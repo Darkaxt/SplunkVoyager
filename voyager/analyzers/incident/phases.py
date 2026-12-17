@@ -97,6 +97,9 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
               # module 4, linux: observed process execution, privilege transitions, persistence touches and socket attempts
               "linux.exec": "execution", "linux.privilege": "execution",
               "linux.persistence": "linux_persist", "linux.socket_attempt": "follow",
+              # module 5, cloud: console sign-ins, role delegations, control-plane and SaaS changes
+              "cloud.console_signin": "valid", "cloud.delegation": "valid",
+              "cloud.api_change": "account", "cloud.saas_change": "account",
               # K3: a network analysis run's payloads by category and stage, and its credentials in URLs
               "net.probing": "probing", "net.access": "access", "net.execution": "execution",
               "net.creds": "credentials"}

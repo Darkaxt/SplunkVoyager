@@ -1,0 +1,353 @@
+"""Module 5, Cloud & SaaS Activity (docs/modules/cloud.md): built-in typed module (4i) reading
+normalized OCSF cloud API audit JSON, native control-plane audit JSON (single and batched Records
+arrays), control-plane console sign-ins, and SaaS admin/audit records (mailbox rules, file sharing,
+permission changes, and consent grants).
+
+Drives the real public pipeline (mapper_store.RawSink -> Incident.analyze), with invented fixtures
+only (RFC 5737 / RFC 3849 addresses, example.net / example.com domains and accounts).
+"""
+import base64
+import json
+import re
+import shutil
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from urllib.parse import quote
+
+from voyager import analyzers, common, mapper_store
+from voyager.analyzers import incident
+from voyager.analyzers.anomalies.encoded import MAX_TEXT
+from voyager.analyzers.incident.workspace import answers as ws_answers
+from voyager.families import read as fam_read
+
+T0 = common.to_epoch("2026-10-20T08:00:00Z")
+FIXTURE = Path(__file__).parent / "fixtures" / "cloud"
+EVENTS = json.loads((FIXTURE / "events.json").read_text(encoding="utf-8"))
+BOUNDS = json.loads((FIXTURE / "bounds.json").read_text(encoding="utf-8"))
+FORMS = ("plain", "base64", "url")
+
+
+def _as_raw(val):
+    return val if isinstance(val, str) else json.dumps(val, separators=(",", ":"))
+
+
+def wire(raw, form):
+    raw = _as_raw(raw)
+    if form == "base64":
+        return "base64:" + base64.b64encode(raw.encode("utf-8")).decode("ascii")
+    return quote(raw, safe="") if form == "url" else raw
+
+
+def ev(raw, dt=0, *, form="plain", st="corp:cloud", host="collector.example.net", idx="main"):
+    return {"_time": T0 + dt, "host": host, "sourcetype": st, "index": idx, "_raw": wire(raw, form)}
+
+
+class _CloudCase(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.ed = Path(tmp) / "entities"
+        self.ed.mkdir(parents=True)
+        self.mod = analyzers.installed().get("cloud")
+
+    def pull(self, events, folder="a", st="corp:cloud"):
+        d = self.ed / "seeds" / "01_k" / "raw" / folder
+        d.mkdir(parents=True, exist_ok=True)
+        sink = mapper_store.RawSink(self.ed, d, {"index": "main", "sourcetype": st})
+        w = {"n": 1, "earliest": int(min(e["_time"] for e in events) - 60),
+             "latest": int(max(e["_time"] for e in events) + 60)}
+        try:
+            sink.begin(w)
+            sink.rows(events)
+            sink.commit(w, len(events))
+        finally:
+            sink.close()
+
+    def report_out(self):
+        out = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, out, True)
+        an = analyzers.discover(None)["incident"]
+        an.analyze(an.events(self.ed), out, {"entities_dir": str(self.ed)})
+        return out, (out / "incident_report.md").read_text(encoding="utf-8")
+
+    def report(self):
+        return self.report_out()[1]
+
+    @staticmethod
+    def cov_line(md):
+        return next(x for x in md.splitlines() if x.startswith("- **Coverage: cloud**"))
+
+
+class CloudModuleTests(_CloudCase):
+
+    def test_discovery_contract_and_report_version(self):
+        self.assertIsNotNone(self.mod, "cloud module not discovered")
+        self.assertFalse(self.mod.broken)
+        self.assertTrue(self.mod.module)
+        self.assertEqual(self.mod.name, "cloud")
+        self.assertEqual(self.mod.consumes, {"app": None})
+        self.assertGreaterEqual(incident.REPORT_VERSION, 90)
+
+    def test_normalized_and_native_control_plane_all_three_forms_and_proof_merge(self):
+        # Plain, Base64, and URL copies of the SAME record merge into ONE finding with all 3 proof refs
+        rows = [ev(EVENTS["normalized-role"], dt=0, form=f) for f in FORMS]
+        self.pull(rows)
+        fs = self.mod.findings(self.ed)
+        self.assertEqual(len(fs), 1)
+        f = fs[0]
+        self.assertEqual(f["rule"], "cloud.delegation")
+        self.assertEqual(f["outcome"], "failure")
+        self.assertEqual(f["accounts"], ["alice@example.net"])
+        self.assertEqual(f["addresses"], ["192.0.2.10"])
+        self.assertIn("RequestDenied", f["detail"])
+        self.assertIn("example-west", f["detail"])
+        self.assertIn("account-example-blue", f["detail"])
+        self.assertIn("automation.example.net", f["detail"])
+        # Raw wrapper/metadata values MUST NOT leak into findings or observations
+        dump = json.dumps(fs) + json.dumps([o["body"] for o in list(self.mod.observations(self.ed))])
+        for forbidden in ("collector@example.net", "203.0.113.99", "IgnoredOperation",
+                          "fixture-payload-marker", "fixture-session-blue"):
+            self.assertNotIn(forbidden, dump)
+        # All 3 encoded proof refs are preserved on the single merged finding
+        self.assertEqual(len(f["proof"][0]["records"]), 3)
+        # Failed delegation MUST NOT be headlined under "System / directory changes"
+        md = self.report()
+        self.assertNotIn("System / directory changes", md)
+        res, model, _, _ = incident.prepare(self.ed)
+        ep = incident.episodes_of(res, model)
+        ws = ws_answers._structured_answers(res, model, ep)
+        self.assertFalse(any(c.get("label") == "System / directory changes" for c in ws))
+
+    def test_native_assumed_role_masks_access_key_and_preserves_delegation_chain(self):
+        for form in FORMS:
+            with self.subTest(form=form):
+                self.setUp()
+                self.pull([ev(EVENTS["native-assumed-role"], dt=0, form=form)])
+                obs = list(self.mod.observations(self.ed))
+                self.assertEqual(len(obs), 1)
+                b = obs[0]["body"]
+                self.assertEqual(b["actor"], "alice@example.net")
+                self.assertEqual(b["actor_kind"], "role_session")
+                self.assertEqual(b["delegation"]["session_issuer"], "example-builder")
+                self.assertEqual(b["delegation"]["source_actor"], "alice@example.net")
+                self.assertIs(b["mfa"], True)
+                self.assertEqual(b["outcome"], "failure")
+                self.assertEqual(b["error_code"], "RequestDenied")
+                self.assertEqual(b["region"], "example-west")
+                self.assertEqual(b["account"], "account-example-blue")
+                self.assertEqual(b["source_ip"], "192.0.2.12")
+                # Raw accessKeyId must NEVER appear in clear in observations, findings, md, or XLSX
+                self.assertTrue(b.get("credential_ref"))
+                self.assertNotEqual(b["credential_ref"], "fixture-key-blue")
+                out, md = self.report_out()
+                fs = self.mod.findings(self.ed)
+                self.assertEqual(len(fs), 1)
+                self.assertEqual(fs[0]["rule"], "cloud.api_change")
+                self.assertEqual(fs[0]["outcome"], "failure")
+                self.assertNotIn("fixture-key-blue", json.dumps([o["body"] for o in obs]))
+                self.assertNotIn("fixture-key-blue", json.dumps(fs))
+                non_k = "\n".join(ln for ln in md.splitlines() if not re.match(r"^\|\s*K\d+\b", ln))
+                self.assertNotIn("fixture-key-blue", non_k)
+                xlsx = out / "incident_events.xlsx"
+                self.assertTrue(xlsx.exists())
+                with zipfile.ZipFile(xlsx) as zf:
+                    xml_all = "\n".join(zf.read(n).decode("utf-8", "replace") for n in zf.namelist() if n.endswith(".xml"))
+                self.assertNotIn("fixture-key-blue", xml_all)
+
+    def test_batch_records_split_independently_without_wrapper_or_sibling_leakage(self):
+        for name in ("native-batch", "normalized-batch"):
+            for form in FORMS:
+                with self.subTest(name=name, form=form):
+                    self.setUp()
+                    self.pull([ev(EVENTS[name], dt=0, form=form)])
+                    obs = list(self.mod.observations(self.ed))
+                    self.assertEqual(len(obs), 2, f"{name}/{form} did not yield 2 child observations: {obs}")
+                    b0, b1 = sorted((o["body"] for o in obs), key=lambda x: x["child"])
+                    self.assertEqual(b0["child"], 0)
+                    self.assertEqual(b1["child"], 1)
+                    self.assertEqual(b0["operation"], "ReadResource")
+                    self.assertEqual(b1["operation"], "CreateResource")
+                    self.assertEqual(b1["outcome"], "failure")
+                    self.assertEqual(b1["error_code"], "ResourceConflict")
+                    # An invoking service alone is NOT a delegation chain
+                    if name == "native-batch":
+                        self.assertEqual(b1["invoking_service"], "runner.example.net")
+                        self.assertIsNone(b1["delegation"])
+                    # Child 1 has NO source_ip in both batches -> must NEVER steal child 0's IP or wrapper IP!
+                    self.assertIsNone(b1["source_ip"])
+                    # Wrapper metadata must NEVER appear
+                    dump = json.dumps([b0, b1])
+                    for forbidden in ("IgnoredOperation", "203.0.113.99", "account-example-collector"):
+                        self.assertNotIn(forbidden, dump)
+                    # Only the failed/mutating child emits a finding; routine read does not noise-spam
+                    fs = self.mod.findings(self.ed)
+                    self.assertEqual(len(fs), 1)
+                    self.assertEqual(fs[0]["rule"], "cloud.api_change")
+                    self.assertEqual(fs[0]["outcome"], "failure")
+                    self.assertEqual(fs[0]["addresses"], [])
+
+    def test_saas_admin_mailbox_share_permission_and_consent_outcomes_and_facts(self):
+        for form in FORMS:
+            with self.subTest(form=form):
+                self.setUp()
+                rows = [
+                    ev(EVENTS["mailbox"], dt=0, form=form),
+                    ev(EVENTS["file-share"], dt=10, form=form),
+                    ev(EVENTS["permission-change"], dt=20, form=form),
+                    ev(EVENTS["consent-grant"], dt=30, form=form),
+                ]
+                self.pull(rows)
+                fs = sorted(self.mod.findings(self.ed), key=lambda f: f["t0"])
+                self.assertEqual(len(fs), 4)
+                by_op = {f["title"]: f for f in fs}
+                self.assertEqual([f["outcome"] for f in fs], ["success", "success", "failure", "success"])
+                # Mailbox rule
+                self.assertIn("mailbox-example-one", fs[0]["detail"])
+                self.assertIn("group@example.net", fs[0]["detail"])
+                # File share
+                self.assertIn("guest@example.net", fs[1]["detail"])
+                # Failed permission change: must NOT emit a granted-access graph fact and must state failure
+                self.assertIn("reader", fs[2]["detail"])
+                self.assertIn("writer", fs[2]["detail"])
+                self.assertIn("failed", fs[2]["title"].lower())
+                # Consent grant
+                self.assertIn("service-example-reports", fs[3]["detail"])
+                self.assertIn("reports.read", fs[3]["detail"])
+
+                # Facts: ONLY confirmed successes emit edges; failed permission-change emits NONE
+                _, rels = self.mod.facts(self.ed)
+                granted = [(r["source"], r["kind"], r["target"]) for r in rels if r["kind"] == "granted-access-to"]
+                self.assertIn(("bob@example.net", "granted-access-to", "guest@example.net"), granted)
+                self.assertIn(("alice@example.net", "granted-access-to", "service-example-reports"), granted)
+                # Failed App.facts must also emit NO logged-on-as edge
+                self.assertEqual(fam_read({"_raw": _as_raw(EVENTS["permission-change"])}, "app")[0].facts(
+                    fam_read({"_raw": _as_raw(EVENTS["permission-change"])}, "app")[1]
+                ), [])
+                # Report and workbook succeed cleanly
+                out, md = self.report_out()
+                self.assertIn("System / directory changes", md)
+                self.assertNotIn("failed", md.split("System / directory changes")[1].splitlines()[0].lower())
+                self.assertTrue((out / "incident_events.xlsx").exists())
+
+    def test_console_signin_links_to_later_delegation_only_when_unambiguous(self):
+        # 1) Unambiguous console sign-in strictly before AssumeRole with same session -> linked!
+        console_ok = {
+            "class_uid": 6003, "time_dt": "2026-10-20T08:01:00Z",
+            "actor": {"user": {"name": "alice@example.net"}, "session": {"uid": "sess-1", "is_mfa": False}},
+            "api": {"operation": "ConsoleSignIn", "service": {"name": "console.example.net"},
+                    "response": {"data": {"result": "success"}}},
+            "src_endpoint": {"ip": "198.51.100.11"},
+        }
+        assume_ok = {
+            "class_uid": 6003, "time_dt": "2026-10-20T08:02:00Z",
+            "actor": {"user": {"name": "alice@example.net", "type": "User"}, "session": {"uid": "sess-1"}},
+            "api": {"operation": "AssumeRole", "service": {"name": "control.example.net"},
+                    "request": {"uid": "req-1"}},
+            "resources": [{"type": "role", "uid": "role-admin", "name": "example-admin"}],
+            "status_id": 1,
+        }
+        self.pull([ev(console_ok, dt=0), ev(assume_ok, dt=60)])
+        fs = {f["rule"]: f for f in self.mod.findings(self.ed)}
+        self.assertEqual(fs["cloud.console_signin"]["outcome"], "success")
+        self.assertIn("without MFA", fs["cloud.console_signin"]["detail"])
+        self.assertEqual(fs["cloud.delegation"]["outcome"], "success")
+        self.assertIn("198.51.100.11", fs["cloud.delegation"]["addresses"])
+        self.assertIn("198.51.100.11", fs["cloud.delegation"]["detail"])
+
+        # 2) Tied console sign-ins at same timestamp with two different IPs -> NO origin claimed!
+        self.setUp()
+        console_b = dict(console_ok, src_endpoint={"ip": "198.51.100.22"})
+        self.pull([ev(console_ok, dt=0), ev(console_b, dt=0), ev(assume_ok, dt=60)])
+        deleg = [f for f in self.mod.findings(self.ed) if f["rule"] == "cloud.delegation"]
+        self.assertEqual(len(deleg), 1)
+        self.assertEqual(deleg[0]["addresses"], [])
+        self.assertNotIn("198.51.100.11", deleg[0]["detail"])
+        self.assertNotIn("198.51.100.22", deleg[0]["detail"])
+
+    def test_masking_uses_shared_pivot_graph_across_all_surfaces_and_forms(self):
+        # Secrets embedded in SaaS parameters / userAgent / resource must be masked across obs, findings, md, XLSX
+        saas_sec = dict(EVENTS["mailbox"])
+        saas_sec["Parameters"] = [{"Name": "Command", "Value": "example -u alice:CloudMarkerA --password CloudMarkerB"}]
+        for form in FORMS:
+            with self.subTest(form=form):
+                self.setUp()
+                self.pull([ev(saas_sec, dt=0, form=form)])
+                out, md = self.report_out()
+                obs_dump = json.dumps([o["body"] for o in self.mod.observations(self.ed)])
+                fs_dump = json.dumps(self.mod.findings(self.ed))
+                non_k = "\n".join(ln for ln in md.splitlines() if not re.match(r"^\|\s*K\d+\b", ln))
+                xlsx = out / "incident_events.xlsx"
+                self.assertTrue(xlsx.exists())
+                with zipfile.ZipFile(xlsx) as zf:
+                    xml_all = "\n".join(zf.read(n).decode("utf-8", "replace") for n in zf.namelist() if n.endswith(".xml"))
+                for marker in ("CloudMarkerA", "CloudMarkerB"):
+                    self.assertNotIn(marker, obs_dump, f"{marker} leaked in obs ({form})")
+                    self.assertNotIn(marker, fs_dump, f"{marker} leaked in findings ({form})")
+                    self.assertNotIn(marker, non_k, f"{marker} leaked in md ({form})")
+                    self.assertNotIn(marker, xml_all, f"{marker} leaked in XLSX XML ({form})")
+
+    def test_non_overlap_with_identity_and_kv_and_honest_coverage_on_malformed(self):
+        # 1) Unrelated SSO sign-in and generic KV log must NOT activate Cloud (coverage unobserved)
+        self.pull([ev(EVENTS["unrelated-sign-in"], dt=0), ev(EVENTS["control-kv"], dt=5)])
+        self.assertEqual(list(self.mod.observations(self.ed)), [])
+        self.assertEqual(self.mod.findings(self.ed), [])
+        md = self.report()
+        self.assertIn("unobserved", self.cov_line(md))
+
+        # 2) Malformed/oversized cloud-shaped payload -> coverage is incomplete, NEVER verified_zero
+        self.setUp()
+        bad_cloud = '{"class_uid":6003,"api":{"operation":"AssumeRole"}, malformed'
+        oversized = _as_raw(EVENTS["normalized-role"]) + BOUNDS["pad"] * (MAX_TEXT + BOUNDS["over_limit"])
+        self.pull([ev(bad_cloud, dt=0), ev(oversized, dt=5, form="base64")])
+        md_bad = self.report()
+        self.assertIn("incomplete", self.cov_line(md_bad))
+
+        # 3) Mixed batch (1 valid child + 1 malformed child) keeps valid child AND reports incomplete coverage
+        self.setUp()
+        mixed_batch = {"Records": [EVENTS["native-batch"]["Records"][1], {"eventName": "Broken"}]}
+        self.pull([ev(mixed_batch, dt=0)])
+        self.assertEqual(len(list(self.mod.observations(self.ed))), 1)
+        self.assertIn("incomplete", self.cov_line(self.report()))
+
+    def test_unknown_and_partial_outcomes_never_emit_confirmed_edges_or_false_headlines(self):
+        # Missing error without explicit success indicator -> outcome="unknown", NO facts, NO "System / directory changes"
+        unknown_mut = {
+            "eventTime": "2026-10-20T08:15:00Z", "eventName": "CreateResource", "eventSource": "control.example.net",
+            "userIdentity": {"type": "User", "userName": "alice@example.net"}, "sourceIPAddress": "192.0.2.20",
+        }
+        self.pull([ev(unknown_mut, dt=0)])
+        fs = self.mod.findings(self.ed)
+        self.assertEqual(len(fs), 1)
+        self.assertEqual(fs[0]["outcome"], "unknown")
+        self.assertIn("outcome unknown", fs[0]["title"].lower())
+        self.assertEqual(self.mod.facts(self.ed), ([], []))
+        self.assertNotIn("System / directory changes", self.report())
+
+        # Partial SaaS outcome -> outcome="partial", states partially completed, emits NO confirmed grant edge
+        self.setUp()
+        partial_saas = dict(EVENTS["file-share"], ResultStatus="PartiallySucceeded")
+        self.pull([ev(partial_saas, dt=0)])
+        fs_p = self.mod.findings(self.ed)
+        self.assertEqual(len(fs_p), 1)
+        self.assertEqual(fs_p[0]["outcome"], "partial")
+        self.assertIn("partially completed", fs_p[0]["title"].lower())
+        self.assertEqual(self.mod.facts(self.ed), ([], []))
+
+    def test_no_top_n_caps_across_distinct_operations(self):
+        # 30 distinct resources/operations must ALL appear as findings (never capped to 10/20)
+        rows = []
+        for i in range(30):
+            rec = dict(EVENTS["mailbox"])
+            rec["Id"] = f"audit-{i}"
+            rec["ObjectId"] = f"mailbox-example-{i:03d}"
+            rec["CreationTime"] = f"2026-10-20T08:{i // 60:02d}:{i % 60:02d}Z"
+            rows.append(ev(rec, dt=i))
+        self.pull(rows)
+        fs = [f for f in self.mod.findings(self.ed) if f["rule"] == "cloud.saas_change"]
+        self.assertEqual(len(fs), 30)
+
+
+if __name__ == "__main__":
+    unittest.main()

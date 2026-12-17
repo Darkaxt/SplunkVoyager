@@ -347,7 +347,7 @@ class Metrics:
                     self.other_templates += 1
         cells = self.cells
         for canon, v in f.items():
-            c = (canon, cached_token(v), src[canon])
+            c = (canon, cached_token(v if isinstance(v, str) else str(v)), src[canon])
             cells[c] = cells.get(c, 0) + 1
         if t is not None:
             self.seconds += time.perf_counter() - t
