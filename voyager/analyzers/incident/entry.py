@@ -197,12 +197,14 @@ def how_it_started(ep):
     info = entry_assessment(ep)
     s = info["start"]
     if s is None:
-        rest = [e for e in ep["all"] if e["t"] is not None and e["state"] != "base"] or \
-            [e for e in ep["all"] if e["t"] is not None]
+        timed = [e for e in ep["all"] if e["t"] is not None]
+        rest = [e for e in timed if e.get("keyed", True) and e["state"] not in ("base", "unrelated")] or \
+            [e for e in timed if e.get("keyed", True)]
         if not rest:
-            return "initial access not established: no episode has a time."
-        return (f"initial access not established: no episode shares an entity with another; the earliest is "
-                f"{_ep_short(rest[0])}.")
+            return "initial access not established: no episode of the key entities has a time."
+        why = ("no linked episodes involve the key entities" if ep.get("unrelated")
+               else "no episode shares an entity with another")
+        return f"initial access not established from the pulled logs: {why}; the earliest is {_ep_short(rest[0])}."
     after = info["after"]
     entry = info["mechanism"]
     if entry is None and "kerb.kerberoast" in info["open_rules"]:

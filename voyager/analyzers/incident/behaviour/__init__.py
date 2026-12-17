@@ -11,8 +11,8 @@ Builds on Stage C (`temporal.py` stable content-addressed `obs_id`s and proof li
          `(index, sourcetype)` stay two distinct origins.
        - Derived detections of a single raw event (same `proof_ref` on the same source)
          collapse to ONE origin.
-       - Corroboration counts distinct independent sources (`index+sourcetype` or reporting
-         `host`), NOT distinct telemetry planes (e.g., a domain controller and a VPN are both
+       - Corroboration counts distinct independent sources (the sourcetype, whatever index holds it;
+         else the index or the reporting `host`), NOT distinct telemetry planes (e.g., a domain controller and a VPN are both
          in the `auth` plane and still count as 2 independent sources; plane is context only).
   3. Evaluate competing explanations (`ev_explanation`: compromise, benign/operational,
      independent/alternative) using explicit, transparent rules (ZERO hidden scores), including

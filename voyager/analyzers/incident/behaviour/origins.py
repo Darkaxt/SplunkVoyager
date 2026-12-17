@@ -166,7 +166,8 @@ def _build_origins(
 
 
 def _independent_source_id(origin: dict | None = None, *, source: str = "", reporting_host: str = "") -> str:
-    """Canonical independent-source key: distinct (index, sourcetype) ONLY.
+    """Canonical independent-source key: the sourcetype (stage F, R3: one sourcetype stored in several indexes is one
+    source repeating itself, never corroboration); the index only when the sourcetype is unknown.
     Falls back to reporting host ONLY when both index and sourcetype are unknown.
     NEVER includes target host (two target hosts logged by one sourcetype = 1 independent source).
     Telemetry plane is context only and NEVER required to differ for corroboration."""
@@ -182,8 +183,10 @@ def _independent_source_id(origin: dict | None = None, *, source: str = "", repo
         idx, st = idx_s.lower(), st_s.lower()
         rep_h = str(reporting_host or "").strip().lower()
         fallback = ""
-    if idx or st:
-        return f"src:{idx}|{st}"
+    if st:
+        return f"src:|{st}"
+    if idx:
+        return f"src:{idx}|"
     return f"host:{rep_h}" if rep_h else fallback
 
 

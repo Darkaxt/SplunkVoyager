@@ -159,6 +159,7 @@ def snapshot(res, model, title=None, ed=None, log=None, ev_out=None, *, auth_pro
             "kind": e["kind"], "what": e["what"], "headline": headline,
             "summary": _ep_summary(e, res, amount), "amount": amount, "count": int(f.get("count") or 0),
             "sev": e["sev"], "state": e["state"], "cats": e["cats"], "group": group.get(id(e)),
+            "keyed": bool(e.get("keyed")),
             "hosts": hosts, "why": why, "roles": story.roles_text(e),
             "creds": [r["n"] for r in e["creds"]],
             "detections": list(dict.fromkeys(s["f"]["title"] for s in steps)),

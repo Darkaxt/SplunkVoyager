@@ -174,7 +174,8 @@ class OneReportTest(unittest.TestCase):
         rows = {r.split(" | ")[0].strip("| "): r for r in self.part("md", "Timeline and episodes").splitlines()
                 if r.startswith("| E")}
         self.assertIn("| in the scenario |", rows["E4"])
-        self.assertIn("| in another linked group |", rows["E9"])         # the guessing, not linked to the scenario
+        # the guessing of another account from another address: no key entity takes part in it (stage F)
+        self.assertIn("| unrelated activity |", rows["E9"])
 
     def test_what_happened_opens_with_the_story(self):
         top = self.part("md", "What happened")
@@ -192,7 +193,8 @@ class OneReportTest(unittest.TestCase):
         # scenario's own later episodes (excluding other linked groups).
         s1 = {"f": {"id": "m1", "rule": "web.sqli", "cat": "web", "title": "SQL injection", "sev": "high",
                     "source": "web · access", "t0": 1000.0, "t1": 1000.0, "count": 1, "criterion": "sqli"},
-              "phase": "access", "hosts": ["web-01"], "ents": [("host", "web-01")], "hits": {1}, "creds": []}
+              "phase": "access", "hosts": ["web-01"], "ents": [("host", "web-01"), ("account", "seed")], "hits": {1},
+              "creds": []}
         s2 = {"f": {"id": "m2", "rule": "web.cmd", "cat": "web", "title": "Shell command", "sev": "high",
                     "source": "os · shell", "t0": 1200.0, "t1": 1200.0, "count": 1, "criterion": "cmd"},
               "phase": "execution", "hosts": ["web-01"], "ents": [("host", "web-01")],
@@ -204,7 +206,8 @@ class OneReportTest(unittest.TestCase):
         # Separate unrelated linked group that must NOT be counted in the scenario's follow count
         o1 = {"f": {"id": "o1", "rule": "auth.guessing", "cat": "logon", "title": "Guessing", "sev": "medium",
                     "source": "os · ssh", "t0": 2000.0, "t1": 2000.0, "count": 5, "criterion": "guess"},
-              "phase": "guessing", "hosts": ["bastion-1"], "ents": [("ip", "198.51.100.77")], "hits": {4}, "creds": []}
+              "phase": "guessing", "hosts": ["bastion-1"], "ents": [("ip", "198.51.100.77"), ("account", "seed")],
+              "hits": {4}, "creds": []}
         o2 = {"f": {"id": "o2", "rule": "auth.valid", "cat": "logon", "title": "Logon", "sev": "medium",
                     "source": "os · ssh", "t0": 2100.0, "t1": 2100.0, "count": 1, "criterion": "ok"},
               "phase": "valid", "hosts": ["bastion-1"], "ents": [("ip", "198.51.100.77")], "hits": {5}, "creds": []}
@@ -219,7 +222,7 @@ class OneReportTest(unittest.TestCase):
         a = self.html_raw.index("<h2>What happened</h2>")
         top = self.html_raw[a:self.html_raw.index("<h2>", a + 4)]
         self.assertIn('<li data-ep="E4"><a href="#E4">E4</a> · ', top)          # the scenario
-        self.assertIn('<li data-ep="E9"><a href="#E9">E9</a> · ', top)          # another linked group
+        self.assertIn('<a href="#E9">E9</a>; high severity).', top)        # unrelated activity, one line
         self.assertIn('<li data-ep="E7"><a href="#E7">E7</a> · ', top)          # not linked
         self.assertIn('follows <a href="#E4">E4</a>', top)
         self.assertIn('credentials <a href="#cred-K1">K1</a>', top)
@@ -431,13 +434,15 @@ class WhatHappenedOnceTest(unittest.TestCase):
 
         s1 = {"f": {"id": "m1", "rule": "web.sqli", "cat": "web", "title": "SQL injection", "sev": "high",
                     "source": "web · access", "t0": 1000.0, "t1": 1000.0, "count": 1, "criterion": "sqli"},
-              "phase": "access", "hosts": ["web-01"], "ents": [("host", "web-01")], "hits": {1}, "creds": []}
+              "phase": "access", "hosts": ["web-01"], "ents": [("host", "web-01"), ("account", "seed")], "hits": {1},
+              "creds": []}
         s2 = {"f": {"id": "m2", "rule": "web.cmd", "cat": "web", "title": "Shell command", "sev": "high",
                     "source": "os · shell", "t0": 1200.0, "t1": 1200.0, "count": 1, "criterion": "cmd"},
               "phase": "execution", "hosts": ["web-01"], "ents": [("host", "web-01")], "hits": {2}, "creds": []}
         o1 = {"f": {"id": "o1", "rule": "auth.guessing", "cat": "logon", "title": "Guessing", "sev": "medium",
                     "source": "os · ssh", "t0": 2000.0, "t1": 2000.0, "count": 5, "criterion": "guess"},
-              "phase": "guessing", "hosts": ["bastion-1"], "ents": [("ip", "198.51.100.77")], "hits": {4}, "creds": []}
+              "phase": "guessing", "hosts": ["bastion-1"], "ents": [("ip", "198.51.100.77"), ("account", "seed")],
+              "hits": {4}, "creds": []}
         o2 = {"f": {"id": "o2", "rule": "auth.valid", "cat": "logon", "title": "Logon", "sev": "medium",
                     "source": "os · ssh", "t0": 2100.0, "t1": 2100.0, "count": 1, "criterion": "ok"},
               "phase": "valid", "hosts": ["bastion-1"], "ents": [("ip", "198.51.100.77")], "hits": {5}, "creds": []}

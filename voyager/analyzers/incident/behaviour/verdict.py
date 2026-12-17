@@ -327,15 +327,22 @@ def _explanation_rows(all_exps: list[dict], unlocked_post_lockout: list[dict]) -
     return exp_rows
 
 
+def lead_and_unrelated(chain_objs: list[dict], keyed_eps: set | None) -> tuple[dict | None, list[dict]]:
+    """The lead chain: the strongest one not shown independent of the key entities (one of its episodes is theirs, or
+    it rests on no episode: its effects are the key entities' own records); every other chain is unrelated.
+    keyed_eps None (no episode model): the strongest chain."""
+    lead = next((c for c in chain_objs if keyed_eps is None or not c["eps"] or set(c["eps"]) & keyed_eps), None)
+    return lead, [c for c in chain_objs if c is not lead]
+
+
 def explain(*, chain_objs: list[dict], beh_fact_records: list[dict], unlocked_post_lockout: list[dict],
             attempt_only_obs: list[dict], standalone_post_reset: list[dict], maintenance_post_reset: list[dict],
             periodic_entities: set, hypotheses: dict, downstream_of: dict, benign_effects: int, benign_sources: set,
             benign_notes: list[str], steps: list[dict], top_sev: str, cov_word: str, cov_reason: str,
-            cov_incomplete: bool, critical_gap: str = "") -> dict:
+            cov_incomplete: bool, critical_gap: str = "", keyed_eps: set | None = None) -> dict:
     """Compromise against benign (contradictions and missing prerequisites scoped to the lead chain), the other chains
     as unrelated, post-reset recovery kept when not eliminated, the lead and status lines and the explanation rows."""
-    lead_chain: dict | None = chain_objs[0] if chain_objs else None
-    unrelated_chains: list[dict] = chain_objs[1:] if len(chain_objs) > 1 else []
+    lead_chain, unrelated_chains = lead_and_unrelated(chain_objs, keyed_eps)
 
     comp_obs_cnt = lead_chain["observed_effects"] if lead_chain else 0
     comp_src_cnt = lead_chain["independent_sources"] if lead_chain else 0

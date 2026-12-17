@@ -5,8 +5,11 @@ matched the same events as an earlier one is that activity seen twice, part of t
 
 One linker: an episode follows an earlier one when both hold an entity other than the key entities (the most specific
 shared entity, held by the fewest episodes, decides); time alone links nothing, and two episodes of one rule in one
-source (a recurring pattern) never link to each other. The linked episodes are the scenario; it starts at its first
-linked episode. An episode another source's episode holds an entity of, within CORR_GAP of it, is confirmed by it.
+source (a recurring pattern) never link to each other. The report answers how the key entities were compromised: the
+scenario is a linked group holding a key entity (a change of its behaviour, or a detection whose events or entities
+name it or one of its expansions); it starts at its first linked episode. A linked group no key entity takes part in is
+unrelated activity, told apart, never the scenario. An episode another sourcetype's episode holds an entity of, within
+CORR_GAP of it, is confirmed by it; the same sourcetype stored in another index is the same source repeating itself.
 
 A host is the machine that wrote the events: two episodes of one source on one host are that source's own events,
 not a link; a host links episodes of different sources (a logon on it, then a command run on it).
@@ -37,8 +40,12 @@ CRITERION_LINK = ("an episode follows an earlier one when both hold an entity ot
                   "inside it, never through a value steady across its source; an episode no later one follows is "
                   "linked to the first later one sharing an entity with it; time alone links nothing and two "
                   "episodes of one rule in one source never link to each other")
-CRITERION_CORR = (f"an episode is confirmed by an episode of another source holding one of its entities (other than "
-                  f"the key entities) within {CORR_GAP // 60} minutes of it")
+CRITERION_CORR = (f"an episode is confirmed by an episode of another sourcetype holding one of its entities (other "
+                  f"than the key entities) within {CORR_GAP // 60} minutes of it; the same sourcetype in another index "
+                  f"repeats, never confirms")
+CRITERION_KEY = ("the scenario is a linked group a key entity takes part in: a change of its behaviour, or a detection "
+                 "whose events or entities name it (or a value expanded from it); a linked group no key entity takes "
+                 "part in is unrelated activity")
 CRITERION_REST = ("an episode no other episode shares an entity with is not linked to the scenario; a detection "
                   "recurring over at least half the period (one episode, its recurrences folded in), or a change "
                   "(new source, return, busy window, spike, unusual hours) before the scenario began, is baseline; any "
@@ -285,13 +292,50 @@ def steps_of(e):
     return ([] if e["kind"] == "change" else [e["obj"]]) + e["inside"]
 
 
+def _feed(e):
+    """The sourcetype an episode was read from (its source when the finding names none): one feed stored in several
+    indexes is one source."""
+    f = e["obj"]["f"]
+    return str(f.get("st") or e["source"] or "").strip().lower()
+
+
+def _principal(v):
+    """An account named with or without its domain (DOMAIN\\user, user@domain, user): its bare name."""
+    return str(v or "").strip().lower().rsplit("\\", 1)[-1].split("@", 1)[0]
+
+
+def _keyed(e, keys, hits):
+    """Whether a key entity takes part in an episode: a change is drift of the key entities; a detection names one
+    in its accounts (with or without the domain), addresses, entities or hosts, or in the text of its events
+    (as given or URL-encoded, any case). Without key entities nothing can be independent of them: every episode
+    counts."""
+    if e["kind"] == "change" or not keys:
+        return True
+    from urllib.parse import quote
+    forms = {f for k in keys for f in (k, quote(k, safe="").lower()) if f}
+    bare = {_principal(k) for k in keys} - {""}
+    for s in steps_of(e):
+        f = s["f"]
+        accts = [*(f.get("accounts") or ()), *(v for t, v in s.get("ents") or () if t == "account")]
+        vals = [*accts, *(f.get("addresses") or ()), *(v for _, v in s.get("ents") or ()),
+                *(s.get("hosts") or ())]
+        if any(str(v).strip().lower() in keys for v in vals) or any(_principal(a) in bare for a in accts):
+            return True
+        for i in s.get("hits") or ():
+            raw = str(hits[i].get("raw") or "").lower() if 0 <= i < len(hits) else ""
+            if any(k in raw for k in forms):
+                return True
+    return False
+
+
 def build(res, model, keys=None):
-    """{"all", "chain", "unlinked", "baseline", "start", "threads", "first", "groups"}. Each episode: {"n", "t", "t1",
+    """{"all", "chain", "unlinked", "baseline", "start", "threads", "first", "groups", "unrelated"}. Each episode:
+    {"n", "t", "t1",
     "source", "kind" ("change" | "detection"), "obj" (its change or detection), "inside" (the detections in it),
     "what", "ents" {(typ, lower): shown}, "notes", "drivers", "kinds", "sev", "creds", "link" {"to", "via"} or
     None, "led" (the later episodes linked to it), "also" (an earlier episode
-    alone but for it, {"to", "via"}), "corr" [(episode, entity key)], "state" ("chain" | "unlinked" | "base"), "cats" (the episode
-    table's filters)}. Sets each finding's "n" to its episode's id."""
+    alone but for it, {"to", "via"}), "corr" [(episode, entity key)], "keyed" (a key entity takes part in it), "state"
+    ("chain" | "unrelated" | "unlinked" | "base"), "cats" (the episode table's filters)}. Sets each finding's "n" to its episode's id."""
     keys = {str(k).lower() for k in (model.get("keys") or () if keys is None else keys)}
     cont, kinds = res.get("windows") or {}, res.get("kinds") or {}
     eps = []
@@ -486,7 +530,7 @@ def build(res, model, keys=None):
                 near.add(hs[i])
         for i in sorted(near):
             b = timed[i]
-            if a["source"] == b["source"] or a["t"] > b["t1"] + CORR_GAP:
+            if _feed(a) == _feed(b) or a["t"] > b["t1"] + CORR_GAP:
                 continue
             shared = _shared(a, b, spread)
             if shared:
@@ -547,12 +591,20 @@ def build(res, model, keys=None):
             g[0]["t"] or 0,
         )
 
-    chains = sorted(groups.values(), key=_group_rank)
+    # R1 (stage F): only a group a key entity takes part in answers how the key entity was compromised
+    for e in eps:
+        e["keyed"] = _keyed(e, keys, hits)
+    chains, unrelated = [], []
+    for g in sorted(groups.values(), key=_group_rank):
+        (chains if any(e["keyed"] for e in g) else unrelated).append(g)
+    off = {id(e) for g in unrelated for e in g}
     first = min((g[0]["t"] for g in chains), default=None)
     scenario = {id(e) for e in (chains[0] if chains else [])}
     for e in eps:
         if id(e) in recurring_ids:
             e["state"] = "base"
+        elif id(e) in off:
+            e["state"] = "unrelated"
         elif e["link"] or e["led"] or e["also"]:
             e["state"] = "chain"
         elif e["t"] is None:
@@ -564,12 +616,13 @@ def build(res, model, keys=None):
                 not any(s["f"].get("sev") == "high" for s in e["inside"]) else "unlinked"
         e["cats"] = [c for c, on in (("chain", id(e) in scenario), ("drift", e["kind"] == "change"),
                                      ("detect", bool(steps_of(e))),
-                                     ("unlinked", e["state"] == "unlinked" and e["sev"] == "high"),
+                                     ("unlinked", e["state"] in ("unlinked", "unrelated") and e["sev"] == "high"),
                                      ("base", e["state"] == "base")) if on]
     return {"all": eps, "chain": [e for e in eps if e["state"] == "chain"],
             "unlinked": sorted((e for e in eps if e["state"] == "unlinked"),
                                key=lambda e: (SEV.get(e["sev"], 2), e["t"] is None, e["t"] or 0)),
             "baseline": [e for e in eps if e["state"] == "base"],
             "start": chains[0][0] if chains else None, "threads": [g[0] for g in chains[1:]], "first": first,
-            # the linked groups, the largest first: the most likely scenario, then the other linked episodes
-            "groups": chains}
+            # the linked groups a key entity takes part in, the most likely first: the scenario, then the other linked
+            # episodes; the linked groups no key entity takes part in, apart
+            "groups": chains, "unrelated": unrelated}

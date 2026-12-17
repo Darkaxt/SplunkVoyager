@@ -393,13 +393,14 @@ class ReviewItemsTest(unittest.TestCase):
         self.assertIn("## Recommended actions", md)
 
     def test_real_attack_chain_outranks_larger_drift_and_logon_group(self):
-        """Release 18.34 (Bug #2): a real multi-phase attack chain (SQLi + command execution) opens
-        Most likely scenario / How it started ahead of a larger drift+logon group."""
+        """Release 18.34 (Bug #2): a real multi-phase attack chain (SQLi + command execution) the key entity takes
+        part in opens Most likely scenario / How it started ahead of a larger drift+logon group."""
         res = {"period": [P0, P0 + 500 * H], "hits": [], "windows": {}, "kinds": {},
                "findings": [
                    # Smaller 2-episode real attack chain (SQLi + command injection sharing ATTACKER)
                    _finding("atk1", "web.sqli", WEB, P0 + 10 * H, P0 + 10 * H + 60,
-                            title="SQL injection", sev="high", hosts=["app-09"], addresses=[ATTACKER]),
+                            title="SQL injection", sev="high", hosts=["app-09"], addresses=[ATTACKER],
+                            accounts=[KEY]),
                    _finding("atk2", "web.cmd", WEB, P0 + 10 * H + 120, P0 + 10 * H + 180,
                             title="Command injection", sev="high", hosts=["app-09"], addresses=[ATTACKER]),
                    # Larger 5-episode drift + explicit-credential logon group sharing 192.0.2.88
@@ -418,6 +419,99 @@ class ReviewItemsTest(unittest.TestCase):
         self.assertEqual(len(ep["groups"]), 2)
         self.assertEqual(ep["start"]["obj"]["f"]["id"], "atk1")
         self.assertEqual([e["obj"]["f"]["id"] for e in ep["groups"][0]], ["atk1", "atk2"])
+
+
+WEB1, WEB2, DC = "web1 · access", "web2 · access", "dc · win"
+
+
+def unrelated_case(linked=False):
+    """The key entity's own evidence (its drift in the domain controller's source; a lockout then a successful logon
+    and Kerberos failures, in the snapshot) and, a day earlier, a web chain in ONE sourcetype stored in two indexes
+    (SQL injection, command injection, a credential in clear) that shares a portal host and an address only with
+    itself. linked: the key entity's drift window holds the chain's address, minutes after it (positive control)."""
+    t = P0 + 10 * H
+    web = dict(hosts=["portal-07"], addresses=[ATTACKER], sev="high")
+    findings = [_finding("w1", "web.sqli", WEB1, t, t + 60, title="SQL injection", **web),
+                _finding("w2", "web.cmd", WEB2, t + 120, t + 180, title="Command injection", **web),
+                _finding("w3", "leak.secret", WEB1, t + 240, t + 300, title="Credential in clear", **web),
+                _change("k1", DC, t + 600 if linked else P0 + 40 * H, (t + 600 if linked else P0 + 40 * H) + H)]
+    res = {"period": [P0, P1], "hits": [], "kinds": {}, "findings": findings, "keys": [KEY],
+           "windows": {"k1": _window(ATTACKER if linked else "ws-07")}}
+    snap = {"assessment": {"chains": {"anchor": KEY, "paths": [
+                {"target": "portal-07", "likelihood": "independent"}]}},
+            "logons": {"accounts": [{"account": KEY, "after_lock": True}]},
+            "kerberos_analysis": {"findings": [{"accounts": [KEY], "title": "Pre-authentication failures",
+                                                "severity": "medium", "rule": "kerb.preauth", "t0": P0 + 40 * H}]}}
+    return res, snap
+
+
+class ScenarioCalibrationTest(unittest.TestCase):
+    """Stage F: the most likely scenario answers how the KEY ENTITY was compromised. A chain independent of every key
+    entity is never the scenario; repeats of one sourcetype are not confirmation."""
+
+    @classmethod
+    def setUpClass(cls):
+        from voyager.analyzers import incident
+        from voyager.analyzers.incident.workspace.narrative import what_happened_narrative
+        cls.res, snap = unrelated_case()
+        cls.model = model_of(cls.res)
+        cls.ep = cls.model["episodes"]
+        cls.story = what_happened_narrative(cls.res, cls.model, snap, cls.ep)
+        cls.res["what_happened"] = cls.story
+        cls.md = incident.markdown("Case", cls.res, cls.model)
+        cls.n = {fid: ep_of(cls.model, fid)["n"] for fid in ("w1", "w2", "w3", "k1")}
+
+    def test_an_independent_chain_is_never_the_scenario(self):                       # R1
+        self.assertEqual(self.ep["groups"], [])
+        self.assertIsNone(self.ep["start"])
+        self.assertEqual([[e["obj"]["f"]["id"] for e in g] for g in self.ep["unrelated"]], [["w1", "w2", "w3"]])
+
+    def test_one_sourcetype_in_two_indexes_does_not_confirm_itself(self):            # R3
+        for fid in ("w1", "w2", "w3"):
+            self.assertEqual(ep_of(self.model, fid)["corr"], [])
+        self.assertNotIn("; confirmed by", self.md)
+
+    def test_the_story_tells_the_key_entity_and_not_the_unrelated_chain(self):       # R1, R2
+        self.assertIn(f"Key entity {KEY} showed account lockout followed by a successful logon", self.story)
+        self.assertIn("Not established from the pulled logs: initial access", self.story)
+        for gone in ("most closely linked", "appears independent", "SQL injection"):
+            self.assertNotIn(gone, self.story)
+
+    def test_the_scenario_states_the_key_entity_evidence_and_no_initial_access(self):  # R2
+        wh = EpisodeReportTest.section(self.md, "## What happened")
+        sc = EpisodeReportTest.section(wh, "### Most likely scenario", "\n### ")
+        self.assertIn("Initial access not established from the pulled logs", sc)
+        self.assertIn(self.n["k1"], sc)
+        for fid in ("w1", "w2", "w3"):
+            self.assertNotIn(self.n[fid], sc)
+        start = next(ln for ln in wh.splitlines() if "How it started" in ln)
+        self.assertIn("initial access not established", start)
+        self.assertNotIn(self.n["w1"], start)
+
+    def test_the_unrelated_chain_is_listed_once_with_its_severity(self):            # R2, R5
+        wh = EpisodeReportTest.section(self.md, "## What happened")
+        un = EpisodeReportTest.section(wh, "### Unrelated activity", "\n### ")
+        self.assertIn("SQL injection -> Command injection -> Credential in clear", un)
+        self.assertIn("high", un)
+        for fid in ("w1", "w2", "w3"):
+            self.assertEqual(len(re.findall(rf"\b{self.n[fid]}\b", wh)), 1, (fid, wh))
+
+    def test_a_chain_linked_to_the_key_entity_stays_the_scenario(self):            # positive control
+        res, _ = unrelated_case(linked=True)
+        ep = model_of(res)["episodes"]
+        self.assertEqual([e["obj"]["f"]["id"] for e in ep["groups"][0]], ["w1", "w2", "w3", "k1"])
+        self.assertEqual(ep["start"]["obj"]["f"]["id"], "w1")
+        self.assertEqual(ep["unrelated"], [])
+
+    def test_the_headline_counts_sourcetypes_and_leads_only_with_a_key_linked_chain(self):  # R1, R4
+        from voyager.analyzers.incident.behaviour import verdict
+        from voyager.analyzers.incident.behaviour.origins import _independent_source_id
+        self.assertEqual(_independent_source_id(source=WEB1), _independent_source_id(source=WEB2))
+        self.assertNotEqual(_independent_source_id(source=WEB1), _independent_source_id(source=DC))
+        web, key = {"eps": ["E1", "E2"]}, {"eps": ["E4"]}
+        self.assertEqual(verdict.lead_and_unrelated([web, key], {"E4"}), (key, [web]))
+        self.assertEqual(verdict.lead_and_unrelated([web], {"E4"}), (None, [web]))
+        self.assertEqual(verdict.lead_and_unrelated([web, key], None), (web, [key]))
 
 
 if __name__ == "__main__":

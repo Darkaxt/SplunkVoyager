@@ -83,6 +83,9 @@ def build_behaviour_and_hypotheses(
         hypotheses=hypotheses, downstream_of=downstream_of, benign_effects=post_reset["benign_effects"],
         benign_sources=benign_sources, benign_notes=benign_notes, steps=steps, top_sev=top_sev, cov_word=cov_word,
         cov_reason=cov_reason, cov_incomplete=cov_incomplete, critical_gap=critical_gap,
+        # R1 (stage F): the lead is a chain a key entity takes part in; episodes from before the flag lead as before
+        keyed_eps=({str(e.get("id")) for e in episodes_list if e.get("keyed")}
+                   if any("keyed" in e for e in episodes_list) else None),
     )
     return {
         "verdict": out["verdict"],

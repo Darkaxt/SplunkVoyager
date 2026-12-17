@@ -10,7 +10,8 @@ def _structured_answers(res, model, ep, account_profiles=None, cmd_ids_links=Non
     (`headline`, `metrics`, `bullets`, `episodes`, `extra_episodes`) so analysts never face walls of FQDNs."""
     from voyager.analyzers import incident as inc
     from voyager.analyzers.incident import creds as cr
-    steps = model["steps"]
+    from voyager.analyzers.incident.answers import scenario_steps
+    steps = scenario_steps(model["steps"], ep)
     lg = res.get("logons")
     ids = [x for x in steps if x["f"]["rule"] == "ids.alert"]
     found = [x for x in steps if x not in ids]
@@ -50,15 +51,18 @@ def _structured_answers(res, model, ep, account_profiles=None, cmd_ids_links=Non
         if label == "How it started":
             s = ep.get("start")
             if s is None:
-                rest = [e for e in ep["all"] if e["t"] is not None and e["state"] != "base"] or \
-                    [e for e in ep["all"] if e["t"] is not None]
+                timed = [e for e in ep["all"] if e["t"] is not None]
+                rest = [e for e in timed if e.get("keyed", True) and e["state"] not in ("base", "unrelated")] or \
+                    [e for e in timed if e.get("keyed", True)]
                 if not rest:
                     return {"headline": "Initial access not established", "metrics": [], "bullets": [{"k": "Status", "v": "No timestamped episodes"}]}
                 r0 = rest[0]
                 return {
                     "headline": f"Earliest signal: {r0['n']} — {_ep_headline(r0, res)}",
                     "metrics": [_fmt_utc_short(r0["t"]), "Unlinked", r0.get("source") or ""],
-                    "bullets": [{"k": "Initial access", "v": "Not established — no episodes share a linking entity"}],
+                    "bullets": [{"k": "Initial access", "v": "Not established from the pulled logs — " + (
+                        "no linked episodes involve the key entities" if ep.get("unrelated")
+                        else "no episodes share a linking entity")}],
                 }
             info = inc.entry_assessment(ep)
             after = info["after"]

@@ -261,11 +261,13 @@ class Release1852ScenarioFloodAndEntityTest(unittest.TestCase):
         from voyager.analyzers.incident import episodes
 
         t_base = 1700000000.0
-        # Group 1 (starts early with real attack chain: SQLi -> CMD -> creds)
+        # Group 1 (starts early with real attack chain: SQLi -> CMD -> creds), alice's own account in it (stage F:
+        # only a chain the key entity takes part in is the scenario)
         s_sqli = {"f": {"id": "f1", "rule": "web.sqli", "cat": "web", "title": "SQL injection", "sev": "high",
                         "source": "web · access", "t0": t_base + 39 * 3600, "t1": t_base + 39 * 3600,
                         "count": 4, "criterion": "sqli"},
-                  "phase": "access", "hosts": ["web01"], "ents": [("ip", "198.51.100.10")], "hits": {1}, "creds": []}
+                  "phase": "access", "hosts": ["web01"], "ents": [("ip", "198.51.100.10"), ("account", "alice")],
+                  "hits": {1}, "creds": []}
         s_cmd = {"f": {"id": "f2", "rule": "web.cmd", "cat": "web", "title": "Command injection", "sev": "high",
                        "source": "os · shell", "t0": t_base + 84 * 3600, "t1": t_base + 84 * 3600,
                        "count": 2, "criterion": "cmd"},

@@ -124,19 +124,23 @@ def _forest(res, model, ep):
                   ("ul", [[("b", a["title"]), f": {a['reason']}."] for a in alts])]
         # each thing said once: activity whose episodes the scenario or another linked group tells is not called
         # unrelated here as well
-        told = {e["n"] for g in ep["groups"] for e in g}
+        told = {e["n"] for g in ep["groups"] + ep.get("unrelated", []) for e in g}
         unrels = [u for u in beh.get("unrelated") or [] if not told & set(u.get("episodes") or ())]
         if unrels:
             B += [("h", 3, "Other unrelated activity", None),
                   ("ul", [[("b", u.get("title") or "Unrelated activity"), f": {u.get('summary') or ''}"] for u in unrels])]
     B += [("p", _key_figures(res, model, ep)), ("h", 3, "Most likely scenario", None)]
+    own = []
     if not ep["all"]:
         B.append(("p", NO_EPISODE))
     elif ep["groups"]:
         B.append(("ol", [_line(e, ctx_note=ep_ctx.get(e["n"], "")) for e in ep["groups"][0]]))
-    else:
-        B.append(("p", "No two episodes share an entity other than the key entities: no scenario links them. Every "
-                       "episode is listed below and in the episode table, by time."))
+    else:                                       # R2: what the key entities' own evidence shows, nothing else
+        own = [e for e in ep["all"] if e.get("keyed") and e["state"] == "unlinked"]
+        B.append(("p", "Initial access not established from the pulled logs: no linked episodes involve the key "
+                       "entities." + (" Their own episodes:" if own else "")))
+        if own:
+            B.append(("ol", [_line(e, tail=f" ({_sev_word(e)})", ctx_note=ep_ctx.get(e["n"], "")) for e in own]))
     if len(ep["groups"]) > 1:
         B += [("h", 3, "Other linked episodes", None),
               ("p", "Episodes linked to each other through a shared entity, but not to the scenario above; each group "
@@ -144,11 +148,17 @@ def _forest(res, model, ep):
         B.append(("ul", [(f"{g[0]['n']} to {g[-1]['n']} ({_plural(len(g), 'episode')})",
                           [("ol", [_line(e, ctx_note=ep_ctx.get(e["n"], "")) for e in g])])
                          for g in ep["groups"][1:]]))
+    if ep.get("unrelated"):                     # R2, R5: linked activity no key entity takes part in, once
+        B += [("h", 3, "Unrelated activity", None),
+              ("p", "Episodes linked to each other, but no key entity takes part in them: not how the key entities "
+                    "were compromised."),
+              ("ul", [_unrelated_line(g) for g in ep["unrelated"]])]
     B += [("h", 3, "Answers", None), ("ul", [[("b", k), f": {v}"] for k, v in summary(res, model)])]
-    if ep["unlinked"]:
+    rest = [e for e in ep["unlinked"] if e not in own]
+    if rest:
         B += [("h", 3, "Not linked to the scenario", None),
               ("p", "Episodes no other episode shares an entity with; a high-severity one first."),
-              ("ul", [_line(e, tail=f" ({_sev_word(e)})", ctx_note=ep_ctx.get(e["n"], "")) for e in ep["unlinked"]])]
+              ("ul", [_line(e, tail=f" ({_sev_word(e)})", ctx_note=ep_ctx.get(e["n"], "")) for e in rest])]
     if ep["baseline"]:
         B.append(("details", f"Baseline: {_plural(len(ep['baseline']), 'episode')} recurring over the period or "
                              f"before the scenario began, sharing no entity with it",
@@ -158,12 +168,25 @@ def _forest(res, model, ep):
     return B
 
 
+def _unrelated_line(g):
+    """A linked group no key entity takes part in, in one line: what it shows, its episodes and its severity."""
+    from voyager.analyzers.incident import episodes
+    titles = []
+    for e in g:
+        for t in [s["f"]["title"] for s in episodes.steps_of(e)] or [mask(e["what"])]:
+            if t not in titles:
+                titles.append(t)
+    sev = min((e["sev"] for e in g), key=lambda s: episodes.SEV.get(s, 2))
+    return ([" -> ".join(titles) + " ("] + _refs([e["n"] for e in g]) + [f"; {sev} severity)."], [],
+            {"data-ep": g[0]["n"]})
+
+
 FILTERS = (("all", "All"), ("chain", "In the scenario"), ("drift", "Changes"), ("detect", "Detections"),
            ("unlinked", "Unlinked high"), ("base", "Baseline"))
 
 
 STATE_WORD = {"chain": "in the scenario", "other": "in another linked group", "unlinked": "not linked",
-              "base": "baseline"}
+              "unrelated": "unrelated activity", "base": "baseline"}
 
 
 def _table(res, model, ep, html_out):
@@ -185,7 +208,8 @@ def _table(res, model, ep, html_out):
         rows.append([[("a", f"#{e['n']}", e["n"])], _range(e["t"], e["t1"]), e["source"],
                      mask(e["what"]) + (f" (+{_plural(len(inner), 'detection')})" if inner else ""),
                      "change" if e["kind"] == "change" else "detection", e["sev"],
-                     STATE_WORD["chain" if e in ep["groups"][0] else "other"] if e["state"] == "chain"
+                     STATE_WORD["chain" if ep["groups"] and e in ep["groups"][0] else "other"]
+                     if e["state"] == "chain"
                      else STATE_WORD[e["state"]],
                      link[0] if link else ""])
         attrs.append({"class": " ".join(e["cats"]), "data-ep": e["n"]})

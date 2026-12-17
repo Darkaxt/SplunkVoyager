@@ -246,6 +246,13 @@ def _limits(res, model):
                                        sources_read=len(_sources_read(res, model)))
 
 
+def scenario_steps(steps, ep):
+    """The detections the answers tell: not those of activity no key entity takes part in (stage F, R5: it is told
+    once, as unrelated activity)."""
+    off = {e["n"] for g in (ep or {}).get("unrelated") or () for e in g}
+    return [x for x in steps if x.get("n") not in off] if off else steps
+
+
 def summary(res, model):
     """(label, text) answers, top down: how it started, what ran, what was exposed, the logons, what left, what the
     IDS saw, what was not seen. Only what the detections answer (generic: an investigation that is not about a
@@ -264,6 +271,7 @@ def summary(res, model):
         return out_empty
     ep = episodes_of(res, model)
     out = [("How it started", how_it_started(ep))]
+    steps = scenario_steps(steps, ep)
     ids = [x for x in steps if x["f"]["rule"] == "ids.alert"]          # their own line, whatever their phase
     found = [x for x in steps if x not in ids]
     cmds = [x for x in found if is_command_step(x)]
@@ -369,6 +377,7 @@ def scope(res, model):
                                        "same source that shares an entity with it is part of that change's episode; "
                                        "a detection that matched the same events as an earlier one is part of its episode."))
     out.append(("Criterion: Links", episodes.CRITERION_LINK + "; " + episodes.CRITERION_HOST + "."))
+    out.append(("Criterion: Scenario", episodes.CRITERION_KEY + "."))
     out.append(("Criterion: Confirmed", episodes.CRITERION_CORR + "."))
     out.append(("Criterion: Not linked and baseline", episodes.CRITERION_REST
                 + f"; a detection is background when it recurs over at least half the period"
