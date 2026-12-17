@@ -868,15 +868,17 @@ class LaunchProjectionTest(unittest.TestCase):
                          [{"reason": INCOMPLETE, "host": E.HOST, "t0": t0 + 30, "t1": t0 + 30, "count": 1}])
 
     def test_a_gap_a_top_up_left_makes_it_incomplete(self):
-        """#149: a window a top-up read again without confirming what it held, or a pull it failed in (n = 0: the
-        whole pull), is incomplete, as the module's own coverage says."""
+        """#149, R4: a pull a top-up could not update (an_gap, per pull) is incomplete, never a clean negative, read
+        by run, whatever its window stamps say (current ones, or ones the top-up never replaced)."""
+        from voyager.analyzers import base
         E = ExplicitTargetCommandTest
-        for n, kind in ((1, "multiplicity"), (1, "short"), (0, "failed")):
-            with self.subTest(kind=kind):
+        for stale in (False, True):
+            with self.subTest(stale=stale):
                 ed, t0 = self.pull([E.explicit(30)])
-                self.sql(ed, "CREATE TABLE IF NOT EXISTS an_gap (analyzer TEXT, run TEXT, n INTEGER, kind TEXT, "
-                             "held INTEGER, got INTEGER)",
-                         f"INSERT INTO an_gap SELECT 'actions', run, {n}, '{kind}', 2, 1 FROM pull_window")
+                self.sql(ed, base.GAP_TABLE,
+                         "INSERT INTO an_gap SELECT DISTINCT 'actions', run, '1 observation(s) held were not found "
+                         "again', NULL FROM pull_window",
+                         *(["UPDATE an_win SET ver = 1 WHERE analyzer = 'actions'"] if stale else []))
                 self.assertEqual(analyze_kerberos(ed)["explicit_targets"][0]["command_gaps"],
                                  [{"reason": INCOMPLETE, "host": E.HOST, "t0": t0 + 30, "t1": t0 + 30, "count": 1}])
 

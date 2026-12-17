@@ -98,12 +98,13 @@ REPORT_SCOPE = {
     94: {"families": {"http", "app"}},
     95: "all",                            # an unrelated group's one line, in any case: commas for overlapping windows
     96: {"display_only": True},             # command coverage is already in the saved v95 target rows
-    # the top-up's wording (#148-#150): Kerberos command coverage (a launch gap is incomplete) reads Windows records
-    # only; the module coverage reasons changed only where a case holds windows read again short (an_short; an_gap
-    # rows are new, so no stored case has them yet) or an earlier version's pulls with no window records ("not
-    # measured in N pull(s) from an earlier version"). Every other case's report reads the same; the top-up badge
-    # is the workbench, not the report
-    97: {"families": {"windows"}, "gaps": True},
+    # the top-up's wording (#148-#150, #160): the Kerberos command coverage says what part of the time was pulled
+    # before launches were kept, for Windows records and for an explicit-credential (4648) record the auth samples
+    # retain untagged while a window lacks the current launch measurement ("explicit"); the module coverage reasons
+    # changed where a case holds an earlier version's pulls with no window records ("legacy": "not measured in N
+    # pull(s) from an earlier version"). A pull a top-up could not update (an_gap) exists only from this version on.
+    # Every other case's report reads the same; the top-up badge is the workbench, not the report
+    97: {"families": {"windows"}, "legacy": True, "explicit": True},
 }
 
 

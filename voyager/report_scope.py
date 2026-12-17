@@ -34,7 +34,7 @@ MARKER = "report_check.json"
 REBUILDS = "rebuild_check.json"
 # entities/: the rebuild need was checked at this version against this evidence (no table read until it changes)
 REBUILD_MARK = "rebuild_mark.json"
-_FACTS = {"families", "network", "unread", "gaps"}
+_FACTS = {"families", "network", "unread", "legacy", "explicit"}
 _KEYS = _FACTS | {"rebuild", "module", "analyzer", "evidence"}
 
 
@@ -46,10 +46,12 @@ def valid(scope):
     return isinstance(scope, dict) and set(scope) <= _KEYS and bool(set(scope) & _FACTS) \
         and isinstance(scope.get("families", set()), (set, frozenset, list, tuple)) \
         and all(isinstance(f, str) and families.get(f) for f in scope.get("families", ())) \
-        and all(isinstance(scope.get(k, False), bool) for k in ("network", "unread", "gaps", "rebuild")) \
+        and all(isinstance(scope.get(k, False), bool) for k in ("network", "unread", "legacy", "explicit",
+                                                                "rebuild")) \
         and isinstance(scope.get("module", ""), str) and isinstance(scope.get("analyzer", ""), str) \
         and _evidence_ok(scope.get("evidence", {})) \
-        and bool(scope.get("families") or scope.get("network") or scope.get("unread") or scope.get("gaps"))
+        and bool(scope.get("families") or scope.get("network") or scope.get("unread") or scope.get("legacy")
+                 or scope.get("explicit"))
 
 
 def _evidence_ok(ev):
@@ -76,7 +78,7 @@ def _evidence(d, scope):
                 for act, word in sorted(acts.items()):
                     for (fields,) in con.execute("SELECT fields FROM kind_fam WHERE fam = ? AND action = ?",
                                                  (fam, act)):
-                        if not word or word in str(fields or "").lower():
+                        if qualified(word, _fields(fields)):        # the analyzer's own test (A3, #152)
                             return True
         finally:
             con.close()
@@ -85,10 +87,23 @@ def _evidence(d, scope):
     return False
 
 
+def _fields(text):
+    try:
+        got = json.loads(text or "{}")
+    except ValueError:
+        return {}
+    return got if isinstance(got, dict) else {}
+
+
+def qualified(word, fields):
+    from voyager.analyzers.actions import qualified as q
+    return q(word, fields)
+
+
 def span(stored, current, table):
     """The union of the scopes of every version in (stored, current]; None when any of them is "all", missing or
     unreadable (every investigation, as before)."""
-    out = {"families": set(), "network": False, "unread": False, "gaps": False}
+    out = {"families": set(), "network": False, "unread": False, "legacy": False, "explicit": False}
     for v in range(stored + 1, current + 1):
         scope = table.get(v)
         if not valid(scope):
@@ -96,7 +111,8 @@ def span(stored, current, table):
         out["families"] |= set(scope.get("families", ()))
         out["network"] |= scope.get("network", False)
         out["unread"] |= scope.get("unread", False)
-        out["gaps"] |= scope.get("gaps", False)
+        out["legacy"] |= scope.get("legacy", False)
+        out["explicit"] |= scope.get("explicit", False)
     return out
 
 
@@ -131,11 +147,10 @@ def state(d):
 
 
 def facts(d):
-    """{"families", "unread", "network", "gaps"} of the records the case holds; None when they cannot be known.
-    "gaps": the case holds what its coverage reports as not confirmed or not measured by pull: windows a top-up read
-    again short (an_short, an_gap) or an earlier version's pulls, with no window records."""
+    """{"families", "unread", "network", "legacy"} of the records the case holds; None when they cannot be known.
+    "legacy": the case holds an earlier version's pulls, with no window records (their coverage says so by pull)."""
     d = Path(d)
-    out = {"families": set(), "unread": False, "network": bool(_network_runs(d)), "gaps": False}
+    out = {"families": set(), "unread": False, "network": bool(_network_runs(d)), "legacy": False}
     db = _mapper(d)
     if db is None:
         seeds = (common.read_json(d / "entities" / "case.json", {}) or {}).get("seeds")
@@ -154,9 +169,7 @@ def facts(d):
                 "WHERE f.run = k.run AND f.tag = k.tag AND f.sig = k.sig))").fetchone()[0])
             legacy = ("SELECT 1 FROM run_parsers r WHERE NOT EXISTS (SELECT 1 FROM window_parsers w WHERE w.run = "
                       "r.run)") if "window_parsers" in have else "SELECT 1 FROM run_parsers"
-            out["gaps"] = any(con.execute(f"SELECT EXISTS ({q})").fetchone()[0] for t, q in (
-                ("an_short", "SELECT 1 FROM an_short"), ("an_gap", "SELECT 1 FROM an_gap"), ("run_parsers", legacy))
-                if t in have)
+            out["legacy"] = "run_parsers" in have and bool(con.execute(f"SELECT EXISTS ({legacy})").fetchone()[0])
         finally:
             con.close()
     except sqlite3.Error:
@@ -166,7 +179,35 @@ def facts(d):
 
 def _applies(got, scope):
     return bool(got["families"] & set(scope.get("families", ())) or (got["unread"] and scope.get("unread"))
-                or (got["network"] and scope.get("network")) or (got.get("gaps") and scope.get("gaps")))
+                or (got["network"] and scope.get("network")) or (got.get("legacy") and scope.get("legacy")))
+
+
+def _explicit(d):
+    """Whether the case retains an explicit-credential (4648) record naming its target in its authentication samples
+    (auth_sample: kept before any family reads it, so a record no family tagged as Windows) while a committed window
+    lacks the actions module's current measurement: the Kerberos command coverage of such a case reads differently
+    (R8, #160). Read only when such a window exists; True, False, or None when it cannot be known (which refreshes
+    the report locally and authorizes nothing else)."""
+    db = _mapper(d)
+    if db is None:
+        return False
+    try:
+        from voyager.analyzers.actions import ANALYZER
+        from voyager.analyzers.incident import kerberos
+        con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=1.0)
+        try:
+            have = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            if "auth_sample" not in have or "window_parsers" not in have:
+                return False
+            measured = (f"EXISTS (SELECT 1 FROM an_win a WHERE a.analyzer = 'actions' AND a.run = w.run AND a.n = w.n "
+                        f"AND a.ver >= {int(ANALYZER.selection_version)})") if "an_win" in have else "0"
+            if not con.execute(f"SELECT EXISTS (SELECT 1 FROM window_parsers w WHERE NOT {measured})").fetchone()[0]:
+                return False
+            return any(kerberos.explicit_target(raw) for (raw,) in con.execute("SELECT raw FROM auth_sample"))
+        finally:
+            con.close()
+    except Exception:           # unknown: refreshed locally, never more
+        return None
 
 
 def _typed(name):
@@ -374,7 +415,9 @@ def skips(d, stored, current, table):
         if got is None:
             return False
         if got["families"] & scope["families"] or (got["unread"] and scope["unread"]) \
-                or (got["network"] and scope["network"]) or (got.get("gaps") and scope.get("gaps")):
+                or (got["network"] and scope["network"]) or (got.get("legacy") and scope.get("legacy")):
+            return False
+        if scope.get("explicit") and _explicit(d) is not False:
             return False
         # an archived case is read as usual, never marked
         _write_unfrozen(d, [(mark_path, {"checked": current, "from": stored, "state": fp})])

@@ -125,6 +125,9 @@ def start_job(slug, jid):
             return _queue_rebuild(d, jid)
         if st["status"] in ("running", "waiting") or (st["kind"] == "compact" and st["status"] == "queued"):
             raise RuntimeError("job is already running")
+        if (st.get("meta") or {}).get("topup"):         # every start and resume of a top-up's search (R6)
+            from . import reports as _reports
+            _reports.topup_admit(d, jid)
         if st["kind"] == "compact":
             reason = _busy_reason(d)
             if reason:
@@ -271,12 +274,22 @@ def stop_job(slug, jid, d=None, expect=None):
         except OSError:
             pass
     # cancel the Splunk searches the stopped export had running (they'd otherwise run on until they expire)
-    sids = []
-    st = (job.get("steps") or [{}])[min(job.get("step", 0), max(len(job.get("steps") or [1]) - 1, 0))]
-    for g in st.get("progress", []):
-        for m in glob.glob(g):
-            sids += [w["sid"] for w in (_read(m, {}) or {}).get("windows", [])
-                     if w.get("sid") and w.get("state") in ("running", "downloading")]
+    sids, transport = [], []
+    if (job.get("meta") or {}).get("topup"):
+        # a top-up cancels only its own replays' searches, through the transport it recorded (R5, A1): no record,
+        # no SID or no transport, no cancel
+        from voyager import topup
+        rec = topup.Record(jd / "topup.json") if (jd / "topup.json").is_file() else None
+        tr = (rec.data.get("transport") or {}) if rec is not None else {}
+        if rec is not None and tr.get("base"):
+            sids = rec.sids()
+            transport = [x for k in ("base", "locale") if tr.get(k) for x in (f"--{k}", str(tr[k]))]
+    else:
+        st = (job.get("steps") or [{}])[min(job.get("step", 0), max(len(job.get("steps") or [1]) - 1, 0))]
+        for g in st.get("progress", []):
+            for m in glob.glob(g):
+                sids += [w["sid"] for w in (_read(m, {}) or {}).get("windows", [])
+                         if w.get("sid") and w.get("state") in ("running", "downloading")]
     if sids:
         kw = {"cwd": str(ROOT), "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
         if os.name == "nt":
@@ -285,8 +298,8 @@ def stop_job(slug, jid, d=None, expect=None):
             kw["start_new_session"] = True
         with open(jd / "log.txt", "ab") as log:
             kw["stdout"] = kw["stderr"] = log
-            subprocess.Popen([sys.executable, "-m", "voyager.splunk_export", "delete", *sids, "--verify-minutes", "2"],
-                             **kw)
+            subprocess.Popen([sys.executable, "-m", "voyager.splunk_export", *transport, "delete", *sids,
+                              "--verify-minutes", "2"], **kw)
         logger.info(f"stop {jid}: cancelling {len(sids)} Splunk search(es)")
     if survivors:
         raise RuntimeError(f"Stop sent, but {len(survivors)} process(es) of the job have not exited yet; it shows "
@@ -359,8 +372,13 @@ def _ended(jd):
     return "stopped" if stop else "interrupted"
 
 
-def _progress(job):
-    """Windows done / total across the exporter manifests of the current step."""
+def _progress(job, jd=None):
+    """Windows done / total across the exporter manifests of the current step. A top-up's search step: windows
+    exported and units read, from its own record only (R5)."""
+    if (job.get("meta") or {}).get("topup") and not job.get("step") and jd is not None:
+        from voyager import topup
+        done, total = topup.Record(Path(jd) / "topup.json").progress()
+        return {"done": done, "total": total} if total else None
     st = job["steps"][min(job.get("step", 0), len(job["steps"]) - 1)] if job.get("steps") else {}
     done = total = 0
     since = (job.get("step_started") or 0) - 2
@@ -436,7 +454,7 @@ def job_status(d, jid, tail=40, *, record=None):
             out["waiting_reason"] = f"Waiting for result access: {rebuild.UNKNOWN_HOLDER}"
         else:
             out["waiting_reason"] = "Waiting to check investigation result access"
-    out["progress"] = _progress(job) if job.get("status") in ("running", "interrupted", "stopped") else None
+    out["progress"] = _progress(job, jd) if job.get("status") in ("running", "interrupted", "stopped") else None
     running = job.get("status") == "running"
     # the keep-alive warning is for jobs with a Splunk search still to run (this step or a later one)
     out["needs_session"] = running and any(_searches_splunk(s.get("argv")) for s in steps[out["step"]:])

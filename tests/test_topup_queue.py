@@ -90,21 +90,18 @@ def test_an_interrupted_top_up_resumes_and_a_stopped_one_stays_paused(root):
         start.assert_called_once_with("case-a", jid)
 
 
-def test_the_badge_says_updating_and_counts_windows_cut_short(root):
+def test_the_badge_says_updating_and_counts_what_is_left_by_kind(root):
+    """R7: the badge names what is left by kind (windows, earlier-version pulls, pulls not updated with their
+    reasons, records not read, failures); no per-window "short" count is left of round 2."""
     d = case(root, "case-a")
     jid = reports.queue_topup(d)
-    import sqlite3
-    con = sqlite3.connect(d / "entities" / "mapper.db")
-    with con:
-        con.execute("CREATE TABLE an_short(analyzer TEXT, run TEXT, n INTEGER, held INTEGER, got INTEGER)")
-        con.execute("INSERT INTO an_short VALUES ('typed_t', 'groups/g1/raw/a', 1, 5, 3)")
-        con.execute("CREATE TABLE an_gap(analyzer TEXT, run TEXT, n INTEGER, kind TEXT, held INTEGER, got INTEGER)")
-        con.executemany("INSERT INTO an_gap VALUES ('typed_t', 'groups/g1/raw/a', ?, 'short', 5, 3)", [(1,), (2,)])
-    con.close()
     st = reports._rebuild_status(d)
-    assert (st["topup"], st["job"], st["module"], st["short"]) == (True, jid, "the example module", 2)
+    assert (st["topup"], st["job"], st["module"]) == (True, jid, "the example module") and "short" not in st
     js = (Path(__file__).parent.parent / "app" / "static" / "js" / "workbench.js").read_text(encoding="utf-8")
     assert "Updating for ${rbd.module}" in js
+    for kind in ("windows:", "pulls:", "not_updated:", "unread:", "failed:"):
+        assert kind in js
+    assert "short:" not in js and "multiplicity:" not in js and "rbd.short" not in js
     assert "aged out" not in js and "retention" not in js     # #149: the cause is not known
 
 
@@ -152,13 +149,16 @@ def test_gaps_alone_settle_partial_with_their_kinds(root):
     """#149: a top-up that read every window but could not confirm all it held (fewer records, observations not
     found again, a failure, an earlier version's pulls) is never "done"."""
     from voyager import topup
-    for left in ({"short": 1}, {"multiplicity": 2}, {"failed": 1}, {"pulls": 1}):
+    why = {"1 observation(s) held were not found again": 1}
+    for left in ({"not_updated": 1}, {"unread": 2}, {"failed": 1}, {"pulls": 1}):
         d = case(root, "case-" + next(iter(left)))
         jid = reports.queue_topup(d)
         _finish(d, jid)
-        with mock.patch.object(topup, "left", return_value=dict({"windows": 0}, **left)):
+        with mock.patch.object(topup, "left", return_value=dict({"windows": 0}, **left)), \
+                mock.patch.object(topup, "reasons", return_value=why if "not_updated" in left else {}):
             st = reports._rebuild_status(d)
         assert (st["state"], st["count"], st["left"]) == ("partial", 0, left)
+        assert st.get("reasons") == (why if "not_updated" in left else None)
         wb.jobs._spawn.reset_mock()
 
 
@@ -347,3 +347,165 @@ def test_two_refreshes_at_once_start_one_top_up(root, monkeypatch):
     for t in ts:
         t.join(5)
     assert sorted(map(bool, got)) == [False, True] and wb.jobs._spawn.call_count == 1
+
+
+# ---------------------------------------------------------------- round 3: R5 (A1), R6 (A2, A3), R7 (A3)
+def _record(d, jid):
+    from voyager import topup
+    return topup.Record(d / "jobs" / jid / "topup.json")
+
+
+def _replay(d, sid, state="running"):
+    """A replay of a pull with one window of the given state (its manifest under <pull>/.topup/<key>)."""
+    rd = d / "entities" / "groups" / "g1" / "raw" / "a" / ".topup" / "k1"
+    rd.mkdir(parents=True, exist_ok=True)
+    jobrun.write(rd / "manifest.json", {"windows": [{"n": 1, "state": state, "sid": sid},
+                                                    {"n": 2, "state": "pending", "sid": None}]})
+    return rd
+
+
+def test_the_job_holds_its_record_and_shows_its_own_progress(root):
+    """R5: the job's record (replays, units, transport) is its own; progress counts windows exported and units
+    read from it, never the ordinary export manifests."""
+    d = case(root, "case-a")
+    jid = reports.queue_topup(d)
+    job = jobrun.read(d / "jobs" / jid / "job.json")
+    argv = job["steps"][0]["argv"]
+    assert argv[argv.index("--record") + 1] == str(d / "jobs" / jid / "topup.json")
+    assert job["steps"][0]["progress"] == []
+    assert _record(d, jid).data["transport"] == {"base": "https://splunk.example:8089"}
+    ordinary = d / "entities" / "groups" / "g1" / "raw" / "a"
+    ordinary.mkdir(parents=True)
+    jobrun.write(ordinary / "manifest.json", {"windows": [{"n": 1, "state": "done"}] * 9})
+    rec = _record(d, jid)
+    rec.plan({"groups/g1/raw/a": ["typed_t"]}, {"groups/g1/raw/a": [1, 2]})
+    rd = _replay(d, "replay-1")
+    rec.pull("groups/g1/raw/a", rd)
+    (rd / "r2-w1.jsonl").write_text("{}\n")
+    _interrupt(d, jid)
+    assert wb.jobs.job_status(d, jid, tail=0)["progress"] == {"done": 1, "total": 3}
+    (rd / "r1-w2.jsonl").write_text("{}\n")
+    rec.exported("groups/g1/raw/a")
+    rec.unit("groups/g1/raw/a", "typed_t", "committed")
+    assert wb.jobs.job_status(d, jid, tail=0)["progress"] == {"done": 3, "total": 3}
+
+
+def test_stop_cancels_only_the_jobs_own_replay_searches_on_its_transport(root):
+    """R5 (A1): Stop cancels the live SIDs of the job's own replays, through the transport it recorded; an ordinary
+    pull's search is never touched; no SID (or no record) means no cancel."""
+    d = case(root, "case-a")
+    jid = reports.queue_topup(d)
+    ordinary = d / "entities" / "groups" / "g1" / "raw" / "a"
+    ordinary.mkdir(parents=True)
+    jobrun.write(ordinary / "manifest.json", {"windows": [{"n": 1, "state": "running", "sid": "ordinary-1"}]})
+    jd = d / "jobs" / jid
+    jobrun.write(jd / "job.json", {**jobrun.read(jd / "job.json"),
+                                   "steps": [dict(jobrun.read(jd / "job.json")["steps"][0],
+                                                  progress=[str(ordinary / "manifest.json")]),
+                                             jobrun.read(jd / "job.json")["steps"][1]]})
+    with mock.patch.object(wb.jobs.subprocess, "Popen") as popen:
+        wb.jobs.stop_job("case-a", jid)                                   # a record without replays
+    assert not popen.called
+    rec = _record(d, jid)
+    rec.plan({"groups/g1/raw/a": ["typed_t"]}, {"groups/g1/raw/a": [1, 2]})
+    rec.pull("groups/g1/raw/a", _replay(d, "replay-1"))
+    jobrun.write(jd / "job.json", {**jobrun.read(jd / "job.json"), "status": "queued", "pid": None})
+    with mock.patch.object(wb.jobs.subprocess, "Popen") as popen:
+        wb.jobs.stop_job("case-a", jid)
+    (argv,), _ = popen.call_args
+    assert argv[argv.index("delete") + 1:] == ["replay-1", "--verify-minutes", "2"]
+    assert argv[argv.index("--base") + 1] == "https://splunk.example:8089" and "ordinary-1" not in argv
+    assert argv.index("--base") < argv.index("delete")
+
+
+def test_an_endpoint_keeps_its_port_and_path_case():
+    """R6 (A2): scheme and host compare case-insensitively; port and path case stay."""
+    e = reports._endpoint
+    assert e("HTTPS://Splunk.Example:8089/Splunk/") == e("https://splunk.example:8089/Splunk")
+    assert e("https://splunk.example:8089/Splunk") != e("https://splunk.example:8089/splunk")
+    assert e("https://splunk.example:8089") != e("https://splunk.example")
+
+
+def test_a_resume_is_admitted_like_a_start(root, monkeypatch):
+    """R6 (A2, A3): a resume searches only under the same instance and argv, while the module still has positive
+    facts; otherwise it is paused with the reason and nothing is spawned. A report-only continuation needs none."""
+    from voyager import voyager_settings
+    d = case(root, "case-a")
+    jid = reports.queue_topup(d)
+    _interrupt(d, jid)
+    wb.jobs._spawn.reset_mock()
+    monkeypatch.setattr(reports, "_topup_transport", _TRANSPORT)
+    _bound(d, "lab")
+    _searched(d, LAB["base"])
+    with mock.patch.object(voyager_settings, "load", return_value=_settings({**LAB, "base": "https://moved.example"})):
+        with pytest.raises(RuntimeError, match="paused"):
+            wb.jobs.start_job("case-a", jid)
+    assert not wb.jobs._spawn.called
+    assert "elsewhere" in report_scope.rebuilds(d)[str(V)]["refused"]
+    with mock.patch.object(voyager_settings, "load", return_value=_settings({**LAB, "locale": "de-DE"})):
+        with pytest.raises(RuntimeError, match="paused"):                 # same instance, other argv
+            wb.jobs.start_job("case-a", jid)
+    monkeypatch.setattr(reports, "_topup_transport", lambda d: ["--base", "https://splunk.example:8089"])
+    monkeypatch.setattr(report_scope, "_unmeasured", lambda d, a: False)
+    with pytest.raises(RuntimeError, match="paused"):                     # nothing positive left to read
+        wb.jobs.start_job("case-a", jid)
+    assert not wb.jobs._spawn.called
+    jobrun.write(d / "jobs" / jid / "job.json", {**jobrun.read(d / "jobs" / jid / "job.json"), "step": 1})
+    monkeypatch.setattr(reports, "_topup_transport", _TRANSPORT)
+    assert wb.jobs.start_job("case-a", jid) == jid                         # the report only: no search
+    assert wb.jobs._spawn.called
+
+
+def test_a_resume_waits_while_another_cases_top_up_is_active(root):
+    a, b = case(root, "case-a"), case(root, "case-b")
+    jid = reports.queue_topup(a)
+    _interrupt(a, jid)
+    assert reports.queue_topup(b)
+    with pytest.raises(RuntimeError, match="paused"):
+        wb.jobs.start_job("case-a", jid)
+
+
+V2 = V + 1
+SCOPE_T2 = {V2: {"families": {"windows"}, "rebuild": True, "analyzer": "typed_2", "module": "the second module"}}
+
+
+def _two(root):
+    d = case(root, "case-a")
+    report_scope.record_rebuild(d, V2, None, "needed")
+    return d
+
+
+def test_a_module_dropping_out_is_replanned_on_resume(root, monkeypatch):
+    """R6: no stale combined argv: a resume searches for the modules still wanted only."""
+    with mock.patch.dict(incident.REPORT_SCOPE, SCOPE_T2), \
+            mock.patch.object(analyzers, "installed", return_value={"typed_t": Typed(), "typed_2": Typed("typed_2")}):
+        d = _two(root)
+        jid = reports.queue_topup(d)
+        argv = jobrun.read(d / "jobs" / jid / "job.json")["steps"][0]["argv"]
+        assert argv[argv.index("--analyzers") + 1] == "typed_2,typed_t"
+        _interrupt(d, jid)
+        monkeypatch.setattr(report_scope, "_unmeasured", lambda d, a: a.name == "typed_t")
+        assert wb.jobs.start_job("case-a", jid) == jid
+    argv = jobrun.read(d / "jobs" / jid / "job.json")["steps"][0]["argv"]
+    assert argv[argv.index("--analyzers") + 1] == "typed_t"
+
+
+def test_each_version_settles_on_its_own(root):
+    """R7 (A3): one job for two versions: the one with nothing left is done, the other partial; neither is queued
+    again nor overwritten."""
+    from voyager import topup
+    with mock.patch.dict(incident.REPORT_SCOPE, SCOPE_T2), \
+            mock.patch.object(analyzers, "installed", return_value={"typed_t": Typed(), "typed_2": Typed("typed_2")}):
+        d = _two(root)
+        jid = reports.queue_topup(d)
+        _finish(d, jid)
+        left = {"typed_t": {"windows": 0, "pulls": 0}, "typed_2": {"windows": 2, "pulls": 0}}
+        with mock.patch.object(topup, "left", side_effect=lambda ed, names: left[names[0]]) as got:
+            reports._rebuild_status(d)
+            assert sorted(c.args[1] for c in got.call_args_list) == [["typed_2"], ["typed_t"]]
+            assert reports.queue_topup(d) is None
+            reports._rebuild_status(d)
+    rec = report_scope.rebuilds(d)
+    assert rec[str(V)] == {"version": V, "job": jid, "state": "done"}
+    assert (rec[str(V2)]["state"], rec[str(V2)]["left"]) == ("partial", {"windows": 2})
+    assert wb.jobs._spawn.call_count == 1

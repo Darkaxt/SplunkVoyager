@@ -551,14 +551,13 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
             const txt = document.createElement('span');
             const running = ['queued', 'running', 'waiting'].includes(rbd.state);
             // the automatic top-up of a new module: nothing to start or confirm; Jobs pauses and resumes it
-            const short = rbd.short ? ` ${rbd.short} window(s) returned fewer records than they held; what was held is kept.` : '';
             // a finished top-up that could not read or confirm everything (#149): what is left, by kind, described
             // and never prescribed; the owner's Rebuild stays offered beside it
             const GAP = {
               windows: (n) => `${n} window(s) not read for it`,
               pulls: (n) => `${n} pull(s) from an earlier version not read for it`,
-              short: (n) => `${n} window(s) returned fewer records than they held`,
-              multiplicity: (n) => `${n} window(s) did not return every observation they held`,
+              not_updated: (n) => `${n} pull(s) not updated (${Object.keys(rbd.reasons || {}).join('; ') || 'reason not recorded'})`,
+              unread: (n) => `${n} record(s) it could not read`,
               failed: (n) => `it failed while reading ${n} pull(s)`,
             };
             const gaps = Object.entries(rbd.left || {}).filter(([k, n]) => n && GAP[k]).map(([k, n]) => GAP[k](n));
@@ -569,7 +568,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
               : rbd.topup
               ? (running
                 ? `Updating for ${rbd.module}. The current report stays until the update finishes.`
-                : `The update for ${rbd.module} is paused (${rbd.error || rbd.state}); resume it in Jobs. The current report is kept.`) + short
+                : `The update for ${rbd.module} is paused (${rbd.error || rbd.state}); resume it in Jobs. The current report is kept.`)
               : running
               ? `Rebuilding for ${rbd.module}. The current report stays until the rebuild finishes. `
               : (rbd.state && rbd.state !== 'done')

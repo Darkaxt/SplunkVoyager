@@ -146,42 +146,78 @@ class ScopedRegeneration(unittest.TestCase):
         self.version(90, {89: {"families": {"unix"}}, 90: {"families": {"unix"}, "unread": True}})
         self.assertEqual(self.background(), ["case-windows"])
 
-    def test_version_97_regenerates_windows_cases_and_cases_with_gaps_only(self):
-        """The top-up's wording: Kerberos commands (Windows records) and the coverage reasons of a case holding
-        windows read again short (an_short, an_gap) or an earlier version's pulls (run_parsers with no window
-        records); any other case keeps its report."""
-        def sql(d, *qs):
-            with closing(sqlite3.connect(d / "entities" / "mapper.db")) as con, con:
-                for q in qs:
-                    con.execute(q)
+    EXPLICIT = ('EventCode=4648 Computer="ws01.example" SubjectUserName="alice" TargetUserName="bob" '
+                'TargetServerName="app02.example" ProcessName="C:\\Windows\\System32\\runas.exe"')
+
+    @staticmethod
+    def sql(d, *qs):
+        with closing(sqlite3.connect(d / "entities" / "mapper.db")) as con, con:
+            for q in qs:
+                con.execute(*q) if isinstance(q, tuple) else con.execute(q)
+
+    def sampled(self, d, *raws, ver=None):
+        """auth_sample rows as the auth store keeps them (any record, before a parser is chosen), and the actions
+        module's measurement of the case's window (None: never measured)."""
+        self.sql(d, "CREATE TABLE IF NOT EXISTS auth_sample (run TEXT, st TEXT, kind TEXT, shape TEXT, host TEXT, "
+                    "t TEXT, raw TEXT)",
+                 "CREATE TABLE IF NOT EXISTS an_win (analyzer TEXT, run TEXT, n INTEGER, ver INTEGER)",
+                 *[("INSERT INTO auth_sample VALUES ('r1', 'corp:sec', 'other', ?, 'h1.example', '0', ?)",
+                    (f"s{i}", raw)) for i, raw in enumerate(raws)],
+                 *([("INSERT INTO an_win VALUES ('actions', 'r1', 1, ?)", (ver,))] if ver is not None else []))
+        return d
+
+    def test_version_97_regenerates_windows_cases_legacy_pulls_and_retained_explicit_events_only(self):
+        """R8 (#160, A7): the top-up's wording reaches the Kerberos command coverage (Windows records, and a
+        retained explicit-credential (4648) sample the families never tagged, while the actions module has not
+        measured a committed window under its current selection) and the coverage reasons of an earlier version's
+        pulls (run_parsers with no window records). A Unix/HTTP case whose samples hold other records keeps its
+        report."""
+        import base64
         make_case(self.root, "case-windows", ["windows"], stored=96)
         make_case(self.root, "case-plain", ["mail"], stored=96)
-        sql(make_case(self.root, "case-short", ["mail"], stored=96),
-            "CREATE TABLE an_short (analyzer TEXT, run TEXT, n INTEGER, held INTEGER, got INTEGER)",
-            "INSERT INTO an_short VALUES ('typed_t', 'r1', 1, 5, 3)")
-        sql(make_case(self.root, "case-gap", ["mail"], stored=96),
-            "CREATE TABLE an_gap (analyzer TEXT, run TEXT, n INTEGER, kind TEXT, held INTEGER, got INTEGER)",
-            "INSERT INTO an_gap VALUES ('typed_t', 'r1', 0, 'failed', NULL, NULL)")
-        sql(make_case(self.root, "case-legacy", ["mail"], stored=96),
-            "CREATE TABLE run_parsers (run TEXT, versions TEXT, recorded_at REAL)",
-            "INSERT INTO run_parsers VALUES ('r0', '{}', 0)")
-        sql(make_case(self.root, "case-measured", ["mail"], stored=96),
-            "CREATE TABLE run_parsers (run TEXT, versions TEXT, recorded_at REAL)",
-            "INSERT INTO run_parsers VALUES ('r1', '{}', 0)",                     # its windows are recorded
-            "CREATE TABLE an_short (analyzer TEXT, run TEXT, n INTEGER, held INTEGER, got INTEGER)",
-            "CREATE TABLE an_gap (analyzer TEXT, run TEXT, n INTEGER, kind TEXT, held INTEGER, got INTEGER)")
+        self.sampled(make_case(self.root, "case-explicit", ["mail"], stored=96), self.EXPLICIT, ver=1)
+        self.sampled(make_case(self.root, "case-explicit-unmeasured", ["mail"], stored=96), self.EXPLICIT)
+        self.sampled(make_case(self.root, "case-explicit-encoded", ["mail"], stored=96),
+                     "base64:" + base64.b64encode(self.EXPLICIT.encode()).decode("ascii"), ver=1)
+        self.sampled(make_case(self.root, "case-explicit-measured", ["mail"], stored=96), self.EXPLICIT, ver=2)
+        self.sampled(make_case(self.root, "case-unix-http", ["unix", "http"], stored=96),
+                     "Failed password for invalid user admin from 192.0.2.10 port 22 ssh2",
+                     '192.0.2.11 - - [01/Dec/2026:00:00:00 +0000] "GET /login HTTP/1.1" 401 12')
+        self.sql(make_case(self.root, "case-legacy", ["mail"], stored=96),
+                 "CREATE TABLE run_parsers (run TEXT, versions TEXT, recorded_at REAL)",
+                 "INSERT INTO run_parsers VALUES ('r0', '{}', 0)")
+        self.sql(make_case(self.root, "case-measured", ["mail"], stored=96),
+                 "CREATE TABLE run_parsers (run TEXT, versions TEXT, recorded_at REAL)",
+                 "INSERT INTO run_parsers VALUES ('r1', '{}', 0)")                  # its windows are recorded
         self.version(97, {97: SCOPE[97]})
-        self.assertEqual(self.background(), ["case-gap", "case-legacy", "case-short", "case-windows"])
-        self.assertEqual(self.opened("case-plain"), ([], True))
-        self.assertEqual(self.opened("case-measured"), ([], True))
+        self.assertEqual(self.background(), ["case-explicit", "case-explicit-encoded", "case-explicit-unmeasured",
+                                             "case-legacy", "case-windows"])
+        for slug in ("case-plain", "case-unix-http", "case-explicit-measured", "case-measured"):
+            self.assertEqual(self.opened(slug), ([], True), slug)
 
-    def test_the_gaps_fact_and_its_span(self):
+    def test_the_explicit_fallback_is_read_only_when_needed_and_unknown_refreshes(self):
+        """R8: the sample is read only when a committed window lacks the current actions measurement; a sample
+        that cannot be read refreshes locally (it never authorizes a search: no rebuild key)."""
+        d = self.sampled(make_case(self.root, "case-x", ["mail"], stored=96), "plain text", ver=2)
+        with mock.patch("voyager.analyzers.incident.kerberos.explicit_target") as seen:
+            self.assertFalse(report_scope._explicit(d))
+        self.assertFalse(seen.called)
+        self.sql(d, "UPDATE an_win SET ver = 1")
+        with mock.patch("voyager.analyzers.incident.kerberos.explicit_target", side_effect=ValueError("bad")):
+            self.assertIsNone(report_scope._explicit(d))
+        self.assertFalse(report_scope._explicit(d))
+        self.assertNotIn("rebuild", SCOPE[97])
+
+    def test_the_legacy_and_explicit_facts_and_their_span(self):
         self.assertEqual(VERSION, 97)
         self.assertEqual(report_scope.span(96, 97, SCOPE),
-                         {"families": {"windows"}, "network": False, "unread": False, "gaps": True})
-        self.assertTrue(report_scope.valid({"gaps": True}))
-        self.assertFalse(report_scope.valid({"gaps": "yes"}))
-        self.assertFalse(report_scope.facts(make_case(self.root, "case-none", ["mail"]))["gaps"])
+                         {"families": {"windows"}, "network": False, "unread": False, "legacy": True,
+                          "explicit": True})
+        self.assertTrue(report_scope.valid({"legacy": True}))
+        self.assertTrue(report_scope.valid({"explicit": True}))
+        self.assertFalse(report_scope.valid({"legacy": "yes"}))
+        self.assertFalse(report_scope.valid({"gaps": True}))
+        self.assertFalse(report_scope.facts(make_case(self.root, "case-none", ["mail"]))["legacy"])
 
     def test_a_skipped_case_is_not_evaluated_again_on_the_next_start_or_open(self):
         make_case(self.root, "case-windows", ["windows"])
@@ -337,7 +373,7 @@ class RebuildBadge(unittest.TestCase):
             self.assertEqual(self.background(), ["case-unix", "case-windows"])    # 90 is "all"
             self.opened("case-windows")
         want = {"version": 91, "module": "Kerberos commands", "job": None, "state": None, "error": None,
-                "topup": False, "short": 0}
+                "topup": False}
         self.assertEqual(self.status("case-windows"), want)
         self.assertIsNone(self.status("case-unix"))
         self.assertFalse(any(p.name.startswith("rebuild") for p in (d / "jobs").iterdir()) if (d / "jobs").is_dir()
@@ -354,7 +390,7 @@ class RebuildBadge(unittest.TestCase):
         (cut / "entities" / "incident_report.html").write_text(_report(88)[:120], encoding="utf-8")
         self.assertEqual(self.background(), ["case-cut", "case-gone"])
         want = {"version": 91, "module": "Kerberos commands", "job": None, "state": None, "error": None,
-                "topup": False, "short": 0}
+                "topup": False}
         for slug in ("case-gone", "case-cut"):
             (self.root / slug / "entities" / "incident_report.html").write_text(_report(91), encoding="utf-8")
             self.assertEqual(self.status(slug), want, slug)
@@ -600,6 +636,11 @@ class ActionsTopUpRegistration(unittest.TestCase):
         self.assertEqual(self.due(self.case("sysmon", 1, action="1", fields='{"channel": "sysmon"}')), 91)
         self.assertIsNone(self.due(self.case("logons", 1, action="4624")))
         self.assertIsNone(self.due(self.case("other-1", 1, action="1", fields='{"channel": "system"}')))
+        # A3 (#152): the provider word only in another field (a host, a command) is not the provider
+        self.assertIsNone(self.due(self.case("sysmon-host", 1, action="1",
+                                             fields='{"computer": "sysmon01.example", "channel": "system"}')))
+        self.assertEqual(self.due(self.case("sysmon-provider", 1, action="1",
+                                            fields='{"provider": "Microsoft-Windows-Sysmon"}')), 91)
         self.assertIsNone(self.due(self.case("mail", 1, fam="mail")))
         self.assertIsNone(self.due(self.case("unknown", 1, kind_fam=False)))     # unknown facts authorize nothing
         unread = self.case("unread-only", 1, fam="mail")
@@ -610,7 +651,8 @@ class ActionsTopUpRegistration(unittest.TestCase):
     def test_local_regeneration_is_unchanged(self):
         d = self.case("logons", 1, action="4624")
         self.assertEqual(report_scope.span(90, 91, incident.REPORT_SCOPE),
-                         {"families": {"windows"}, "network": False, "unread": True, "gaps": False})
+                         {"families": {"windows"}, "network": False, "unread": True, "legacy": False,
+                          "explicit": False})
         self.assertTrue(report_scope._applies(report_scope.facts(d), incident.REPORT_SCOPE[91]))
 
 

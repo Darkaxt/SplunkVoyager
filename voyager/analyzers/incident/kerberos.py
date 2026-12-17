@@ -270,6 +270,27 @@ def failed_result(exc=None, *, reason="") -> dict:
     }
 
 
+def _record_view(raw):
+    """The record as the analysis reads it: a whole record stored URL- or Base64-encoded is read as the record it
+    wraps, once with its plain form."""
+    from voyager.families import base as _fam_base
+    raw_s = str(raw or "")
+    if raw_s and _fam_base.may_decode(raw_s):
+        for view in _fam_base.shared_views(raw_s):
+            if _EVENT_HINT.search(view) or _LAUNCH_HINT.search(view):
+                return view
+    return raw_s
+
+
+def explicit_target(raw):
+    """Whether a record is an explicit-credential (4648) event naming its target, read as the analysis reads it."""
+    s = _record_view(raw)
+    if "4648" not in s:
+        return False
+    f = extract_fields(s)
+    return f["event_id"] == "4648" and bool(f["target_server"])
+
+
 def _iter_sources(ed, out_eps, errors=None):
     has_compacted = False
     if ed is not None:
@@ -699,13 +720,12 @@ def _launch_coverage(ed, read_failed=False):
         legacy = "ver" not in {r[1] for r in cols}
         measured = "0" if legacy else ("EXISTS (SELECT 1 FROM an_win a WHERE a.analyzer = 'actions' AND a.run = w.run "
                                        f"AND a.n = w.n AND a.ver = {int(ANALYZER.selection_version)})")
-        windows = _rows(con, f"SELECT w.earliest, w.latest, w.run, {measured}, w.n FROM pull_window w WHERE "
-                             "w.earliest IS NOT NULL AND w.latest IS NOT NULL")
+        windows = _rows(con, f"SELECT w.earliest, w.latest, w.run, {measured} FROM pull_window w WHERE w.earliest IS "
+                             "NOT NULL AND w.latest IS NOT NULL")
         incomplete = [] if legacy else _rows(con, "SELECT DISTINCT run FROM an_cov WHERE analyzer = 'actions' AND view "
                                                   "IN ('failed', 'error', 'oversized') AND n > 0")
-        # what a top-up read again without confirming what was held, or a pull it failed in (n = 0) (#149)
-        gaps = [] if legacy or ("an_gap",) not in tables else _rows(
-            con, "SELECT run, n FROM an_gap WHERE analyzer = 'actions'")
+        # a pull a top-up could not update (#149, R4): incomplete by run, whatever its window stamps say
+        gaps = [] if ("an_gap",) not in tables else _rows(con, "SELECT run FROM an_gap WHERE analyzer = 'actions'")
     except sqlite3.Error:
         windows = None
     finally:
@@ -713,10 +733,9 @@ def _launch_coverage(ed, read_failed=False):
     if windows is None:
         return _Coverage(broken=True, store=True)
     every = read_failed or incomplete is None or gaps is None
-    bad = {r for (r,) in incomplete or ()}
-    gap = {(r, int(n)) for r, n in gaps or ()}
-    return _Coverage([(float(a), float(b), every or r in bad or (r, int(n)) in gap or (r, 0) in gap,
-                       not every and r not in bad and not m) for a, b, r, m, n in windows], store=True)
+    bad = {r for (r,) in incomplete or ()} | {r for (r,) in gaps or ()}
+    return _Coverage([(float(a), float(b), every or r in bad, not every and r not in bad and not m)
+                      for a, b, r, m in windows], store=True)
 
 
 def _same_source(src):
@@ -807,7 +826,6 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
     """Stream all eligible auth telemetry in bounded memory with explicit coverage accounting."""
     from voyager.analyzers.incident import coverage, evidence
     from voyager.analyzers.incident.win_match import _norm_host, _norm_pid
-    from voyager.families import base as _fam_base
     stats = _empty_stats()
     target_rows_by_id = []
     encryption = defaultdict(lambda: Counter())
@@ -849,13 +867,8 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
             else:
                 src, t, host, raw, ep_id = item
                 src_flag = 0
-            raw_s = orig = str(raw or "")
-            if raw_s and _fam_base.may_decode(raw_s):
-                # a whole record stored URL- or Base64-encoded is read as the record it wraps, once with its plain form
-                for view in _fam_base.shared_views(raw_s):
-                    if _EVENT_HINT.search(view) or _LAUNCH_HINT.search(view):
-                        raw_s = view
-                        break
+            orig = str(raw or "")
+            raw_s = _record_view(orig)
             if not raw_s or not (_EVENT_HINT.search(raw_s) or _LAUNCH_HINT.search(raw_s)):
                 continue
             try:
