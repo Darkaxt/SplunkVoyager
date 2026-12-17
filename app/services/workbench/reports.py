@@ -255,7 +255,8 @@ def _wanted(d, r):
         return False
     try:
         got = report_scope.facts(d)
-        return got is not None and report_scope._applies(got, scope) and report_scope._unmeasured(d, a) is True
+        return got is not None and report_scope._applies(got, scope) and report_scope._evidence(d, scope) is True \
+            and report_scope._unmeasured(d, a) is True
     except (OSError, ValueError, TypeError, sqlite3.Error):
         return False
 

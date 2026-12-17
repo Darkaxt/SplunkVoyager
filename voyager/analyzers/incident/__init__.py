@@ -82,8 +82,12 @@ REPORT_VERSION = 96                       # publish command evidence gaps with t
 REPORT_SCOPE = {
     89: "all",                            # the Linux analyzer, and the shared command masking (every family)
     90: "all",                            # a wrapped record of any family shown as the record it wraps
-    # Kerberos targets show their command: Windows records, and bare-Base64-wrapped ones (stored with no family)
-    91: {"families": {"windows"}, "unread": True},
+    # Kerberos targets show their command: Windows records, and bare-Base64-wrapped ones (stored with no family).
+    # Its process launches are kept at pull time (the actions module, selection 2): a case holding launch evidence
+    # whose windows were read under an older selection gets them read again for that module (the top-up); the
+    # report-only scope above is unchanged by these keys
+    91: {"families": {"windows"}, "unread": True, "rebuild": True, "analyzer": "actions",
+         "module": "the process launches kept for Kerberos commands", "evidence": {"windows": {"4688": "", "1": "sysmon"}}},
     # the scenario is the key entities' chain (key matching, the narrative), windows told in their time order and a
     # shared entity told as shared: the opening and the episode wording of every case
     92: "all",

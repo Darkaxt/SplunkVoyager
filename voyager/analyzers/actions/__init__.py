@@ -16,6 +16,10 @@ were not kept, so a case needs a rebuild of its investigation (a REPORT_SCOPE en
 new reading of what is kept only needs the report regenerated. Authentication events are kept whole by the auth
 store and unix actions by the linux module; they are not copied here."""
 
+LAUNCHES = {"windows": {"4688": "", "1": "sysmon"}}
+"""The process launches among them (SUPPORTED's shape): the evidence a case must hold for its windows to be read again
+for this module (REPORT_SCOPE 91 "evidence"); ends alone have nothing to close."""
+
 # the canonical fields kept per action: the ones that name its host, process, session and account (measured: about
 # 370 bytes per kept launch with the store's indexes; the action and family are said once, not as fields again)
 _LAUNCH = ("computer", "subject_account", "subject_logon_id", "target_logon_id", "process", "command_line")

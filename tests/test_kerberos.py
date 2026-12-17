@@ -697,7 +697,7 @@ class ExplicitTargetCommandTest(unittest.TestCase):
 
 
 NO_MATCH = "no matching launch in the pulled data"
-REBUILD = "command evidence needs a rebuild of this investigation"
+REBUILD = "command evidence: part of this time was pulled before process launches were kept"
 NO_COVERAGE = "no process-launch coverage for this host and time in the collected data"
 INCOMPLETE = "the collected data for this time could not all be read"
 ENDED = "the process with this ID had ended before this event and no later launch is in the pulled data"
@@ -707,7 +707,7 @@ QUALIFIED = "process launch; not confirmed: "
 class LaunchProjectionTest(unittest.TestCase):
     """v91: the process launches an explicit-credential target's command comes from are kept at pull time (host,
     process ID, logon session, time, masked command, source, record), before the graph keeps only examples; a pull
-    made before that says its command evidence needs a rebuild."""
+    made before that says its command evidence was pulled before launches were kept."""
 
     def pull(self, records, wrap=lambda s: s, windows=((-60, 600),)):
         """One pull of the records, in the given windows (offsets from t0); each record goes in the first window
@@ -915,8 +915,8 @@ class LaunchProjectionTest(unittest.TestCase):
                  "DELETE FROM an_win WHERE analyzer = 'actions' AND n = 2")
         r = analyze_kerberos(ed)["explicit_targets"][0]
         self.assertEqual([(c["command"], c["how"]) for c in r["commands"]],
-                         [("runas /user:bob a.exe", QUALIFIED + "the data between the launch and this event needs "
-                                                    "a rebuild of this investigation")])
+                         [("runas /user:bob a.exe", QUALIFIED + "part of the time between the launch and this event was "
+                                                    "pulled before process launches were kept")])
         ed, _ = self.pull([E.launch(10, "runas /user:bob a.exe"), E.explicit(30)], windows=((-60, 16), (25, 600)))
         self.assertEqual([c["how"] for c in analyze_kerberos(ed)["explicit_targets"][0]["commands"]],
                          [QUALIFIED + "part of the time between the launch and this event has no process-launch "

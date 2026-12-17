@@ -513,6 +513,67 @@ class RebuildFromAnalyzerEvidence(unittest.TestCase):
         self.assertEqual(self.flagged(d), ["91"])
 
 
+class ActionsTopUpRegistration(unittest.TestCase):
+    """The actions module's v2 selection (#152, Auditor 7806584206): registered at 91 for an external top-up of
+    compatible cases only, Windows process-launch evidence, decided from the windows' own selection versions (its
+    coverage() says nothing: None) and never from the report or mapper stamp. Local regeneration is unchanged."""
+
+    def setUp(self):
+        from voyager import analyzers
+        from voyager.analyzers import actions
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.actions = actions.ANALYZER
+        p = mock.patch.object(analyzers, "installed", return_value={"actions": actions.ANALYZER})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def case(self, slug, ver, action="4688", fields="{}", fam="windows", kind_fam=True):
+        d = make_case(self.root, slug, [], stored=91, kind_fam=kind_fam)
+        with closing(sqlite3.connect(d / "entities" / "mapper.db")) as con, con:
+            con.execute("CREATE TABLE mapper_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            con.execute("INSERT INTO mapper_meta VALUES ('mapped_by_report', '91')")
+            con.execute("INSERT INTO kind VALUES ('r1', 't', 'k1', 5, 0, 1, 0)")
+            if kind_fam:
+                con.execute("INSERT INTO kind_fam VALUES ('r1', 't', 'k1', ?, '', ?, ?)", (fam, action, fields))
+            con.execute("CREATE TABLE an_win (analyzer TEXT, run TEXT, n INTEGER, ver INTEGER)")
+            if ver is not None:
+                con.execute("INSERT INTO an_win VALUES ('actions', 'r1', 1, ?)", (ver,))
+        return d
+
+    def due(self, d):
+        return report_scope.rebuild_due(d, 91, 91, incident.REPORT_SCOPE)
+
+    def test_the_registration_is_a_valid_scope_naming_the_module(self):
+        s = incident.REPORT_SCOPE[91]
+        self.assertTrue(report_scope.valid(s))
+        self.assertEqual((s["rebuild"], s["analyzer"]), (True, "actions"))
+        self.assertIs(self.actions.coverage(self.root), None)       # hidden: no report row of its own
+
+    def test_a_stale_or_absent_selection_is_due_and_a_current_one_is_not(self):
+        self.assertEqual(self.due(self.case("stale", 1)), 91)       # mapped at 91 with v1: the stamp says nothing
+        self.assertEqual(self.due(self.case("absent", None)), 91)
+        self.assertIsNone(self.due(self.case("current", 2)))
+
+    def test_only_cases_holding_process_launch_evidence(self):
+        self.assertEqual(self.due(self.case("sysmon", 1, action="1", fields='{"channel": "sysmon"}')), 91)
+        self.assertIsNone(self.due(self.case("logons", 1, action="4624")))
+        self.assertIsNone(self.due(self.case("other-1", 1, action="1", fields='{"channel": "system"}')))
+        self.assertIsNone(self.due(self.case("mail", 1, fam="mail")))
+        self.assertIsNone(self.due(self.case("unknown", 1, kind_fam=False)))     # unknown facts authorize nothing
+        unread = self.case("unread-only", 1, fam="mail")
+        with closing(sqlite3.connect(unread / "entities" / "mapper.db")) as con, con:
+            con.execute("INSERT INTO kind VALUES ('r1', 't', 'unread', 3, 0, 1, 0)")
+        self.assertIsNone(self.due(unread))
+
+    def test_local_regeneration_is_unchanged(self):
+        d = self.case("logons", 1, action="4624")
+        self.assertEqual(report_scope.span(90, 91, incident.REPORT_SCOPE),
+                         {"families": {"windows"}, "network": False, "unread": True})
+        self.assertTrue(report_scope._applies(report_scope.facts(d), incident.REPORT_SCOPE[91]))
+
+
 class RebuildPublishesOneSet(unittest.TestCase):
     """#109, #113: each report is written whole into a generation folder of its own (entities/report/<gen>) and
     published by one replace of a small pointer file (entities/report/current.json); readers resolve through it, so

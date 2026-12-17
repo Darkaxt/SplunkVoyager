@@ -35,7 +35,7 @@ REBUILDS = "rebuild_check.json"
 # entities/: the rebuild need was checked at this version against this evidence (no table read until it changes)
 REBUILD_MARK = "rebuild_mark.json"
 _FACTS = {"families", "network", "unread"}
-_KEYS = _FACTS | {"rebuild", "module", "analyzer"}
+_KEYS = _FACTS | {"rebuild", "module", "analyzer", "evidence"}
 
 
 def valid(scope):
@@ -48,7 +48,41 @@ def valid(scope):
         and all(isinstance(f, str) and families.get(f) for f in scope.get("families", ())) \
         and all(isinstance(scope.get(k, False), bool) for k in ("network", "unread", "rebuild")) \
         and isinstance(scope.get("module", ""), str) and isinstance(scope.get("analyzer", ""), str) \
+        and _evidence_ok(scope.get("evidence", {})) \
         and bool(scope.get("families") or scope.get("network") or scope.get("unread"))
+
+
+def _evidence_ok(ev):
+    """An "evidence" entry: {known family: {event type: a word its record's fields must hold, or ""}}."""
+    return isinstance(ev, dict) and all(
+        isinstance(f, str) and families.get(f) and isinstance(acts, dict) and acts
+        and all(isinstance(a, str) and a and isinstance(w, str) for a, w in acts.items()) for f, acts in ev.items())
+
+
+def _evidence(d, scope):
+    """Whether the case's records positively hold one of the scope's "evidence" actions (the kinds the families
+    read: family, event type, and a word their fields hold): True or False; None when it cannot be known. A scope
+    without "evidence" asks for none (True). An external search for a module needs True (#152)."""
+    want = scope.get("evidence")
+    if not want:
+        return True
+    db = _mapper(d)
+    if db is None:
+        return None
+    try:
+        con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=1.0)
+        try:
+            for fam, acts in sorted(want.items()):
+                for act, word in sorted(acts.items()):
+                    for (fields,) in con.execute("SELECT fields FROM kind_fam WHERE fam = ? AND action = ?",
+                                                 (fam, act)):
+                        if not word or word in str(fields or "").lower():
+                            return True
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return None
+    return False
 
 
 def span(stored, current, table):
@@ -140,6 +174,9 @@ def _unmeasured(d, a):
     """Whether the case holds committed windows `a` did not measure under its current selection; None when its
     coverage says nothing."""
     cov = a.coverage(Path(d) / "entities")
+    if cov is None:         # a hidden module (its analyses tell what it keeps): its windows' own selection record
+        from voyager.analyzers.base import Analyzer
+        cov = Analyzer.coverage(a, Path(d) / "entities")
     return None if cov is None else cov.get("skipped", 0) > 0
 
 
@@ -174,7 +211,10 @@ def _due_all(d, stored, current, table):
         if not (need if need is not None else v > stored):
             continue
         got = facts(d) if got is None else got
-        if got is None or _applies(got, table[v]):
+        if "evidence" in table[v]:          # a module's own input: only on positive evidence, never unknown facts
+            if got is not None and _applies(got, table[v]) and _evidence(d, table[v]) is True:
+                out.append(v)
+        elif got is None or _applies(got, table[v]):
             out.append(v)
     return out
 
