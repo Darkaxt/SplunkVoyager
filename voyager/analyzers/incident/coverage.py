@@ -392,7 +392,8 @@ def splunk_export_coverage(ed) -> dict:
     for root in roots:
         if not root.is_dir():
             continue
-        for mp in sorted(root.rglob("manifest.json")):
+        from voyager import exportfiles
+        for mp in sorted(exportfiles.manifests(root)):          # a top-up's replay is not the pull's (#150)
             rp = str(mp.resolve())
             if rp in seen_files:
                 continue

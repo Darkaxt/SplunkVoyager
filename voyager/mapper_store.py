@@ -29,6 +29,7 @@ import sys
 import time
 import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict
+from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -100,6 +101,8 @@ CREATE TABLE IF NOT EXISTS mapper_meta (key TEXT PRIMARY KEY, value TEXT NOT NUL
 CREATE TABLE IF NOT EXISTS run_parsers (run TEXT PRIMARY KEY, versions TEXT NOT NULL, recorded_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS window_parsers (run TEXT NOT NULL, n INTEGER NOT NULL, versions TEXT NOT NULL,
                                            recorded_at REAL NOT NULL, PRIMARY KEY (run, n));
+CREATE TABLE IF NOT EXISTS topup_window (run TEXT NOT NULL, key TEXT NOT NULL, rn INTEGER NOT NULL, n INTEGER NOT NULL,
+                                         held INTEGER, got INTEGER, finished TEXT, PRIMARY KEY (run, key, rn));
 CREATE TABLE IF NOT EXISTS legacy_import (run TEXT PRIMARY KEY, good INTEGER NOT NULL, bad INTEGER NOT NULL,
                                           parts_sig TEXT NOT NULL, imported_at REAL NOT NULL);
 """
@@ -112,7 +115,7 @@ CREATE TABLE IF NOT EXISTS legacy_import (run TEXT PRIMARY KEY, good INTEGER NOT
 # its action and its canonical fields
 RUN_TABLES = ("s1", "pt", "pt_bin", "pt_var", "seen", "ent", "ent_bin", "ent_sample", "co", "co_bin", "dir_bin",
               "dir_stats", "ent_kind_bin", "seq_pair", "co_seen", "co_sample", "kind", "kind_bin", "kind_ex", "kind_fam",
-              "pull_window", "run_parsers", "window_parsers", "legacy_import")
+              "pull_window", "run_parsers", "window_parsers", "legacy_import", "topup_window")
 # the canonical fields that say what an event does, first found first
 ACTION_FIELDS = ("event_id", "method", "operation", "action", "program", "op", "audit_type")
 
@@ -952,9 +955,11 @@ def raw_sink(cdir, folder, meta, case=None):
 class TopUpSink(RawSink):
     """A top-up of a raw pull (auto top-up): its windows read again for the named typed modules only (a module
     added or whose selection changed since). Nothing else is read: no graph facts, no parser record, no other
-    module; each named module's rows of a window are replaced by the new reading (_window_share). A window is done
-    once every named module measured it at its current selection, so an interrupted top-up resumes where it
-    stopped."""
+    module. The reading is a replay of its own (#150): `replay(key, {(earliest, latest): the pull's window})` names
+    the windows by their bounds, the replay's own numbering never reaches the pull's rows; what it read is recorded
+    in topup_window (the replay's key and window), never in the pull's window records, so the pull's manifest and
+    records stay as they are and a replay resumes where it stopped under the same key only. Without replay() the
+    windows are the pull's own (key "")."""
     record_parsers = False
 
     def __init__(self, cdir, folder, meta, names, case=None):
@@ -964,22 +969,46 @@ class TopUpSink(RawSink):
         self.dead = [a for a in self.dead if a.name in names]
         self._dispatch()
         self.tags, self.alone = {}, False
+        self.key, self.owner = "", None
+
+    def replay(self, key, owner):
+        self.key = str(key)
+        self.owner = {(int(e), int(lt)): int(n) for (e, lt), n in owner.items()}
+
+    def committed(self):
+        """{window: (earliest, latest, records)} the pull itself committed."""
+        return {int(n): (e, lt, r) for n, e, lt, r in self.con.execute(
+            "SELECT n, earliest, latest, records FROM pull_window WHERE run = ?", (self.run,))}
+
+    def _own(self, w):
+        """The replay's window as the pull's own (its number), by its bounds; one it does not name is refused."""
+        if self.owner is None:
+            return w
+        n = self.owner.get((int(w["earliest"]), int(w["latest"])))
+        if n is None:
+            raise ValueError(f"the replay's window {w.get('n')} is none of the pull's windows")
+        return dict(w, n=n)
 
     def done(self, n):
-        """Every named module measured the window at its current selection, with its own share recorded (a window of
-        a store from before the shares is read again: topup.plan)."""
-        for a in self.typed:
-            row = self.con.execute("SELECT ver FROM an_win WHERE analyzer = ? AND run = ? AND n = ?",
-                                   (a.name, self.run, int(n))).fetchone()
-            if row is None or int(row[0]) != int(getattr(a, "selection_version", 1)):
-                return False
-            try:
-                if self.con.execute("SELECT 1 FROM an_wcov WHERE analyzer = ? AND run = ? AND n = ? AND family = '' "
-                                    "AND event_type = '' AND view = ''", (a.name, self.run, int(n))).fetchone() is None:
-                    return False
-            except sqlite3.OperationalError:
-                return False
-        return True
+        """The replay committed this window of its own (under its key)."""
+        return self.con.execute("SELECT 1 FROM topup_window WHERE run = ? AND key = ? AND rn = ?",
+                                (self.run, self.key, int(n))).fetchone() is not None
+
+    def begin(self, w):
+        super().begin(self._own(w))
+
+    def commit(self, w, records):
+        own = self._own(w)
+        self.records = int(records)
+        held = self.con.execute("SELECT records FROM pull_window WHERE run = ? AND n = ?",
+                                (self.run, int(own["n"]))).fetchone()
+        self.on_commit(own)
+        self.con.execute("INSERT OR REPLACE INTO topup_window VALUES (?,?,?,?,?,?,?)",
+                         (self.run, self.key, int(w["n"]), int(own["n"]), held[0] if held else None, int(records),
+                          datetime.now().isoformat(timespec="seconds")))
+        self.con.execute("COMMIT")
+        self.window = None
+        self.on_committed(own)
 
 
 def topup_sink(cdir, folder, meta, names, case=None):

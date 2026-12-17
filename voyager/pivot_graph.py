@@ -1344,10 +1344,17 @@ def _manifest_state(out_dir, query):
 
 def _topup_pull(args, top, q, out, earliest, latest, masks, windows, meta):
     """Auto top-up of one finished raw pull: the windows of the plan (top["plan"], topup.plan) read again through the
-    same search for the named typed modules only (mapper_store.topup_sink); their rows replace those modules' rows
-    of the window, nothing else is touched. A pull made with another search (its group changed since), unfinished, or
-    an earlier version's files is left as it is: a top-up never resets a pull (those windows stay to be rebuilt).
+    same search for the named typed modules only (mapper_store.topup_sink). A pull made with another search (its
+    group changed since), unfinished, or an earlier version's files is left as it is: a top-up never resets a pull
+    (those windows stay to be rebuilt). Only windows the pull itself finished (done in its manifest, committed in
+    its records, the same bounds in both) are read again, by their own bounds. The reading is a replay of its own
+    (#150): its exporter manifest is <pull>/.topup/<key> (exportfiles.REPLAY_DIR, never counted as the pull's), its
+    records topup_window, so the pull's manifest, records, coverage and resume state stay as they are whether the
+    replay finishes, is refused or stops. The key binds the search, the modules' selections and the windows: a replay
+    resumes only under the same ones, another key starts afresh. `windows` (the pull's planned ranges) is not used.
     Returns the export's exit code."""
+    import hashlib
+    from voyager import exportfiles
     from voyager import mapper_store as ms
     from voyager import splunk_export
     out = Path(out)
@@ -1365,13 +1372,53 @@ def _topup_pull(args, top, q, out, earliest, latest, masks, windows, meta):
     if man.data.get("query_sha256") != splunk_export.query_hash(q):
         print("         top-up: this pull's search changed since it was made; left as it is")
         return 0
-    for w in man.data.get("windows") or []:
-        if w.get("n") in want and w.get("state") == "done":
-            w.update(state="pending", sid=None, attempts=0, file=None)
-    man.save()
-    print(f"         top-up for {', '.join(top['names'])}: {len(want)} window(s) read again")
-    return run_export(args, q, out, earliest, latest, None, "jsonl", masks, windows=windows or None,
-                      sink=lambda: _sinks().topup_sink(args.case, out, meta, top["names"]))
+    if getattr(args, "dry_run", False):
+        print(f"         top-up for {', '.join(top['names'])}: {len(want)} window(s) to read again")
+        return 0
+    s = _sinks().topup_sink(args.case, out, meta, top["names"])
+    try:
+        held = s.committed()
+        bounds = {}
+        for w in man.data.get("windows") or []:
+            n = w.get("n")
+            if n not in want or w.get("state") != "done" or n not in held:
+                continue
+            try:
+                b = (int(w["earliest"]), int(w["latest"]))
+                same = (float(held[n][0]), float(held[n][1])) == (float(w["earliest"]), float(w["latest"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+            if same:
+                bounds.setdefault(b, []).append(int(n))
+        owner = {b: ns[0] for b, ns in bounds.items() if len(ns) == 1}      # two windows of one range: neither
+        if not owner or not s.typed:
+            print("         top-up: no window this pull finished is left to read again")
+            return 0
+        key = hashlib.sha256(json.dumps({
+            "query": man.data["query_sha256"],
+            "modules": sorted([a.name, int(getattr(a, "selection_version", 1))] for a in s.typed),
+            "windows": sorted([n, e, lt] for (e, lt), n in owner.items())}, sort_keys=True).encode()).hexdigest()[:16]
+        root = out / exportfiles.REPLAY_DIR
+        if root.is_dir():
+            for p in root.iterdir():                    # another key's replay: never resumed
+                if p.name != key and p.is_dir():
+                    shutil.rmtree(p, ignore_errors=True)
+        s.replay(key, owner)
+        print(f"         top-up for {', '.join(top['names'])}: {len(owner)} window(s) read again")
+        return _topup_export(args, q, root / key, earliest, latest, sorted(owner), masks, s)
+    finally:
+        s.close()
+
+
+def _topup_export(args, query, rdir, earliest, latest, windows, masks, sink):
+    """The replay's export: one window per range, newest first, into the replay's own folder."""
+    from voyager import pull
+    print(f"\n>>> top-up -> {rdir}\n    {(mask_all(query, masks) if masks else query)[:300]}", flush=True)
+    se, sp = exporter(args)
+    Path(rdir).mkdir(parents=True, exist_ok=True)
+    return pull.run_pull((se, sp), query, rdir, earliest, latest, sink, chunk=None, windows=windows,
+                         max_jobs=args.max_jobs, app=args.app, poll=int(args.poll or 15),
+                         masks=[v for sec in masks for _, v in variants(sec)], search_level="fast", retry_failed=True)
 
 
 def _reset_export_dir(case_dir, out_dir):

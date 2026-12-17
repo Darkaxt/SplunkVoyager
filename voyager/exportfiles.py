@@ -163,11 +163,22 @@ def pack_done(folder, log=print):
     return n
 
 
+REPLAY_DIR = ".topup"       # a pull's top-up replays (<pull>/.topup/<key>): their manifests are never the pull's
+
+
+def manifests(root):
+    """The export manifests under root, a top-up's replay manifests left out (#150)."""
+    root = Path(root)
+    for m in root.rglob("manifest.json"):
+        if REPLAY_DIR not in m.relative_to(root).parts:
+            yield m
+
+
 def sweep(root, log=print, log_for=None):
     """pack_done for every export run under root (Voyager runs this periodically).
     log_for(folder) may return a run-specific log function (e.g. writing to the job's own log)."""
     n = 0
-    for m in Path(root).rglob("manifest.json"):
+    for m in manifests(root):
         if any(m.parent.glob("part-*.jsonl")) or any(m.parent.glob("part-*.csv")):
             n += pack_done(m.parent, (log_for and log_for(m.parent)) or log)
     return n
@@ -196,7 +207,7 @@ def main():
     p = sub.add_parser("pack", help="compress the finished windows of the export runs under the given folders")
     p.add_argument("folders", nargs="+")
     a = ap.parse_args()
-    runs = sorted({str(m.parent) for f in a.folders for m in Path(f).rglob("manifest.json")})
+    runs = sorted({str(m.parent) for f in a.folders for m in manifests(f)})
     files = 0
     for r in runs:
         files += pack_done(r)

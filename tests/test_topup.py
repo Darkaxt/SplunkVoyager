@@ -214,43 +214,172 @@ class TopUpPlanTest(_Group):
 
 
 class TopUpPullTest(_Group):
+    """#150: the windows are read again into a replay of their own (<pull>/.topup/<key>): the pull's manifest, its
+    window records, the export coverage, the file enumerations and the pull's own resume state are the same after a
+    top-up that finished, one Splunk rejected and one that was stopped. Only windows the pull itself finished are
+    read again, by their own bounds; a replay resumes only under the same search, modules and windows."""
     Q = 'index=main sourcetype="corp:sec" ("alice") | eval voyager_seeds=if(searchmatch("alice"),"1",null())'
 
-    def manifest(self, query):
+    def manifest(self, query, w2="done"):
         from voyager import splunk_export
-        w = [{"n": n, "earliest": x["earliest"], "latest": x["latest"], "state": "done", "sid": "s%d" % n,
-              "attempts": 1, "records": 1, "file": None, "notes": []} for n, x in ((1, W1), (2, W2))]
+        w = [{"n": n, "earliest": x["earliest"], "latest": x["latest"], "state": st, "sid": "s%d" % n,
+              "attempts": 1, "records": 1, "file": None, "notes": [], "outcome": "complete"}
+             for n, x, st in ((1, W1, "done"), (2, W2, w2))]
         (self.folder / "manifest.json").write_text(json.dumps(
             {"version": 1, "query": query, "query_sha256": splunk_export.query_hash(query), "windows": w}))
         (self.folder / "node.json").write_text(json.dumps({"index": "main", "sourcetype": "corp:sec"}))
 
-    def pull(self, plan):
+    def state(self):
+        """Everything of the pull a top-up must leave as it was."""
+        from voyager import exportfiles
+        from voyager import pivot_graph as pg
+        from voyager.analyzers.incident import coverage
+        swept = []
+        with mock.patch.object(exportfiles, "pack_done", side_effect=lambda f, log=None: swept.append(str(f)) or 0):
+            exportfiles.sweep(self.ed)
+        return {"manifest": (self.folder / "manifest.json").read_bytes(),
+                "pull_window": self.q("SELECT * FROM pull_window ORDER BY run, n"),
+                "coverage": coverage.splunk_export_coverage(self.ed),
+                "manifests": sorted(str(m) for m in exportfiles.manifests(self.ed)),
+                "swept": swept,
+                "resume": pg._manifest_state(self.folder, self.Q)}
+
+    def pull(self, plan, events=None, mode="ok"):
+        """_topup_pull with an exporter that plans and keeps its manifest as splunk_export does, giving each window
+        the events of its bounds: "reject" (Splunk refuses the search before any window), "stop" (killed in the
+        first window)."""
         import argparse
         from voyager import pivot_graph as pg
-        args = argparse.Namespace(case=str(self.ed), dry_run=False)
+        from voyager import pull as _pull
+        from voyager import splunk_export as se
+        events = events if events is not None else {}
+        args = argparse.Namespace(case=str(self.ed), dry_run=False, max_jobs=1, app="search", poll=1)
         top = {"names": ["typed_t"], "plan": plan}
         seen = []
 
-        def export(args, q, out, earliest, latest, chunk, fmt, masks=(), windows=None, sink=None):
-            s = sink()
-            seen.append((json.loads((Path(out) / "manifest.json").read_text())["windows"], type(s).__name__))
-            s.close()
+        def run_pull(se_sp, query, out_dir, earliest, latest, sink, *, windows=None, **kw):
+            man = se.Manifest(out_dir)
+            if man.exists():
+                man.load()
+            else:
+                man.data = se.plan(argparse.Namespace(query=query, earliest=earliest, latest=latest, chunk=None,
+                                                      windows=windows, format="jsonl", app="search", mask=None,
+                                                      search_level="fast"), None)
+                man.save()
+            seen.append({"dir": Path(out_dir), "windows": [(w["earliest"], w["latest"]) for w in man.windows],
+                         "sink": type(sink).__name__})
+            if mode == "reject":
+                return 1
+            for w in man.windows:
+                if w["state"] == "done" or sink.done(w["n"]):
+                    w["state"] = "done"
+                    continue
+                sink.begin(w)
+                got = events.get((w["earliest"], w["latest"]), [])
+                sink.rows(got)
+                if mode == "stop":
+                    sink.abort(w)
+                    return 1
+                sink.commit(w, len(got))
+                w["state"] = "done"
+                man.save()
             return 0
-        with mock.patch.object(pg, "run_export", side_effect=export), \
+        with mock.patch.object(pg, "exporter", return_value=(se, None)), \
+                mock.patch.object(_pull, "run_pull", side_effect=run_pull), \
+                mock.patch.object(pg, "run_export") as old, \
                 mock.patch.object(pg, "_reset_export_dir") as reset:
-            rc = pg._topup_pull(args, top, self.Q, self.folder, W1["earliest"], W2["latest"], [], [], {"index": "main"})
+            rc = pg._topup_pull(args, top, self.Q, self.folder, str(W1["earliest"]), str(W2["latest"]), [], [],
+                                {"index": "main"})
         self.assertFalse(reset.called)
+        self.assertFalse(old.called)
         return rc, seen
 
-    def test_a_top_up_reads_only_its_windows_again(self):
+    def held(self):
         with self.install(self.typed):
             self.window(W1, [logon("alice", T0)])
+            self.window(W2, [logon("carol", T0 + 4000)])
         self.manifest(self.Q)
-        rc, seen = self.pull({self.run: [1]})
+
+    def test_a_top_up_reads_its_windows_into_a_replay_and_leaves_the_pull_as_it_was(self):
+        self.held()
+        before = self.state()
+        with self.install(self.typed), mock.patch.object(Typed, "selection_version", 2):
+            rc, seen = self.pull({self.run: [1]}, {(W1["earliest"], W1["latest"]): [logon("alice", T0)]})
         self.assertEqual(rc, 0)
-        (windows, sink), = seen
-        self.assertEqual([w["state"] for w in windows], ["pending", "done"])
-        self.assertEqual(sink, "TopUpSink")
+        (call,) = seen
+        self.assertEqual(call["sink"], "TopUpSink")
+        self.assertEqual(call["windows"], [(W1["earliest"], W1["latest"])])     # its own bounds, nothing else
+        self.assertEqual(call["dir"].parent, self.folder / ".topup")
+        self.assertEqual(self.state(), before)
+        self.assertEqual(self.q("SELECT analyzer, n, ver FROM an_win ORDER BY n"),
+                         [("typed_t", 1, 2), ("typed_t", 2, 1)])
+        self.assertEqual(self.kept(), ["alice", "carol"])
+
+    def test_a_rejected_top_up_leaves_the_pull_as_it_was(self):
+        self.held()
+        before = self.state()
+        with self.install(self.typed), mock.patch.object(Typed, "selection_version", 2):
+            rc, _ = self.pull({self.run: [1]}, mode="reject")
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.state(), before)
+        self.assertEqual(self.q("SELECT analyzer, n, ver FROM an_win ORDER BY n"),
+                         [("typed_t", 1, 1), ("typed_t", 2, 1)])
+
+    def test_a_stopped_top_up_leaves_the_pull_as_it_was_and_resumes_its_own_replay(self):
+        self.held()
+        before = self.state()
+        ev = {(W1["earliest"], W1["latest"]): [logon("alice", T0)], (W2["earliest"], W2["latest"]): []}
+        with self.install(self.typed), mock.patch.object(Typed, "selection_version", 2):
+            rc, first = self.pull({self.run: [1, 2]}, ev, mode="stop")
+            self.assertEqual(rc, 1)
+            self.assertEqual(self.state(), before)
+            rc, again = self.pull({self.run: [1, 2]}, ev)
+        self.assertEqual(rc, 0)
+        self.assertEqual(again[0]["dir"], first[0]["dir"])                      # the same replay goes on
+        self.assertEqual(self.state(), before)
+        with self.install(self.typed), mock.patch.object(Typed, "selection_version", 3):
+            _, other = self.pull({self.run: [1, 2]}, ev)                       # another selection: a replay of its own
+        self.assertNotEqual(other[0]["dir"], first[0]["dir"])
+        self.assertFalse(first[0]["dir"].exists())
+        self.assertEqual(self.state(), before)
+
+    def test_only_windows_the_pull_finished_are_read_again(self):
+        with self.install(self.typed):
+            self.window(W1, [logon("alice", T0)])
+        self.manifest(self.Q, w2="pending")                     # W2 planned but never finished by the pull
+        before = self.state()
+        with self.install(self.typed), mock.patch.object(Typed, "selection_version", 2):
+            rc, seen = self.pull({self.run: [1, 2]}, {(W2["earliest"], W2["latest"]): [logon("carol", T0 + 4000)]})
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen[0]["windows"], [(W1["earliest"], W1["latest"])])
+        self.assertEqual(self.state(), before)
+        self.assertEqual(self.q("SELECT n FROM pull_window"), [(1,)])
+        self.assertEqual(self.kept(), ["alice"])
+
+    def test_a_window_whose_bounds_disagree_with_its_record_is_not_read(self):
+        self.held()
+        con = sqlite3.connect(self.ed / "mapper.db")
+        with con:
+            con.execute("UPDATE pull_window SET latest = latest + 60 WHERE n = 2")
+        con.close()
+        with self.install(self.typed), mock.patch.object(Typed, "selection_version", 2):
+            _, seen = self.pull({self.run: [1, 2]})
+        self.assertEqual(seen[0]["windows"], [(W1["earliest"], W1["latest"])])
+
+    def test_a_replay_manifest_is_never_counted_as_the_pulls(self):
+        from voyager import exportfiles
+        from voyager.analyzers.incident import coverage
+        self.held()
+        before = (coverage.splunk_export_coverage(self.ed), sorted(map(str, exportfiles.manifests(self.ed))))
+        rd = self.folder / exportfiles.REPLAY_DIR / "k1"
+        rd.mkdir(parents=True)
+        (rd / "manifest.json").write_text(json.dumps({"windows": [{"n": 1, "state": "pending"}]}))
+        (rd / "part-0001.jsonl").write_text("{}")
+        self.assertEqual((coverage.splunk_export_coverage(self.ed), sorted(map(str, exportfiles.manifests(self.ed)))),
+                         before)
+        with mock.patch.object(exportfiles, "pack_done", return_value=0) as packed:
+            exportfiles.sweep(self.ed)
+        self.assertFalse(packed.called)
 
     def test_a_pull_whose_search_changed_is_never_reset_nor_read(self):
         with self.install(self.typed):
