@@ -466,6 +466,49 @@ class ExplicitTargetCommandTest(unittest.TestCase):
                f'ProcessId="{pid}" Image="{image}" LogonId="{lid}" CommandLine="{cmd}"')
         return "corp · win", t, host or cls.HOST, raw, ""
 
+    @classmethod
+    def ended(cls, t, pid="0x1a2c", sysmon=False, host=None):
+        """A process end: a 4689 (its ProcessId), or Sysmon's process terminated (5, its ProcessId)."""
+        h = host or cls.HOST
+        raw = (f'EventCode=5 Channel="Microsoft-Windows-Sysmon/Operational" Computer="{h}" ProcessId="{int(pid, 16)}" '
+               'Image="C:\\Windows\\System32\\runas.exe"' if sysmon else
+               f'EventCode=4689 Computer="{h}" SubjectUserName="alice" SubjectLogonId="0x3e7a" ProcessId="{pid}" '
+               'ProcessName="C:\\Windows\\System32\\runas.exe"')
+        return "corp · win", t, h, raw, ""
+
+    def test_a_process_that_ended_before_the_event_is_not_its_process(self):
+        """#105 (A1): an end of the PID between its launch and the event closes that process; a later launch of the
+        PID is the one running; an end at the event's own time does not close it (a process writes before it
+        exits)."""
+        old = self.launch(10, "runas /user:bob old.exe")
+        for sysmon in (False, True):
+            with self.subTest(sysmon=sysmon):
+                r = self.row([old, self.ended(20, sysmon=sysmon), self.explicit(30)])
+                self.assertEqual(r["commands"], [])
+                self.assertEqual(r["command_gaps"], [{"reason": ENDED, "host": self.HOST, "t0": 30.0, "t1": 30.0,
+                                                      "count": 1}])
+        r = self.row([old, self.ended(20), self.launch(25, "runas /user:bob new.exe"), self.explicit(30)])
+        self.assertEqual([c["command"] for c in r["commands"]], ["runas /user:bob new.exe"])
+        r = self.row([old, self.ended(30), self.explicit(30)])
+        self.assertEqual([c["command"] for c in r["commands"]], ["runas /user:bob old.exe"])
+
+    def test_launches_differing_only_in_a_masked_value_are_two_launches(self):
+        """#107 (A3): two launches of one PID at one time whose commands differ only in a secret are two launches:
+        ambiguous, never one arbitrary proof."""
+        r = self.row([self.launch(10, "tool.exe --password MarkerA1 run"),
+                      self.launch(10, "tool.exe --password MarkerB2 run"), self.explicit(30)])
+        self.assertEqual(r["commands"], [])
+        self.assertEqual(r["command_gaps"], [{"reason": "ambiguous: 2 launches at the same time", "count": 1}])
+
+    def test_each_launch_keeps_its_own_proof_and_counts_its_events(self):
+        """#107 (A3): the same command launched in two sessions, or again in one, is a proof per launch; repeated
+        events of one process count against its launch."""
+        cmd = "runas /user:bob cmd.exe"
+        r = self.row([self.launch(10, cmd), self.explicit(30), self.explicit(35),
+                      self.launch(12, cmd, pid="0x1a2d", lid="0x3e7b"), self.explicit(32, pid="6701", lid="0x3e7b"),
+                      self.launch(40, cmd), self.explicit(50)])
+        self.assertEqual(sorted((c["t"], c["count"]) for c in r["commands"]), [(10.0, 2), (12.0, 1), (40.0, 1)])
+
     def test_the_caller_session_decides_not_the_target_logon(self):
         """#105: a 4648's own process runs in its subject's session; its target logon is another one."""
         r = self.row([self.launch(10, "runas /user:bob cmd.exe", lid="0x3e7a"),
@@ -544,7 +587,7 @@ class ExplicitTargetCommandTest(unittest.TestCase):
         r = self.row([self.launch(20, "runas /user:bob one.exe"), self.launch(20, "runas /user:bob two.exe"),
                       self.explicit(30)])
         self.assertEqual(r["commands"], [])
-        self.assertEqual(r["command_gaps"], [{"reason": "ambiguous: 2 launches", "count": 1}])
+        self.assertEqual(r["command_gaps"], [{"reason": "ambiguous: 2 launches at the same time", "count": 1}])
 
     def test_a_launch_in_another_session_is_not_its_process(self):
         r = self.row([self.launch(10, "runas /user:bob cmd.exe", lid="0x3e7b"), self.explicit(30)])
@@ -640,6 +683,8 @@ NO_MATCH = "no matching launch in the pulled data"
 REBUILD = "command evidence needs a rebuild of this investigation"
 NO_COVERAGE = "no process-launch coverage for this host and time in the collected data"
 INCOMPLETE = "the collected data for this time could not all be read"
+ENDED = "the process with this ID had ended before this event and no later launch is in the pulled data"
+QUALIFIED = "process launch; not confirmed: "
 
 
 class LaunchProjectionTest(unittest.TestCase):
@@ -692,7 +737,8 @@ class LaunchProjectionTest(unittest.TestCase):
             for t in ("sample_ev", "anom_hit", "auth_sample", "an_evidence"):
                 if t in tables:
                     gone = [rid for rid, raw in con.execute(f"SELECT rowid, raw FROM {t}")
-                            if any("EventCode=4688" in v for v in (raw, *fbase.shared_views(raw or "")))]
+                            if any("EventCode=4688" in v or "EventCode=4689" in v
+                                   for v in (raw, *fbase.shared_views(raw or "")))]
                     con.executemany(f"DELETE FROM {t} WHERE rowid = ?", [(rid,) for rid in gone])
             con.commit()
         finally:
@@ -796,6 +842,56 @@ class LaunchProjectionTest(unittest.TestCase):
         self.assertEqual([(c["command"], c["how"]) for c in r["commands"]],
                          [("runas /user:bob cmd.exe", "process launch")])
         self.assertEqual(r["command_gaps"], [])
+
+    def test_a_kept_end_closes_its_process_and_kept_launches_differing_in_a_secret_stay_two(self):
+        """#105, #107 (A1, A3) from what the pull kept, without any example."""
+        E = ExplicitTargetCommandTest
+        ed, t0 = self.pull([E.launch(10, "runas /user:bob old.exe"), E.ended(20), E.explicit(30)])
+        self.forget_examples(ed)
+        self.assertEqual(analyze_kerberos(ed)["explicit_targets"][0]["command_gaps"],
+                         [{"reason": ENDED, "host": E.HOST, "t0": t0 + 30, "t1": t0 + 30, "count": 1}])
+        ed, _ = self.pull([E.launch(10, "tool.exe --password MarkerA1 run"),
+                           E.launch(10, "tool.exe --password MarkerB2 run"), E.explicit(30)])
+        self.forget_examples(ed)
+        self.assertNotIn("Marker", str(self.sql(ed, "SELECT body FROM an_obs WHERE analyzer = 'actions'")))
+        self.assertEqual(analyze_kerberos(ed)["explicit_targets"][0]["command_gaps"],
+                         [{"reason": "ambiguous: 2 launches at the same time", "count": 1}])
+
+    def test_the_coverage_between_the_launch_and_the_event_qualifies_the_link(self):
+        """#106 (A2): a window between the launch and the event read under another selection, or a time no window
+        holds, could hold a later launch of the PID: the link is kept, qualified; an old window before the launch is
+        no reason."""
+        E = ExplicitTargetCommandTest
+        ed, t0 = self.pull([E.launch(10, "runas /user:bob a.exe"), E.launch(20, "runas /user:bob b.exe"),
+                            E.explicit(30)], windows=((-60, 16), (16, 25), (25, 600)))
+        self.forget_examples(ed)
+        self.sql(ed, f"DELETE FROM an_obs WHERE analyzer = 'actions' AND t > {t0 + 15}",
+                 "DELETE FROM an_win WHERE analyzer = 'actions' AND n = 2")
+        r = analyze_kerberos(ed)["explicit_targets"][0]
+        self.assertEqual([(c["command"], c["how"]) for c in r["commands"]],
+                         [("runas /user:bob a.exe", QUALIFIED + "the data between the launch and this event needs "
+                                                    "a rebuild of this investigation")])
+        ed, _ = self.pull([E.launch(10, "runas /user:bob a.exe"), E.explicit(30)], windows=((-60, 16), (25, 600)))
+        self.assertEqual([c["how"] for c in analyze_kerberos(ed)["explicit_targets"][0]["commands"]],
+                         [QUALIFIED + "part of the time between the launch and this event has no process-launch "
+                                      "coverage"])
+        ed, _ = self.pull([E.launch(10, "runas /user:bob a.exe"), E.explicit(30)], windows=((-60, 5), (5, 600)))
+        self.sql(ed, "DELETE FROM an_win WHERE analyzer = 'actions' AND n = 1")
+        self.assertEqual([c["how"] for c in analyze_kerberos(ed)["explicit_targets"][0]["commands"]],
+                         ["process launch"])
+
+    def test_a_store_without_versions_needs_a_rebuild_and_unreadable_coverage_is_incomplete(self):
+        """A legacy store (an_win without ver) was read before the selection was versioned: a rebuild, never an
+        exception; coverage that cannot be read now is incomplete, never a rebuild."""
+        E = ExplicitTargetCommandTest
+        ed, t0 = self.pull([E.explicit(30)])
+        self.sql(ed, "CREATE TABLE w2 AS SELECT analyzer, run, n FROM an_win", "DROP TABLE an_win",
+                 "ALTER TABLE w2 RENAME TO an_win")
+        self.assertEqual(analyze_kerberos(ed)["explicit_targets"][0]["command_gaps"], [{"reason": REBUILD, "count": 1}])
+        ed, t0 = self.pull([E.explicit(30)])
+        self.sql(ed, "DROP TABLE an_cov")
+        self.assertEqual(analyze_kerberos(ed)["explicit_targets"][0]["command_gaps"],
+                         [{"reason": INCOMPLETE, "host": E.HOST, "t0": t0 + 30, "t1": t0 + 30, "count": 1}])
 
     def test_a_kept_launch_without_a_command_still_ends_the_earlier_one(self):
         """A reused PID: the later launch, kept without a command line, is the process still running."""

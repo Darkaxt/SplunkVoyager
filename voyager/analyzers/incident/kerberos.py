@@ -80,9 +80,10 @@ _KRB5_HASH_RE = re.compile(r"\$krb5(tgs|asrep)\$(\d+)\$([^\s\"'<>|;]{16,})", re.
 EVENT_IDS = {"4624", "4625", "4648", "4740", "4768", "4769", "4770", "4771", "4776"}
 _EVENT_HINT = re.compile(r"4624|4625|4648|4740|4768|4769|4770|4771|4776|\$krb5(?:tgs|asrep)\$", re.I)
 # the process launches an explicit-credential (4648) target's command is read from: a 4688 (its NewProcessId) or a
-# Sysmon process create (its ProcessId)
+# Sysmon process create (its ProcessId); and the ends that close a process (a 4689, Sysmon's process terminated)
 _LAUNCH_IDS = {"4688", "1"}
-_LAUNCH_HINT = re.compile(r"4688|sysmon", re.I)
+_END_IDS = {"4689", "5"}
+_LAUNCH_HINT = re.compile(r"4688|4689|sysmon", re.I)
 WEAK = {"0x17", "0x18", "0x1", "0x3"}
 AES = {"0x11", "0x12"}
 NOISE = {"anonymous logon", "system", "local service", "network service"}
@@ -472,6 +473,11 @@ NO_MATCH = "no matching launch in the pulled data"
 REBUILD = "command evidence needs a rebuild of this investigation"
 NO_COVERAGE = "no process-launch coverage for this host and time in the collected data"
 INCOMPLETE = "the collected data for this time could not all be read"
+ENDED = "the process with this ID had ended before this event and no later launch is in the pulled data"
+# why a launch found is not confirmed as the event's process (the link is kept, said as not confirmed)
+Q_REBUILD = "the data between the launch and this event needs a rebuild of this investigation"
+Q_INCOMPLETE = "the data between the launch and this event could not all be read"
+Q_HOLE = "part of the time between the launch and this event has no process-launch coverage"
 
 
 def _launch(raw, host):
@@ -495,26 +501,73 @@ def _launch_of(got, host):
             if pid and h else None)
 
 
-def _add_command(row, command, src, t, ref, how, host):
-    """One proof per command, way (on the event, from a launch) and host: the earliest record of it."""
-    c = row["commands"].setdefault((command, how, host), {"command": command, "how": how, "host": host,
-                                                          "source": src, "t": t, "ref": ref, "count": 0})
+def _end_of(got, host):
+    """(host, pid) of a process end, else None: a 4689 or Sysmon's process terminated (5), both by its ProcessId."""
+    from voyager.analyzers.incident.win_match import _norm_host, _norm_pid
+    eid = str(got.get("event_id") or "")
+    if eid != "4689" and not (eid == "5" and "sysmon" in f"{got.get('channel') or ''} {got.get('provider') or ''}"
+                                                       .lower()):
+        return None
+    pid, h = _norm_pid(got.get("process_id")), _norm_host(got.get("computer") or host)
+    return (h, pid) if pid and h else None
+
+
+def _command_key(ed):
+    """The investigation's key for command fingerprints (an_key, as Analyzer.scoped() uses it), read-only; a random
+    one when there is none (no launch was kept, so no kept fingerprint is under another)."""
+    import os
+    from voyager import mapper_store
+    db = mapper_store.path(ed) if ed is not None else None
+    if db is not None and db.is_file():
+        con = sqlite3.connect(f"file:{Path(db).as_posix()}?mode=ro", uri=True)
+        try:
+            row = (_rows(con, "SELECT k FROM an_key WHERE id = 1") or [None])[0]
+        finally:
+            con.close()
+        if row:
+            return bytes(row[0])
+    return os.urandom(32)
+
+
+def _fingerprint(key, command):
+    """A command's identity before it is masked (two commands differing only in a secret stay two): the wire-decoded
+    command, trimmed only, under the investigation's key; the same value Analyzer.scoped(con, "command", command)
+    keeps. Never shown."""
+    import hmac
+    return hmac.new(key, f"command\0{command}".encode("utf-8", "replace"), hashlib.sha256).hexdigest()[:16] if command \
+        else ""
+
+
+def _add_command(row, command, src, t, ref, how, host, ident=None):
+    """One proof per launch (its host, PID, time, session and command fingerprint) and way, counting the events
+    linked to it; one per command fingerprint, host, session and process for a command on the event itself. Without
+    an identity (events from before it): one per command, way and host. The earliest record is the proof."""
+    key = (ident, how) if ident is not None else (command, how, host)
+    c = row["commands"].setdefault(key, {"command": command, "how": how, "host": host, "source": src, "t": t,
+                                         "ref": ref, "count": 0})
     c["count"] += 1
     if t is not None and (c["t"] is None or t < c["t"]):
         c.update(source=src, t=t, ref=ref)
 
 
 def _kept_launches(ed, launches):
-    """The process launches the pull kept (the actions store), into `launches` as the stored examples go: their
-    command was masked when it was kept."""
+    """The process launches and ends the pull kept (the actions store), into `launches` as the stored examples go:
+    a launch's command was masked when it was kept, with the fingerprint of its command as read."""
     from voyager.analyzers.base import Analyzer
     for o in Analyzer().observations(ed, "action", analyzer="actions"):
         b = o["body"]
-        got = dict(b.get("fields") or {}, event_id=b.get("action") or "", channel="sysmon" if b.get("action") == "1" else "")
-        lau = _launch_of(got, b.get("host") or "") if o["t"] is not None else None
+        if o["t"] is None:
+            continue
+        got = dict(b.get("fields") or {}, event_id=b.get("action") or "",
+                   channel="sysmon" if b.get("action") in ("1", "5") else "")
+        lau, end = _launch_of(got, b.get("host") or ""), _end_of(got, b.get("host") or "")
         if lau:
             launches.append(f"{lau[0]}|{lau[1]}", [float(o["t"]), lau[2], lau[3], b.get("source") or "",
-                                                   bytes(o["ref"]).hex(), lau[4]])
+                                                   bytes(o["ref"]).hex(), lau[4],
+                                                   b.get("command_fp") or (f"m:{lau[3]}" if lau[3] else ""), "launch"])
+        elif end:
+            launches.append(f"{end[0]}|{end[1]}", [float(o["t"]), "", "", b.get("source") or "",
+                                                   bytes(o["ref"]).hex(), "", "", "end"])
 
 
 def _rows(con, q, missing=None):
@@ -524,55 +577,103 @@ def _rows(con, q, missing=None):
         return missing
 
 
+class _Coverage:
+    """What the pulled windows say about the time between a launch (or the last end) and an event, from the store's
+    window metadata (never a rescan). A window is [earliest, latest); it bears on [lo, t] when it starts at or before
+    t and ends after lo. Per window, in start order, the furthest end of any window so far read under another
+    selection ("old") and of any read incompletely ("part"), and the merged spans: each question is a bisect.
+    - old: the window was read before the store kept launches (no actions an_win row, the pull not known to have
+      failed), under another selection (an_win.ver other than the actions analyzer's selection_version, the rule
+      Analyzer.coverage() applies), or in a store from before an_win.ver: a rebuild gives what is kept now;
+    - part: the window's pull could not keep all it read (the store failed in it, or a family failed on a record
+      or found it too large), or what the store says about it cannot be read now.
+    Without a store (events given directly) nothing is said: no gap but NO_MATCH or ENDED, no qualification."""
+
+    def __init__(self, windows=(), broken=False, store=False):
+        import bisect
+        self._bisect = bisect.bisect_right
+        self.store, self.broken = store, broken
+        self.starts, self.old_end, self.part_end, self.spans = [], [], [], []
+        old_e = part_e = float("-inf")
+        for a, b, part, old in sorted(windows):
+            self.starts.append(a)
+            old_e = max(old_e, b) if old else old_e
+            part_e = max(part_e, b) if part else part_e
+            self.old_end.append(old_e)
+            self.part_end.append(part_e)
+            if self.spans and a <= self.spans[-1][1]:
+                self.spans[-1][1] = max(self.spans[-1][1], b)
+            else:
+                self.spans.append([a, b])
+        self.span_starts = [s[0] for s in self.spans]
+
+    def _covered(self, lo, t):
+        j = self._bisect(self.span_starts, lo) - 1
+        return j >= 0 and t < self.spans[j][1]
+
+    def _bad(self, lo, t):
+        if self.broken:
+            return INCOMPLETE
+        i = self._bisect(self.starts, t) - 1
+        if i < 0:
+            return None
+        return REBUILD if self.old_end[i] > lo else INCOMPLETE if self.part_end[i] > lo else None
+
+    def gap(self, lo, t, ended):
+        """Why an event at t has no launch running: no window holds t; else a window since the last end (lo, -inf
+        without one) needs a rebuild or was incomplete; else the process ended, or there is no launch."""
+        if self.store and not self.broken and not self._covered(t, t):
+            return NO_COVERAGE
+        return (self._bad(lo, t) if self.store else None) or (ENDED if ended else NO_MATCH)
+
+    def qualify(self, lt, t):
+        """Why the launch at lt is not confirmed as the event's process at t, else None: every window bearing on
+        [lt, t] read under this selection and whole, and the time covered without a hole."""
+        if not self.store:
+            return None
+        bad = self._bad(lt, t)
+        if bad:
+            return Q_REBUILD if bad == REBUILD else Q_INCOMPLETE
+        return None if self._covered(lt, t) else Q_HOLE
+
+
 def _launch_coverage(ed, read_failed=False):
-    """Why an event at t has no launch, from the store's window metadata (never a rescan):
-    - NO_COVERAGE: no pulled window [earliest, latest) holds t; pulling the same searches again gives none;
-    - REBUILD: a window starting at or before t (the launch can be hours earlier) was read before the store kept
-      launches, or under another selection (an_win.ver other than the actions analyzer's selection_version, the
-      rule Analyzer.coverage() applies);
-    - INCOMPLETE: such a window's pull could not keep all it read (the store failed in it, or a family failed on a
-      record or found it too large), or the store cannot be read now;
-    - NO_MATCH otherwise, and for events given directly (no store)."""
-    import bisect
+    """The coverage of the pulled windows (_Coverage). A store from before an_win (or its ver column) reads as old;
+    a failed read of what it says reads as incomplete, never as an exception or a rebuild."""
     if ed is None:
-        return lambda t: NO_MATCH
+        return _Coverage()
     from voyager import mapper_store
     from voyager.analyzers.actions import ANALYZER
     db = mapper_store.path(ed)
-    windows, incomplete = [], set()
-    if db.is_file():
+    if not db.is_file():
+        return _Coverage(store=True)
+    try:
         con = sqlite3.connect(f"file:{Path(db).as_posix()}?mode=ro", uri=True)
-        try:
-            measured = "EXISTS (SELECT 1 FROM an_win a WHERE a.analyzer = 'actions' AND a.run = w.run AND a.n = w.n{})"
-            q = ("SELECT w.earliest, w.latest, w.run, {} FROM pull_window w WHERE w.earliest IS NOT NULL AND "
-                 "w.latest IS NOT NULL")
-            windows = (_rows(con, q.format(measured.format(f" AND a.ver = {int(ANALYZER.selection_version)}")))
-                       or _rows(con, q.format("0"), []))
-            incomplete = {r for (r,) in _rows(con, "SELECT DISTINCT run FROM an_cov WHERE analyzer = 'actions' AND "
-                                                   "view IN ('failed', 'error', 'oversized') AND n > 0", [])}
-        finally:
-            con.close()
-    # per window, in start order: whether any window started so far was read without this selection, or incompletely
-    windows = sorted((float(a), float(b), r in incomplete or read_failed, r not in incomplete and not m)
-                     for a, b, r, m in windows)
-    starts, any_old, any_part, spans = [], [], [], []
-    for a, b, part, old in windows:
-        starts.append(a)
-        any_old.append(old or bool(any_old and any_old[-1]))
-        any_part.append(part or bool(any_part and any_part[-1]))
-        if spans and a <= spans[-1][1]:
-            spans[-1][1] = max(spans[-1][1], b)
-        else:
-            spans.append([a, b])
-    span_starts = [s[0] for s in spans]
-
-    def reason(t):
-        j = bisect.bisect_right(span_starts, t) - 1
-        if j < 0 or t >= spans[j][1]:                  # a window is [earliest, latest)
-            return NO_COVERAGE
-        i = bisect.bisect_right(starts, t) - 1
-        return REBUILD if any_old[i] else INCOMPLETE if any_part[i] else NO_MATCH
-    return reason
+    except sqlite3.Error:
+        return _Coverage(broken=True, store=True)
+    try:
+        tables = {r[0] for r in _rows(con, "SELECT name FROM sqlite_master WHERE type = 'table'", [])}
+        if "pull_window" not in tables:
+            return _Coverage(store=True, broken=read_failed)
+        # a legacy store (no an_win, or none with ver) was read before the selection was versioned: every window
+        # is old; otherwise what an_cov cannot say makes every window incomplete
+        legacy = "ver" not in {r[1] for r in _rows(con, "PRAGMA table_info(an_win)", [])}
+        measured = "0" if legacy else ("EXISTS (SELECT 1 FROM an_win a WHERE a.analyzer = 'actions' AND a.run = w.run "
+                                       f"AND a.n = w.n AND a.ver = {int(ANALYZER.selection_version)})")
+        windows = _rows(con, f"SELECT w.earliest, w.latest, w.run, {measured} FROM pull_window w WHERE w.earliest IS "
+                             "NOT NULL AND w.latest IS NOT NULL")
+        incomplete = [] if legacy else _rows(con, "SELECT DISTINCT run FROM an_cov WHERE analyzer = 'actions' AND view "
+                                                  "IN ('failed', 'error', 'oversized') AND n > 0")
+    except sqlite3.Error:
+        windows = None
+    finally:
+        con.close()
+    if windows is None:
+        return _Coverage(broken=True, store=True)
+    every = read_failed or incomplete is None
+    bad = {r for (r,) in incomplete or ()}
+    return _Coverage([(float(a), float(b), every or r in bad, not every and r not in bad and not m)
+                      for a, b, r, m in windows], store=True)
 
 
 def _same_source(src):
@@ -590,38 +691,51 @@ def _gap(row, reason, host=None, t=None):
         g["t1"] = t if g.get("t1") is None else max(g["t1"], t)
 
 
-def _link_launches(launches, pending, rows, why_none=lambda t: NO_MATCH):
-    """Each explicit-credential event whose own record has no command gets the command of its process's launch: the
-    latest launch of that PID on that host at or before the event (an earlier one is a reused PID), only when its
-    logon session matches; never one inferred from a time or a name. One pass per host+PID over both indexes.
-    Without a launch: why_none(t) says why (_launch_coverage), with the host and time unless a rebuild gives it. A
-    launch is one record however it was stored or read (as written, URL-encoded or Base64-wrapped; a stored example
-    or a kept action): its host and PID, time, session, command, program and source; the first record reference is
-    its proof. Two sources logging the same launch name one process only when they agree. The event's own session
-    and program must not contradict the launch's; an unknown session links, said as not confirmed. A launch without a
-    command line still ends the one before it (a reused PID)."""
+def _link_launches(launches, pending, rows, cov=None):
+    """Each explicit-credential event whose own record has no command gets the command of its process's launch,
+    never one inferred from a time or a name. Per host+PID, its launches and ends in time order (one pass over both
+    indexes, a bisect per event):
+    - a launch at lt opens the process's lifetime; the first end of the PID at or after lt, or its next launch (with
+      or without a command line: a reused PID), closes it. An event at t belongs to the lifetime of the latest launch
+      at or before t unless an end at or after that launch and before t closed it (an end at t does not: a process
+      writes before it exits);
+    - a launch is one record however it was stored or read (as written, URL-encoded or Base64-wrapped; a stored
+      example or a kept action; two sources that agree): its host, PID, time, session, command fingerprint and
+      program. Launches at one time that differ in any of them are ambiguous;
+    - the event's own (caller) session and program must not contradict the launch's; an unknown session links, said
+      as not confirmed; a launch without a command line gives none;
+    - the link is unqualified only when the coverage between the launch and the event holds (cov.qualify), else it
+      is said as not confirmed and why;
+    - without a running launch: cov.gap says why, with the host and time unless a rebuild gives it."""
     import bisect
+    cov = cov or _Coverage()
     for key, events in pending.iter_items():
         host = key.rsplit("|", 1)[0]
-        cands = {}
-        for lt, sess, cmd, src, ref, image in launches.get_list(key):
-            if lt is not None:
-                cands.setdefault((lt, sess, cmd, _image(image), _same_source(src)), (lt, sess, cmd, src, ref, image))
-        cands = sorted(cands.values(), key=lambda c: c[0])
-        times = [c[0] for c in cands]
+        starts, ends = {}, set()
+        for lt, sess, cmd, src, ref, image, *rest in launches.get_list(key):
+            if lt is None:
+                continue
+            if len(rest) > 1 and rest[1] == "end":
+                ends.add(lt)
+                continue
+            fp = rest[0] if rest else cmd
+            starts.setdefault(lt, {}).setdefault((sess, fp, _image(image)), (lt, sess, cmd, src, ref, image, fp))
+        times, end_times = sorted(starts), sorted(ends)
         for t, sess, rid, image in events:
             row = rows[rid]
-            i = bisect.bisect_right(times, t)
-            if not i:
-                why = why_none(t)
+            i, j = bisect.bisect_right(times, t), bisect.bisect_left(end_times, t)
+            lt = times[i - 1] if i else None
+            last_end = end_times[j - 1] if j else None
+            if lt is None or (last_end is not None and last_end >= lt):
+                why = cov.gap(last_end if last_end is not None else float("-inf"), t, last_end is not None)
                 if why == REBUILD:
                     _gap(row, REBUILD)
                 else:
                     _gap(row, why, host, float(t))
                 continue
-            latest = cands[bisect.bisect_left(times, times[i - 1]):i]
-            if len({(c[1], c[2], _image(c[5])) for c in latest}) > 1:
-                reason = f"ambiguous: {len(latest)} launches"
+            latest = list(starts[lt].values())
+            if len(latest) > 1:
+                reason = f"ambiguous: {len(latest)} launches at the same time"
             elif sess and latest[0][1] and sess != latest[0][1]:
                 reason = "launch in another logon session"
             elif not _same_image(image, latest[0][5]):
@@ -629,9 +743,12 @@ def _link_launches(launches, pending, rows, why_none=lambda t: NO_MATCH):
             elif not latest[0][2]:
                 reason = "launch without a command line"
             else:
-                lt, lsess, cmd, src, ref, _ = latest[0]
+                lt, lsess, cmd, src, ref, _, fp = latest[0]
                 how = "process launch" if sess and lsess else "process launch, logon session not confirmed"
-                _add_command(row, cmd, src, lt, ref, how, host)
+                why = cov.qualify(lt, t)
+                if why:
+                    how = f"{how}; not confirmed: {why}"
+                _add_command(row, cmd, src, lt, ref, how, host, ident=(key, lt, lsess, fp))
                 continue
             _gap(row, reason)
 
@@ -672,6 +789,7 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
     read_errors = []
     eligible = scanned = skipped = failed = 0
     stream = raw_events if raw_events is not None else _iter_sources(ed, out_eps, errors=read_errors)
+    ckey = _command_key(ed if raw_events is None else None)
     with (coverage.DiskBackedDedup() as seen, coverage.DiskBackedEventSpool() as spool,
           coverage.DiskBackedMultiMap() as launches, coverage.DiskBackedMultiMap() as pending):
         for item in stream:
@@ -701,7 +819,7 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
                 continue
             has_hash = ("$krb5" in raw_s) or ("$KRB5" in raw_s) or ("$krb5" in raw_s.lower() if "$" in raw_s else False)
             eid = f["event_id"]
-            if eid not in EVENT_IDS and not has_hash and eid not in _LAUNCH_IDS:
+            if eid not in EVENT_IDS and not has_hash and eid not in _LAUNCH_IDS and eid not in _END_IDS:
                 continue
             machine = f["computer"] or str(host or "")
             t_round = round(t_num, 1) if t_num is not None else None
@@ -731,11 +849,14 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
                     )
                     raw_struct_counts[struct_key] += 1
             ref = hashlib.sha1(f"{t_num}|{orig}".encode("utf-8", "replace")).digest()[:12].hex()
-            if eid in _LAUNCH_IDS and eid not in EVENT_IDS and not has_hash:
-                lau = _launch(raw_s, machine)
+            if (eid in _LAUNCH_IDS or eid in _END_IDS) and eid not in EVENT_IDS and not has_hash:
+                got = _windows(raw_s)
+                lau, end = _launch_of(got, machine), _end_of(got, machine)
                 if lau:
                     launches.append(f"{lau[0]}|{lau[1]}", [t_num, lau[2], evidence.mask(lau[3]) if lau[3] else "",
-                                                           src, ref, lau[4]])
+                                                           src, ref, lau[4], _fingerprint(ckey, lau[3]), "launch"])
+                elif end:
+                    launches.append(f"{end[0]}|{end[1]}", [t_num, "", "", src, ref, "", "", "end"])
                 continue
             eligible += 1
             if max_events is not None and scanned >= max_events:
@@ -872,7 +993,8 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
                 cmd = str(got.get("command_line") or "").strip()
                 pid, h = _norm_pid(got.get("process_id")), _norm_host(got.get("computer") or machine)
                 if cmd:
-                    _add_command(x, evidence.mask(cmd), src, t, ref, "same event", h)
+                    _add_command(x, evidence.mask(cmd), src, t, ref, "same event", h,
+                                 ident=("event", h, pid, _caller_session(got), _fingerprint(ckey, cmd)))
                 elif not pid or not h or t is None:
                     _gap(x, "no process id" if not pid else "no host or time on the record")
                 else:

@@ -269,3 +269,74 @@ two scoped keys of one event over pulls and drops (#46); an older store with `ru
 incompatible module table (#37); a resumed pull a module failed in, then a new pull (#38);
 the forwarded Windows, DNS header and App key=value fixtures labelled decoded with one decode (#41). Module logic
 (the modules themselves) is not part of 4i.
+
+### Explicit-credential command link (`kerberos.py`; #105 #106 #107, agreed with the Auditor)
+
+A 4648 with no command line of its own is linked to the launch of the process that wrote it (host + ProcessId).
+The report always shows the command masked. Whatever below is not proven gives a qualification or a gap, never an
+arbitrary launch.
+
+**Process lifetime.**
+- Records per host+PID, from the stored examples and the kept actions alike:
+  - Launches: 4688 (NewProcessId), Sysmon 1 (ProcessId).
+  - Ends: 4689 (ProcessId), Sysmon 5 (ProcessId).
+  - The actions selection keeps ends since `selection_version` 2.
+- A launch at `lt` opens a lifetime. It closes at the first end of that PID at or after `lt`, or at its next
+  launch, with or without a command line (PID reuse).
+- A 4648 at t is in the lifetime of the latest launch at or before t, unless an end at or after that launch and
+  before t closed it. An end at exactly t does not close it: a process writes before it exits.
+- With no running launch, the reason comes from the coverage since the last end:
+  - ENDED when a closing end exists, else NO_MATCH;
+  - NO_COVERAGE first when no pulled window holds t.
+
+**Coverage for an unqualified link** (launch at `lt`, 4648 at t).
+- A window bears on `[lt, t]` when it starts at or before t and ends after `lt`. A half-open window ending exactly
+  at `lt` does not.
+- Rules, in priority order across distinct windows:
+  - REBUILD: a window bearing on the interval is old. Old means:
+    - the store is legacy (no an_win, or an_win without ver);
+    - or the window has no actions an_win row and its pull is not known to have failed;
+    - or its an_win.ver differs from `selection_version` (the coverage() rule).
+  - INCOMPLETE: a window bearing on the interval comes from a known failed pull (failed, error or oversized in
+    an_cov). Such a pull often has no an_win row, and is still never old. Any failed read of the store's coverage
+    (an an_cov query, an operational error) also gives INCOMPLETE, never an exception.
+  - HOLE: the windows' union does not cover `[lt, t]`.
+- Gaps before the launch, and unrelated windows, never qualify a link.
+- Each check is a bisect over the windows sorted by start, using the prefix-max of the ends of old and of partial
+  windows plus the merged spans: no rescan, no pairwise sweep.
+
+**Identity.**
+- Fingerprint: `scoped(con, "command", cmd)`, the investigation-keyed HMAC (an_key), 16 hex.
+  - `cmd` is the command as the family read it, already wire-decoded, and trimmed only. Whitespace inside
+    arguments is kept, and encodings inside arguments are not re-read.
+  - The kept action stores `command_fp` next to its masked command. Examples read from the store use the same key,
+    read-only. Events given directly use an in-memory key that is never written.
+- Launch: (host, pid, lt, session, fingerprint, program).
+  - One launch read twice is one launch: wire copies, an example plus a kept action, or two sources that agree.
+  - Launches at the same `lt` that differ in any of these are ambiguous, including ones differing only in a masked
+    argument.
+- Proof (one report line):
+  - for a launch: (host, pid, lt, session, fingerprint) and the way;
+  - for a command on the event itself: (host, pid, caller session, fingerprint).
+  - Its count is the number of 4648s linked to it. The record of the launch is the proof.
+  - Shown: the masked command, way, host, source, time and record ref. Never the fingerprint.
+
+**States and report wording** (the command column of the 4648 row).
+- Linked, way:
+  - `same event`;
+  - `process launch` when the 4648's caller (subject) session equals the launch's effective session;
+  - `process launch, logon session not confirmed` when either session is unknown.
+  - If coverage fails, the way gets `; not confirmed: ` and then one of:
+    - `the data between the launch and this event needs a rebuild of this investigation`
+    - `the data between the launch and this event could not all be read`
+    - `part of the time between the launch and this event has no process-launch coverage`
+- Gap (`no command: …`, with host and time span except for REBUILD):
+  - `ambiguous: N launches at the same time`
+  - `launch in another logon session` (the caller session contradicts the launch's)
+  - `launch of another program` (the 4648's program contradicts the launch's image)
+  - `launch without a command line`
+  - `the process with this ID had ended before this event and no later launch is in the pulled data`
+  - `no matching launch in the pulled data`
+  - `no process-launch coverage for this host and time in the collected data`
+  - `command evidence needs a rebuild of this investigation`
+  - `the collected data for this time could not all be read`
