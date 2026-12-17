@@ -392,3 +392,36 @@ def test_entity_job_subtype_never_relays_metadata(offline, monkeypatch):
     body = transport.rows[12]['body']
     assert all('subtype ' + s in body for s in ('top-up', 'account expansion', 'report'))
     assert 'private-alice' not in body
+
+
+def test_bridge_uses_matching_attempt_not_outer_step_or_latest_job(offline, monkeypatch):
+    from voyager import topup, jobrun
+    bridge, gh, transport, _, root = offline
+    jid = 'entities-20260101-000001'
+    jd = _record_job(root, jid, kind='entities', status='running', pid=1, started=100,
+                     steps=[{'argv': ['private-alice']}], meta={'topup': 1})
+    home = topup.home(root / 'case', jid)
+    rec = topup.Record(home / topup.RECORD)
+    rec.save(job=jid, names=['actions'], started=101, queued=99, admitted=True, phase='export', phase_started=110,
+             plan={'private-run': 3}, pulls={'private-run': {'done': 2}})
+    topup.Record(home.parent / 'other' / topup.RECORD).save(queued=120, names=['actions'], outcome='ok')
+    monkeypatch.setattr(jobrun, 'launch_state', lambda *_: 'ours')
+    with topup.attempt_lock(home):
+        bridge.tick(gh=gh, now=200)
+        body = transport.rows[12]['body']
+        assert 'phase export; phase start 1970-01-01T00:01:50Z' in body and 'progress 2/4' in body
+        assert 'runner live; attempt held' in body and 'private-' not in body
+        rec.save(outcome='ok', phase='local report', phase_started=201)
+        (jd / 'stage.json').write_text(json.dumps({'stage': 'Incident report: workbook · private-alice', 't': 202}))
+        bridge.tick(gh=gh, now=205)
+        body = transport.rows[12]['body']
+        assert 'phase local report; phase start 1970-01-01T00:03:21Z' in body
+        assert 'report step workbook' in body and 'progress 0/1' not in body and 'private-' not in body
+        rec.save(phase=None, phase_started=None)  # worker from before the bridge upgrade
+        bridge.tick(gh=gh, now=4000)
+        assert 'phase local report; phase start unknown' in transport.rows[12]['body']
+    monkeypatch.setattr(jobrun, 'launch_state', lambda *_: 'unknown')
+    bridge.tick(gh=gh, now=4010)
+    body = transport.rows[12]['body']
+    assert 'runner unknown; attempt free' in body and 'entities: running' in body
+    assert 'phase local report' not in body and 'private-' not in repr(bridge._records)

@@ -76,7 +76,9 @@ def _committed_raw(con):
 
 # Only add a reason here when a new implementation can actually handle it. Unrelated commits do not retry.
 RECOVERY = {"not read: the pull is unfinished or holds an earlier version's files": 1,
-            "not read: the group search did not reach this pull": 1}
+            "not read: the group search did not reach this pull": 1,
+            "not read: original group membership cannot be proved": 2,
+            "not read: legacy import is incomplete or changed": 2}
 
 
 def recovery(ed, name):

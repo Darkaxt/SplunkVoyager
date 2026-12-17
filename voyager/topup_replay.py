@@ -196,7 +196,7 @@ def _export(args, query, rdir, earliest, latest, windows, masks, sink, app, read
         raise
 
 
-def _valid(args, q, out, run):
+def _valid(args, q, out, run, check=lambda: None):
     """(held windows, the pull's app) of a pull a top-up may read, or (None, why) when it may not."""
     from voyager import splunk_export, topup_unit
     try:
@@ -217,7 +217,7 @@ def _valid(args, q, out, run):
     if pin and any(n <= 0 and e is None for n, (e, _, _) in pin.items()):
         if not done:
             return None, legacy.BOUNDS
-        proof, why = legacy.prove_import(args.case, out, run, pin, data['windows'], done)
+        proof, why = legacy.prove_import(args.case, out, run, pin, data['windows'], done, check)
         if why:
             return None, why
         held = done
@@ -257,7 +257,7 @@ def pull(args, top, q, out, earliest=None, latest=None, masks=None, meta=None):
         if source:
             q, masks, meta = source
     if not why:
-        got, why = _valid(args, q, out, run)
+        got, why = _valid(args, q, out, run, top.ready)
         if original and why == "not read: the pull's windows and its records disagree":
             why = legacy.BOUNDS
     if why:
@@ -390,7 +390,7 @@ def _admit(args, d, ed, names, rec, halt):
         return None
     att = Attempt(ed, args.job, keep, pl, rec, check=lambda app: topup.check_instance(d, argv, app),
                   halt=halt, guard=lambda: _guard(d, ed))
-    rec.save(attempt=att.attempt)
+    rec.save(attempt=att.attempt, phase='export', phase_started=time.time())
     return att
 
 
@@ -487,5 +487,6 @@ def _locked(args, d, ed, jd, rec, halt, locks):
     print(f"\nTop-up {outcome}" + (f": {reason}" if reason else "") + ".")
     topup.release(locks, 0)                             # the machine's lock: another case may go on
     if outcome not in ("stopped", "archived") and topup.revision(ed) != rec.data.get("rev0"):
+        rec.save(phase='local report', phase_started=time.time())
         _report(d)
     return rc

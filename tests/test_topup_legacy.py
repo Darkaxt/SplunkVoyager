@@ -69,8 +69,8 @@ def test_lost_query_proof_is_a_specific_terminal_gap(tmp_path, monkeypatch):
     assert 'query hash' in next(iter(topup.reasons(ed, ['actions'])))
 
 
-@pytest.mark.parametrize('change,word', [('membership', 'members'), ('discovery', 'stage1'), ('removed', 'no-group'),
-                                         ('counts', 'counts'), ('signature', 'import'), ('selection', 'none')])
+@pytest.mark.parametrize('change,word', [('membership', 'membership'), ('discovery', 'stage1'), ('removed', 'no-group'),
+                                         ('counts', 'counts'), ('signature', 'part-changed'), ('selection', 'none')])
 def test_original_proof_not_current_discovery_filter_controls_replay(tmp_path, monkeypatch, change, word):
     from app.services.workbench.status import _reason
     d, ed, sp, run = earlier(tmp_path, monkeypatch, 'import' if change in ('counts', 'signature') else 'unreached')
@@ -119,3 +119,92 @@ def test_retry_claim_survives_job_removal_without_releasing_stop_or_failure(tmp_
     assert reports.topup_state(d)[0]['state'] == 'paused' and not reports.queue_topup(d)
     monkeypatch.setitem(topup.RECOVERY, UNFINISHED, 2)
     assert bool(reports.queue_topup(d)) == (outcome is None)
+
+
+OLD_MEMBERS = 'not read: original group membership cannot be proved'
+OLD_IMPORT = 'not read: legacy import is incomplete or changed'
+
+
+def historical(tmp_path, monkeypatch, layout):
+    from voyager import pivot_graph as pg, splunk_export as se
+    d, ed, sp = _stored(tmp_path, monkeypatch)
+    run, = topup.plan(ed, ['actions'])
+    out = ed / run
+    m = jobrun.read(out / 'manifest.json')
+    node = jobrun.read(out / 'node.json')
+    if layout == 'pruned':
+        # Removing the first value shortens values but leaves the surviving seed's original tag intact.
+        case = jobrun.read(ed / 'case.json')
+        case['seeds'][0]['gi'] = 1
+        jobrun.write(ed / 'case.json', case)
+        node['seeds'] = ['1']
+        jobrun.write(out / 'node.json', node)
+        m['query'] = pg.group_query(node['index'], node['sourcetype'], {1: pg.spl_quote('alice')}, [1])
+        m['query_sha256'] = se.query_hash(m['query'])
+        for row in sp.events:
+            row['voyager_seeds'] = '1'
+    else:
+        # Pre-3fe18e7 ingest_legacy: part order into negative chunks, then a zero marker, no receipt.
+        ms.path(ed).rename(ed / 'before-import.db')
+        m['windows'][0]['file'] = 'part-0001.jsonl'
+        part = out / 'part-0001.jsonl'
+        part.write_text(''.join(json.dumps(r) + '\n' for r in sp.events))
+        with mock.patch.object(analyzers, 'installed', return_value={**analyzers.installed(), 'actions': ActionsV1()}):
+            sink = ms.RawSink(ed, out, node)
+            try:
+                for n, rows in [(-1, list(ms._part_rows(out))), (0, [])]:
+                    w = {'n': n, 'earliest': None, 'latest': None}
+                    sink.begin(w)
+                    sink.rows(rows)
+                    sink.commit(w, len(rows))
+                assert not sink.con.execute('SELECT 1 FROM legacy_import').fetchone()
+            finally:
+                sink.close()
+    jobrun.write(out / 'manifest.json', m)
+    topup_unit.topup_gap(ed, out, ['actions'], OLD_MEMBERS if layout == 'pruned' else OLD_IMPORT)
+    return d, ed, sp, run
+
+
+@pytest.mark.parametrize('layout', ['pruned', 'old-import'])
+def test_second_recovery_links_the_command_once(tmp_path, monkeypatch, layout):
+    from test_kerberos import ExplicitTargetCommandTest as E
+    d, ed, sp, run = historical(tmp_path, monkeypatch, layout)
+    before = topup_unit.pull_windows(ed, run)
+    sp.events.append({**win(E.launch(20, 'runas /user:bob cmd.exe')), 'voyager_seeds': sp.events[0]['voyager_seeds']})
+    jid = reports.queue_topup(d)
+    assert jid and _run_topup(d, jid) == 0
+    assert sp.created == [('raw', 'search')]
+    assert topup_unit.pull_windows(ed, run) == before
+    assert workspace.read(ed)['kerberos_analysis']['explicit_targets'][0]['commands'][0]['command'] == 'runas /user:bob cmd.exe'
+    assert rec_of(d, jid).data['pulls'][run]['recovery']['actions'][1] == 2
+    assert not topup.reasons(ed, ['actions']) and not reports.queue_topup(d)
+
+
+@pytest.mark.parametrize('change,word', [('removed', 'removed-slot'), ('bad', 'part-invalid'), ('short', 'part-count'),
+                                         ('name', 'part-name'), ('receipt', 'bad-receipt'), ('marker', 'chunks')])
+def test_second_recovery_never_guesses_or_loops(tmp_path, monkeypatch, change, word):
+    from app.services.workbench.status import _reason
+    from contextlib import closing
+    import sqlite3
+    d, ed, sp, run = historical(tmp_path, monkeypatch, 'pruned' if change == 'removed' else 'old-import')
+    part = ed / run / 'part-0001.jsonl'
+    if change == 'removed':
+        case = jobrun.read(ed / 'case.json')
+        case['seeds'][0]['gi'] = 0
+        jobrun.write(ed / 'case.json', case)
+    elif change == 'bad':
+        part.write_text(part.read_text() + 'broken')
+    elif change == 'short':
+        part.write_text(part.read_text().splitlines()[0])
+    elif change == 'name':
+        part.rename(part.with_name('part-0002.jsonl'))
+    else:
+        with closing(sqlite3.connect(ms.path(ed))) as con, con:
+            if change == 'receipt':
+                con.execute('INSERT INTO legacy_import VALUES (?,?,?,?,?)', (run, 2, 1, '[]', 1))
+            else:
+                con.execute('DELETE FROM pull_window WHERE n=0')
+    jid = reports.queue_topup(d)
+    assert jid and _run_topup(d, jid) == 0
+    assert _reason(next(iter(topup.reasons(ed, ['actions'])))) == word
+    assert not sp.created and not reports.queue_topup(d) and not topup.plan(ed, ['actions'])

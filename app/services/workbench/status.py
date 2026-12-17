@@ -106,6 +106,59 @@ def _reason(text):
     return "other" if text else "none"
 
 
+_REPORT_STEPS = {
+    'starting': 'starting', 'anomalies & timeline': 'timeline', 'reading auth events': 'authentication',
+    'model & credentials': 'model', 'window drivers': 'drivers', 'window event kinds': 'kinds',
+    'rendering HTML/MD': 'render', 'workspace analyzers': 'workspace', 'HTTP payloads': 'http',
+    'PowerShell & Win': 'execution', 'Kerberos & Auth': 'kerberos', 'accounts & graph': 'accounts',
+    'saving workspace': 'saving', 'writing workbook': 'workbook', 'done': 'publishing',
+}
+
+
+def _report_step(stage):
+    if stage in ('Analyzer: reading earlier pulls', 'Reading earlier pulls into the store'):
+        return 'import'
+    if stage.startswith('Incident report: workbook · '):
+        return 'workbook'
+    if stage.startswith('Incident report: '):
+        return _REPORT_STEPS.get(stage.removeprefix('Incident report: '), 'other')
+    return None
+
+
+def _attempt_status(case, jid, raw, current):
+    """Only this job's own attempt. Observations never change the runner's authoritative job state."""
+    from voyager import jobrun, topup
+    key = 'pid' if raw.get('status') != 'queued' else 'runner_worker' if raw.get('runner_worker') else 'runner'
+    state = jobrun.launch_state(raw.get(key), jid, raw.get(key + '_ctime')) if raw.get(key) else 'unknown'
+    runner = {'ours': 'live', 'gone': 'gone'}.get(state, 'unknown')
+    phase, since, lock, detail, progress = 'unknown', 'unknown', 'unknown', '', ''
+    try:
+        home = topup.home(case, jid)
+        record = topup.Record(home / topup.RECORD)
+        rec = record.data
+        if rec.get('job') == jid:
+            held = topup.alive(home) if rec.get('started') else False
+            lock = 'held' if held else 'free' if rec.get('started') else 'not started'
+            if held:
+                stage = current.get('stage') or {}
+                step = _report_step(stage.get('stage', ''))
+                if rec.get('phase') == 'local report' or (rec.get('outcome') and step):
+                    phase = 'local report'
+                    detail = '; report step ' + (step or 'unknown')
+                    progress = _counts(stage)
+                elif not rec.get('outcome') and rec.get('admitted'):
+                    phase = 'export'
+                    done, total = record.progress()
+                    progress = _counts({'done': done, 'total': total})
+                elif rec.get('waiting'):
+                    phase = 'waiting'
+                if phase == rec.get('phase'):
+                    since = _utc(rec.get('phase_started'))
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    return (f'; phase {phase}; phase start {since}; runner {runner}; attempt {lock}{detail}', progress)
+
+
 def _topup_lines(case):
     """Last attempt per typed module. Counts are pulls, not windows or jobs; fetched can also be gapped."""
     from voyager import topup
@@ -192,12 +245,15 @@ class StatusBridge:
                     fields = _job_fields({**current, "error_class": raw.get("error_class")})
                     kind, status, start, _, _ = fields
                     if status in BUSY:
-                        step = _counts(current.get("stage")) or _counts(current.get("progress"))
-                        if not step and current.get("steps"):
-                            step = _counts({"done": current.get("step"), "total": len(current["steps"])})
-                        if raw.get('subtype'):
-                            step += '; subtype ' + raw['subtype']
-                        active.append((kind, status, start, step))
+                        detail = '; subtype ' + raw['subtype'] if raw.get('subtype') else ''
+                        if raw.get('subtype') == 'top-up':
+                            phase, step = _attempt_status(case, path.parent.name, raw, current)
+                            detail += phase
+                        else:
+                            step = _counts(current.get("stage")) or _counts(current.get("progress"))
+                            if not step and current.get("steps"):
+                                step = _counts({"done": current.get("step"), "total": len(current["steps"])})
+                        active.append((kind, status, start, detail, step))
                 else:
                     fields = _job_fields(raw)
                 kind, status, _, end, error = fields
@@ -230,8 +286,8 @@ class StatusBridge:
         named = sorted((store.pseudonym("investigation", slug), fields) for slug, fields in cases.items())
         for ps, (state, active, last, failure, undated, case) in named:
             lines.append(f"\n## {ps}: {state}")
-            for kind, status, start, progress in active:
-                lines.append(f"- {kind}: {status}; start {start}{progress}")
+            for kind, status, start, detail, progress in active:
+                lines.append(f"- {kind}: {status}; start {start}{progress}{detail}")
             if last:
                 end = last[0].isoformat().replace("+00:00", "Z")
                 lines.append(f"- Last job: {last[2]}; end {end}")
@@ -313,7 +369,7 @@ class StatusBridge:
             update_line = _update_line(settings, {**self._update, "applying": updater.status.get("applying")})
             cases = self._cases()
             # Progress is sampled on a state change or the hourly tick, not on every counter increment.
-            event = (update_line, {slug: (state, tuple(a[:3] for a in active), last, failure, undated)
+            event = (update_line, {slug: (state, tuple(a[:4] for a in active), last, failure, undated)
                                    for slug, (state, active, last, failure, undated, _) in cases.items()})
             if event == self._event and now < self._refresh_at:
                 return None

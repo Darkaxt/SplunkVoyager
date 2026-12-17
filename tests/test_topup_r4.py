@@ -1274,3 +1274,33 @@ def test_explicit_target_fallback_rechecks_evidence_not_banner_or_family(tmp_pat
         con.execute("UPDATE kind_fam SET action = '4624', fields = '{}'")
     assert _run_topup(d, jid) == 0
     assert not sp.created and reports.queue_topup(d) is None
+
+
+def test_phase_transition_releases_machine_before_local_report(tmp_path, monkeypatch):
+    from voyager import topup_replay as tr
+    d, ed, sp = _stored(tmp_path, monkeypatch)
+    jid = reports.queue_topup(d)
+    stages = []
+    create = sp.create
+
+    def phase():
+        rec = rec_of(d, jid).data
+        stages.append((rec.get('phase'), rec.get('phase_started')))
+
+    def submit(*a, **kw):
+        phase()
+        return create(*a, **kw)
+
+    def report(_):
+        phase()
+        other = d.parent / 'case-b'
+        other.mkdir()
+        locks = topup.acquire(other, 'entities-b', lambda: None,
+                              waiting=lambda _: pytest.fail('the local report blocked another case'))
+        topup.release(locks)
+
+    monkeypatch.setattr(sp, 'create', submit)
+    monkeypatch.setattr(tr, '_report', report)
+    assert _run_topup(d, jid) == 0
+    assert [name for name, _ in stages] == ['export', 'local report']
+    assert 0 < stages[0][1] <= stages[1][1]
