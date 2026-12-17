@@ -25,6 +25,7 @@ _NON_COMMAND_RULES = frozenset({
     "win.group", "win.account", "win.service", "win.task", "secrets.grant",
     "linux.persistence", "linux.privilege", "unix.sudo",
     "cloud.console_signin", "cloud.delegation", "cloud.api_change", "cloud.saas_change",
+    "tracing.chain", "tracing.failure", "tracing.ambiguous_id",
 })
 
 

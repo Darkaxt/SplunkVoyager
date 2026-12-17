@@ -100,6 +100,8 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
               # module 5, cloud: console sign-ins, role delegations, control-plane and SaaS changes
               "cloud.console_signin": "valid", "cloud.delegation": "valid",
               "cloud.api_change": "account", "cloud.saas_change": "account",
+              # module 6, tracing: cross-application transaction chains, failures and ambiguous correlation IDs
+              "tracing.chain": "follow", "tracing.failure": "follow", "tracing.ambiguous_id": "follow",
               # K3: a network analysis run's payloads by category and stage, and its credentials in URLs
               "net.probing": "probing", "net.access": "access", "net.execution": "execution",
               "net.creds": "credentials"}
