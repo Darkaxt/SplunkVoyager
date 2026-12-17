@@ -392,13 +392,14 @@ def report_generation(ed):
         con.close()
 
 
-def mark_workbook(ed, generation, st):
+def mark_workbook(ed, generation, st, parts=None):
     """Record that the workbook file now on disk (its os.stat `st`) is `generation`'s, after it was moved into place."""
     con = _connect(ed, create=True)
     try:
         with con:
             con.executemany("INSERT OR REPLACE INTO ws_snapshot VALUES (?, ?)",
-                            [("workbook_generation", generation), ("workbook_file", _file_id(st))])
+                            [("workbook_generation", generation), ("workbook_file", _file_id(st)),
+                             ("logon_parts", json.dumps(dict(parts, file=_file_id(st)) if parts else None))])
     finally:
         con.close()
 

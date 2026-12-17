@@ -1,8 +1,9 @@
 """Auto top-up, the app's side (round 4): one computed state per typed module, and the queueing of an attempt.
 
 Nothing here decides what a top-up reads or admits it: the store says what is left (voyager.topup), and the runner
-admits its attempt at dispatch (voyager.topup_replay). The page reads topup_state(), which writes nothing. A case
-gets at most one queued or live top-up job. An attempt that was refused, failed, was stopped by the owner, or died
+admits its attempt at dispatch (voyager.topup_replay). The page reads topup_state(), which writes nothing. One
+successor may wait for a finished fetch to yield its unpublished report. Only one attempt may read or publish
+at a time. An attempt that was refused, failed, was stopped by the owner, or died
 three times without the store moving latches its module until the owner's Resume (resume_topup) is admitted."""
 import time
 from pathlib import Path
@@ -41,12 +42,12 @@ def _selection(name):
     return int(getattr(topup.module(name), "selection_version", 1))
 
 
-def _latch(attempts, name, rev):
+def _latch(attempts, name, rev, reporting=None):
     """Only a fresh admission explicitly superseding the controlling attempt clears a pause."""
     from voyager import topup
     why, owner, deaths, sel = None, None, 0, _selection(name)
     for home, rec in attempts:
-        if (rec.get("sel") or {}).get(name) != sel or _live(home, rec):
+        if (rec.get("sel") or {}).get(name) != sel or (home.name != reporting and _live(home, rec)):
             continue
         if owner and rec.get("supersedes") == owner and rec.get("admitted"):
             why, owner, deaths = None, None, 0
@@ -72,7 +73,7 @@ def _latch(attempts, name, rev):
     return why, owner
 
 
-def topup_state(d):
+def topup_state(d, *, reporting=None):
     """[{state, version, module, analyzer, reason, left, reasons, job, progress}] per typed module a top-up
     concerns (D6): "waiting" or "fetching" (its live attempt), "paused" (latched), "eligible" (the next trigger
     queues it), "ineligible" (why it cannot), "unknown" (why it cannot be known), "gaps" (nothing left to fetch, but
@@ -90,7 +91,7 @@ def topup_state(d):
             continue
         st = {"state": None, "version": v, "module": scope.get("module") or name, "analyzer": name, "reason": None,
               "left": None, "reasons": None, "job": None, "progress": None}
-        live = [(jd, rec) for jd, rec in attempts if name in rec.get("names", ()) and _live(jd, rec)]
+        live = [(jd, rec) for jd, rec in attempts if jd.name != reporting and name in rec.get("names", ()) and _live(jd, rec)]
         if live:
             jd, rec = live[-1]
             done, total = topup.Record(jd / topup.RECORD).progress()
@@ -104,7 +105,7 @@ def topup_state(d):
         if left is None:
             st.update(state="unknown", reason="whether its records need it cannot be known here")
         elif todo:
-            why, owner = _latch(attempts, name, topup.revision(ed))
+            why, owner = _latch(attempts, name, topup.revision(ed), reporting)
             if why:
                 st.update(state="paused", reason=why, job=owner)
             elif archive.frozen(d) is not None:
@@ -124,7 +125,7 @@ def topup_state(d):
     return out
 
 
-def _start(d, names, version, module, supersedes=None):
+def _start(d, names, version, module, supersedes=None, reporting=None):
     """A new top-up job: one step, no case lock taken by the app (its runner takes it), its record, spawned."""
     from voyager import rebuild as _rb, topup
     argv = topup.transport(d) or []
@@ -136,7 +137,7 @@ def _start(d, names, version, module, supersedes=None):
     jid = _jobs._new_job(d, "entities", title, steps, lock=None, meta=meta)
     jd = d / "jobs" / jid
     rec = topup.Record(topup.home(d, jid) / topup.RECORD)
-    rec.save(job=jid, queued=time.time(), version=version, module=module,
+    rec.save(job=jid, queued=time.time(), version=version, module=module, follows=reporting,
              names=list(names), sel={n: _selection(n) for n in names}, supersedes=supersedes,
              transport={k[2:]: _rb._arg(argv, k) for k in ("--base", "--locale", "--app") if _rb._arg(argv, k)})
     _jobs._modify_job(jd, lambda job: job["steps"][0]["argv"].extend(["--job", jid]))
@@ -148,22 +149,32 @@ def _start(d, names, version, module, supersedes=None):
     return jid
 
 
-def queue_topup(d):
-    """The trigger's one action: a new attempt for the eligible modules, when the case is available and has no
-    queued or live top-up job. Returns its job id, or None."""
+def queue_topup(d, *, reporting=None):
+    """One eligible attempt; only an opted-in reporting predecessor may still be live."""
     d = Path(d)
     with rebuild.admission(d):
         try:
             rebuild.require_available(d)
         except (RuntimeError, ValueError, OSError):
             return None
-        if any(_live(*a) for a in _attempts(d)):
+        from voyager import topup
+        live = [(home, rec) for home, rec in _attempts(d) if _live(home, rec)]
+        if reporting:
+            if len(live) != 1:
+                return None
+            home, rec = live[0]
+            if (home.name != reporting or rec.get('job') != reporting or not rec.get('admitted')
+                    or rec.get('phase') != 'local report' or not rec.get('can_yield')
+                    or rec.get('outcome') not in ('ok', 'partial') or topup.stopped(home)
+                    or (home / 'cancel').exists() or not topup.alive(home)):
+                return None
+        elif live:
             return None
-        due = [s for s in topup_state(d) if s["state"] == "eligible"]
+        due = [s for s in topup_state(d, reporting=reporting) if s["state"] == "eligible"]
         if not due:
             return None
         top = max(due, key=lambda s: s["version"])
-        return _start(d, sorted(s["analyzer"] for s in due), top["version"], top["module"])
+        return _start(d, sorted(s["analyzer"] for s in due), top["version"], top["module"], reporting=reporting)
 
 
 def resume_topup(d, jid):

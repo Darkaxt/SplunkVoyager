@@ -297,7 +297,11 @@ def refresh_report(slug, include_creds=True):
         # Auto-resume any already-mapped incomplete seeds in ONE combined Splunk search once per set.
         inc = _summaries._incomplete_seeds(d / "entities", automatic=True) if (include_creds and _cred_step(d) is not None) else []
         inc_tags = sorted(cred_seeds.tag(v) for v in inc)
-        if _jobs._entities_busy(d):
+        busy = _jobs._entities_busy(d)
+        if busy:
+            from .compaction import priority_topup
+            if len(busy) == 1 and (_read(busy[0] / 'job.json', {}).get('meta') or {}).get('topup'):
+                return priority_topup(d)
             return None
         jobs = d / "jobs"
         inc_tried = False

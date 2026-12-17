@@ -10,6 +10,7 @@ Nothing is cut to fit Excel (section N, no count caps):
 - a value longer than a cell holds shows its start and a pointer, and continues whole in the "Long values" sheet;
 - a sheet longer than Excel's row limit continues in "<name> (2)", "<name> (3)", ... with its header.
 """
+import hashlib
 import json
 import math
 import os
@@ -81,6 +82,8 @@ def _pieces(esc, size):
 
 
 class _Book:
+    digests = None
+
     def __init__(self, z, long_path):
         self.z, self.names, self.long_path, self.long_fh, self.long_n = z, [], long_path, None, 0
 
@@ -133,6 +136,15 @@ class _Book:
                 '<sheetViews><sheetView workbookViewId="0"' + (' tabSelected="1"' if idx == 1 else '') + '>'
                 '<pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>'
                 '<sheetData>')
+        from voyager.progress import checkpoint
+        digest = hashlib.sha256() if self.digests is not None else None
+
+        def flush():
+            block = "".join(buf).encode("utf-8")
+            if digest is not None:
+                digest.update(block)
+            f.write(block)
+
         n, buf, size = 0, [head], 0
         with self.z.open(f"xl/worksheets/sheet{idx}.xml", "w", force_zip64=True) as f:
             r = 1
@@ -143,6 +155,8 @@ class _Book:
                 if row is None:
                     done = True
                     break
+                if not n % 512:
+                    checkpoint()
                 r += 1
                 if pre_escaped:
                     cells = "".join(self.text(f"{_col(i)}{r}", v) if isinstance(v, str) else self.cell(f"{_col(i)}{r}", v)
@@ -154,7 +168,7 @@ class _Book:
                 size += len(s)
                 n += 1
                 if size > 1 << 16:
-                    f.write("".join(buf).encode("utf-8"))
+                    flush()
                     buf, size = [], 0
                 if r >= MAX_ROWS:
                     row = next(rows, None)
@@ -165,11 +179,13 @@ class _Book:
                     break
                 row = next(rows, None)
             buf.append("</sheetData></worksheet>")
-            f.write("".join(buf).encode("utf-8"))
+            flush()
+        if digest is not None:
+            self.digests.append(digest.hexdigest())
         return n, done
 
 
-def write_xlsx(path, sheets):
+def write_xlsx(path, sheets, *, parts=None):
     """Writes the workbook at path (atomically). sheets: iterable of (name, header, rows); rows: iterable of
     sequences of None, bool, int, float, str or anything else (written as its str()).
     Returns {"rows": data rows written, "sheets": sheet names, "long_values": values continued in Long values}."""
@@ -177,11 +193,12 @@ def write_xlsx(path, sheets):
     tmp = path.with_name(path.name + ".tmp")
     long_path = path.with_name(path.name + ".long.tmp")
     total = 0
+    b = None
     try:
         with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as z:   # 1: far less CPU, a slightly larger file
             b = _Book(z, long_path)
             for name, header, rows in sheets:
-                total += _sheet(b, name, header, rows)
+                total += (parts.write if parts else _sheet)(b, name, header, rows)
             if not b.names:
                 _sheet(b, "Sheet1", [], [])
             if b.long_fh is not None:
@@ -197,6 +214,8 @@ def write_xlsx(path, sheets):
         os.replace(tmp, path)
         return {"rows": total, "sheets": list(b.names), "long_values": b.long_n}
     finally:
+        if b and b.long_fh is not None:
+            b.long_fh.close()
         for p in (tmp, long_path):
             try:
                 if p.exists():

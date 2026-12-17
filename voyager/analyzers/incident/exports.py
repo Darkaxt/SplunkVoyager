@@ -54,7 +54,7 @@ def _entity_rows(ed, cmask):
 ENTITY_COLS = ["type", "value", "events", "first_utc", "last_utc", "sources"]
 
 
-def write_workbook(path, res, wins, ed, cmask=None, log=None, snap=None):
+def write_workbook(path, res, wins, ed, cmask=None, log=None, snap=None, logon_revision=None):
     """J2: one workbook: every finding, every matched event, every value of every anomalous window, every
     authentication event (streamed from the auth analyzer's store of the entities folder ed); O2: every entity the
     entity mapper pulled (spec R13) and every network run's findings; E(h): with the saved snapshot `snap`, every
@@ -72,7 +72,7 @@ def write_workbook(path, res, wins, ed, cmask=None, log=None, snap=None):
         # every authentication event with its raw text, masked (spec R4)
         ("Logon events", auth_report.EVENT_COLS + ["raw"],
          (auth_report.event_row(e) + [_event_text(e.get("raw"))]
-          for e in store.events(ed))),
+          for e in store.events(ed, intern=False))),
         # O2: the entities the mapper pulled (spec R13) and the network runs
         ("Entities", ENTITY_COLS, _entity_rows(ed, cmask or (lambda s: s))),
         ("Network findings", network.FINDING_COLS, network.finding_rows(ed.parent)),
@@ -80,7 +80,13 @@ def write_workbook(path, res, wins, ed, cmask=None, log=None, snap=None):
     if snap and snap.get("claims"):
         from voyager.analyzers.incident import claims as cl
         sheets.append(("Claims", cl.XREF_COLS, cl.xref(snap["claims"], snap.get("witnesses"), snap.get("gaps"))))
-    write_xlsx(path, [(name, cols, plog.wrap_rows(name, gen)) for name, cols, gen in sheets])
+    from .workbook_cache import InvalidPart, LogonParts
+    parts = LogonParts(ed, logon_revision, auth_report.EVENT_COLS + ['raw'], plog) if logon_revision else None
+    try:
+        write_xlsx(path, [(name, cols, plog.wrap_rows(name, gen)) for name, cols, gen in sheets], parts=parts)
+    except InvalidPart:  # a damaged prior workbook is not evidence; regenerate from the store
+        return write_workbook(path, res, wins, ed, cmask, log, snap)
+    return parts.result if parts else None
 
 
 def write_facts(out, res, lg_facts):

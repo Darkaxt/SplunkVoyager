@@ -181,7 +181,7 @@ def _connect(cdir):
     return ms.connect(cdir)
 
 
-def events(cdir, *, observe=None, intern=True, with_run=False):
+def events(cdir, *, observe=None, intern=True, with_run=False, fingerprint=None):
     """Every authentication event kept, in time order (events without a readable time last; equal times in the
     order they were kept). Blocks are sorted within; they are merged as the sweep reaches each one's first time,
     so only the blocks that overlap in time are open at once. Keys and short repeated values (sourcetype, kind,
@@ -194,7 +194,10 @@ def events(cdir, *, observe=None, intern=True, with_run=False):
 
     def lines(bid, rank):
         columns = "data, run" if with_run else "data, NULL"
-        data, run = con.execute(f"SELECT {columns} FROM auth_block WHERE id = ?", (bid,)).fetchone()
+        data, run, start = con.execute(f"SELECT {columns}, tmin FROM auth_block WHERE id = ?", (bid,)).fetchone()
+        if fingerprint is not None:  # bind content, block order and merge boundaries in the existing read
+            fingerprint.update(f'{rank}:{bid}:{start}:{len(data)}:'.encode())
+            fingerprint.update(data)
         for seq, line in enumerate(zlib.decompress(data).split(b"\n")):
             x = json.loads(line)
             if observe is not None:

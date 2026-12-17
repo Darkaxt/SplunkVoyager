@@ -25,6 +25,7 @@ class _ProgressLog:
     def emit(self, msg, stage=None, done=None, total=None):
         from voyager import progress
         if stage is not None:
+            progress.checkpoint()
             progress.stage(self.stage_prefix + stage, done, total)
         if self.log:
             self.log(f"[{self._stamp()}] [incident] {msg}")
@@ -66,6 +67,8 @@ def _prepare_auth(ed, seeds, plog, started, handoff):
     from voyager.analyzers.auth.replay import FailureReplay
     from voyager.analyzers.incident import coverage, logons, temporal
 
+    import hashlib
+    fingerprint = hashlib.sha256() if handoff is not None else None
     projection = temporal._AuthProjection() if handoff is not None else None
     locks = temporal._AuthLockoutCollector()
     facts = FactCollector() if handoff is not None else None
@@ -77,7 +80,8 @@ def _prepare_auth(ed, seeds, plog, started, handoff):
 
         def measured():
             nonlocal n_ev, auth_err
-            stream = store.events(ed, observe=projection.observe if projection is not None else None, intern=False)
+            stream = store.events(ed, observe=projection.observe if projection is not None else None,
+                                  intern=False, fingerprint=fingerprint)
             try:
                 while True:
                     try:
@@ -124,6 +128,8 @@ def _prepare_auth(ed, seeds, plog, started, handoff):
         auth_facts = facts.finish() if facts is not None else None
         if handoff is not None and not auth_err:
             handoff["projection"] = projection
+            if n_ev:
+                handoff['logons'] = fingerprint.hexdigest()
     rows = logons.account_rows(an)
     data = {"analysis": an, "after": after, "rows": rows,
             "acct_hourly": {k: [[h, *c] for h, c in sorted(v.items())] for k, v in acct_hr.items()},

@@ -2,6 +2,7 @@
 writes its current stage there, and the investigation page shows it beside the time spent in the step.
 
 Without the variable (a step run by hand) stage() does nothing. Writing never fails the step."""
+from contextvars import ContextVar
 import json
 import os
 import threading
@@ -11,6 +12,16 @@ from voyager.voyager_settings import env
 
 ENV = "VOYAGER_STAGE_FILE"
 _last = [None]                  # (path, text, done, total) last written: a loop may report the same stage often
+
+
+report_check = ContextVar('report_check', default=None)
+
+
+def checkpoint():
+    """Only a top-up's local report installs a check, scoped to its own call stack."""
+    check = report_check.get()
+    if check:
+        check()
 
 
 def stage(text, done=None, total=None):

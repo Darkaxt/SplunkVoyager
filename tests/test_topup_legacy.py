@@ -208,3 +208,61 @@ def test_second_recovery_never_guesses_or_loops(tmp_path, monkeypatch, change, w
     assert jid and _run_topup(d, jid) == 0
     assert _reason(next(iter(topup.reasons(ed, ['actions'])))) == word
     assert not sp.created and not reports.queue_topup(d) and not topup.plan(ed, ['actions'])
+
+
+def test_eligible_retry_supersedes_only_unpublished_workbook(tmp_path, monkeypatch):
+    from argparse import Namespace
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from app.services.workbench import compaction
+    from voyager import published, topup_replay as tr, xlsx
+    from voyager.analyzers.incident import Incident
+    d, ed, sp = _stored(tmp_path, monkeypatch)
+    Incident().analyze(None, ed, {'entities_dir': str(ed)})
+    old = published.current(ed)
+    jid = reports.queue_topup(d)
+    run, = topup.plan(ed, ['actions'])
+    original = tr._attempt
+    write = xlsx._Book._write
+    waiting = Event()
+    queued = []
+    save = topup.Record.save
+
+    def record(self, **kw):
+        save(self, **kw)
+        if kw.get('waiting'):
+            waiting.set()
+
+    def initial(args, case, folder, rec, halt):
+        rec.save(admitted=True)
+        topup_unit.topup_gap(ed, ed / run, ['actions'], OLD_MEMBERS)
+        return 'partial', None, 0
+
+    def during(book, *a):
+        if not queued:
+            monkeypatch.setattr(tr, '_attempt', original)
+            nxt = compaction.priority_topup(d)
+            assert nxt and nxt != jid
+            assert not compaction.priority_topup(d)
+            queued.append(pool.submit(_run_topup, d, nxt))
+            assert waiting.wait(5)
+        return write(book, *a)
+
+    monkeypatch.setattr(topup.Record, 'save', record)
+    monkeypatch.setattr(tr, '_attempt', initial)
+    monkeypatch.setattr(xlsx._Book, '_write', during)
+    commits = []
+    commit = published.commit
+
+    def publish(folder, generation):
+        commits.append(published.current(folder))
+        commit(folder, generation)
+
+    monkeypatch.setattr(published, 'commit', publish)
+    with ThreadPoolExecutor(1) as pool:
+        assert tr.run(Namespace(case=str(ed), job=jid)) == 0
+        assert rec_of(d, jid).data.get('deferred')
+        assert queued and queued[0].result(timeout=10) == 0
+    assert commits == [old] and published.current(ed) != old
+    assert sp.created == [('raw', 'search')] and not topup.plan(ed, ['actions'])
+    assert not list((ed / 'report').glob('*/*.tmp*'))

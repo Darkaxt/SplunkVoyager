@@ -336,8 +336,11 @@ def priority_topup(p):
     with rebuild.admission(p):
         if _needs_recovery(p) or (p / rebuild.MARK).exists():
             return None
-        compact = []
+        compact, reporting = [], None
         for job in _jobs._active_jobs(p):
+            if job['kind'] == 'entities' and (job.get('meta') or {}).get('topup') and not reporting:
+                reporting = job['id']  # queue_topup verifies the matching live attempt and its phase
+                continue
             if job["kind"] != "compact" or (job.get("meta") or {}).get("by") != "automatic":
                 return None
             jd = p / "jobs" / job["id"]
@@ -346,6 +349,8 @@ def priority_topup(p):
             compact.append(jd)
         if cred_seeds.auto_added(p / "entities", prune_stale=False):
             return None  # the normal refresh must remove invalid automatic seeds before another search
+        if reporting:
+            return None if compact else _reports.queue_topup(p, reporting=reporting)
         jid = _reports.queue_topup(p)
         if not jid and not compact:
             return _reports.queue_accounts(p)

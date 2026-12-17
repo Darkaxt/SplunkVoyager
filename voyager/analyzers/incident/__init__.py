@@ -206,10 +206,11 @@ class Incident(Analyzer):
         # E(h): written beside, moved into place whole, then marked as this generation's (an export of another
         # generation's workbook is refused, never served as this one's)
         tmp = out / "incident_events.xlsx.tmp"
-        write_workbook(tmp, res, wins, ed, cmask, log=plog, snap=saved)
+        parts = write_workbook(tmp, res, wins, ed, cmask, log=plog, snap=saved,
+                               logon_revision=auth_handoff.get('logons'))
         os.replace(tmp, out / "incident_events.xlsx")
         if out.resolve().is_relative_to(Path(ed).resolve()):            # this case's own (published) workbook
-            workspace.mark_workbook(ed, gen, os.stat(out / "incident_events.xlsx"))
+            workspace.mark_workbook(ed, gen, os.stat(out / "incident_events.xlsx"), parts)
         plog.emit(f"Stage 7/7 done in {plog.elapsed(t_wb)}")
         write_facts(out, res, lg_facts)
         ep = model["episodes"]

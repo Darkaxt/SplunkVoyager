@@ -42,6 +42,12 @@ _USER_SECRET = re.compile(r"(?i)(\b(?:user(?:_?name)?|login|account)[\"']?\s*[=:
 _REQUEST = re.compile(r"\b(?:GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|PROPFIND|CONNECT|TRACE) \S.*? HTTP/\d(?:\.\d)?")
 
 
+# Necessary literals for the option, URL, key, ticket, field, scheme and already-masked rules below.
+# Only after field protection and display decoding; Unicode always takes the full case-insensitive path.
+_MARKERS = ('-----begin', '-u', '://', '$krb5', 'pass', 'pwd', 'secret', 'token', 'apikey', 'api_key',
+            'api-key', 'accesskey', 'access-key', 'access_key', 'authorization', 'basic', 'bearer', '****', 'akia', 'asia')
+
+
 def mask(text):
     """I4: credentials in clear and private key material masked; the key or name and its separator stay."""
     from voyager import pivot_graph
@@ -49,6 +55,11 @@ def mask(text):
 
     text = pivot_graph.mask_secret_options(text, "****")
     text = fields.protect(text, _SECRET)
+    if text.isascii():
+        low = text.lower()
+        if not any(marker in low for marker in _MARKERS) and ('-' not in low or not pivot_graph._SECRET_HINT.search(text)):
+            # No option can exempt a span without -u. The account:secret rule still applies.
+            return _USER_SECRET.sub(lambda m: m.group(1) + "****", text) if ':' in text else text
     text = pivot_graph.mask_user_options(text, "****")
     text = pivot_graph.redact(text)
     text = _KEY.sub(lambda m: f"{m.group(1)} [key material removed] {m.group(3)}".rstrip(), text)

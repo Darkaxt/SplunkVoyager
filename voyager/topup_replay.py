@@ -394,6 +394,10 @@ def _admit(args, d, ed, names, rec, halt):
     return att
 
 
+class _Deferred(Exception):
+    pass
+
+
 def _report(d):
     """The incident report written again from the store (in this process, the case still locked)."""
     from voyager import common
@@ -401,6 +405,8 @@ def _report(d):
     name = (common.read_json(d / "investigation.json", {}) or {}).get("name") or d.name
     try:
         arun.main(["incident", str(d), "--title", f"{name}: Incident report"])
+    except _Deferred:
+        raise
     except (Exception, SystemExit) as e:           # the next refresh writes it (its revision is not published)
         print(f"  !! the report was not written ({e}); the next refresh writes it", file=sys.stderr)
 
@@ -453,14 +459,21 @@ def run(args):
                 return 1  # already claimed, expired or revoked; never replay an old launch
             rec.save(started=time.time(), rev0=topup.revision(ed), admitted=False)
 
+            previous = topup.home(d, rec.data['follows']) if rec.data.get('follows') else None
+
             def halt():
+                if previous and topup.stopped(previous):
+                    return 'stopped by the owner'
                 if topup.stopped(jd):
                     return "stopped by the owner"
                 return "the investigation was archived" if archive.frozen(d) is not None or (jd / "cancel").exists() else None
             try:
+                if previous and not halt() and topup.alive(previous):
+                    from voyager import jobrun
+                    jobrun.write(previous / 'handoff.json', {'job': jid})
                 locks = topup.acquire(d, jid, halt, waiting=lambda why: rec.save(waiting=why))
             except topup.Stopped as e:
-                rec.save(outcome="stopped" if topup.stopped(jd) else "archived", reason=str(e), waiting=None)
+                rec.save(outcome="stopped" if str(e) == "stopped by the owner" else "archived", reason=str(e), waiting=None)
                 return 0
             try:
                 return _locked(args, d, ed, jd, rec, halt, locks)
@@ -482,11 +495,41 @@ def _locked(args, d, ed, jd, rec, halt, locks):
     except Exception as e:                              # StoreFailed and any other: failed, never a success
         outcome, reason, rc = "failed", f"{type(e).__name__}: {e}", 1
     if stop_reason := halt():
-        outcome, reason, rc = ("stopped" if topup.stopped(jd) else "archived"), stop_reason, 0
+        outcome, reason, rc = ("stopped" if stop_reason == "stopped by the owner" else "archived"), stop_reason, 0
     rec.save(outcome=outcome, reason=reason)
     print(f"\nTop-up {outcome}" + (f": {reason}" if reason else "") + ".")
     topup.release(locks, 0)                             # the machine's lock: another case may go on
-    if outcome not in ("stopped", "archived") and topup.revision(ed) != rec.data.get("rev0"):
-        rec.save(phase='local report', phase_started=time.time())
-        _report(d)
+    if outcome not in ('stopped', 'archived') and (rec.data.get('follows') or topup.revision(ed) != rec.data.get('rev0')):
+        _local_report(d, jd, rec)
     return rc
+
+
+def _local_report(d, jd, rec):
+    """A successor already running under its own attempt lock will re-report even if its fetch changes nothing.
+    Never release the case lock mid-write: unwind the unpublished generation first, then exit normally."""
+    from voyager import common, progress
+    marker = jd / 'handoff.json'
+
+    def check():
+        if not marker.is_file():
+            return
+        request = common.read_json(marker, {})
+        if not isinstance(request, dict) or not request.get('job'):
+            return
+        try:
+            other = topup.home(d, request['job'])
+        except (TypeError, ValueError):
+            return
+        if (topup.alive(other) and not topup.stopped(other) and not (other / 'cancel').exists()
+                and topup.Record(other / topup.RECORD).data.get('follows') == jd.name):
+            raise _Deferred
+
+    rec.save(phase='local report', phase_started=time.time(), can_yield=True)
+    token = progress.report_check.set(check)
+    try:
+        _report(d)
+    except _Deferred:
+        rec.save(deferred=True)
+        print('Report deferred to the next top-up.')
+    finally:
+        progress.report_check.reset(token)
