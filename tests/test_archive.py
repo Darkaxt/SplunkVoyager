@@ -545,7 +545,7 @@ def test_an_archived_case_records_no_rebuild_need_nor_check_mark(root):
     table = {9001: {"families": {"windows"}, "rebuild": True, "module": "the example module"}}
     none = {"families": set(), "unread": False, "network": False}
     with mock.patch.object(report_scope, "mapped_by", return_value=1), \
-            mock.patch.object(report_scope, "_due", return_value=9001), \
+            mock.patch.object(report_scope, "_due_all", return_value=[9001]), \
             mock.patch.object(report_scope, "state", return_value="fp"), \
             mock.patch.object(report_scope, "span", return_value=none), \
             mock.patch.object(report_scope, "facts", return_value=none):
@@ -572,14 +572,14 @@ def test_an_archive_during_the_rebuild_check_leaves_no_mark_for_a_skipped_need(r
 
     def due_while_archived(*args):
         archive.mark(d, {"at": "2026-01-01T00:00:00", "report_version": None, "token": "t-a"})
-        return 9001
+        return [9001]
     with mock.patch.object(report_scope, "mapped_by", return_value=1), \
             mock.patch.object(report_scope, "state", return_value="fp"):
-        with mock.patch.object(report_scope, "_due", side_effect=due_while_archived):
+        with mock.patch.object(report_scope, "_due_all", side_effect=due_while_archived):
             report_scope.flag_rebuild(d, 9001, table)
         assert list((d / "entities").iterdir()) == []
         archive.clear(d)
-        with mock.patch.object(report_scope, "_due", return_value=9001):
+        with mock.patch.object(report_scope, "_due_all", return_value=[9001]):
             report_scope.flag_rebuild(d, 9001, table)
     assert report_scope.rebuilds(d)["9001"]["state"] == "needed"
     assert (d / "entities" / report_scope.REBUILD_MARK).is_file()
