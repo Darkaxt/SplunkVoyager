@@ -188,7 +188,7 @@ class SequenceWordingTest(unittest.TestCase):
             self.assertIn("overlapping windows with E10", card)
             self.assertNotIn("later", card)
 
-    def test_a_shared_entity_in_time_is_told_as_shared_and_only_a_detection_confirms(self):
+    def test_a_shared_entity_in_time_is_told_as_shared_whatever_the_episodes_are(self):
         from voyager.analyzers.incident import cards, episodes, lines
         a, b = self.pair(T + 7200, T + 9000)
         other = change("E12", T + 600, "timeline.volume", "", source="proxy · web")
@@ -204,12 +204,14 @@ class SequenceWordingTest(unittest.TestCase):
         card = " | ".join(text(x) if isinstance(x, list) else x for x in cards._card({}, a, False)[3][1][1])
         self.assertNotIn("confirmed by", card)
         self.assertIn("shares 198.51.100.20 with E12", card)
-        other["kind"] = "detection"                          # a detection in another source does confirm
-        self.assertIn("confirmed by E12 in proxy · web via 198.51.100.20", text(lines._line(a)[0]))
+        a["kind"] = other["kind"] = "detection"            # two detections sharing only an address and a time
+        said = text(lines._line(a)[0])
+        self.assertNotIn("confirm", said)
+        self.assertIn("shares 198.51.100.20 with E12 in proxy · web", said)
         # sharing an entity is a link; whether one follows the other is the time relation alone
         self.assertNotIn("follows an earlier one when", episodes.CRITERION_LINK)
         self.assertIn("overlap", episodes.CRITERION_LINK)
-        self.assertNotIn("is confirmed by an episode of another sourcetype holding", episodes.CRITERION_CORR)
+        self.assertNotIn("confirm", episodes.CRITERION_CORR)
 
     def test_a_window_after_another_follows_it(self):
         first, second, cell, card = self.told(*self.pair(T + 7200, T + 9000))

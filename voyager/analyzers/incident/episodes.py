@@ -10,8 +10,8 @@ nothing, and two episodes of one rule in one source (a recurring pattern) never 
 scenario is a linked group holding a key entity (a change of its behaviour, or a detection whose events or entities
 name it or one of its expansions); it starts at its first linked episode. A linked group no key entity takes part in is
 unrelated activity, told apart, never the scenario. An episode another sourcetype's episode holds an entity of, within
-CORR_GAP of it, shares that entity with it in time (told as confirming it only when it is a detection); the same
-sourcetype stored in another index is the same source repeating itself.
+CORR_GAP of it, shares that entity with it in time (told as shared, never as confirmation: an entity and a time do
+not show the same fact); the same sourcetype stored in another index is the same source repeating itself.
 
 A host is the machine that wrote the events: two episodes of one source on one host are that source's own events,
 not a link; a host links episodes of different sources (a logon on it, then a command run on it).
@@ -47,9 +47,9 @@ CRITERION_LINK = ("an episode is linked to an earlier one when both hold an enti
                   "overlapping or identical windows are told as overlapping; time alone links nothing and two "
                   "episodes of one rule in one source never link to each other")
 CRITERION_CORR = (f"an episode shares one of its entities (other than the key entities) with an episode of another "
-                  f"sourcetype within {CORR_GAP // 60} minutes of it; that is told as shared, and as confirming it "
-                  f"only when the other episode is a detection; the same sourcetype in another index repeats, never "
-                  f"confirms")
+                  f"sourcetype within {CORR_GAP // 60} minutes of it; that is told as shared, whatever either "
+                  f"episode is (an entity and a time do not show that both saw the same fact); the same sourcetype in "
+                  f"another index is that source repeating itself")
 CRITERION_KEY = ("the scenario is a linked group a key entity takes part in: a change of its behaviour, or a detection "
                  "whose events or entities name it (or a value expanded from it); a linked group no key entity takes "
                  "part in is unrelated activity")

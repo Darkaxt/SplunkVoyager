@@ -120,19 +120,16 @@ def _refs(eps):
 
 
 def _confirms(e):
-    """The episodes of other sources confirming e, once each, but for the one it follows (its link names the
-    entity)."""
+    """The episodes of other sources sharing an entity with e in time, once each, but for the one it follows (its
+    link names the entity)."""
     linked = ({id(e["link"]["to"])} if e["link"] else set()) | {id(lk["to"]) for lk in e["also"]}
     return [ok for i, ok in dict((id(o), (o, k)) for o, k in e["corr"]).items() if i not in linked]
 
 
 def _corroboration(o, k):
-    """Another source's episode holding one of e's entities in time: a detection there confirms e; any other episode
-    only shares the entity (an address and a time are not the same event)."""
-    shown = mask(o["ents"][k])
-    if o["kind"] == "detection":
-        return ["confirmed by ", _ref(o["n"]), f" in {o['source']} via {shown}"]
-    return [f"shares {shown} with ", _ref(o["n"]), f" in {o['source']}"]
+    """Another source's episode holding one of e's entities in time: it shares the entity, whatever either episode
+    is (an entity and a time do not show that both saw the same fact, so nothing here is told as confirmation)."""
+    return [f"shares {mask(o['ents'][k])} with ", _ref(o["n"]), f" in {o['source']}"]
 
 
 def _ref(n, cred=False):

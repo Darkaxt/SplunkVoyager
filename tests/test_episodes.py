@@ -205,7 +205,7 @@ class EpisodeReportTest(unittest.TestCase):
         self.assertEqual([re.search(r"\bE\d+\b", ln).group(0) for ln in lines],
                          [self.n[i] for i in ("a3", "c2", "a4", "c3")])
         self.assertIn(f"shown via {ATTACKER}", lines[1])
-        self.assertIn(f"confirmed by {self.n['a4']} in {IDS} via {ATTACKER}", lines[1])
+        self.assertIn(f"shares {ATTACKER} with {self.n['a4']} in {IDS}", lines[1])     # an entity and a time
         self.assertIn("K1", lines[0])                                       # the leak names its credential row
         self.assertNotIn(PASSWORD, wh)
         self.assertNotIn("COMMAND=", sc)                                    # no raw kinds at this level
