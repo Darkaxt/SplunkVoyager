@@ -157,11 +157,17 @@ def rebuild_due(d, stored, current, table):
 
 def _due(d, stored, current, table):
     """rebuild_due, raising when what it reads cannot be read: a failed read is no answer."""
+    due = _due_all(d, stored, current, table)
+    return due[0] if due else None
+
+
+def _due_all(d, stored, current, table):
+    """Every version _due would name, newest first: a newer one never hides an older one's own need (#152)."""
     if not isinstance(stored, int) or not isinstance(current, int):
-        return None
+        return []
     wanted = sorted((v for v, s in table.items() if isinstance(v, int) and v <= current and valid(s)
                      and s.get("rebuild")), reverse=True)
-    got = None
+    got, out = None, []
     for v in wanted:
         a = _typed(table[v].get("analyzer"))
         need = _unmeasured(d, a) if a is not None else None
@@ -169,8 +175,8 @@ def _due(d, stored, current, table):
             continue
         got = facts(d) if got is None else got
         if got is None or _applies(got, table[v]):
-            return v
-    return None
+            out.append(v)
+    return out
 
 
 def module(table, version):
@@ -258,13 +264,14 @@ def flag_rebuild(d, current, table):
         stored = mapped_by(d)
         if stored is None:
             return
-        due = _due(d, stored, current, table)        # a read that fails is not recorded as checked (A2): the
+        due = _due_all(d, stored, current, table)    # a read that fails is not recorded as checked (A2): the
         writes = []                                     # next ordinary pass reads it again
-        if due is not None:
-            rec = rebuilds(d)
-            if str(due) not in rec:
-                rec[str(due)] = {"version": due, "job": None, "state": "needed"}
-                writes.append((Path(d) / "entities" / REBUILDS, rec))
+        rec = rebuilds(d)
+        new = [v for v in due if str(v) not in rec]
+        for v in new:                                   # every due version gets its own record (#152)
+            rec[str(v)] = {"version": v, "job": None, "state": "needed"}
+        if new:
+            writes.append((Path(d) / "entities" / REBUILDS, rec))
         # the scans ran outside the flag's lock; the need, then its mark, are written together under it, or neither
         # (an archive meanwhile): a mark is never left for a need that was skipped (#111)
         _write_unfrozen(d, writes + [(mark_path, key)])

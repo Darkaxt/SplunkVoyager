@@ -227,3 +227,56 @@ def test_a_case_whose_searches_recorded_no_endpoint_is_refused(root, monkeypatch
         assert reports.queue_topup(d) is None
     assert "recorded no" in report_scope.rebuilds(d)[str(V)]["refused"]
 
+
+# ---------------------------------------------------------------- A5 (#152): current positive facts, every version
+@pytest.mark.parametrize("facts,unmeasured", [
+    (None, True),                                                            # unknown facts
+    ({"families": {"unix"}, "unread": False, "network": False}, True),       # the need is obsolete now
+    (WINDOWS, False),                                                        # nothing left unmeasured
+    (WINDOWS, None),                                                         # its coverage says nothing
+])
+def test_an_automatic_search_needs_current_positive_facts(root, monkeypatch, facts, unmeasured):
+    monkeypatch.setattr(report_scope, "facts", lambda d: facts)
+    monkeypatch.setattr(report_scope, "_unmeasured", lambda d, a: unmeasured)
+    d = case(root, "case-a")
+    assert reports.queue_topup(d) is None
+    assert not wb.jobs._spawn.called and not list((d / "jobs").iterdir())
+
+
+V2 = V + 1
+SCOPE2 = {V2: {"families": {"windows"}, "rebuild": True, "analyzer": "typed_t", "module": "the second module"}}
+
+
+def test_every_due_version_is_recorded(root, monkeypatch):
+    monkeypatch.setattr(report_scope, "mapped_by", lambda d: 90)
+    d = case(root, "case-a")
+    report_scope.save_rebuilds(d, {})
+    with mock.patch.dict(incident.REPORT_SCOPE, SCOPE2):
+        report_scope.flag_rebuild(d, V2, incident.REPORT_SCOPE)
+    assert {k: r["state"] for k, r in report_scope.rebuilds(d).items()} == {str(V): "needed", str(V2): "needed"}
+
+
+def test_a_finished_top_up_settles_without_the_page_and_lets_the_next_need_start(root):
+    from voyager import topup
+    d = case(root, "case-a")
+    first = reports.queue_topup(d)
+    _finish(d, first)
+    report_scope.record_rebuild(d, V2, None, "needed")
+    with mock.patch.dict(incident.REPORT_SCOPE, SCOPE2), mock.patch.object(topup, "unread", return_value=0):
+        second = reports.queue_topup(d)
+    assert second and second != first
+    rec = report_scope.rebuilds(d)
+    assert rec[str(V)]["state"] == "done" and rec[str(V2)] == {"version": V2, "job": second, "state": "queued"}
+
+
+def test_a_failed_top_up_stays_paused_and_blocks_no_other_need(root):
+    d = case(root, "case-a")
+    first = reports.queue_topup(d)
+    jd = d / "jobs" / first
+    jobrun.write(jd / "job.json", {**jobrun.read(jd / "job.json"), "status": "failed", "pid": None})
+    report_scope.record_rebuild(d, V2, None, "needed")
+    with mock.patch.dict(incident.REPORT_SCOPE, SCOPE2), mock.patch.object(wb.jobs, "start_job") as start:
+        second = reports.queue_topup(d)
+    assert second and second != first and not start.called
+    assert report_scope.rebuilds(d)[str(V)]["job"] == first
+
