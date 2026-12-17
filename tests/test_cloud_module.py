@@ -596,9 +596,14 @@ class CloudModuleTests(_CloudCase):
                 self.assertEqual(len(fs), 2)
 
     def test_r4_a1_positive_grant_and_logon_semantics(self):
-        # Round 4 A1 (#101):
-        # 1) AddComment and AddToBlockedUsers on the file-share fixture must NEVER emit granted-access-to
-        for op in ("AddComment", "AddToBlockedUsers"):
+        # Round 4 & 5 A1 (#101):
+        # 1) Every Auditor counterexample gives NO granted-access-to in plain, URL, and Base64 forms
+        non_grant_ops = (
+            "AddComment", "AddToBlockedUsers", "AddAccessReview", "CreateAccessPolicy",
+            "CreateAccessRequest", "CreateRole", "CreateAccessKey", "ShareRevoked",
+            "AttachRolePolicy", "InviteGuest",
+        )
+        for op in non_grant_ops:
             rec = dict(EVENTS["file-share"], Operation=op, Id=f"op-{op}")
             for form in FORMS:
                 with self.subTest(non_grant=op, form=form):
@@ -607,16 +612,83 @@ class CloudModuleTests(_CloudCase):
                     _, rels = self.mod.facts(self.ed)
                     self.assertEqual([r for r in rels if r["kind"] == "granted-access-to"], [])
 
-        # Positive grant controls (grant verb + permission/role/member/share/access/consent object) still emit
-        for op in ("CreateSharingLink", "GrantConsent", "AddMemberToRole", "AssignRole", "ShareFile", "InviteGuest"):
-            rec = dict(EVENTS["file-share"], Operation=op, Id=f"op-{op}")
-            with self.subTest(grant_positive=op):
+        # 2) Positive GRANT_OPS families: each uses its OWN family payload and recipient field
+        family_positives = (
+            ("role-member", {
+                "CreationTime": "2026-10-20T08:34:00Z", "Operation": "AddMemberToRole",
+                "UserId": "alice@example.net", "SourceAddress": "198.51.100.16",
+                "Workload": "directory", "ObjectId": "role-example-admin",
+                "OrganizationId": "tenant-example-blue", "Id": "fam-role-1",
+                "ResultStatus": "Succeeded", "MemberUserId": "carol@example.net",
+            }, "alice@example.net", "carol@example.net"),
+            ("app-role-assign", {
+                "CreationTime": "2026-10-20T08:34:01Z", "Operation": "AddAppRoleAssignment",
+                "UserId": "alice@example.net", "SourceAddress": "198.51.100.16",
+                "Workload": "directory", "ObjectId": "app-example-portal",
+                "OrganizationId": "tenant-example-blue", "Id": "fam-approle-1",
+                "ResultStatus": "Succeeded",
+                "Target": [{"ID": "svc-worker@example.net", "Type": "ServicePrincipal"}],
+            }, "alice@example.net", "svc-worker@example.net"),
+            ("mailbox-perm", {
+                "CreationTime": "2026-10-20T08:34:02Z", "Operation": "AddMailboxPermission",
+                "UserId": "alice@example.net", "SourceAddress": "198.51.100.16",
+                "Workload": "mail", "ObjectId": "mailbox-exec",
+                "OrganizationId": "tenant-example-blue", "Id": "fam-perm-1",
+                "ResultStatus": "Succeeded",
+                "Parameters": [
+                    {"Name": "User", "Value": "delegate@example.net"},
+                    {"Name": "AccessRights", "Value": "FullAccess"},
+                ],
+            }, "alice@example.net", "delegate@example.net"),
+            ("consent", dict(EVENTS["consent-grant"]), "alice@example.net", "service-example-reports"),
+            ("sharing-link-named", dict(EVENTS["file-share"]), "bob@example.net", "guest@example.net"),
+            ("invitation-accepted", {
+                "CreationTime": "2026-10-20T08:34:03Z", "Operation": "SharingInvitationAccepted",
+                "UserId": "bob@example.net", "SourceAddress": "198.51.100.17",
+                "Workload": "files", "ObjectId": "https://files.example.net/doc/shared-2",
+                "OrganizationId": "tenant-example-blue", "Id": "fam-accept-1",
+                "ResultStatus": "Succeeded", "AcceptedBy": "partner@example.net",
+            }, "bob@example.net", "partner@example.net"),
+        )
+        for label, rec, want_src, want_dst in family_positives:
+            with self.subTest(grant_family=label):
                 self.setUp()
                 self.pull([ev(rec, dt=0)])
                 _, rels = self.mod.facts(self.ed)
-                self.assertEqual(len([r for r in rels if r["kind"] == "granted-access-to"]), 1)
+                granted = [(r["source"], r["kind"], r["target"]) for r in rels if r["kind"] == "granted-access-to"]
+                self.assertEqual(granted, [(want_src, "granted-access-to", want_dst)])
 
-        # 2) ListUserLoginEvents on OCSF class 6003 (success + actor + IP) must NEVER emit App.facts logged-on-as
+        # 3) Missing recipient, anonymous/company link, generic/owner target, actor-alone, or failed outcome -> NO grant
+        no_grant_controls = (
+            ("CreateSharingLink-no-recipient", {k: v for k, v in EVENTS["file-share"].items() if k != "TargetUserOrGroupName"}),
+            ("CreateSharingLink-anonymous", dict(EVENTS["file-share"], TargetUserOrGroupName="anonymous")),
+            ("CreateSharingLink-company-scope", dict(EVENTS["file-share"], SharingLinkScope="company")),
+            ("CreateSharingLink-actor-alone", dict(EVENTS["file-share"], TargetUserOrGroupName="bob@example.net")),
+            ("AddMemberToRole-generic-target", {
+                "CreationTime": "2026-10-20T08:35:00Z", "Operation": "AddMemberToRole",
+                "UserId": "alice@example.net", "SourceAddress": "198.51.100.16",
+                "Workload": "directory", "ObjectId": "role-example-admin",
+                "OrganizationId": "tenant-example-blue", "Id": "neg-generic-1",
+                "ResultStatus": "Succeeded", "Target": [{"ID": "doc-1", "Type": "file"}],
+            }),
+            ("AddMemberToRole-owner-target", {
+                "CreationTime": "2026-10-20T08:35:01Z", "Operation": "AddMemberToRole",
+                "UserId": "alice@example.net", "SourceAddress": "198.51.100.16",
+                "Workload": "directory", "ObjectId": "role-example-admin",
+                "OrganizationId": "tenant-example-blue", "Id": "neg-owner-1",
+                "ResultStatus": "Succeeded", "Target": [{"ID": "owner@example.net", "Type": "owner"}],
+            }),
+            ("GrantConsent-failed", dict(EVENTS["consent-grant"], ResultStatus="Failed")),
+        )
+        for label, rec in no_grant_controls:
+            with self.subTest(no_grant_control=label):
+                self.setUp()
+                self.pull([ev(rec, dt=0)])
+                self.assertGreaterEqual(len(list(self.mod.observations(self.ed))), 1)
+                _, rels = self.mod.facts(self.ed)
+                self.assertEqual([r for r in rels if r["kind"] == "granted-access-to"], [])
+
+        # 4) ListUserLoginEvents on OCSF class 6003 (success + actor + IP) must NEVER emit App.facts logged-on-as
         list_login = {
             "class_uid": 6003, "time_dt": "2026-10-20T08:33:00Z",
             "actor": {"user": {"name": "alice@example.net", "type": "User"}},

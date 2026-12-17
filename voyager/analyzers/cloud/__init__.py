@@ -76,16 +76,35 @@ _HIGH_RISK_WORDS = re.compile(
     re.I,
 )
 
-# Short positive SaaS grant semantics (#101): granted-access-to only when the operation is a permission,
-# role, member, sharing, access, invitation, or consent grant (never a generic Add* like AddComment or
-# AddToBlockedUsers, and never reads or revocations).
-_OP_WORD_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z]|\b)|[A-Z]?[a-z]+|[0-9]+")
-_SAAS_DIRECT_GRANT_VERBS = frozenset({"share", "invite", "consent"})
-_SAAS_GRANT_VERBS = frozenset({"grant", "add", "assign", "allow", "delegate", "create"})
-_SAAS_GRANT_OBJECTS = frozenset({
-    "permission", "permissions", "role", "roles", "member", "members", "membership",
-    "share", "sharing", "access", "consent", "delegation", "invitation", "invite", "grant",
+# Closed set of exact normalized complete operation names (case-folded, non-alphanumerics stripped)
+# whose documented semantics establish a positive entitlement grant for a named recipient (#101).
+# No verb or object word lists, no prefixes, no substrings.
+GRANT_OPS = frozenset({
+    # Role, group, and application-role membership grants
+    "addmembertorole", "addmembertogroup", "addrolemember", "addgroupmember",
+    "addapproleassignment", "assignrole",
+    # Permission and access grants (mailbox, folder, resource)
+    "grantpermission", "grantaccess", "addmailboxpermission", "addrecipientpermission",
+    "addfolderpermissions",
+    # Application consent grants (consented principal as target)
+    "grantconsent", "consenttoapplication",
+    # Sharing sets, named-recipient links, and accepted invitations
+    "createsharinglink", "sharingset", "addedtosecurelink", "sharinginvitationaccepted",
+    "sharefile",
 })
+_ANON_RECIPIENTS = frozenset({
+    "anonymous", "anyone", "everyone", "public", "company", "organization", "org",
+    "tenant", "all", "allusers", "anyonewithlink",
+})
+_RECIPIENT_TARGET_TYPES = frozenset({
+    "user", "group", "member", "principal", "service", "serviceprincipal",
+    "application", "app", "grantee",
+})
+_RECIPIENT_PARAM_NAMES = frozenset({"user", "trustee", "member", "grantee", "assignee", "principal"})
+_RECIPIENT_KEYS = (
+    "TargetUserOrGroupName", "MemberUserId", "MemberId", "Grantee",
+    "AcceptedBy", "PrincipalId", "Assignee",
+)
 
 # Semantic sensitive parameter/property matcher applied after stripping separators & lowercasing (A3 #102):
 # catches ClientSecret, AccessToken, RefreshToken, ApiKey, PrivateKey, SessionId, session_uid, etc. in any case style.
@@ -245,13 +264,46 @@ def _is_role_target(b: dict) -> bool:
 
 
 def _is_saas_grant(op: str | None) -> bool:
-    words = [w.lower() for w in _OP_WORD_RE.findall(op or "")]
-    if not words:
-        return False
-    verb, rest = words[0], set(words[1:])
-    if verb in _SAAS_DIRECT_GRANT_VERBS:
-        return True
-    return verb in _SAAS_GRANT_VERBS and bool(rest & _SAAS_GRANT_OBJECTS)
+    return bool(op) and _KEY_SEP_RE.sub("", op.lower()) in GRANT_OPS
+
+
+def _extract_grant_recipient(ev: dict, actor: str | None) -> str | None:
+    """Extract an explicit named recipient of a positive entitlement (#101); reject anonymous/company scopes,
+    generic/resource/owner targets, and the actor alone."""
+    for sk in ("SharingLinkScope", "LinkScope", "Scope"):
+        sv = _str(ev.get(sk))
+        if sv and _KEY_SEP_RE.sub("", sv.lower()) in _ANON_RECIPIENTS:
+            return None
+
+    cand = None
+    for key in _RECIPIENT_KEYS:
+        if val := _mask(ev.get(key)):
+            cand = val
+            break
+    if not cand and isinstance(ev.get("Parameters"), list):
+        for p in ev["Parameters"]:
+            if not isinstance(p, dict):
+                continue
+            pname = (_str(p.get("Name")) or "").lower()
+            if pname in _RECIPIENT_PARAM_NAMES and (pval := _mask(p.get("Value"))):
+                cand = pval
+                break
+    if not cand and isinstance(ev.get("Target"), list):
+        for item in ev["Target"]:
+            if not isinstance(item, dict):
+                continue
+            ttype = _KEY_SEP_RE.sub("", (_str(item.get("Type")) or "").lower())
+            if ttype in _RECIPIENT_TARGET_TYPES and (tid := _mask(item.get("ID"))):
+                cand = tid
+                break
+
+    if not cand:
+        return None
+    if _KEY_SEP_RE.sub("", cand.lower()) in _ANON_RECIPIENTS:
+        return None
+    if actor and cand.lower() == actor.lower():
+        return None
+    return cand
 
 
 def _child_rec_key(r, child_idx: int, ev: dict) -> str:
@@ -496,12 +548,7 @@ class Cloud(Analyzer):
             return "lacking"
 
         res_id = _mask(ev.get("ObjectId"))
-        grantee = _mask(ev.get("TargetUserOrGroupName"))
-        if not grantee and isinstance(ev.get("Target"), list):
-            for item in ev["Target"]:
-                if isinstance(item, dict) and (tid := _mask(item.get("ID"))):
-                    grantee = tid
-                    break
+        grantee = _extract_grant_recipient(ev, actor)
 
         old_role = new_role = granted_perm = None
         if isinstance(ev.get("ModifiedProperties"), list):
@@ -944,7 +991,7 @@ class Cloud(Analyzer):
                     add_rel("account", actor, "assumed-role", "account", target, b["t"], b["operation"])
             elif o["kind"] == "saas_admin" and _is_saas_grant(b["operation"]):
                 grantee = (b.get("change") or {}).get("grantee")
-                if grantee:
+                if grantee and grantee.lower() != actor.lower():
                     add_rel("account", actor, "granted-access-to", "account", grantee, b["t"], b["operation"])
 
         return (
