@@ -48,6 +48,7 @@ class Anomalies(Analyzer):
               "anomalies_facts.json": "Anomalies facts (JSON)"}
     description = ("New sources, event and volume spikes, web attack and data leak patterns and IDS alerts "
                    "cross-checked with the other events, in the mapped values' events")
+    legacy_consumes = semantic.READS_FAMILIES
 
     def __init__(self):
         self._pulls = {}

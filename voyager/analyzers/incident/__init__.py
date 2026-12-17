@@ -21,7 +21,7 @@ import time
 from pathlib import Path
 
 from voyager.analyzers.base import Analyzer
-from voyager.analyzers.incident import timechart
+from voyager.analyzers.incident import http_match, kerberos, timechart, win_match
 from .answers import (_CRED_DISCLOSURE_RULES, _CRED_NAME, _DISCLOSED, _FIELD_PAIR,
     _NON_COMMAND_RULES, _PAIR_ACCT, _PAIR_SECRET, _RAW_EVENT_HDR_RE, _SEEN, _USER_MASKED, _cred_refs_text,
     _is_raw_event_template, _is_unconfirmed_attempt, _seen, _sources_read, _unpulled, actions, cred_kinds,
@@ -87,6 +87,14 @@ REPORT_SCOPE = {
 }
 
 
+def _merge_reads(*sources):
+    merged = {}
+    for src in sources:
+        for fam, fields in src.items():
+            merged.setdefault(fam, []).extend(fields)
+    return {fam: tuple(dict.fromkeys(fields)) for fam, fields in merged.items()}
+
+
 class Incident(Analyzer):
     name = "incident"
     title = "Incident report"
@@ -94,6 +102,7 @@ class Incident(Analyzer):
     labels = {"incident_report.html": "Open incident report", "incident_report.md": "Incident report (Markdown)",
               "incident_events.xlsx": "Incident events (Excel)", "incident_facts.json": "Incident facts (JSON)"}
     automatic = True        # K1: every job that changes what it tells writes it again
+    legacy_consumes = _merge_reads(http_match.READS_FAMILIES, win_match.READS_FAMILIES, kerberos.READS_FAMILIES)
     description = ("One report of the period: what happened (the most likely scenario and the answers), the "
                    "timeline and its episodes, each episode's card with its evidence, the credentials found, the "
                    "logons, indicators and actions")

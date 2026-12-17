@@ -58,6 +58,8 @@ class Family:
     signature: tuple = ()                # V11: regular expressions (PCRE and Python) selecting the events read
     envelope_fields: dict = {"time": "time"}   # V1: canonical -> syslog header part, filled when the payload has none
     explicit_json_paths = False                 # opt out of inferring flattened JSON field names
+    analyzer_status: str = "required"           # "required" | "not_yet" (enforced by tests/test_family_analyzer_ledger.py)
+    analyzer_note: str = ""                     # required when analyzer_status == "not_yet"
 
     def __init__(self):
         self.text_labels = frozenset(self.text_labels | {"envelope"})

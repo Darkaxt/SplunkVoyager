@@ -56,6 +56,10 @@ class Auth(Analyzer):
     title = "Authentication analysis"
     listed = False          # Release 12: its logons are told in the incident report (J1); it still collects
     sourcetypes = SUBSTRINGS
+    legacy_consumes = {
+        "windows": ("event_id", "target_account", "subject_account", "src_ip", "computer"),
+        "unix": ("program", "action", "user", "src_ip", "host"),
+    }
     outputs = ("auth_report.html", "auth_events.xlsx", "auth_facts.json")
     labels = {"auth_report.html": "Open auth report", "auth_events.xlsx": "Auth events (Excel)",
               "auth_facts.json": "Auth facts (JSON)"}

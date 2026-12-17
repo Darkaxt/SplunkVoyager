@@ -181,6 +181,8 @@ class Analyzer:
     consumes = {}           # 4i: {family: event type names, or None for all}; set: a typed analyzer (no ingest)
     joins = ()              # 4i: scoped keys a joins-only analyzer links observations by; set: it receives no events
     keeps = ()              # 4i: the observation kinds its findings, facts or joins read: the only ones kept
+    legacy_consumes = {}    # ledger metadata for legacy/composite readers (never 4i dispatch): {family: (fields...)}
+    reads_fields = {}       # optional ledger metadata for 4i modules: {family: (fields...)}
     selection_version = 1   # bumped when a typed module changes its selection/prefilter or kept fields (an_win.ver)
     prefilter = None        # #49: text every record it could keep holds as written (regex, case-insensitive); None: any
     lacking = UNREAD["lacking"]  # coverage: what its own records observe() returned "lacking" for were without

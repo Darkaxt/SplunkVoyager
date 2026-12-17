@@ -12,6 +12,9 @@ from urllib.parse import urlsplit
 from voyager import families, vendored
 
 DEPTH = 4
+READS_FAMILIES = {
+    "http": ("uri", "query", "host", "client_ip", "status", "method"),
+}
 STAGE_RANK = {"exploitation": 0, "extraction": 1, "enumeration": 2, "probing": 3}
 STAGE_SEV = {"exploitation": "high", "extraction": "high", "enumeration": "medium", "probing": "low"}
 _REQ_LINE = re.compile(

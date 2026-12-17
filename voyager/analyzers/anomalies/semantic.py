@@ -221,3 +221,11 @@ def _read(raw):
                     isinstance(d.get("severity_id"), int) and d["severity_id"] >= OCSF_HIGH:
                 ids.append("ocsf.finding")
     return out
+
+
+READS_FAMILIES = {
+    "http": ("status", "bytes_out"),
+    "windows": ("event_id", "command_line", "process", "script_block", "service", "task_name", "target_account"),
+    "unix": ("program", "action", "command", "process"),
+    "app": ("action", "url", "object"),
+}

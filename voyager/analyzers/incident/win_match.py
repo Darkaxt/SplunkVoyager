@@ -17,6 +17,14 @@ from pathlib import Path
 from voyager import families
 
 SEV_RANK = {"high": 0, "medium": 1, "low": 2, "info": 3}
+READS_FAMILIES = {
+    "windows": (
+        "event_id", "computer", "target_account", "subject_account",
+        "target_logon_id", "subject_logon_id", "logon_type",
+        "process", "parent_process", "command_line", "script_block", "script_block_id",
+        "file_path", "policy_name", "rule_name", "task_name", "service", "src_ip",
+    ),
+}
 
 LOGON_TYPES = {
     "2": "Interactive",

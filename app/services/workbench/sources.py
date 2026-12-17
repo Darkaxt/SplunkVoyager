@@ -181,7 +181,7 @@ def beacon_tick(active=None, gh=None, log=None):
             kick_poster = any(
                 (e.get("size") or 0) > 0 and not st.stale(e["pseudonym"], cur_v)
                 for e in st.outbox(["pending"])
-            )
+            ) or github.analyzer_labels_need_sync(st)
         finally:
             st.close()
         if kick_poster and post_args(s):

@@ -79,6 +79,16 @@ ATTACK_MAP = {
 _DOM_SID_RE = re.compile(r"^S-1-5-21-\d+-\d+-\d+-(\d+)$", re.I)
 _KRB5_HASH_RE = re.compile(r"\$krb5(tgs|asrep)\$(\d+)\$([^\s\"'<>|;]{16,})", re.I)
 EVENT_IDS = {"4624", "4625", "4648", "4740", "4768", "4769", "4770", "4771", "4776"}
+READS_FAMILIES = {
+    "windows": (
+        "event_id", "computer", "target_account", "target_domain", "subject_account",
+        "subject_domain", "service", "ticket_encryption", "ticket_options",
+        "preauth_type", "status_code", "sub_status", "transmitted_services",
+        "src_ip", "workstation", "process", "target_server", "target_info",
+        "logon_type", "auth_package", "logon_process", "lm_package", "key_length",
+        "elevated_token", "impersonation_level",
+    ),
+}
 _EVENT_HINT = re.compile(r"4624|4625|4648|4740|4768|4769|4770|4771|4776|\$krb5(?:tgs|asrep)\$", re.I)
 # the process launches an explicit-credential (4648) target's command is read from: a 4688 (its NewProcessId) or a
 # Sysmon process create (its ProcessId); and the ends that close a process (a 4689, Sysmon's process terminated)

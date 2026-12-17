@@ -34,6 +34,7 @@ PART_CHARS = 60_000                      # GitHub takes 65,536 per body; room fo
 CONTINUED = "<!-- splunktego:continued -->\n"
 COVERAGE_LABEL = "coverage:"             # the share of events the family reads, in V7 bands
 FAMILY_LABEL = "family:"                 # M3: issue labels, so unsupported sources list themselves
+ANALYZER_LABEL = "analyzer:"             # M0: whether the source's family has a compatible analyzer
 UNSUPPORTED = "unsupported"
 
 
@@ -227,6 +228,12 @@ def family_label(name) -> str:
     return f"{FAMILY_LABEL}{name}" if name else UNSUPPORTED
 
 
+def analyzer_label(name) -> str:
+    """Whether the source's family currently has at least one compatible analyzer."""
+    from voyager.families import ledger
+    return f"{ANALYZER_LABEL}{'yes' if name and ledger.is_analyzed(name) else 'none'}"
+
+
 def coverage_label(share) -> str | None:
     """The V7 bands of the share of events read: 80% is the bar, 50% the family detection threshold."""
     if share is None:
@@ -236,7 +243,7 @@ def coverage_label(share) -> str | None:
 
 
 def _ours(label: str) -> bool:
-    return label.startswith((FAMILY_LABEL, COVERAGE_LABEL)) or label == UNSUPPORTED
+    return label.startswith((FAMILY_LABEL, COVERAGE_LABEL, ANALYZER_LABEL)) or label == UNSUPPORTED
 
 
 INVESTIGATION = "inv"                 # F4: an investigation's digest (voyager/sources/digest.py)
@@ -256,14 +263,14 @@ def set_investigation_label(gh: GitHub, ps: str, number: int, log) -> None:
         log(f"{ps}: issue #{number} posted, its label not set ({x.category})")
 
 
-def set_family_label(store, gh: GitHub, ps: str, number: int, log) -> None:
-    """M3: the issue's labels say which family read the source (`family:http`), or `unsupported`, and how much of
-    it (`coverage:80-100`); earlier such labels go, labels set by hand stay. A failure is logged and the post
-    stands."""
+def set_family_label(store, gh: GitHub, ps: str, number: int, log) -> bool:
+    """M3/M0: the issue's labels say which family read the source (`family:http`), or `unsupported`, how much of
+    it (`coverage:80-100`), and whether a compatible analyzer covers it (`analyzer:yes` / `analyzer:none`); earlier
+    such labels go, labels set by hand stay. A failure is logged and the post stands. Returns True on success."""
     name = store.family_of(ps)
     if name is False:
-        return
-    want = [x for x in (family_label(name), coverage_label(store.coverage_of(ps))) if x]
+        return True
+    want = [x for x in (family_label(name), coverage_label(store.coverage_of(ps)), analyzer_label(name)) if x]
     try:
         have = gh.labels(number)
         for old in have:
@@ -271,8 +278,67 @@ def set_family_label(store, gh: GitHub, ps: str, number: int, log) -> None:
                 gh.remove_label(number, old)
         if missing := [x for x in want if x not in have]:
             gh.add_labels(number, missing)
+        return True
     except PostError as x:
         log(f"{ps}: issue #{number} posted, its label not set ({x.category})")
+        return False
+
+
+def analyzer_labels_need_sync(store) -> bool:
+    """Whether existing Source issues need an analyzer:* label sync after an analyzer coverage change."""
+    from voyager.families import ledger
+    if store.get_meta("analyzer_labels_sig") == ledger.analyzer_signature():
+        return False
+    rows = store.db.execute("SELECT pseudonym FROM reports WHERE issue IS NOT NULL").fetchall()
+    return any(not ps.startswith(INVESTIGATION + "-") and store.family_of(ps) is not False for (ps,) in rows)
+
+
+def sync_analyzer_labels(store, gh: GitHub, pause_s: float = 0, log=None) -> dict:
+    """Signature-gated sync of `analyzer:yes` / `analyzer:none` labels on existing Source issues.
+
+    Runs zero GitHub calls when `ledger.analyzer_signature()` matches `meta['analyzer_labels_sig']`.
+    Persists the signature only when every existing Source issue updates cleanly.
+    """
+    log = log or (lambda m: None)
+    from voyager.families import ledger
+    sig = ledger.analyzer_signature()
+    if store.get_meta("analyzer_labels_sig") == sig:
+        return {"synced": 0, "failed": 0, "skipped": True}
+    rows = store.db.execute(
+        "SELECT pseudonym, issue FROM reports WHERE issue IS NOT NULL ORDER BY issue"
+    ).fetchall()
+    synced = failed = 0
+    for ps, number in rows:
+        if ps.startswith(INVESTIGATION + "-"):
+            continue
+        name = store.family_of(ps)
+        if name is False:
+            continue
+        want = [x for x in (family_label(name), coverage_label(store.coverage_of(ps)), analyzer_label(name)) if x]
+        try:
+            have = gh.labels(int(number))
+            stale = [old for old in have if old not in want and _ours(old)]
+            missing = [x for x in want if x not in have]
+            if not stale and not missing:
+                continue
+            if synced and pause_s:
+                gh.sleep(pause_s)
+            for old in stale:
+                gh.remove_label(int(number), old)
+            if missing:
+                gh.add_labels(int(number), missing)
+            synced += 1
+        except PostError as x:
+            if x.status in (404, 410):
+                store.forget_issue(ps, int(number))
+                continue
+            failed += 1
+            log(f"{ps}: issue #{number} analyzer label sync failed ({x.category})")
+            if x.stop:
+                break
+    if failed == 0:
+        store.set_meta("analyzer_labels_sig", sig)
+    return {"synced": synced, "failed": failed, "skipped": False}
 
 
 REPORT_FILES = ("incident_report.html", "incident_report.md", "digest.md")
@@ -517,6 +583,7 @@ def post_after_job(a, log):
                 store = open_sources(a.data_dir)
                 try:
                     counts = post_pending(store, gh, a.pause_s, log, _archived_cases(a))
+                    sync_analyzer_labels(store, gh, pause_s=a.pause_s, log=log)
                 finally:
                     store.close()
         except TimeoutError:

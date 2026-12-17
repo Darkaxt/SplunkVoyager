@@ -190,9 +190,11 @@ def hot_frames(seconds=2.0, every=0.05, busy_share=0.2) -> list:
 
 def coverage(store) -> dict:
     """V7 per source: read (its family recognises at least 80% of the events), under the bar, no family, or a
-    profile without parser metrics (made by a run older than Release 7)."""
+    profile without parser metrics (made by a run older than Release 7), plus analyzer coverage counts (M0)."""
     import json
-    out = {"read": 0, "under": [], "no_family": [], "no_metrics": 0}
+    from voyager.families import ledger
+    no_analyzer: Counter = Counter()
+    out = {"read": 0, "under": [], "no_family": [], "no_metrics": 0, "analyzed": 0, "no_analyzer": {}}
     for ps, raw in store.db.execute("SELECT pseudonym, profile_json FROM profiles WHERE kind='sourcetype'"):
         try:
             prof = json.loads(raw)
@@ -202,15 +204,21 @@ def coverage(store) -> dict:
         if not isinstance(fam, dict) or not fams:
             out["no_metrics"] += 1
             continue
-        m = fams.get(fam.get("name")) if fam.get("name") else None
+        fname = fam.get("name")
+        m = fams.get(fname) if fname else None
         if not m:
             out["no_family"].append(ps)
             continue
+        if ledger.is_analyzed(fname):
+            out["analyzed"] += 1
+        else:
+            no_analyzer[fname] += 1
         n, rec = int(m.get("events") or 0), int(m.get("recognised") or 0)
         if n and rec >= BAR * n:
             out["read"] += 1
         else:
-            out["under"].append((ps, fam.get("name"), round(100 * rec / n) if n else 0))
+            out["under"].append((ps, fname, round(100 * rec / n) if n else 0))
+    out["no_analyzer"] = dict(sorted(no_analyzer.items()))
     return out
 
 
@@ -495,6 +503,19 @@ def render(snap: dict) -> str:
               f"{total} profiled: {c['read']} read (at least {round(BAR * 100)}% of events recognised), "
               f"{len(c['under'])} under that, {len(c['no_family'])} with no family, "
               f"{c['no_metrics']} without parser metrics yet."]
+    no_an = c.get("no_analyzer") or {}
+    no_an_total = sum(no_an.values())
+    fam_matched = int(c.get("analyzed") or 0) + no_an_total
+    if fam_matched:
+        lines.append(
+            f"Analyzer coverage: {int(c.get('analyzed') or 0)} of {fam_matched} family-matched source(s) "
+            "have a compatible analyzer."
+        )
+        if no_an_total:
+            by_fam = ", ".join(f"{fn} {cnt}" for fn, cnt in sorted(no_an.items()))
+            lines.append(f"Parsed, no analyzer yet: {no_an_total} source(s) ({by_fam}).")
+        else:
+            lines.append("Parsed, no analyzer yet: 0 sources.")
     if c["under"]:
         lines += ["", "Under the bar: " + ", ".join(f"`{ps}` ({fam} {pct}%)" for ps, fam, pct in sorted(c["under"]))]
     if c["no_family"]:
