@@ -123,7 +123,7 @@ def _extract_meta(r, text: str) -> dict:
     meta: dict = {}
     signals: set[str] = set()
     status_codes: list[int] = []
-    is_5xx = False
+    hard_failure = False
 
     def add_status(raw_val):
         if raw_val is None or isinstance(raw_val, bool):
@@ -141,6 +141,20 @@ def _extract_meta(r, text: str) -> dict:
                 signals.add(true_out)
             elif low == "false":
                 signals.add(false_out)
+
+    def add_error_flag(val):
+        nonlocal hard_failure
+        if isinstance(val, bool):
+            if val:
+                hard_failure = True
+                signals.add("failure")
+        elif isinstance(val, str):
+            low = val.strip().lower()
+            if low == "true":
+                hard_failure = True
+                signals.add("failure")
+            elif low and low != "false":
+                signals.add("failure")
 
     if payload_s.startswith("{"):
         try:
@@ -206,7 +220,15 @@ def _extract_meta(r, text: str) -> dict:
                     add_bool(bv, true_out="failure", false_out="success")
                 for sv in flat.get(fk, ()):
                     add_bool(sv, true_out="failure", false_out="success")
-            for ek in ("error", "error.message", "error.code"):
+            for ek, bvals in bools.items():
+                if ek == "error" or ek.endswith(".error"):
+                    for bv in bvals:
+                        add_error_flag(bv)
+            for ek, fvals in flat.items():
+                if ek == "error" or ek.endswith(".error"):
+                    for sv in fvals:
+                        add_error_flag(sv)
+            for ek in ("error.message", "error.code"):
                 if any(_str(v) for v in flat.get(ek, ())):
                     signals.add("failure")
             for key, div in (("duration_ms", 1.0), ("latency_ms", 1.0), ("request_time", 0.001),
@@ -245,8 +267,8 @@ def _extract_meta(r, text: str) -> dict:
                 add_bool(bv)
         for fv in kv_all.get("failed", ()):
             add_bool(fv, true_out="failure", false_out="success")
-        if any(_str(v) for v in kv_all.get("error", ())):
-            signals.add("failure")
+        for ev in kv_all.get("error", ()):
+            add_error_flag(ev)
         for key, div in (("duration_ms", 1.0), ("latency_ms", 1.0), ("request_time", 0.001),
                          ("rt", 0.001), ("urt", 0.001)):
             if (d := _num_ms(kv_first(key), div)) is not None:
@@ -265,19 +287,19 @@ def _extract_meta(r, text: str) -> dict:
     if not meta.get("tier"):
         meta["tier"] = _mask(f.get("component") or (head.get("program") if head else None)
                              or _str(r.get("st")).split(":")[-1] or _str(r.get("host")))
-    # Conservative status/outcome conflict resolution (A2 #117): collect ALL top-level and nested status signals;
-    # any 5xx is ALWAYS failure; any non-5xx conflict is unclear, never success.
+    # Conservative status/outcome conflict resolution (A2 #117, #125): collect ALL top-level and nested signals;
+    # any 5xx or explicit error=true is ALWAYS failure; any non-5xx conflict is unclear, never success.
     if status_codes:
         meta["status"] = max(status_codes)
         for code in status_codes:
             if 500 <= code <= 599:
-                is_5xx = True
+                hard_failure = True
                 signals.add("failure")
             elif 400 <= code <= 499:
                 signals.add("failure")
             elif 100 <= code < 400:
                 signals.add("success")
-    if is_5xx:
+    if hard_failure:
         meta["outcome"] = "failure"
     elif "success" in signals and (signals - {"success"}):
         meta["outcome"] = "unclear"

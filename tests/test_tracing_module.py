@@ -633,6 +633,45 @@ class TracingModuleTests(_TracingCase):
         self.assertIn("unlinked spans in same trace missing parent:", fs[0]["detail"])
         self.assertIn("000000000000dead before orphan", fs[0]["detail"])
 
+    def test_r5_error_true_with_status_200_fails_in_all_forms(self):
+        # #125: JSON boolean error:true (and string "true") alongside status=200 must mark the span failed
+        # across plain, dotted, and nested shapes and all transport forms (plain, URL, Base64), matching 503.
+        base = {
+            "time": "2026-03-05T07:04:00.000Z", "level": "INFO", "service": {"name": "edge"}, "message": "done",
+            "trace_id": TRACE_A, "span_id": "0000000000000001",
+        }
+        back_ok = {
+            "time": "2026-03-05T07:04:00.010Z", "level": "INFO", "service": {"name": "backend"}, "message": "done",
+            "trace_id": TRACE_A, "span_id": "0000000000000002", "parent_span_id": "0000000000000001", "status": 200,
+        }
+        cases = (
+            ("plain_bool", {**base, "status": 200, "error": True}),
+            ("plain_str", {**base, "status": 200, "error": "true"}),
+            ("dotted", {**base, "http.response.status_code": 200, "event.error": True}),
+            ("nested", {**base, "http": {"response": {"status_code": 200}}, "event": {"error": True}}),
+        )
+        for shape, edge in cases:
+            for form in FORMS:
+                with self.subTest(shape=shape, form=form):
+                    self.setUp()
+                    self.pull([ev(edge, dt=0, form=form, st="app:edge"),
+                               ev(back_ok, dt=0, form=form, st="app:backend")])
+                    fs = self.mod.findings(self.ed)
+                    self.assertEqual(len(fs), 1)
+                    self.assertEqual(fs[0]["rule"], "tracing.failure")
+                    self.assertEqual(fs[0]["outcome"], "failure")
+
+        # Control: error:false (bool or string) alongside status=200 must stay success, never failure/unclear.
+        for val in (False, "false"):
+            with self.subTest(control_error=val):
+                self.setUp()
+                edge_ok = {**base, "status": 200, "error": val}
+                self.pull([ev(edge_ok, dt=0, st="app:edge"), ev(back_ok, dt=0, st="app:backend")])
+                fs = self.mod.findings(self.ed)
+                self.assertEqual(len(fs), 1)
+                self.assertEqual(fs[0]["rule"], "tracing.chain")
+                self.assertEqual(fs[0]["outcome"], "success")
+
 
 if __name__ == "__main__":
     unittest.main()
