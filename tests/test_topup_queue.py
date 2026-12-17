@@ -512,10 +512,15 @@ def test_each_version_settles_on_its_own(root):
 
 
 def test_the_case_notice_says_the_update_fetches_the_launch_records_and_never_asks_for_a_rebuild():
-    """Manager (owner complaint): the case-level command-history notice says the automatic top-up fetches the
-    missing launch records; it never tells the owner to rebuild."""
+    """Manager (owner complaint, fix-report-repeat): the case-level launch-history notice says what the automatic
+    top-up actually does (will fetch, is fetching, finished with gaps, paused), from the top-up's own state; no
+    "pending release" line, and it never tells the owner to rebuild."""
     js = (Path(__file__).parent.parent / "app" / "static" / "js" / "workbench.js").read_text(encoding="utf-8")
-    a = js.index("if (rs.command_history_gap")
+    a = js.index("const groups = last?.entities?.command_gap_groups;")
     notice = js[a:js.index("box.textContent", a)]
-    assert "automatic update" in notice and "launch records" in notice
+    assert "pending release" not in notice
+    for said in ("will fetch the missing launch records", "is fetching the missing launch records",
+                 "finished with gaps", "is paused"):
+        assert said in notice, said
+    assert "rs.rebuild" in notice
     assert "Rebuild" not in notice and "rebuild" not in notice.replace("rs.rebuild", "").replace("rebuilding", "")

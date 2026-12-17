@@ -422,7 +422,12 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       if (gap) {
         const affected = groups ? ` for ${groups.toLocaleString()} destination group${groups === 1 ? '' : 's'}` : '';
         parts.push(`Kerberos commands: incomplete process launch history${affected}. Earlier searches did not keep all launch evidence. A local report refresh cannot recover it.`);
-        parts.push('Automatic top-up to request missing records is pending release.');
+        // what the automatic top-up does about it, from its own state (rs.rebuild); never an instruction to the owner
+        const tu = rs.rebuild;
+        if (!tu) parts.push('The automatic top-up will fetch the missing launch records.');
+        else if (tu.state === 'partial') parts.push('The automatic top-up finished with gaps; the update notice says what it could not read.');
+        else if (tu.topup && ['queued', 'running', 'waiting'].includes(tu.state)) parts.push('The automatic top-up is fetching the missing launch records.');
+        else if (tu.topup || tu.refused) parts.push(`The automatic top-up is paused (${tu.refused || tu.error || tu.state}).`);
       } else if (groups == null && rs.report_version === 95 && !reportInfo.rebuilding) {
         parts.push(last?.summaries_loading ? 'Checking saved Kerberos command coverage…'
           : 'Kerberos command coverage unavailable here. See Kerberos & Auth in the workspace.');

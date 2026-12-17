@@ -697,7 +697,7 @@ class ExplicitTargetCommandTest(unittest.TestCase):
 
 
 NO_MATCH = "no matching launch in the pulled data"
-REBUILD = "command evidence: part of this time was pulled before process launches were kept"
+REBUILD = "incomplete process launch history"
 NO_COVERAGE = "no process-launch coverage for this host and time in the collected data"
 INCOMPLETE = "the collected data for this time could not all be read"
 ENDED = "the process with this ID had ended before this event and no later launch is in the pulled data"
@@ -930,8 +930,7 @@ class LaunchProjectionTest(unittest.TestCase):
                  "DELETE FROM an_win WHERE analyzer = 'actions' AND n = 2")
         r = analyze_kerberos(ed)["explicit_targets"][0]
         self.assertEqual([(c["command"], c["how"]) for c in r["commands"]],
-                         [("runas /user:bob a.exe", QUALIFIED + "part of the time between the launch and this event was "
-                                                    "pulled before process launches were kept")])
+                         [("runas /user:bob a.exe", QUALIFIED + "incomplete launch history between the two events")])
         ed, _ = self.pull([E.launch(10, "runas /user:bob a.exe"), E.explicit(30)], windows=((-60, 16), (25, 600)))
         self.assertEqual([c["how"] for c in analyze_kerberos(ed)["explicit_targets"][0]["commands"]],
                          [QUALIFIED + "part of the time between the launch and this event has no process-launch "

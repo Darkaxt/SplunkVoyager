@@ -1018,3 +1018,19 @@ def test_every_shipped_bump_declares_a_valid_scope():
     assert incident.REPORT_SCOPE[90] == "all"       # wrapped records of any family
     for v, scope in incident.REPORT_SCOPE.items():
         assert scope == "all" or report_scope.valid(scope), v
+
+
+def test_a_fresh_analysis_and_a_saved_one_read_the_same_command_gap_words():
+    """A report written now and a saved v95/v96 row shown through the display-time translation (fix-report-repeat)
+    say the same words, and neither tells the owner to rebuild."""
+    from app.services.workbench import summaries
+    from voyager.analyzers.incident import kerberos
+    saved = {"kerberos_analysis": {"explicit_targets": [{
+        "command_gaps": [{"reason": "command evidence needs a rebuild of this investigation", "count": 1}],
+        "commands": [{"how": "process launch; not confirmed: the data between the launch and this event needs a "
+                             "rebuild of this investigation"}]}]}}
+    assert summaries.command_history(saved) == 1
+    row = saved["kerberos_analysis"]["explicit_targets"][0]
+    assert row["command_gaps"][0]["reason"] == kerberos.REBUILD
+    assert row["commands"][0]["how"] == "process launch; not confirmed: " + kerberos.Q_REBUILD
+    assert "rebuild" not in (kerberos.REBUILD + kerberos.Q_REBUILD).lower()

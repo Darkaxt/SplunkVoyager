@@ -502,12 +502,12 @@ def _same_image(a, b):
 
 
 NO_MATCH = "no matching launch in the pulled data"
-REBUILD = "command evidence: part of this time was pulled before process launches were kept"
+REBUILD = "incomplete process launch history"      # the words saved rows are shown with (summaries.command_history)
 NO_COVERAGE = "no process-launch coverage for this host and time in the collected data"
 INCOMPLETE = "the collected data for this time could not all be read"
 ENDED = "the process with this ID had ended before this event and no later launch is in the pulled data"
 # why a launch found is not confirmed as the event's process (the link is kept, said as not confirmed)
-Q_REBUILD = "part of the time between the launch and this event was pulled before process launches were kept"
+Q_REBUILD = "incomplete launch history between the two events"
 Q_INCOMPLETE = "the data between the launch and this event could not all be read"
 Q_HOLE = "part of the time between the launch and this event has no process-launch coverage"
 

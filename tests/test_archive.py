@@ -544,10 +544,11 @@ def test_an_archived_case_records_no_rebuild_need_nor_check_mark(root):
     from voyager import report_scope
     table = {9001: {"families": {"windows"}, "rebuild": True, "module": "the example module"}}
     none = {"families": set(), "unread": False, "network": False}
+    span = dict(none, families={"windows"})         # a change the case's records are not of (not display-only)
     with mock.patch.object(report_scope, "mapped_by", return_value=1), \
             mock.patch.object(report_scope, "_due_all", return_value=[9001]), \
             mock.patch.object(report_scope, "state", return_value="fp"), \
-            mock.patch.object(report_scope, "span", return_value=none), \
+            mock.patch.object(report_scope, "span", return_value=span), \
             mock.patch.object(report_scope, "facts", return_value=none):
         live = make_case(root, "case-live")
         (live / "entities").mkdir()

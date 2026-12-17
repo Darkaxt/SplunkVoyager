@@ -327,7 +327,7 @@ arbitrary launch.
   - `process launch` when the 4648's caller (subject) session equals the launch's effective session;
   - `process launch, logon session not confirmed` when either session is unknown.
   - If coverage fails, the way gets `; not confirmed: ` and then one of:
-    - `the data between the launch and this event needs a rebuild of this investigation`
+    - `incomplete launch history between the two events` (saved rows from before v97 say "the data between the launch and this event needs a rebuild of this investigation" and are shown with these words)
     - `the data between the launch and this event could not all be read`
     - `part of the time between the launch and this event has no process-launch coverage`
 - Gap (`no command: …`, with host and time span except for REBUILD):
@@ -338,5 +338,5 @@ arbitrary launch.
   - `the process with this ID had ended before this event and no later launch is in the pulled data`
   - `no matching launch in the pulled data`
   - `no process-launch coverage for this host and time in the collected data`
-  - `command evidence needs a rebuild of this investigation`
+  - `incomplete process launch history` (saved rows from before v97: "command evidence needs a rebuild of this investigation", shown with these words)
   - `the collected data for this time could not all be read`
