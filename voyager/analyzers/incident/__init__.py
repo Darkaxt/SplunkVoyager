@@ -87,6 +87,8 @@ REPORT_SCOPE = {
     # the scenario is the key entities' chain (key matching, the narrative), windows told in their time order and a
     # shared entity told as shared: the opening and the episode wording of every case
     92: "all",
+    # Cloud & SaaS Activity analyzer reads app; App v23 also admits previously unread native cloud/Records batches
+    93: {"families": {"app"}, "unread": True},
 }
 
 
