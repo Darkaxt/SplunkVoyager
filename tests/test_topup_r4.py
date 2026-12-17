@@ -6,11 +6,13 @@ only (example hosts, 192.0.2.x); no Splunk, no real runner."""
 import argparse
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
 import threading
 import time
+from collections import Counter
 from pathlib import Path
 from unittest import mock
 
@@ -25,6 +27,47 @@ from voyager import analyzers, jobrun, topup  # noqa: E402
 ROOT = Path(__file__).resolve().parent.parent
 Q = 'index=main sourcetype="corp:sec" ("alice") | eval voyager_seeds=if(searchmatch("alice"),"1",null())'
 LAB = {"name": "lab", "base": "https://splunk.example:8089", "locale": "en-US"}
+
+
+def rec_of(d, jid):
+    """The attempt's record, in the case's top-up folder beside the store (R-STORE)."""
+    return topup.Record(topup.home(d, jid) / "topup.json")
+
+
+class FakeSplunk:
+    """Splunk's REST answers, in memory, the only fake of the integration tests: a stage-1 search gets the events'
+    hourly counts, a raw search the events of its window."""
+    default_app = "search"
+
+    def __init__(self, events):
+        self.events, self.jobs, self.created = events, {}, []
+
+    def create(self, app, query, earliest, latest, ttl, max_time=0, level="fast", marker=None):
+        e, lt = float(earliest), float(latest)
+        got = [r for r in self.events if e <= r["_time"] < lt]
+        kind = "stage1" if "| stats count" in query else "raw"
+        if kind == "stage1":
+            bins = Counter(int(r["_time"] // 3600 * 3600) for r in got)
+            got = [{"index": "main", "sourcetype": "corp:win", "_time": str(b), "count": str(n), "s0": str(n)}
+                   for b, n in sorted(bins.items())]
+        sid = f"sid-{len(self.jobs) + 1}"
+        self.jobs[sid] = {"marker": marker, "rows": got}
+        self.created.append((kind, app))
+        return sid
+
+    def job(self, sid):
+        n = len(self.jobs[sid]["rows"])
+        return {"isDone": True, "dispatchState": "DONE", "resultCount": n, "eventCount": n, "messages": []}
+
+    def control(self, sid, action, **extra):
+        return True, ""
+
+    def find_jobs(self, marker):
+        return [s for s, j in self.jobs.items() if j["marker"] == marker]
+
+    def results_page(self, sid, app, offset, n, fmt, endpoint):
+        rows = self.jobs[sid]["rows"][offset:offset + n]
+        return type("Page", (), {"json": lambda self: {"results": rows}})()
 
 
 def manifest(folder, query=Q, windows=(W1, W2), app="search"):
@@ -143,14 +186,15 @@ class ReplayTest(_Group):
             self.window(W2, [logon("carol", T0 + 4000)])
         manifest(self.folder, app=app)
 
-    def attempt(self, names, check=None, halt=None, rederive=None, jid="entities-20260101-000000"):
+    def attempt(self, names, check=None, halt=None, rederive=None, guard=None, jid="entities-20260101-000000"):
         from voyager import topup_replay
-        rec = topup.Record(self.ed.parent / "jobs" / jid / "topup.json")
+        rec = rec_of(self.ed.parent, jid)
         return topup_replay.Attempt(self.ed, jid, sorted(names), {self.rid: sorted(names)}, rec,
                                     check=check or (lambda app: self.checked.append(app)),
-                                    halt=halt or (lambda: None), rederive=rederive or (lambda run, ns: list(ns)))
+                                    halt=halt or (lambda: None), rederive=rederive or (lambda run, ns: list(ns)),
+                                    guard=guard or (lambda: None))
 
-    def pull(self, att, mode="ok"):
+    def pull(self, att, mode="ok", during=None, exporter=None):
         """topup_replay.pull with an exporter that plans and keeps its manifest as splunk_export does: "reject"
         (refused before any window), "stop" (killed in the first window, its search left running), "full" (the disk
         fills while writing)."""
@@ -169,6 +213,8 @@ class ReplayTest(_Group):
                                                   search_level="fast"), None)
             man.save()
             self.exports.append({"dir": Path(out_dir), "app": app, "sink": type(sink).__name__})
+            if during is not None:
+                during()
             if mode == "reject":
                 return 1
             for w in man.windows:
@@ -187,7 +233,7 @@ class ReplayTest(_Group):
                 w["state"] = "done"
                 man.save()
             return 0
-        with mock.patch.object(pg, "exporter", return_value=(se, None)), \
+        with mock.patch.object(pg, "exporter", side_effect=exporter or (lambda a: (se, None))), \
                 mock.patch.object(_pull, "run_pull", side_effect=run_pull):
             return topup_replay.pull(args, att, Q, self.folder, str(W1["earliest"]), str(W2["latest"]), [],
                                      {"index": "main", "sourcetype": "corp:sec"})
@@ -321,6 +367,47 @@ class ReplayTest(_Group):
                 self.assertIsNone(got)
                 self.assertIn("disagree", why)
                 self.assertFalse(topup_replay.still_of(self.folder)())       # an unreadable pull is never "still"
+
+    def test_a4_178_a_case_guard_or_a_stop_after_the_exporters_waits_dispatches_nothing(self):
+        """A rebuild marked after the admission refuses the next export; a Stop given while the exporter waited
+        (its sign-in) stops it before any search."""
+        from voyager import rebuild
+        from voyager import splunk_export as se
+        from voyager import topup_replay
+        self.held_pull()
+        d = self.ed.parent
+        with self.install(self.typed), mock.patch.object(Typed, "selection_version", 2):
+            att = self.attempt(["typed_t"], guard=lambda: topup_replay._guard(d, self.ed))
+            (d / rebuild.MARK).write_text("{}")
+            with pytest.raises(topup.Refused):
+                self.pull(att)
+            (d / rebuild.MARK).unlink()
+            flag = {}
+
+            def wait(args):
+                flag["stop"] = "stopped by the owner"
+                return se, None
+            with pytest.raises(topup.Stopped):
+                self.pull(self.attempt(["typed_t"], halt=lambda: flag.get("stop")), exporter=wait)
+        self.assertEqual(self.exports, [])
+        self.assertNotIn((2,), self.q("SELECT DISTINCT ver FROM an_win WHERE analyzer = 'typed_t'"))
+
+    def test_a5_163_a_held_count_changed_during_the_export_is_not_committed(self):
+        """The pull's windows and counts are pinned before the export and compared inside the swap transaction."""
+        from voyager import topup_unit
+        from voyager.mapper_store import path
+        self.held_pull()
+
+        def during():
+            con = sqlite3.connect(path(self.ed))
+            con.execute("UPDATE pull_window SET records = 0 WHERE run = ? AND n = 1", (self.rid,))
+            con.commit()
+            con.close()
+        with self.install(self.typed), mock.patch.object(Typed, "selection_version", 2):
+            att = self.attempt(["typed_t"])
+            self.assertEqual(self.pull(att, during=during), 0)
+        self.assertEqual(att.record.data["pulls"][self.rid]["units"], {"typed_t": f"not updated: {topup_unit.CHANGED}"})
+        self.assertNotIn((2,), self.q("SELECT DISTINCT ver FROM an_win WHERE analyzer = 'typed_t'"))
 
     def test_d3_a_stop_before_the_export_or_a_dropped_module_searches_nothing(self):
         self.held_pull()
@@ -459,8 +546,8 @@ def _set(d, jid, **kw):
 def _ended(d, jid, outcome=None, **rec):
     """The job's runner gone; its record as the runner left it."""
     _set(d, jid, status="running", pid=None)
-    r = topup.Record(d / "jobs" / jid / "topup.json")
-    r.data.update({"outcome": outcome, **rec})
+    r = rec_of(d, jid)
+    r.data.update({"outcome": outcome, "started": 1.0, **rec})
     r.save()
 
 
@@ -475,14 +562,14 @@ def test_d2_one_job_per_case_lock_none_its_record_and_one_step(root):
     argv = step["argv"]
     assert argv[argv.index("voyager.pivot_graph") + 1] == "topup" and argv[argv.index("--job") + 1] == jid
     assert "--owner" not in argv and "--record" not in argv
-    rec = topup.Record(d / "jobs" / jid / "topup.json").data
+    rec = rec_of(d, jid).data
     assert (rec["job"], rec["names"], rec["sel"], rec["transport"]["base"]) == (jid, ["typed_t"], {"typed_t": 1},
                                                                                 LAB["base"])
     assert reports.queue_topup(d) is None                   # coalesced: one queued or live attempt per case
     wb.jobs._spawn.assert_called_once()
     assert states(d)[0][0] == "waiting"                     # queued is not fetching
-    _set(d, jid, status="running", pid=os.getpid(), pid_ctime=jobrun.ctime(os.getpid()))
-    with mock.patch.object(wb.jobs.jobrun, "launch_state", return_value="running"):
+    rec_of(d, jid).save(started=time.time())
+    with topup.attempt_lock(topup.home(d, jid)):            # its runner holds the attempt's lock
         assert states(d)[0][0] == "fetching"
 
 
@@ -490,7 +577,7 @@ def test_d2_a_spawn_error_is_a_failure_that_latches(root, monkeypatch):
     d = case(root)
     monkeypatch.setattr(wb.jobs, "_spawn", mock.Mock(side_effect=OSError("invented launch failure")))
     jid = reports.queue_topup(d)
-    assert topup.Record(d / "jobs" / jid / "topup.json").data["outcome"] == "failed"
+    assert rec_of(d, jid).data["outcome"] == "failed"
     (st,) = reports.topup_state(d)
     assert st["state"] == "paused" and "invented launch failure" in st["reason"]
     assert reports.queue_topup(d) is None
@@ -523,7 +610,7 @@ def test_a6_165_a_refusal_latches_until_the_owners_resume_is_admitted(root):
     assert new != jid
     job = jobrun.read(d / "jobs" / new / "job.json")
     assert job["meta"]["resume_of"] == jid and "--owner" not in job["steps"][0]["argv"]
-    assert topup.Record(d / "jobs" / new / "topup.json").data["supersedes"] == jid
+    assert rec_of(d, new).data["supersedes"] == jid
     _ended(d, new, None, rev0=0, admitted=False)             # died before its admission: the latch stays
     assert states(d)[0][0] == "paused"
     _ended(d, new, "ok", rev0=0, admitted=True)              # admitted afresh: superseded
@@ -536,14 +623,15 @@ def test_add2_the_owners_stop_is_recorded_before_the_job_is_revoked_and_archive_
     jd = d / "jobs" / jid
     orig = wb.jobs._modify_job
     seen = []
-    monkeypatch.setattr(wb.jobs, "_modify_job", lambda p, fn: seen.append((p / "stop.json").is_file()) or orig(p, fn))
+    monkeypatch.setattr(wb.jobs, "_modify_job",
+                        lambda p, fn: seen.append((topup.home(d, jid) / "stop.json").is_file()) or orig(p, fn))
     wb.jobs.stop_job("case-a", jid, owner=True)
     assert seen and all(seen)                                # the marker was there before the revocation
     assert states(d) == [("paused", "stopped by the owner")]
     other = case(root, "case-b")
     jid = reports.queue_topup(other)
     wb.jobs.stop_job("case-b", jid)                          # Archive and delete: not the owner's Stop
-    assert not (other / "jobs" / jid / "stop.json").exists()
+    assert not (topup.home(other, jid) / "stop.json").exists()
     assert states(other) == [("eligible", None)]
 
 
@@ -556,7 +644,7 @@ def test_d4_stop_cancels_only_the_attempts_own_searches_through_its_transport(ro
     foreign = rd.parent / "entities-20251231-000000-feedface"
     foreign.mkdir()
     jobrun.write(foreign / "manifest.json", {"windows": [{"n": 1, "state": "running", "sid": "foreign-1"}]})
-    rec = topup.Record(d / "jobs" / jid / "topup.json")
+    rec = rec_of(d, jid)
     rec.pull(RUN, rd, [1])
     rec.save(sids=["replay-0"])
     with mock.patch.object(wb.jobs.subprocess, "Popen") as popen:
@@ -564,6 +652,134 @@ def test_d4_stop_cancels_only_the_attempts_own_searches_through_its_transport(ro
     (argv,), _ = popen.call_args
     assert sorted(argv[argv.index("delete") + 1:argv.index("--verify-minutes")]) == ["replay-0", "replay-1"]
     assert argv[argv.index("--base") + 1] == LAB["base"] and argv.index("--base") < argv.index("delete")
+
+
+def test_r_store_the_attempt_lives_beside_the_store_never_under_jobs(root):
+    d = case(root)
+    jid = reports.queue_topup(d)
+    wb.jobs.stop_job("case-a", jid, owner=True)
+    assert (topup.home(d, jid) / "topup.json").is_file() and (topup.home(d, jid) / "stop.json").is_file()
+    assert topup.home(d, jid).parent == d / "entities" / "topup"
+    assert not [p.name for p in (d / "jobs" / jid).iterdir() if p.name.startswith(("topup", "stop"))]
+
+
+def test_a2_153_one_resume_per_stopped_attempt_under_the_one_admission(root):
+    d = case(root)
+    jid = reports.queue_topup(d)
+    wb.jobs.stop_job("case-a", jid, owner=True)
+    new = wb.jobs.start_job("case-a", jid)
+    with pytest.raises(RuntimeError):
+        wb.jobs.start_job("case-a", jid)                     # the same stopped attempt again, its resume queued
+    assert wb.jobs._spawn.call_count == 2
+    _ended(d, new, "ok", admitted=True, rev0=0)
+    with pytest.raises(RuntimeError):
+        wb.jobs.start_job("case-a", jid)                     # already superseded by an admitted attempt
+    assert wb.jobs._spawn.call_count == 2
+
+
+def test_a7_165_the_owners_stop_outlives_its_job_and_only_its_admitted_resume_clears_it(root):
+    d = case(root)
+    jid = reports.queue_topup(d)
+    wb.jobs.stop_job("case-a", jid, owner=True)
+    assert states(d) == [("paused", "stopped by the owner")]
+    wb.jobs.delete_job("case-a", jid)                         # the job and its log removed
+    assert not (d / "jobs" / jid).exists()
+    assert states(d) == [("paused", "stopped by the owner")]
+    assert reports.queue_topup(d) is None and wb.jobs._spawn.call_count == 1
+    new = reports.resume_topup(d, jid)                       # a Resume the archive interrupted before admission
+    _ended(d, new, "archived", admitted=False, rev0=0)
+    assert states(d) == [("paused", "stopped by the owner")]
+    again = reports.resume_topup(d, jid)                     # not admitted: the owner may resume again
+    _ended(d, again, "ok", admitted=True, rev0=0)
+    assert states(d) == [("eligible", None)]
+
+
+def test_a7_165_an_archive_interruption_is_neither_a_clearance_nor_a_death(root):
+    d = case(root)
+    for _ in range(3):
+        jid = reports.queue_topup(d)
+        _ended(d, jid, "archived", admitted=True, rev0=0)
+        time.sleep(1.05)                                     # job ids are by the second
+    assert states(d) == [("eligible", None)]
+
+
+def test_a8_149_unread_records_with_nothing_to_fetch_are_gaps_never_quiet(root, monkeypatch):
+    d, (_, store) = case(root), root
+    monkeypatch.setattr(report_scope, "_unmeasured", lambda d, a: False)      # every window measured
+    store["plan"] = {}
+    store["left"] = {"windows": 0, "pulls": 0, "not_updated": 0, "unread": 1, "failed": 0}
+    (st,) = reports.topup_state(d)
+    assert st["state"] == "gaps" and st["left"]["unread"] == 1
+    assert reports.queue_topup(d) is None
+    store["left"] = {k: 0 for k in topup.KINDS}
+    assert reports.topup_state(d) == []                      # genuinely complete: quiet
+
+
+def test_a6_164_an_unreadable_store_revision_is_unknown_never_zero(tmp_path):
+    ed = tmp_path / "entities"
+    ed.mkdir()
+    assert topup.revision(ed) == 0
+    (ed / "mapper.db").write_bytes(b"not a database " * 100)
+    assert topup.revision(ed) is None
+
+
+def test_a6_164_deleting_the_job_keeps_the_revision_and_an_unknown_one_is_never_current(root):
+    d, (_, store) = case(root), root
+    jid = reports.queue_topup(d)
+    _ended(d, jid, None, rev0=0, admitted=True)
+    store["plan"] = {}
+    store["left"] = {k: 0 for k in topup.KINDS}
+    with mock.patch.object(incident, "REPORT_VERSION", 97):
+        _report(d, 97)
+        assert reports.report_status("case-a")["current"] is True
+        store["rev"] = 1                                     # a unit committed; the runner died before its report
+        wb.jobs.delete_job("case-a", jid)
+        assert reports.report_status("case-a")["current"] is False
+        got = reports.refresh_report("case-a", False)
+        assert got and jobrun.read(d / "jobs" / got / "job.json")["meta"] == {"report": 97, "rev": 1}
+        _set(d, got, status="failed", pid=None)
+        store["rev"] = None                                  # the store cannot be read: unknown
+        assert reports.report_status("case-a")["current"] is False
+        more = []
+        for _ in range(4):
+            j = reports.refresh_report("case-a", False)
+            if not j:
+                break
+            _set(d, j, status="failed", pid=None)
+            more.append(j)
+        assert len(more) == reports.REPORT_AUTO_RETRIES - 1  # bounded: never a loop
+
+
+def test_a9_168_a_removal_that_failed_keeps_the_locator_and_a_stop_after_exit_cleans(root):
+    import shutil
+    d = case(root)
+    jid = reports.queue_topup(d)
+    r = rec_of(d, jid)
+    r.save(started=time.time())
+    rd = d / "entities" / "groups" / "g1" / "raw" / "a" / ".topup" / f"{jid}-0badf00d"
+    rd.mkdir(parents=True)
+    (rd / "r1-w1.jsonl").write_text("{}\n")
+    r.pull(RUN, rd, [1])
+    with mock.patch.object(shutil, "rmtree"):                # the removal did nothing
+        r.drop(RUN)
+    assert rd.is_dir() and rec_of(d, jid).data["pulls"][RUN]["dir"] == str(rd)
+    _set(d, jid, status="running", pid=None)                 # its runner was killed
+    with mock.patch.object(wb.jobs.subprocess, "Popen"):
+        wb.jobs.stop_job("case-a", jid, owner=True)
+    assert not rd.exists() and rec_of(d, jid).data["pulls"][RUN]["dir"] is None
+
+
+def test_a9_168_a_deleted_job_keeps_its_replay_folders_locator(root):
+    d = case(root)
+    jid = reports.queue_topup(d)
+    rd = d / "entities" / "groups" / "g1" / "raw" / "a" / ".topup" / f"{jid}-0badf00d"
+    rd.mkdir(parents=True)
+    (rd / "r1-w1.jsonl").write_text("{}\n")
+    rec_of(d, jid).pull(RUN, rd, [1])
+    _ended(d, jid, None, admitted=True, rev0=0)
+    wb.jobs.delete_job("case-a", jid)
+    reports.topups_cleanup(d)
+    assert not rd.exists() and rec_of(d, jid).data["pulls"][RUN]["dir"] is None
 
 
 def test_a7_152_reading_the_state_writes_nothing(root):
@@ -603,7 +819,7 @@ def test_a12_169_the_etag_follows_the_attempts_progress_without_a_log_write(root
     from app.services.workbench import investigations
     d = case(root)
     jid = reports.queue_topup(d)
-    rec = topup.Record(d / "jobs" / jid / "topup.json")
+    rec = rec_of(d, jid)
     rec.save(attempt=f"{jid}-0badf00d", plan={RUN: 3})
     rec.pull(RUN, d / "entities" / "x", [1, 2, 3])
     log = (d / "jobs" / jid / "log.txt")
@@ -656,83 +872,80 @@ def test_add1_the_report_is_stamped_with_the_revision_it_read():
 
 
 # ============================================================================ the highest-value check
-def test_highest_value_admit_commit_crash_local_publication_no_second_export(tmp_path, monkeypatch):
-    """A stored case: admitted, its v1 launches committed as v2, the runner dies before its outcome; the next refresh
-    publishes the new evidence locally, with no second export; the refresh after that changes nothing."""
+def _stored(tmp_path, monkeypatch):
+    """A case whose group search was made by the real search path (stage 1, then its pull), under the actions
+    module as first shipped (v1); only Splunk's answers are faked (FakeSplunk), here and in the top-up."""
     from test_kerberos import ExplicitTargetCommandTest as E
 
-    from voyager import mapper_store, pull as _pull, splunk_export as se, voyager_settings
-    from voyager import pivot_graph as pg
-    from voyager import topup_replay
+    from voyager import pivot_graph as pg, splunk_export as se, voyager_settings
     from voyager.analyzers.actions import Actions
-
     r = tmp_path / "investigations"
     d = r / "case-a"
     ed = d / "entities"
-    folder = ed / "groups" / "g1" / "raw" / "a"
-    folder.mkdir(parents=True)
+    ed.mkdir(parents=True)
     (d / "jobs").mkdir()
     jobrun.write(d / "investigation.json", {"slug": "case-a", "name": "case-a", "instance": "lab", "version": 1})
+    o = {"earliest": int(T0 - 86400), "latest": int(T0 + 86400), "base_search": "", "chunk_stage1": "1d",
+         "no_variants": True, "include": [], "stage1_only": False, "max_events": 500000, "min_window_events": 1,
+         "max_window_events": 50000, "gap_hours": 4}
     jobrun.write(ed / "case.json", {"seeds": [{"slug": "01_k", "value": "alice", "group": "g1", "gi": 0}],
-                                    "groups": {"g1": {"rebuild_transport": {"base": LAB["base"],
-                                                                            "locale": "en-US"}}}})
+                                    "groups": {"g1": {"search": o, "earliest": o["earliest"], "latest": o["latest"],
+                                                     "values": ["alice"], "rebuild_transport": {"base": LAB["base"],
+                                                                                         "locale": "en-US"}}}})
     events = [{**win(E.launch(10, "notepad.exe", pid="0x10")), "voyager_seeds": "0"},
               {**win(E.explicit(30)), "voyager_seeds": "0"}]                       # its own launch not held (v1)
-    w = {"n": 1, "earliest": int(T0 - 3600), "latest": int(T0 + 3600)}
-    meta = {"index": "main", "sourcetype": "corp:win", "seeds": [0]}
-    with mock.patch.object(analyzers, "installed", return_value={**analyzers.installed(), "actions": ActionsV1()}):
-        sink = mapper_store.RawSink(ed, folder, meta)
-        try:
-            sink.begin(w)
-            sink.rows(events)
-            sink.commit(w, len(events))
-        finally:
-            sink.close()
-    manifest(folder, query=Q, windows=(w,))
+    sp = FakeSplunk(events)
+    monkeypatch.setattr(pg, "exporter", lambda args: (se, sp))
+    monkeypatch.setattr(se, "keep_awake", lambda on: None)
+    monkeypatch.setattr(se.time, "sleep", lambda s: None)
     monkeypatch.setattr(wb.core, "INV_ROOT", r)
     monkeypatch.setattr(wb.jobs, "_spawn", mock.Mock())
     monkeypatch.setattr(voyager_settings, "load", lambda: {"instances": [LAB], "default": LAB,
                                                            "default_instance": "lab", "max_jobs": 2})
+    args = argparse.Namespace(case=str(ed), dry_run=False, app=None, max_jobs=1, poll=1, base=LAB["base"],
+                              locale="en-US")
+    with mock.patch.object(analyzers, "installed", return_value={**analyzers.installed(), "actions": ActionsV1()}):
+        assert pg.run_group(args, "g1") == 0
+    assert [k for k, _ in sp.created][-2:] == ["stage1", "raw"]            # stage 1 by day, then the pull
     assert Actions().selection_version > 1
-    incident.ANALYZER.analyze(iter(()), ed, {"entities_dir": str(ed)})
+    sp.created.clear()
+    return d, ed, sp
+
+
+def _run_topup(d, jid, *patches):
+    """The queued job's own step, in this process (pivot_graph topup ... --job <jid>): its exit code."""
+    from voyager import pivot_graph as pg
+    argv = jobrun.read(d / "jobs" / jid / "job.json")["steps"][0]["argv"]
+    with mock.patch.object(sys, "argv", ["pivot_graph", *argv[argv.index("voyager.pivot_graph") + 1:]]), \
+            pytest.raises(SystemExit) as ex:
+        for p in patches:
+            p.start()
+        try:
+            pg.main()
+        finally:
+            for p in patches:
+                p.stop()
+    return ex.value.code
+
+
+def test_highest_value_admit_commit_crash_local_publication_no_second_export(tmp_path, monkeypatch):
+    """A stored case: admitted, its v1 launches committed as v2 through the real group routing, pull and exporter
+    (#162: only Splunk is faked), the runner dies before its outcome; the next refresh publishes the new evidence
+    locally, with no second export; the refresh after that changes nothing."""
     from voyager import published
+    d, ed, sp = _stored(tmp_path, monkeypatch)
+    incident.ANALYZER.analyze(iter(()), ed, {"entities_dir": str(ed)})
     first = published.path(ed, "incident_report.html").read_text(encoding="utf-8")
     assert 'voyager-command-history" content="incomplete"' in first and "voyager-evidence" not in first
     assert [s["state"] for s in reports.topup_state(d)] == ["eligible"]
     jid = reports.queue_topup(d)
-    argv = jobrun.read(d / "jobs" / jid / "job.json")["steps"][0]["argv"]
-    exports = []
-
-    def run_pull(se_sp, query, out_dir, earliest, latest, sink, *, windows=None, app=None, **kw):
-        exports.append(app)
-        man = se.Manifest(out_dir)
-        man.data = se.plan(argparse.Namespace(query=query, earliest=earliest, latest=latest, chunk=None,
-                                              windows=windows, format="jsonl", app=app, mask=None,
-                                              search_level="fast"), None)
-        man.save()
-        for x in man.windows:
-            sink.begin(x)
-            sink.rows(events)
-            sink.commit(x, len(events))
-            x["state"] = "done"
-            man.save()
-        return 0
-
-    def run_group(args, gid):
-        return topup_replay.pull(args, args.topup, Q, folder, str(w["earliest"]), str(w["latest"]), [], meta)
 
     def crash(rec, run, name, status):
         raise SystemExit("the runner died")                     # after the unit's commit, before any outcome
-    with mock.patch.object(pg, "exporter", return_value=(se, None)), \
-            mock.patch.object(_pull, "run_pull", side_effect=run_pull), \
-            mock.patch.object(pg, "run_group", side_effect=run_group), \
-            mock.patch.object(topup.Record, "unit", crash), \
-            mock.patch.object(sys, "argv", ["pivot_graph", *argv[argv.index("voyager.pivot_graph") + 1:]]), \
-            pytest.raises(SystemExit, match="died"):
-        pg.main()
-    assert exports == ["search"]
+    assert _run_topup(d, jid, mock.patch.object(topup.Record, "unit", crash)) == "the runner died"
+    assert sp.created == [("raw", "search")]
     assert topup.revision(ed) == 1 and topup.plan(ed, ["actions"]) == {}
-    rec = topup.Record(d / "jobs" / jid / "topup.json").data
+    rec = rec_of(d, jid).data
     assert rec["admitted"] and rec.get("outcome") is None
     _set(d, jid, status="running", pid=None)
     assert reports.report_status("case-a")["current"] is False             # due by its revision alone
@@ -743,11 +956,28 @@ def test_highest_value_admit_commit_crash_local_publication_no_second_export(tmp
     page = published.path(ed, "incident_report.html").read_text(encoding="utf-8")
     assert '<meta name="voyager-evidence" content="1">' in page
     assert 'voyager-command-history" content="incomplete"' not in page    # the launch history is complete now
-    assert exports == ["search"]                                          # no second export to publish it
+    assert sp.created == [("raw", "search")]                              # no second export to publish it
     assert reports.report_status("case-a")["current"] is True
     assert reports.refresh_report("case-a", False) is None
     assert published.path(ed, "incident_report.html").read_text(encoding="utf-8") == page
     assert reports.topup_state(d) == []
+
+
+def test_a3_177_a_planned_pull_its_group_search_did_not_reach_is_a_gap_not_a_success(tmp_path, monkeypatch):
+    """Stage 1 missing: the real top-up command searches nothing, and the pull it planned is a named gap (partial),
+    never a success that is eligible and queued again."""
+    d, ed, sp = _stored(tmp_path, monkeypatch)
+    (ed / "groups" / "g1" / "stage1" / "manifest.json").unlink()
+    jid = reports.queue_topup(d)
+    assert _run_topup(d, jid) == 0
+    assert sp.created == []
+    rec = rec_of(d, jid).data
+    assert rec["outcome"] == "partial"
+    (units,) = [p["units"] for p in rec["pulls"].values()]
+    assert units["actions"].startswith("not updated: not read: ")
+    assert topup.plan(ed, ["actions"]) == {}
+    assert [s["state"] for s in reports.topup_state(d)] == ["gaps"]
+    assert reports.queue_topup(d) is None
 
 
 # ============================================================================ D6 / #142: both notices rendered
@@ -787,7 +1017,7 @@ def _node(states_, *calls):
      "What was held is kept; the report says where it is incomplete."),
 ])
 def test_a9_166_both_notices_render_one_state(st, line, badge):
-    st = {"module": "the example module", "reason": None, **st}
+    st = {"module": "the example module", "analyzer": "actions", "reason": None, **st}
     assert _node([st], "line", "badge") == [line, badge]
     for got in (line, badge):
         assert "Rebuild" not in got and "rebuild" not in got
@@ -800,6 +1030,33 @@ def test_a9_166_no_state_is_no_promise_and_every_module_is_shown():
            {"state": "eligible", "module": "module two", "launch": True}]
     line, badge = _node(two, "line", "badge")
     assert "module one" in badge and "module two" in badge
+
+
+@pytest.mark.skipif(not __import__("shutil").which("node"), reason="node is not installed")
+def test_a11_166_the_launch_line_is_the_actions_modules_own_state():
+    assert _node([{"state": "eligible", "analyzer": "other_t", "module": "another module"}], "line") == [None]
+    two = [{"state": "eligible", "analyzer": "other_t", "module": "another module"},
+           {"state": "paused", "analyzer": "actions", "module": "launches", "reason": "stopped by the owner"}]
+    line, badge = _node(two, "line", "badge")
+    assert line == "The automatic top-up is paused (stopped by the owner); resume it in Jobs."
+    assert "another module" in badge and "launches" in badge
+
+
+@pytest.mark.skipif(not __import__("shutil").which("node"), reason="node is not installed")
+def test_a10_169_a_top_up_transition_or_progress_refreshes_both_notices():
+    """The jobs poll's key for a storage (report state) refresh changes with a top-up's progress and its end."""
+    js = (ROOT / "app" / "static" / "js" / "workbench.js").read_text(encoding="utf-8")
+    m = re.search(r"const storageJobs = (data => .*?);\n", js, re.S)
+    assert m
+    prog = ("const ACTIVE = new Set(['queued', 'running', 'waiting']);\n"
+            + "const key = " + m[1] + ";\n"
+            + "const inv = (status, done) => ({jobs: [{id: 'entities-1', kind: 'entities', status, meta: {topup: 9},"
+            + " progress: done === null ? null : {done, total: 3}}]});\n"
+            + "console.log(JSON.stringify([key(inv('queued', null)), key(inv('running', 0)), key(inv('running', 1)),"
+            + " key(inv('stopped', 1))]));")
+    out = subprocess.run(["node", "-"], input=prog, capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0, out.stderr
+    assert len(set(json.loads(out.stdout))) == 4
 
 
 def test_d7_topup_js_loads_before_workbench_js_and_the_notices_use_it():
