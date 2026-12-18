@@ -322,14 +322,14 @@ class UnreadCoverageTest(_Case):                                     # 37
         self.assertLess(cov["scanned"], cov["eligible"])
         self.assertIn("could not be read", cov["reason"])
 
-    def test_an_oversized_encoded_record_is_unread_not_zero(self):
+    def test_long_encoded_record_is_read(self):
         ty = Typed()
         self.install(ty)
-        big = "base64:" + base64.b64encode((WIN + " " + "x" * 70_000).encode()).decode("ascii")
+        big = "base64:" + base64.b64encode((WIN + " " * 70_000).encode()).decode("ascii")
         self.pull("a", [_ev(big)])
         cov = ty.coverage(self.ed)
-        self.assertEqual(cov["status"], "incomplete")
-        self.assertIn("too large", cov["reason"])
+        self.assertEqual(cov["scanned"], 1)
+        self.assertEqual(ty.n, 1)
 
     def test_not_measured_is_decided_per_window_and_an_empty_pull_is_measured(self):
         d = self.ed / "seeds" / "01_k" / "raw" / "a"

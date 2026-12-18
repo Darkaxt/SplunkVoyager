@@ -159,15 +159,15 @@ class EncodingTest(_Case):
         self.pull("a", [ev(r, form) for r in STORY for form in ("plain", "base64", "url")])
         self.assertEqual(self.findings(), once)
 
-    def test_malformed_and_oversized_records_are_never_a_clean_zero(self):
+    def test_padded_encoded_identity_is_read(self):
         from voyager.analyzers.anomalies.encoded import MAX_TEXT
         large = json.loads((FIX / "large.json").read_text(encoding="utf-8"))
         raw = STORY[1][1] + large["pad"] * (MAX_TEXT + large["over_limit"])
         self.pull("a", [{"_time": T0, "host": "idp.example.net", "sourcetype": "corp:idp", "index": "main",
                          "_raw": wire(raw, "base64")}])
         cov = self.identity.coverage(self.ed)
-        self.assertEqual(cov["status"], "incomplete")
-        self.assertIn("too large", cov["reason"])
+        self.assertEqual(cov["scanned"], 1)
+        self.assertEqual(len(list(self.identity.observations(self.ed))), 1)
 
 
 class OutcomeTest(_Case):                                            # #52

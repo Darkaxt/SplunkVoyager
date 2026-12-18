@@ -26,7 +26,7 @@ Q_HOLE = "part of the time between the launch and this event has no process-laun
 
 REPLAY = "the evidence update could not replace this pull; previous records kept"
 READ = "the process analyzer failed while reading this pull"
-LARGE = "this pull contains records too large to decode"
+LARGE = "an older size limit skipped records in this pull"
 PARSE = "some records in this pull could not be parsed"
 
 
@@ -178,7 +178,7 @@ def _launch_coverage(ed, read_failed=False):
                              "NOT ((w.run GLOB 'groups/*/stage1' OR "
                              "w.run GLOB 'seeds/*/stage1') AND w.run NOT GLOB '*/*/*/*')")
         incomplete = [] if legacy else _rows(con, "SELECT DISTINCT run, view FROM an_cov WHERE analyzer = 'actions' AND view "
-                                                  "IN ('failed', 'error', 'oversized') AND n > 0")
+                                                  "IN ('failed', 'error', 'oversized', 'invalid_encoding') AND n > 0")
         # a pull a top-up could not update (#149, R4): incomplete by run, whatever its window stamps say
         gaps = [] if ("an_gap",) not in tables else _rows(con, "SELECT run, reason FROM an_gap WHERE analyzer = 'actions'")
     except sqlite3.Error:
@@ -191,7 +191,7 @@ def _launch_coverage(ed, read_failed=False):
         return _Coverage(store=True, broken=True, failure='coverage-error' if incomplete is None else 'gap-error')
     issues = defaultdict(set)
     for run, view in incomplete:
-        issues[run].add({"failed": READ, "error": PARSE, "oversized": LARGE}[view])
+        issues[run].add({"failed": READ, "error": PARSE, "invalid_encoding": PARSE, "oversized": LARGE}[view])
     for run, _ in gaps:
         issues[run].add(REPLAY)
     by_run = defaultdict(list)

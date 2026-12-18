@@ -820,7 +820,10 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
                         (f["src_ip"] or "").strip().lower(),
                     )
                     raw_struct_counts[struct_key] += 1
-            ref = hashlib.sha1(f"{t_num}|{orig}".encode("utf-8", "replace")).digest()[:12].hex()
+            digest = hashlib.sha1(f"{t_num}|".encode())
+            for pos in range(0, len(orig), 16384):
+                digest.update(orig[pos:pos + 16384].encode("utf-8", "replace"))
+            ref = digest.digest()[:12].hex()
             if (eid in _LAUNCH_IDS or eid in _END_IDS) and eid not in EVENT_IDS and not has_hash:
                 got = _windows(raw_s)
                 if eid in LAUNCHES['windows'] and qualified(LAUNCHES['windows'][eid], got):

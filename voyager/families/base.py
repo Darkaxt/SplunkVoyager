@@ -235,6 +235,11 @@ def shared_views(raw: str):
 
     if len(raw) <= encoded.MAX_TEXT:
         yield from _decoded_records(raw)
+    else:
+        from .stream_record import record
+        view, _ = record(raw)
+        if view:
+            yield view
 
 
 @lru_cache(maxsize=1)  # Share actual decoding with legacy family-specific direct readers.

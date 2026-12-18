@@ -235,7 +235,7 @@ class _Sink(WindowSink):
         """The event's one reading (decoded at most once, whatever the number of typed analyzers), to each typed
         analyzer that consumes it (#49): `cand`, the modules that may keep it (their prefilter; an event none may
         keep is never read). A module sees only the events of the families it consumes, plus the ones that could
-        be its own but were not read (an error, too large, or in its own format no family reads: never a clean
+        be its own but were not read (an error, broken encoding, or in its own format no family reads: never a clean
         zero)."""
         try:
             r, status = _analyzers.base.reading_status(e)
@@ -247,7 +247,7 @@ class _Sink(WindowSink):
                 continue
             try:                                 # #56: a module's own hook failing takes out that module only
                 if r is None:
-                    if status in ("error", "oversized") or status == "not_read" and a.unread_is_mine(raw):
+                    if status in ("error", "invalid_encoding") or status == "not_read" and a.unread_is_mine(raw):
                         self.cov[(a.name, "", "", "seen")] += 1
                         self.cov[(a.name, "", "", status)] += 1      # its coverage says so: never a clean zero
                     continue

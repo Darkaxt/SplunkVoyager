@@ -111,10 +111,12 @@ def test_public_reader_encoding_parity(name, family):
     assert outcomes == [(parser, plain)] * 2
 
 
-def test_malformed_and_oversize_wrappers_are_not_read():
+def test_malformed_wrappers_fail_but_long_records_are_read():
     raw = _raw(BOUNDS["oversize_from"]) + BOUNDS["pad"] * (MAX_TEXT + BOUNDS["over_limit"])
     oversize = (_base64(raw), quote(raw, safe=""))
     assert all(len(wire) > MAX_TEXT for wire in oversize)
-    for wire in (*BOUNDS["malformed"], *oversize):
+    for wire in oversize:
+        assert read({"_raw": wire}) == read({"_raw": raw.strip()})
+    for wire in BOUNDS["malformed"]:
         assert list(decoded_records(wire)) == []
         assert read({"_raw": wire}) == (None, None)

@@ -85,13 +85,27 @@ def read_view(event: dict, family: str | None = None):
     (alternate_records, decoded once per record) come next, in order; last, the families that wanted to decode
     the record themselves (an encoded payload inside an envelope the shared views do not open) do so. view:
     `plain`, `decoded:<n>` (the n-th alternate view) or `decoded:family` (the family's own decoding). status:
-    `read`, `empty`, `oversized` (an encoded record over the decoder's size limit, so not decoded) or `not_read`.
+    `read`, `empty`, `invalid_encoding` (invalid wrapper or text) or `not_read`.
     Direct family parse calls keep decoding as before."""
     from voyager.families import base as _base
     raw = str(event.get("_raw") or "").strip()
     if not raw:
         return None, None, None, None, "empty"
     fams = [f for f in (FAMILIES if family is None else (get(family),)) if f is not None]
+    from voyager.analyzers.anomalies import encoded
+    if len(raw) > encoded.MAX_TEXT and _base.may_decode(raw):
+        from .stream_record import record
+        view, why = record(raw)
+        if why:
+            return None, None, None, None, why
+        if view:
+            fmt = detect_format(view)
+            pairs = fields(view, fmt)
+            for f in fams:
+                got, src, _ = f.parse(view, fmt, pairs)
+                if f.recognised(got):
+                    return f, got, src, 'decoded:1', 'read'
+            return None, None, None, None, 'not_read'
     fmt = detect_format(raw)
     pairs = fields(raw, fmt)
     noted, wanted = [], []
@@ -115,9 +129,7 @@ def read_view(event: dict, family: str | None = None):
         got, src, _ = f.parse(raw, fmt, pairs)
         if f.recognised(got):
             return f, got, src, "decoded:family", "read"
-    from voyager.analyzers.anomalies import encoded
-    oversized = len(raw) > encoded.MAX_TEXT and encoded.oversized_encoded(raw)
-    return None, None, None, None, "oversized" if oversized else "not_read"
+    return None, None, None, None, "not_read"
 
 
 def read(event: dict, family: str | None = None):

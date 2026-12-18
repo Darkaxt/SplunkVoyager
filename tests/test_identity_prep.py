@@ -142,7 +142,7 @@ def test_direct_family_entry_point_encoding_gap(name):
     assert [_read(name, _wire(raw, form)) for form in ("base64", "url")] == [_read(name, raw)] * 2
 
 
-def test_malformed_and_oversize_records_do_not_decode():
+def test_malformed_records_are_rejected_but_long_records_decode():
     malformed = (FIXTURE / "malformed.txt").read_text(encoding="utf-8").splitlines()
     for wire in malformed:
         assert list(decoded_records(wire)) == []
@@ -151,4 +151,4 @@ def test_malformed_and_oversize_records_do_not_decode():
     for encoding in ("base64", "url"):
         wire = _wire(EVENTS[large["event"]] + large["pad"] * (MAX_TEXT + large["over_limit"]), encoding)
         assert len(wire) > MAX_TEXT
-        assert list(decoded_records(wire)) == []
+        assert list(decoded_records(wire)) == [EVENTS[large["event"]].strip()]

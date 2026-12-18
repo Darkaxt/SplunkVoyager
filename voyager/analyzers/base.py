@@ -55,7 +55,8 @@ OBS_TABLES = ("""CREATE TABLE IF NOT EXISTS an_obs(
               # the investigation's key for scoped references (scoped()): random, made once, never leaves mapper.db
               "CREATE TABLE IF NOT EXISTS an_key(id INTEGER PRIMARY KEY CHECK (id = 1), k BLOB NOT NULL)")
 MODULE_TABLES = ("an_obs", "an_cov", "an_win", "an_gap")   # rows per run; an_evidence goes with the last citation
-UNREAD = {"error": "a family failed on it", "oversized": "too large to decode",
+UNREAD = {"error": "a family failed on it", "oversized": "skipped by an older size limit",
+          "invalid_encoding": "invalid encoded records (type unknown)",
           "not_read": "in a format no family reads",     # not_read: only for a module whose unread_hint it matched
           # observe() said so of its own record
           "lacking": "without the account, outcome, session or address the module needs"}
@@ -75,7 +76,7 @@ def reading(event):
 
 
 def reading_status(event):
-    """(reading or None, read_view status): `oversized` says the event could not be read, unlike `not_read`."""
+    """(reading or None, read_view status): invalid transport is distinct from an unknown record type."""
     from voyager import families
     fam, got, src, view, status = families.read_view(event)
     if fam is None:
@@ -83,9 +84,14 @@ def reading_status(event):
     raw, t = _raw_text(event), common.to_epoch(event.get("_time"))
     st, host = event.get("sourcetype") or "", event.get("host") or ""
     et = fam.event_type(got)
+    eid = hashlib.sha1(f"{st}\x1f{host}\x1f{t}\x1f".encode("utf-8", "replace"))
+    ref = hashlib.sha1(f"{t}|".encode())
+    for pos in range(0, len(raw), 16384):
+        block = raw[pos:pos + 16384].encode("utf-8", "replace")
+        eid.update(block)
+        ref.update(block)
     return {"t": t, "idx": event.get("index") or "", "st": st, "host": host, "raw": raw,
-            "eid": hashlib.sha1(f"{st}\x1f{host}\x1f{t}\x1f{raw}".encode("utf-8", "replace")).digest()[:12],
-            "ref": hashlib.sha1(f"{t}|{raw}".encode("utf-8", "replace")).digest()[:12],
+            "eid": eid.digest()[:12], "ref": ref.digest()[:12],
             "family": fam.name, "event_type": UNKNOWN_TYPE if et is None else str(et), "fields": got, "src": src,
             "view": view}, status
 
@@ -225,7 +231,7 @@ class Analyzer:
         """Whether the event could be this module's (#49): its prefilter, a regular expression (case-insensitive)
         that every record the module could keep matches as written or in one of the shared decoder's views (the only
         decoding any family does; cached, so the reading that follows decodes nothing again), or a JSON escape could
-        hide it. A record too large to decode passes, so the module's coverage says it was not read. No prefilter:
+        hide it. Long candidates go directly to the shared streaming reader. No prefilter:
         every event. The sink reads an event only when some module may keep it."""
         if self.prefilter is None:
             return True

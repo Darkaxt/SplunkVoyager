@@ -93,7 +93,11 @@ def topup_state(d, *, reporting=None):
         if left is not None and not any(left.values()) and not any(
                 name in rec.get('names', ()) and _live(home, rec) for home, rec in attempts):
             continue
-        applies, w = topup.applicability(d, name)
+        if unread.get('invalid_encoding') and not unread.get('oversized') and not left['windows']:
+            # A transport error says nothing about event type and authorizes no search.
+            applies, w = True, False
+        else:
+            applies, w = topup.applicability(d, name)
         if applies is False:
             continue
         st = {"state": None, "version": v, "module": scope.get("module") or name, "analyzer": name, "reason": None,
@@ -129,6 +133,10 @@ def topup_state(d, *, reporting=None):
             from voyager.analyzers.base import UNREAD
             st.update(state="gaps", left=left, reasons=topup.reasons(ed, [name]),
                       unread={UNREAD[k]: n for k, n in unread.items() if n})
+            if unread.get('oversized') and not left['not_updated'] and not left['failed']:
+                reason = UNREAD['oversized']
+                st['unread'][reason + '; their replayable pull cannot be identified, so they cannot be recovered'] = (
+                    st['unread'].pop(reason))
             if WORDS.keys() & st['reasons'].keys():
                 st['research'] = True
         else:

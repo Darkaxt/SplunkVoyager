@@ -121,6 +121,10 @@ class TopUpSink(RawSink):
             return f"{short:,} window(s) returned fewer records than they held"
         new = self._cov(a) - before                 # additive writes: what this reading counted
         for v in _analyzers.base.UNREAD:            # an input held unread, not read again as unread (A4)
+            # New Actions readers no longer write the historical size marker.
+            # Replace its count only together with the verified complete run.
+            if a.name == 'actions' and v == 'oversized':
+                continue
             if sum(n for k, n in new.items() if k[2] == v) < sum(n for k, n in before.items() if k[2] == v):
                 return "previous unread inputs not confirmed"
         lost = self._unmatched(a, mark)

@@ -116,7 +116,7 @@ def test_unread_records_are_not_host_searches(tmp_path, monkeypatch):
     published.path(ed, 'incident_report.html').write_text(empty, encoding='utf-8')
     rs = compaction.storage_info(d.name, summary=True)['report_status']
     badge, = _node(rs['topup'], 'badge')
-    assert '3 too large to decode' in badge and 'cannot' in badge and 'rebuild' not in badge.lower()
+    assert '3 skipped by an older size limit' in badge and 'cannot' in badge and 'rebuild' not in badge.lower()
     text, = _node(rs['origins'], 'origins')
     assert 'no explicit-credential targets' in text and not sp.created
 

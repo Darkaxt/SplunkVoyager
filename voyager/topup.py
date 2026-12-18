@@ -18,7 +18,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-UNREAD = ("error", "oversized", "not_read", "lacking")      # analyzers.base.UNREAD's views
+UNREAD = ("error", "oversized", "invalid_encoding", "not_read", "lacking")      # analyzers.base.UNREAD's views
 KINDS = ("windows", "pulls", "not_updated", "unread", "failed")
 REV_TABLE = "CREATE TABLE IF NOT EXISTS topup_rev(id INTEGER PRIMARY KEY CHECK (id = 1), n INTEGER NOT NULL)"
 
@@ -93,6 +93,15 @@ def recovery(ed, name):
         con.close()
 
 
+def _size_skips(con, name):
+    # Only the previous reader wrote this marker for Actions. The complete pull
+    # is the smallest recoverable unit: coverage never held individual row IDs.
+    if name != 'actions':
+        return set()
+    return {r for (r,) in _rows(con, "SELECT run FROM an_cov WHERE analyzer='actions' "
+                               "AND view='oversized' AND n>0")}
+
+
 def plan(ed, names):
     """{run: [module, ...]}: the pulls of group searches (groups/<gid>/raw/<pull>) with a committed window a named
     module did not measure under its current selection, and those modules: the pull is the unit, its current
@@ -113,6 +122,15 @@ def plan(ed, names):
             cur = int(getattr(a, "selection_version", 1))
             ver = _versions(con, a.name)
             failed, gaps = _state(con, a.name)
+            skipped = _size_skips(con, a.name)
+            # A historical count authorizes its own pull only, never an unrelated
+            # unstamped pull. Ordinary selection upgrades need their usual proof.
+            if skipped:
+                due = skipped.intersection(run for run, _ in _committed_raw(con)) - failed - set(gaps)
+                for r in due:
+                    out.setdefault(r, set()).add(a.name)
+                if due or not _ordinary_need(ed, a.name):
+                    continue
             for r in {r for r, n in windows if r not in failed and (r not in gaps or gaps[r] in RECOVERY)
                       and ver.get((r, n)) != cur}:
                 out.setdefault(r, set()).add(a.name)
@@ -377,7 +395,11 @@ def retained_target(con):
     return any(kerberos.explicit_target(raw) for (raw,) in con.execute("SELECT raw FROM auth_sample"))
 
 
-def applicability(d, name):
+def _ordinary_need(ed, name):
+    return applicability(Path(ed).parent, name, size_recovery=False)[1] is True
+
+
+def applicability(d, name, *, size_recovery=True):
     """(applicable, needs measurement). Current stamps do not imply every input was readable."""
     from voyager import report_scope
     from voyager.analyzers import incident
@@ -385,6 +407,13 @@ def applicability(d, name):
     if not scopes:
         return False, False
     try:
+        if size_recovery and name == 'actions':
+            from contextlib import closing
+            con = _open(Path(d) / 'entities')
+            if con is not None:
+                with closing(con):
+                    if _size_skips(con, name):
+                        return (True, True) if module(name) else (None, None)
         got = report_scope.facts(d)
         if got is None:
             return None, None

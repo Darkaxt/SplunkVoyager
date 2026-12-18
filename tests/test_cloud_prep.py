@@ -116,10 +116,13 @@ def test_unimplemented_evidence(name, expected):
     assert {key: parsed.get(key) for key in expected} == expected
 
 
-def test_malformed_and_oversized_wrappers_yield_no_observation():
+def test_malformed_wrappers_fail_but_long_records_are_read():
     raw = _wire(BOUNDS["oversize_from"], "plain") + BOUNDS["pad"] * (MAX_TEXT + BOUNDS["over_limit"])
     oversized = (_base64(raw), quote(raw, safe=""))
     assert all(len(wire) > MAX_TEXT for wire in oversized)
-    for wire in (*BOUNDS["malformed"], *oversized):
+    for wire in oversized:
+        assert _read(wire) == _read(raw.strip())
+        assert _sample(wire)["recognised"] == 1
+    for wire in BOUNDS["malformed"]:
         assert _read(wire) is None
         assert _sample(wire)["recognised"] == 0

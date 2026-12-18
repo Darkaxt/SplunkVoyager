@@ -933,7 +933,7 @@ class LaunchProjectionTest(unittest.TestCase):
         ed, t0 = self.pull([E.explicit(30)])
         self.sql(ed, "INSERT INTO an_cov SELECT 'actions', run, '', '', 'oversized', 1 FROM pull_window")
         self.assertEqual(analyze_kerberos(ed)["explicit_targets"][0]["command_gaps"],
-                         [{"reason": "this pull contains records too large to decode", "host": E.HOST, "t0": t0 + 30, "t1": t0 + 30, "count": 1}])
+                         [{"reason": "an older size limit skipped records in this pull", "host": E.HOST, "t0": t0 + 30, "t1": t0 + 30, "count": 1}])
 
     def test_wire_copies_of_one_launch_are_one_launch(self):
         """#107: the same launch stored plain, URL-encoded and Base64-wrapped is one launch, not three."""

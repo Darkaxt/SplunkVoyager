@@ -208,7 +208,8 @@ class _Actions(pull.WindowSink):
                 raise topup.Refused('process evidence outside the selected source')
             r, status = reading_status(event)
             if not r or r['t'] is None:
-                self.counts['', '', 'oversized' if status == 'oversized' else 'error'] += 1
+                if status not in ('not_read', 'empty'):
+                    self.counts['', '', status if status == 'invalid_encoding' else 'error'] += 1
                 continue
             if not (self.span[0] <= r['t'] < self.span[1]) or not self.actions.wants(r):
                 continue
