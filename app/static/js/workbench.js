@@ -1371,10 +1371,13 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       const st = j.stage ? `${esc(j.stage.stage)}${j.stage.total ? ` (${j.stage.done}/${j.stage.total})` : ''} · ` : '';
       return `<div class="muted" style="font-size:11.5px">${st}<span data-since="${since}">${dur(j.elapsed)}</span></div>`;
     }
+    // the 10 newest finished jobs, and every job not done; display only (nothing is removed)
+    const shownJobs = (jobs, keep = 10) => { let n = 0; return jobs.filter(j => j.status !== 'done' || n++ < keep); };
     function jobsHtml(inv) {
       if (!inv.jobs.length) return '<div class="empty">No jobs yet.</div>';
+      const shown = shownJobs(inv.jobs), older = inv.jobs.length - shown.length;
       return `<table class="t"><tr><th>Job</th><th>Status</th><th>Step</th><th>Started</th><th>Ended</th><th></th></tr>` +
-        inv.jobs.map(j => {
+        shown.map(j => {
           const running = ['running', 'waiting', 'queued'].includes(j.status);
           const stepName = j.steps[Math.min(j.step, j.steps.length - 1)] || '';
           const pr = j.progress ? `<div class="bar"><i style="width:${(100 * j.progress.done / j.progress.total).toFixed(1)}%"></i></div>
@@ -1391,7 +1394,8 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
               ${!running && j.kind !== 'reanalysis' ? `<button class="danger" data-act="delete" data-j="${esc(j.id)}" title="${j.kind === 'network' ? 'Remove this run: its log, export, report and re-analyses' : 'Remove this job and its log'}">✕</button>` : ''}
             </td></tr>
             ${openLogs.has(j.id) ? `<tr class="logrow"><td colspan="6" data-logslot="${esc(j.id)}"></td></tr>` : ''}`;
-        }).join('') + '</table>';
+        }).join('') + '</table>' +
+        (older ? `<div class="muted" style="font-size:11.5px">The last 10 finished jobs are shown; ${older} older finished ${older === 1 ? 'job is' : 'jobs are'} kept but not listed.</div>` : '');
     }
     $('#jobs').addEventListener('click', async e => {
       const l = e.target.closest('[data-log]');
