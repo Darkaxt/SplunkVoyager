@@ -461,3 +461,40 @@ def test_historical_gap_labels():
     from app.services.workbench.status import _reason
     assert [_reason('not updated: not read: ' + why) for why in (
         'original group membership cannot be proved', 'legacy import is incomplete or changed')] == ['members', 'import']
+
+
+def test_standalone_report_job_shows_stage_and_time_not_zero_of_one(tmp_path, monkeypatch):
+    from app.services.workbench.status import StatusBridge, shutil
+
+    monkeypatch.setattr(shutil, "disk_usage", lambda _: SimpleNamespace(free=512 * 1048576))
+    root = tmp_path / "investigations"
+    case = root / "case-a"
+    jd = case / "jobs" / "entities-1"
+    jd.mkdir(parents=True)
+    (case / "investigation.json").write_text(json.dumps({"title": "Case A"}))
+    (jd / "job.json").write_text(json.dumps({
+        "kind": "entities", "status": "running", "pid": 1, "started": "2026-12-17T10:00:00+00:00",
+        "step": 0, "steps": [{"name": "Incident report", "argv": ["python", "-m", "voyager.analyzers.run"]}],
+        "meta": {"report": 103},
+    }))
+    (jd / "stage.json").write_text(json.dumps({"stage": "Incident report: writing workbook", "t": 210}))
+    monkeypatch.setattr(core, "INV_ROOT", root)
+    monkeypatch.setattr(jobs, "_shown_alive", lambda *_: True)
+
+    bridge = StatusBridge()
+    cases = bridge._cases()
+    active = cases["case-a"][1]
+    assert len(active) == 1
+    kind, status, _start, detail, step = active[0]
+    assert (kind, status) == ("entities", "running")
+    assert "; subtype report" in detail
+    assert "; report step workbook" in detail
+    assert "; stage time 1970-01-01T00:03:30Z" in step
+    assert "0/1" not in step
+
+    (jd / "stage.json").write_text(json.dumps({"stage": "Incident report: workbook · Logon events (50,000 rows)", "t": 220}))
+    active = bridge._cases()["case-a"][1]
+    _kind, _status, _start, detail, step = active[0]
+    assert "; report step workbook; sheet logons" in detail
+    assert "; rows 50000; stage time 1970-01-01T00:03:40Z" in step
+    assert "0/1" not in step

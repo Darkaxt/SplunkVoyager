@@ -168,6 +168,22 @@ def _workbook(case, jid):
     return '; sheet ' + _SHEETS[m[1]], f"; rows {rows}; stage time {_utc(sample.get('t'))}"
 
 
+def _report_phase(case, jid, current):
+    """('; report step <word>[; sheet <word>]', '<counts or rows>; stage time <utc>') of a running report job."""
+    sample = core._read(case / 'jobs' / jid / 'stage.json', {})
+    if not isinstance(sample, dict) or not sample.get('stage'):
+        return '', ''
+    rstep = _report_step(str(sample['stage'])[:200])
+    if not rstep:
+        return '', ''
+    detail = '; report step ' + rstep
+    if rstep == 'workbook':
+        sheet, wprog = _workbook(case, jid)
+        if sheet:
+            return detail + sheet, wprog
+    return detail, _counts(current.get('stage')) + f"; stage time {_utc(sample.get('t'))}"
+
+
 def _attempt_status(case, jid, raw, current):
     """Only this job's own attempt. Observations never change the runner's authoritative job state."""
     from voyager import jobrun, topup
@@ -302,6 +318,15 @@ class StatusBridge:
                         if raw.get('subtype') == 'top-up':
                             phase, step = _attempt_status(case, path.parent.name, raw, current)
                             detail += phase
+                        elif raw.get('subtype') == 'report' and status == 'running':
+                            phase, rprog = _report_phase(case, path.parent.name, current)
+                            if phase:
+                                detail += phase
+                                step = rprog
+                            else:
+                                step = _counts(current.get("stage")) or _counts(current.get("progress"))
+                                if not step and current.get("steps"):
+                                    step = _counts({"done": current.get("step"), "total": len(current["steps"])})
                         else:
                             step = _counts(current.get("stage")) or _counts(current.get("progress"))
                             if not step and current.get("steps"):
