@@ -228,6 +228,23 @@ def beacon_loop(wait):
             only = deferred
 
 
+def _dispatch_digest(st, ps, slug, deferred):
+    from voyager.sources import delivery
+    try:
+        if not post_args(voyager_settings.load()):
+            return
+        start_poster()
+    except RuntimeError:
+        # A running poster may have taken its snapshot before this entry was queued.
+        delivery.note(st, ps, 'poster-busy')
+        if deferred is not None:
+            deferred.add(slug)
+    except (OSError, ValueError, TypeError):
+        delivery.note(st, ps, 'queue-error')
+    else:
+        delivery.note(st, ps, 'starting')
+
+
 def digest_tick(log=None, *, only=None, deferred=None):
     """F5, the feedback-autoupgrade loop: the app's hourly check digests each investigation's entity map into the
     source outbox (issue `Investigation inv-...`), again only when its input, stored report or renderer changed.
@@ -239,7 +256,7 @@ def digest_tick(log=None, *, only=None, deferred=None):
     from voyager.sources import delivery, digest
     from voyager.sources.store import open_sources
     log = log or logger.info
-    queued, launch = 0, {}
+    queued = 0
     try:
         if not _core.INV_ROOT.is_dir():
             return 0
@@ -249,6 +266,7 @@ def digest_tick(log=None, *, only=None, deferred=None):
                 d = ed.parent
                 if only is not None and d.name not in only:
                     continue
+                launch = False
                 ps = st.pseudonym('investigation', d.name)
                 if archive.frozen(d) is not None:          # archived: nothing is published for it
                     delivery.note(st, ps, 'archived')
@@ -269,7 +287,7 @@ def digest_tick(log=None, *, only=None, deferred=None):
                                     "report": digest.stored_report(ed)}
                             if json.loads(st.get_meta(key) or "null") == want:
                                 if delivery.waiting(st, ps):
-                                    launch[d.name] = ps
+                                    launch = True
                                 else:
                                     delivery.note(st, ps, 'unchanged')
                                 continue
@@ -295,7 +313,7 @@ def digest_tick(log=None, *, only=None, deferred=None):
                         if st.queue(ps, "investigation", body, h.hexdigest(), "pending", "", {"versions": want["versions"]},
                                     "investigation") is not None:
                             queued += 1
-                            launch[d.name] = ps
+                            launch = True
                             delivery.note(st, ps, 'queued')
                         else:
                             delivery.note(st, ps, 'duplicate')
@@ -309,19 +327,10 @@ def digest_tick(log=None, *, only=None, deferred=None):
                     st.db.rollback()
                     delivery.note(st, ps, 'queue-error')
                     log(f"Digest queue failed ({type(e).__name__})")
-            if launch and post_args(voyager_settings.load()):
-                try:
-                    start_poster()
-                except RuntimeError:
-                    # The other poster may already have taken its snapshot. Recheck the
-                    # same entries at catch-up, without rebuilding or requeueing their bodies.
-                    for ps in launch.values():
-                        delivery.note(st, ps, 'poster-busy')
-                    if deferred is not None:
-                        deferred.update(launch)
-                else:
-                    for ps in launch.values():
-                        delivery.note(st, ps, 'starting')
+                finally:
+                    # Release result_access first, but don't wait for another case's build.
+                    if launch:
+                        _dispatch_digest(st, ps, d.name, deferred)
         finally:
             st.close()
     except Exception as e:                                 # noqa: BLE001 - the category only, never the text

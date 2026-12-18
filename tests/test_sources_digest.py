@@ -694,6 +694,21 @@ class TickTest(unittest.TestCase):
         self.finish()
         assert self.wb.digest_tick() == 0
 
+    def test_ready_digest_dispatches_before_next_case_builds(self):
+        from unittest.mock import patch
+        self.vs.save({'posting_enabled': True, 'source_repo': 'owner/shapes'})
+        stream_copy(self.data / 'src', self.wb.core.INV_ROOT / 'case-b' / 'entities')
+        build, seen = digest.build, []
+
+        def observe(ed, *args):
+            seen.append((ed.parent.name, len(self.started), len(self.outbox())))
+            return build(ed, *args)
+
+        with patch.object(digest, 'build', side_effect=observe):
+            assert self.wb.digest_tick() == 2
+        assert seen == [('case-a', 0, 0), ('case-b', 1, 1)]
+        assert len(self.started) == 2
+
     def test_running_poster_misses_new_digest_then_idle_catchup_uses_same_entry(self):
         from unittest.mock import patch
         self.vs.save({'posting_enabled': True, 'source_repo': 'owner/shapes'})
