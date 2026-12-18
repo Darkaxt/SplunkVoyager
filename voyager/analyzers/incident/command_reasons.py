@@ -18,6 +18,8 @@ REJECTED = {'ended', 'different-program', 'different-session', 'ambiguous'}
 def label(reason):
     if not isinstance(reason, str):
         return 'other'
+    if reason == lc.UNDATED:
+        return 'unverified'
     if reason.startswith('ambiguous:'):
         return 'ambiguous'
     if lc.REPLAY in reason.split('; '):

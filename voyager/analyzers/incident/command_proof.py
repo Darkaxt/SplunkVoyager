@@ -8,7 +8,7 @@ from functools import lru_cache
 
 from voyager import published
 
-from . import command_reasons as reasons
+from . import command_binding, command_reasons as reasons
 from .workspace import store
 
 
@@ -54,7 +54,7 @@ def header(ka):
     except (KeyError, TypeError, ValueError):
         return '<meta name="voyager-command-proof" content="unknown">'
     return (f'<meta name="voyager-command-proof" content="{counts}">\n'
-            f'<meta name="voyager-command-proof-detail" content="{detail}">')
+            f'<meta name="voyager-command-proof-detail" content="{detail}">' + command_binding.header(ka))
 
 
 def _legacy_model(con):
@@ -185,6 +185,7 @@ def status_line(ed):
         stamp = re.search(rb'<meta name="voyager-evidence" content="(\d{1,19})">', head)
         rev = _n(int(stamp[1])) if stamp else 0
         counts, detail = reasons.read_header(head)
+        measured = detail is not None
         if not detail and (counts or b'voyager-command-proof' not in head):
             gen = store.report_generation(ed)
             if gen and store.workbook_current(ed, (folder / 'incident_events.xlsx').stat(), timeout=0.1):
@@ -203,6 +204,8 @@ def status_line(ed):
             notice = 'incomplete; dominant ' + (detail[0] if detail else 'unknown')
             if detail:
                 notice += f'\n- Command gaps: report_rev {rev}; {detail[1]}'
+        if measured and targets:
+            notice += command_binding.line(head, rev, missing, linked)
         return (prefix + f'targets {targets}; linked {linked}; unresolved {missing}; removed-window {inside}; '
                 f'unknown {unknown}; notice {notice}')
     except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, AttributeError, RecursionError, zlib.error):

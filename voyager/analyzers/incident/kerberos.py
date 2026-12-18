@@ -306,7 +306,7 @@ def _iter_sources(ed, out_eps, errors=None):
                     if not raw_ev and str(e.get("event_id") or "") in EVENT_IDS:
                         has_compacted = True
                         continue
-                    yield e.get("sourcetype", ""), e.get("t"), e.get("host", ""), raw_ev, "", 0, e.get("_run")
+                    yield e.get("sourcetype", ""), e.get("t"), e.get("host", ""), raw_ev, "", 0, e.get("_run"), e.get("_prior_clock", e.get("t"))
             except Exception as exc:
                 if errors is not None:
                     errors.append(f"auth store read failed ({type(exc).__name__})")
@@ -612,7 +612,7 @@ def _kept_launches(ed, launches, cov):
                    channel="sysmon" if b.get("action") in ("1", "5") else "")
         lau, end = _launch_of(got, b.get("host") or ""), _end_of(got, b.get("host") or "")
         if lau:
-            cov.launched(lau[0])
+            cov.launched(*lau[:2])
             launches.append(f"{lau[0]}|{lau[1]}", [float(o["t"]), lau[2], lau[3], b.get("source") or "",
                                                    bytes(o["ref"]).hex(), lau[4],
                                                    b.get("command_fp") or (f"m:{lau[3]}" if lau[3] else ""),
@@ -682,7 +682,7 @@ def _link_launches(launches, pending, rows, cov=None):
             last_end = end_times[j - 1] if j else None
             if lt is None or (last_end is not None and last_end >= lt):
                 why = span.gap(last_end if last_end is not None else float("-inf"), t, last_end is not None)
-                cov.unresolved(origin[0] if origin else None, t, host=host, times=times, reason=why)
+                cov.unresolved(origin[0] if origin else None, t, host=host, pid=pid, times=times, reason=why, ended=lt is not None)
                 unmatched(row, host, pid, t, why, starts[lt].values() if lt is not None else ())
                 if why == REBUILD:
                     row["launch_history_gap"] = True
@@ -713,9 +713,11 @@ def _link_launches(launches, pending, rows, cov=None):
                     row["launch_history_gap"] = True
                 if why:
                     how = f"{how}; not confirmed: {why}"
+                if len(origin) > 1 and origin[1]:
+                    cov.probe.linked(origin[1], times, end_times, starts, sess, image)
                 _add_command(row, cmd, src, lt, ref, how, host, ident=(key, lt, lsess, fp), pid=pid, event_t=t)
                 continue
-            cov.unresolved(origin[0] if origin else None, t, host=host, times=times, reason=reason)
+            cov.unresolved(origin[0] if origin else None, t, host=host, pid=pid, times=times, reason=reason)
             unmatched(row, host, pid, t, reason, bucket.values())
             _gap(row, reason)
 
@@ -724,6 +726,8 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
     """Stream all eligible auth telemetry in bounded memory with explicit coverage accounting."""
     from voyager.analyzers.incident import coverage, evidence
     from voyager.analyzers.incident.win_match import _norm_host, _norm_pid
+    from voyager.common import to_epoch
+    from .command_binding import caller_pid, first_record
     stats = _empty_stats()
     target_rows_by_id = []
     encryption = defaultdict(lambda: Counter())
@@ -762,7 +766,7 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
     with (coverage.DiskBackedDedup() as seen, coverage.DiskBackedEventSpool() as spool,
           coverage.DiskBackedMultiMap() as launches, coverage.DiskBackedMultiMap() as pending):
         for item in stream:
-            run = item[6] if len(item) == 7 else None
+            run = item[6] if len(item) >= 7 else None
             if len(item) >= 6:
                 src, t, host, raw, ep_id, src_flag = item[:6]
             else:
@@ -772,10 +776,8 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
             raw_s = _record_view(orig)
             if not raw_s or not (_EVENT_HINT.search(raw_s) or _LAUNCH_HINT.search(raw_s)):
                 continue
-            try:
-                t_num = float(t) if t is not None else None
-            except (ValueError, TypeError):
-                t_num = None
+            t_num = to_epoch(t)
+            prior_clock = item[7] if len(item) == 8 else (None if isinstance(t, str) and ':' in t else t_num)
             try:
                 f = extract_fields(raw_s)
             except Exception:
@@ -800,12 +802,7 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
             else:
                 # Stable event identity: same record read twice counts once; distinct host or exact time counts
                 # separately (two records a hundredth of a second apart, across an end, are two)
-                ev_key = hashlib.blake2b(
-                    f"{machine.strip().lower()}|{t_num!r}|".encode("utf-8", "replace")
-                    + raw_s.encode("utf-8", "replace"),
-                    digest_size=12,
-                ).digest()
-                if not seen.add_bytes(ev_key):
+                if not first_record(seen, machine, raw_s, t_num, item, src_flag == 1, prior_clock):
                     continue
                 if src_flag == 1 and eid in EVENT_IDS:
                     struct_key = (
@@ -819,7 +816,8 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
                 got = _windows(raw_s)
                 lau, end = _launch_of(got, machine), _end_of(got, machine)
                 if lau:
-                    launch_cov.launched(lau[0])
+                    if t_num is not None:
+                        launch_cov.launched(*lau[:2])
                     launches.append(f"{lau[0]}|{lau[1]}", [t_num, lau[2], evidence.mask(lau[3]) if lau[3] else "",
                                                            src, ref, lau[4],
                                                            (rtag + _fingerprint(rkey, lau[3])) if lau[3] else "",
@@ -962,16 +960,19 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
                 # its command: on this record, else its process's launch (linked after the stream)
                 got = _windows(raw_s)
                 cmd = str(got.get("command_line") or "").strip()
-                pid, h = _norm_pid(got.get("process_id")), _norm_host(got.get("computer") or machine)
+                pid, h = caller_pid(raw_s), _norm_host(got.get("computer") or machine)
                 if cmd:
                     _add_command(x, evidence.mask(cmd), src, t, ref, "same event", h,
                                  ident=("event", h, pid, _caller_session(got), _fingerprint(rkey, cmd)), pid=pid, event_t=t)
                 elif not pid or not h or t is None:
                     reason = "no process id" if not pid else "no host or time on the record"
-                    launch_cov.unresolved(run, t, reason=reason)
+                    launch_cov.unresolved(run, t, host=h, pid=pid, reason=reason)
                     _gap(x, reason)
                 else:
-                    pending.append(f"{h}|{pid}", [t, _caller_session(got), x["_id"], str(got.get("process") or ""), run])
+                    old = _norm_pid(got.get("process_id"))
+                    change = None if old == pid and prior_clock == t else (
+                        'changed' if old and old != pid else not old, orig != raw_s, prior_clock)
+                    pending.append(f"{h}|{pid}", [t, _caller_session(got), x["_id"], str(got.get("process") or ""), run, change])
                 if machine:
                     x["hosts"].add(machine)
                 if ip:
@@ -1047,6 +1048,7 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
                 kept_failed = True
                 read_errors.append(f"kept actions read failed ({type(exc).__name__})")
         if kept_failed:
+            launch_cov.probe.failure = 'key-error' if ckey is None else 'launch-error'
             launch_cov.default.broken = True
             for span in launch_cov.runs.values():
                 span.broken = True
@@ -1217,6 +1219,7 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
             "risk": decode_enc_type(code)[1], "tgt": counts["tgt"], "tgs": counts["tgs"],
             "total": counts["tgt"] + counts["tgs"]} for code, counts in encryption.items()),
             key=lambda x: -x["total"]),
+        "command_binding": launch_cov.probe.finish(launch_cov.launch_hosts),
         "command_buckets": dict(launch_cov.buckets), "account_uses": list(account_uses),
         "spn_targets": spn_rows, "explicit_targets": target_rows, "kerb_failures": failure_rows,
         "auth_packages": sorted(({"package": package, "ok": c["ok"], "fail": c["fail"],

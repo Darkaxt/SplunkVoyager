@@ -41,6 +41,11 @@ class DiskBackedDedup:
         self._con = con
         self._cur = con.cursor()
 
+    def contains_digest(self, digest: bytes) -> bool:
+        if self._mem is not None:
+            return digest in self._mem
+        return self._cur.execute("SELECT 1 FROM s WHERE k=?", (digest,)).fetchone() is not None
+
     def add_bytes(self, key: bytes) -> bool:
         """Return True if key is new (and recorded), False if already seen."""
         digest = hashlib.blake2b(key, digest_size=12).digest() if len(key) > 12 else key

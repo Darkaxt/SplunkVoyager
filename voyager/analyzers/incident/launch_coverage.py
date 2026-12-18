@@ -3,6 +3,8 @@ import sqlite3
 from collections import defaultdict
 from pathlib import Path
 
+from .command_binding import Probe, UNDATED
+
 
 def _rows(con, q, missing=None):
     try:
@@ -64,7 +66,7 @@ class _Span:
 
     def _bad(self, lo, t):
         if self.broken:
-            return INCOMPLETE
+            return UNDATED if self.reason == UNDATED else INCOMPLETE
         i = self._bisect(self.starts, t) - 1
         if i < 0:
             return None
@@ -90,7 +92,9 @@ class _Span:
 
 class _Coverage:
     """Use the event's own pull, not the union of every search covering the same clock time."""
-    def __init__(self, *, store=False, broken=False, runs=None):
+    def __init__(self, *, store=False, broken=False, runs=None, failure=None):
+        self.probe = Probe()
+        self.probe.failure = failure
         self.runs = runs or {}
         self.removed = set()
         self.inside = self.unknown = 0
@@ -100,14 +104,16 @@ class _Coverage:
         if len(self.runs) == 1:
             self.default = next(iter(self.runs.values()))
 
-    def launched(self, host):
+    def launched(self, host, pid):
+        self.probe.launch(host, pid)
         # Bounded negative evidence. On overflow never assert that a host had no indexed launch.
         if self.launch_hosts is not None:
             self.launch_hosts.add(host)
             if len(self.launch_hosts) > 50000:
                 self.launch_hosts = None
 
-    def unresolved(self, run, t, *, host=None, times=(), reason=None):
+    def unresolved(self, run, t, *, host=None, pid=None, times=(), reason=None, ended=False):
+        self.probe.miss(self, run, host, pid, t, times, reason, ended)
         # Count once per event, before candidate expansion and before its pull identity is discarded.
         span = self.runs.get(run)
         if not span or t is None or not span._covered(t, t):
@@ -148,17 +154,17 @@ def _launch_coverage(ed, read_failed=False):
     from voyager.analyzers.actions import ANALYZER
     db = mapper_store.path(ed)
     if not db.is_file():
-        return _Coverage(store=True)
+        return _Coverage(store=True, failure='open-error')
     try:
         con = sqlite3.connect(f"file:{Path(db).as_posix()}?mode=ro", uri=True)
     except sqlite3.Error:
-        return _Coverage(broken=True, store=True)
+        return _Coverage(broken=True, store=True, failure='open-error')
     try:
         # a failed read (None) is never an empty one: the coverage it would give is unknown, so incomplete
         tables = _rows(con, "SELECT name FROM sqlite_master WHERE type = 'table'")
         cols = _rows(con, "PRAGMA table_info(an_win)") if tables is not None else None
         if cols is None or ("pull_window",) not in tables:
-            return _Coverage(store=True, broken=True)
+            return _Coverage(store=True, broken=True, failure='schema-error')
         # a legacy store (no an_win, or none with ver) was read before the selection was versioned: every window
         # is old; otherwise what an_cov cannot say makes every window incomplete
         legacy = "ver" not in {r[1] for r in cols}
@@ -166,8 +172,8 @@ def _launch_coverage(ed, read_failed=False):
                                        f"AND a.n = w.n AND a.ver = {int(ANALYZER.selection_version)})")
         # Stage 1 stores hourly counts, not events. It cannot cover a launch or require an Actions stamp.
         # Match only the discovery path: a raw pull can itself be named stage1.
-        windows = _rows(con, f"SELECT w.earliest, w.latest, w.run, {measured} FROM pull_window w WHERE w.earliest IS "
-                             "NOT NULL AND w.latest IS NOT NULL AND NOT ((w.run GLOB 'groups/*/stage1' OR "
+        windows = _rows(con, f"SELECT w.earliest, w.latest, w.run, {measured} FROM pull_window w WHERE "
+                             "NOT ((w.run GLOB 'groups/*/stage1' OR "
                              "w.run GLOB 'seeds/*/stage1') AND w.run NOT GLOB '*/*/*/*')")
         incomplete = [] if legacy else _rows(con, "SELECT DISTINCT run, view FROM an_cov WHERE analyzer = 'actions' AND view "
                                                   "IN ('failed', 'error', 'oversized') AND n > 0")
@@ -178,22 +184,30 @@ def _launch_coverage(ed, read_failed=False):
     finally:
         con.close()
     if windows is None:
-        return _Coverage(broken=True, store=True)
+        return _Coverage(broken=True, store=True, failure='window-error')
     if incomplete is None or gaps is None:
-        return _Coverage(store=True, broken=True)
+        return _Coverage(store=True, broken=True, failure='coverage-error' if incomplete is None else 'gap-error')
     issues = defaultdict(set)
     for run, view in incomplete:
         issues[run].add({"failed": READ, "error": PARSE, "oversized": LARGE}[view])
     for run, _ in gaps:
         issues[run].add(REPLAY)
     by_run = defaultdict(list)
+    undated = {}
     for a, b, run, measured in windows:
+        if a is None or b is None:
+            undated[run] = ('undated-gap' if REPLAY in issues[run] else 'undated-old'
+                            if not measured or undated.get(run) == 'undated-old' else 'undated-current')
+            by_run.setdefault(run, [])
+            continue
         bad = bool(issues.get(run))
         by_run[run].append((float(a), float(b), bad, not bad and not measured))
     from voyager.topup_legacy import REMOVED
     result = _Coverage(store=True, broken=read_failed, runs={
-        run: _Span(spans, store=True, broken=read_failed, reason="; ".join(sorted(issues[run])))
+        run: _Span(spans, store=True, broken=read_failed or run in undated,
+                   reason=UNDATED if run in undated else "; ".join(sorted(issues[run])))
         for run, spans in by_run.items()})
+    result.probe.undated = undated
     result.removed = {run for run, reason in gaps if reason == REMOVED}
     return result
 

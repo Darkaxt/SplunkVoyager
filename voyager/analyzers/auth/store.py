@@ -16,6 +16,7 @@ from collections import Counter, defaultdict
 from voyager import common
 from voyager.analyzers.auth import samples as asm
 from voyager.analyzers.auth.parsers import parser_for
+from voyager.analyzers.auth.parsers.windows import p_windows
 
 AUTH_SAMPLES = 10           # samples.py: events per pull, sourcetype, kind and shape at most
 AUTH_BLOCK = 5000           # authentication events per compressed block (bounds the sink's and reader's memory)
@@ -82,6 +83,10 @@ class Pull:
             return False
         self.acov[st][0] += 1
         t = common.to_epoch(r.get("_time"), naive="local")
+        # Windows event times use the same UTC default as the typed launch store. Never reinterpret saved epochs.
+        prior = t
+        if p is p_windows and isinstance(r.get("_time"), str):
+            t = common.to_epoch(r["_time"])
         base = {"t": t, "sourcetype": st, "host": r.get("host", ""), "raw": raw}
         try:
             evs = p(raw, base)
@@ -90,6 +95,8 @@ class Pull:
             return False
         kh = key.hex()
         for e in evs:
+            if prior != t:
+                e["_prior_clock"] = prior
             self.ablock.append((t, json.dumps([t, kh, e], default=str)))
             self.astat[f"{st}: {e['kind']}"] += 1
         if len(self.ablock) >= AUTH_BLOCK:
