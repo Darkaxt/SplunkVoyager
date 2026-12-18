@@ -388,6 +388,31 @@ def test_cache_does_not_retain_completed_job_arguments(offline):
     assert "private-large-argument" not in repr(bridge._records)
 
 
+def test_bridge_samples_live_stages_without_leaking_or_replaying_them(offline):
+    import re
+    from contextlib import closing
+    from voyager.sources import delivery
+    bridge, gh, transport, _, root = offline
+    case = root / 'case-a'
+    case.mkdir(parents=True)
+    (case / 'investigation.json').write_text('{}')
+    with closing(open_sources(root.parent)) as store:
+        ps = store.pseudonym('investigation', case.name)
+        delivery.note(store, ps, 'building')
+        with delivery.tracking('beacon'):
+            delivery.stage('coverage')
+            with delivery.tracking(ps):
+                delivery.stage('samples')
+                bridge.tick(gh=gh, now=100)
+                body = transport.rows[12]['body']
+                assert re.search(r'Beacon: stage coverage; start [0-9T:-]+Z', body)
+                assert re.search(r'Digest: building; .*stage samples; start [0-9T:-]+Z', body)
+                delivery.stage('private-value')
+                assert 'private-value' not in delivery.line(store, ps)
+        assert 'stage samples' not in delivery.line(store, ps)
+        assert delivery.progress('beacon') == 'idle'
+
+
 def test_previous_digest_build_is_stale_until_this_run_starts(offline, monkeypatch):
     from contextlib import closing
     from voyager.sources import delivery

@@ -1331,17 +1331,29 @@ class PublishedReportDigestTest(unittest.TestCase):
             build_chain(src)
             ed = Path(t) / "case"
             stream_copy(src, ed)
-            fresh = self.section(digest.build(ed, fake_pseudonym, "inv-0123456789"))
+            from voyager.analyzers.anomalies import detect
+            original = digest.build(ed, fake_pseudonym, "inv-0123456789")
+            fresh = self.section(original)
             analyze(ed, ed)                                  # the report job publishes its generation
             with patch.object(incident, "prepare", side_effect=AssertionError("second prepare")) as prep, \
-                    patch.object(workspace, "snapshot", side_effect=AssertionError("second snapshot")) as snap:
+                    patch.object(workspace, "snapshot", side_effect=AssertionError("second snapshot")) as snap, \
+                    patch.object(detect, "analyse", wraps=detect.analyse) as repeat:
                 body = digest.build(ed, fake_pseudonym, "inv-0123456789")
+            repeat.assert_not_called()
+            self.assertEqual(original.partition('### Detections')[2], body.partition('### Detections')[2])
             self.assertFalse(prep.called)
             self.assertFalse(snap.called)
             self.assertIn("### Incident report", body)
             self.assertEqual(fresh, self.section(body))
             coverage = self.section(body).split('##### Module Coverage', 1)[1].split('##### ', 1)[0]
             self.assertIn('- Unread: actions ', coverage)
+            # A changed case is not the generation whose anomaly scan was saved.
+            with (ed / 'case.json').open('a', encoding='utf-8') as fh:
+                fh.write(' ')
+            with patch.object(detect, 'analyse', wraps=detect.analyse) as changed:
+                rebuilt = digest.build(ed, fake_pseudonym, 'inv-0123456789')
+            changed.assert_called_once_with(ed)
+            self.assertEqual(body, rebuilt)
 
 
 if __name__ == "__main__":

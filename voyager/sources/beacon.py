@@ -13,6 +13,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
+from voyager.sources import delivery
 from voyager.sources.github import PostError
 
 MARKER = "<!-- splunktego:beacon -->"
@@ -232,12 +233,17 @@ def _investigation_sourcetypes(inv_root) -> set[str]:
         return set()
     from voyager.sources import coverage as cov_mod
     used: set[str] = set()
-    for _, _, _, ws in cov_mod.all_runs(root):
-        for s in ws:
-            for st, n in (s.get("sourcetypes") or {}).items():
-                if st and st != "unknown" and int(n or 0) > 0:
-                    used.add(str(st))
-    for d in sorted(p for p in root.iterdir() if p.is_dir()):
+    cases = sorted(p for p in root.iterdir() if p.is_dir())
+    delivery.stage('coverage')
+    for d in cases:
+        used.update(cov_mod.mapper_sources(d / 'entities' / 'mapper.db'))
+        for _, _, ws in cov_mod._runs(d / 'graph.db'):
+            for s in ws:
+                for st, n in (s.get("sourcetypes") or {}).items():
+                    if st and st != "unknown" and int(n or 0) > 0:
+                        used.add(str(st))
+    delivery.stage('nodes')
+    for d in cases:
         ed = d / "entities"
         if not ed.is_dir():
             continue
@@ -260,6 +266,7 @@ def coverage_gaps(store, inv_root=None) -> list[dict]:
     Only numbers, fixed words, pseudonyms and canonical field names are returned."""
     from voyager import families
     used = _investigation_sourcetypes(inv_root)
+    delivery.stage('profiles')
     ps_to_name = dict(store.db.execute("SELECT pseudonym, name FROM names WHERE kind='sourcetype'"))
     ps_to_issue = {ps: int(i) for ps, i in store.db.execute(
         "SELECT pseudonym, issue FROM reports WHERE issue IS NOT NULL")}
@@ -411,9 +418,13 @@ def snapshot(store, data_dir, profiler=None, poster=None, session=None, stale_pa
     reported = store.db.execute("SELECT COUNT(*) FROM reports WHERE issue IS NOT NULL").fetchone()[0]
     upd = _updater_summary()
     inv_dir = Path(inv_root) if inv_root is not None else Path(data_dir) / "investigations"
-    return {"at": now or time.time(), "version": version(), "code_sha": upd["sha"], "updater": upd,
+    at = now or time.time()
+    delivery.stage('resources')
+    usage = resources(data_dir)
+    delivery.stage('profiles')
+    return {"at": at, "version": version(), "code_sha": upd["sha"], "updater": upd,
             "parsers": cur_parsers, "profiler_parsers": _running_profiler_parsers(store, profiler),
-            "resources": resources(data_dir), "session": session, "profiler": _job(profiler),
+            "resources": usage, "session": session, "profiler": _job(profiler),
             "poster": _job(poster), "inventory_at": float(store.get_meta("inventory_at") or 0),
             "stale_parsers": stale_parsers, "queue": queue, "pending_stale": pending_stale,
             "reported": reported, "coverage": coverage(store), "coverage_gaps": coverage_gaps(store, inv_dir)}

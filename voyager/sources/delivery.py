@@ -2,6 +2,46 @@
 import json
 import sqlite3
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
+from datetime import datetime, timezone
+
+# The bridge samples the same app process. Never persist an interrupted operation as live.
+_ACTIVE = {}
+_CURRENT = ContextVar('delivery_operation', default=None)
+_STAGES = {'starting', 'resources', 'profiles', 'coverage', 'nodes', 'sampling', 'sending', 'values', 'sources',
+           'detections', 'saved-report', 'pairs', 'samples', 'templates', 'analysis', 'snapshot', 'masking', 'leak-check'}
+
+
+def _now():
+    return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+@contextmanager
+def tracking(key):
+    token = _CURRENT.set(key)
+    start = _now()
+    _ACTIVE[key] = ('starting', start, start)
+    try:
+        yield
+    finally:
+        _ACTIVE.pop(key, None)
+        _CURRENT.reset(token)
+
+
+def stage(name):
+    key = _CURRENT.get()
+    if key is not None and name in _STAGES:
+        _ACTIVE[key] = (name, _ACTIVE[key][1], _now())
+
+
+def progress(key):
+    active = _ACTIVE.get(key)
+    if not active:
+        return 'idle'
+    name, start, since = active
+    return f'stage {name}; start {start}; stage since {since}'
+
 
 _RUN = uuid.uuid4().hex  # The app builds digests; the separate poster owns its own progress.
 _TRANSIENT = {'building', 'starting', 'poster-busy', 'busy'}
@@ -78,10 +118,11 @@ def line(store, ps):
             version = json.loads(profile[0])['versions']['report'] if profile else None
         except (ValueError, KeyError, TypeError):
             version = None
+        live = '; ' + progress(ps) if build == 'building' else ''
         return (f"- Digest: {build}; "
                 f"outbox {status if status in (*store.OPEN, 'empty') else 'unknown'}; reason {_reason(reason)}; "
                 f"last sent {result if result in ('report', 'notice') else 'unknown'}; "
                 f"poster {poster_state if poster_state in POST else 'unknown'}; "
-                f"builder version {version if type(version) is int and version > 0 else 'unknown'}")
+                f"builder version {version if type(version) is int and version > 0 else 'unknown'}{live}")
     except sqlite3.Error:
         return '- Digest: unknown'

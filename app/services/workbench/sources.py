@@ -150,7 +150,7 @@ def beacon_tick(active=None, gh=None, log=None):
     app's resource use and the state of its areas. Returns the issue number, or None when nothing was sent. Never
     raises: a failed beacon is logged by its category only and the next hour tries again."""
     from voyager import secret_store
-    from voyager.sources import beacon, github
+    from voyager.sources import beacon, delivery, github
     from voyager.sources.profiler import parsers_changed
     from voyager.sources.store import open_sources
     log = log or logger.info
@@ -172,10 +172,13 @@ def beacon_tick(active=None, gh=None, log=None):
         st = open_sources(d)
         kick_poster = False
         try:
-            snap = beacon.snapshot(st, d, profiler=jobs[0] if jobs else None, poster=posts[0] if posts else None,
-                                   session=active, stale_parsers=parsers_changed(d), inv_root=_core.INV_ROOT)
-            snap["threads"], snap["hot"] = beacon.threads(), beacon.hot_frames()   # Release 10.1: what uses the CPU
-            res = beacon.send(st, gh, beacon.render(snap), log)
+            with delivery.tracking('beacon'):
+                snap = beacon.snapshot(st, d, profiler=jobs[0] if jobs else None, poster=posts[0] if posts else None,
+                                       session=active, stale_parsers=parsers_changed(d), inv_root=_core.INV_ROOT)
+                delivery.stage('sampling')
+                snap["threads"], snap["hot"] = beacon.threads(), beacon.hot_frames()
+                delivery.stage('sending')
+                res = beacon.send(st, gh, beacon.render(snap), log)
             # If non-stale pending reports have been sitting in the outbox (e.g. after a transient error or lock
             # contention), kick the poster so they do not stay stranded for hours.
             from voyager import families
@@ -311,7 +314,8 @@ def digest_tick(log=None, *, only=None, deferred=None):
                                     delivery.note(st, ps, 'unchanged')
                                 continue
                             delivery.note(st, ps, 'building')
-                            body = digest.build(ed, st.pseudonym, ps, want["report"])
+                            with delivery.tracking(ps):
+                                body = digest.build(ed, st.pseudonym, ps, want["report"])
                             if digest.stored_report(ed) != want["report"]:
                                 delivery.note(st, ps, 'changed')
                                 if deferred is not None:

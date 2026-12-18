@@ -412,6 +412,7 @@ class StatusBridge:
         lines = [f"<!-- splunktego:{marker} -->", f"# {TITLE}", update_line, self._storage]
         from voyager.sources import delivery
         lines.append(delivery.pending(store))
+        lines.append('Beacon: ' + delivery.progress('beacon'))
         named = sorted((store.pseudonym("investigation", slug), fields) for slug, fields in cases.items())
         for ps, (state, active, last, failure, undated, case) in named:
             lines.append(f"\n## {ps}: {state}")

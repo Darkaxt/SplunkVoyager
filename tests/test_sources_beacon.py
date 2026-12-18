@@ -200,6 +200,32 @@ class BeaconTest(_MockGitHub):
         self.assertLess(body.index("| keepalive |"), body.index("| MainThread |"))
         self.assertIn("`app.services.session:session_beacon` 17", body)
 
+    def test_beacon_needs_only_source_presence_not_parser_totals(self):
+        import sqlite3
+        from contextlib import closing
+        from unittest.mock import patch
+        root = self.data / 'investigations'
+        ed = root / 'case' / 'entities'
+        ed.mkdir(parents=True)
+        with closing(sqlite3.connect(ed / 'mapper.db')) as con:
+            con.executescript("""
+                CREATE TABLE kind(run TEXT, tag TEXT, sig TEXT, n INTEGER, PRIMARY KEY(run,tag,sig));
+                CREATE TABLE anom_run(run TEXT PRIMARY KEY, idx TEXT, st TEXT);
+                INSERT INTO kind VALUES ('one','','a',0),('one','','b',2),('two','','a',0);
+                INSERT INTO anom_run VALUES ('one','','used'),('two','','empty'),('three','','unused');
+                CREATE TABLE kind_fam(run,tag,sig);
+            """)
+        queries, connect = [], sqlite3.connect
+
+        def traced(*args, **kwargs):
+            db = connect(*args, **kwargs)
+            db.set_trace_callback(queries.append)
+            return db
+
+        with patch.object(sqlite3, 'connect', traced):
+            assert beacon._investigation_sourcetypes(root) == {'used'}
+        assert not any('kind_fam' in q or 'sum(' in q.lower() for q in queries)
+
     def test_coverage_gaps_ranking_and_filters(self):
         import json
         from voyager import families

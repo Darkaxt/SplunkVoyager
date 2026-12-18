@@ -212,11 +212,10 @@ class Incident(Analyzer):
         # spec R8: the workspace's one store, its live report; E(h): one generation, committed at once
         # the digest's section of this report is read from it, never by analysing the case again
         from voyager.sources import digest
-        parts = {}
+        report_parts = {}
         gen, saved = workspace.save(ed, res, model, render, title=title, log=plog,
                                     auth_projection=auth_handoff.pop("projection", None),
-                                    on_snapshot=lambda snap: parts.update(digest.parts_of(ed, res, model, snap) or {}))
-        digest.keep_parts(out, parts, gen)
+                                    on_snapshot=lambda snap: report_parts.update(digest.parts_of(ed, res, model, snap) or {}))
         _write(out / "incident_report.md", _outside(markdown(title, res, model), "\n## Credentials found", "\n## ",
                                                     cmask))
         _write(out / "incident_report.html", pages["html"])
@@ -233,6 +232,14 @@ class Incident(Analyzer):
         if out.resolve().is_relative_to(Path(ed).resolve()):            # this case's own (published) workbook
             workspace.mark_workbook(ed, gen, os.stat(out / "incident_events.xlsx"), parts)
         plog.emit(f"Stage 7/7 done in {plog.elapsed(t_wb)}")
+        # Stamp after mark_workbook, the last write to the workspace database.
+        if report_parts and 'detections' in auth_handoff:
+            from voyager.sources import digest_inputs
+            try:
+                report_parts['detections'] = dict(auth_handoff.pop('detections'), mark=digest_inputs.mark(ed))
+            except OSError:
+                pass  # The detection section can still be computed from the store.
+        digest.keep_parts(out, report_parts, gen)
         write_facts(out, res, lg_facts)
         ep = model["episodes"]
         plog.emit(f"Incident report complete in {plog.elapsed()} "

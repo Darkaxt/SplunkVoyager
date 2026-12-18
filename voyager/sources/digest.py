@@ -18,7 +18,7 @@ from urllib.parse import unquote_plus
 
 from voyager import families
 from voyager.analyzers.anomalies import encoded
-from voyager.sources import unread
+from voyager.sources import delivery, digest_inputs, unread
 from voyager.sources.anonymise import ValueSet, _checked_names, _found, key_ok
 from voyager.sources.shape import KEEP_CLOSE, KEEP_OPEN, keywords, normalize, pieces, segments, token
 
@@ -265,8 +265,9 @@ class _Masker:
         """(masked text, family name or "none", the canonical fields it filled as `name=shape`)."""
         from voyager import pivot_graph as pg
         repl = {}
+        lower = raw.lower()
         for low, ph in self.seed_of.items():
-            if low and low in raw.lower():
+            if low and low in lower:
                 repl[low] = ph
         for typ, val in sorted(pg.extract(pg.redact(raw))):
             low = val.lower()
@@ -324,6 +325,7 @@ def build(ed, pseudonym, inv_ps: str, report=None):
                     if len(b) >= 2 and not b.isdigit():
                         bare_cands[b].add(ph)
         seed_bare = {b: next(iter(phs)) for b, phs in bare_cands.items() if len(phs) == 1}
+        delivery.stage('values')
         for (v,) in con.execute("SELECT DISTINCT val FROM ent"):
             values.add(v)
         names, hosts = set(), set()
@@ -331,6 +333,7 @@ def build(ed, pseudonym, inv_ps: str, report=None):
         if "anom_hit" in have:
             hosts = {h for (h,) in con.execute("SELECT DISTINCT host FROM anom_hit") if h}
 
+        delivery.stage('sources')
         # sources: the pulls by their node.json's index and sourcetype, stage-1 counts per seed
         src_runs, stage1, pulled, seed_srcs, seed_pulled = defaultdict(list), Counter(), Counter(), {}, Counter()
         for i, sd in enumerate(seeds, 1):
@@ -347,10 +350,11 @@ def build(ed, pseudonym, inv_ps: str, report=None):
                 run = ms.run_of(ed, Path(meta).parent)
                 if run not in src_runs[k]:
                     src_runs[k].append(run)
-                p = rd.pull(run, "" if tag is None else tag)
+                p = (con.execute('SELECT nev FROM pt WHERE run=? AND tag=?',
+                                 (run, '' if tag is None else tag)).fetchone() if 'pt' in have else None)
                 if p:
-                    pulled[k] += p["nev"]
-                    seed_pulled[i] += p["nev"]
+                    pulled[k] += p[0]
+                    seed_pulled[i] += p[0]
                 seed_srcs[i].add(k)
         # every run the store holds names its source too (the incident report labels a run "index · sourcetype"
         # from its node.json or its folder name, also for a pull no seed lists any more)
@@ -369,14 +373,15 @@ def build(ed, pseudonym, inv_ps: str, report=None):
         names |= hosts
         masker = _Masker(seed_of, _Banned(values, names), names, seed_bare=seed_bare)
 
-        res = None
+        delivery.stage('saved-report')
+        parts = _published_parts(ed)
         try:
-            from voyager.analyzers.anomalies import detect
-            res = detect.analyse(ed)
+            res = digest_inputs.detections(ed, parts, lambda saved: case_base(con, saved))
         except Exception:                                # noqa: BLE001 - the digest goes on without detections
             res = None
         base = case_base(con, res)
 
+        @functools.cache
         def src_name(k):
             return f"{pseudonym('sourcetype', k[1])} | {pseudonym('index', k[0])}"
 
@@ -394,8 +399,9 @@ def build(ed, pseudonym, inv_ps: str, report=None):
                 typ = f"credential ({creds.shape(sd['value'])})"
             out.append(f"| SEED_{i} | {typ} | {len(seed_srcs[i])} | {seed_pulled[i]} |")
 
+        delivery.stage('pairs')
         pairs = Counter()
-        for a, b, n in con.execute("SELECT a, b, sum(n) FROM co GROUP BY a, b"):
+        for a, b, n in digest_inputs.pairs(con, seed_key):
             if a in seed_key and b in seed_key:
                 pairs[tuple(sorted((seed_key[a], seed_key[b]), key=lambda s: int(s[5:])))] += n
         if pairs:
@@ -404,6 +410,7 @@ def build(ed, pseudonym, inv_ps: str, report=None):
             out += [f"| {a} <-> {b} | {n} |" for (a, b), n in sorted(pairs.items(), key=lambda kv: (-kv[1], kv[0]))]
 
         # per source: entity types, family read share and templates of the kept sample events
+        delivery.stage('samples')
         rows, samples = [], []
         for k in sorted(set(stage1) | set(src_runs), key=lambda k: (-pulled[k], -stage1[k], src_name(k))):
             runs = src_runs.get(k, [])
@@ -432,7 +439,8 @@ def build(ed, pseudonym, inv_ps: str, report=None):
 
         if res and res.get("findings"):
             out += ["", "### Detections", ""]
-            hits = res.get("hits") or []
+            delivery.stage('templates')
+            templates = digest_inputs.templates(con, res, masker)
             for f in res["findings"]:
                 k = (f.get("idx", ""), f.get("st", ""))
                 f_title = f["title"]
@@ -448,15 +456,15 @@ def build(ed, pseudonym, inv_ps: str, report=None):
                         f"Source {src_name(k).replace(' | ', ' (')}); {f['count']} "
                         f"{'bytes' if f['cat'] == 'volume' else 'event(s)'}, "
                         f"{_offset(f.get('t0'), base)} to {_offset(f.get('t1'), base)}."]
-                held = Counter(masker.template(hits[i]["raw"]) for i in f.get("hits") or [] if i < len(hits)
-                               and hits[i].get("raw"))
+                held = Counter(templates(f.get('hits')))
                 if held:
                     out += ["", "~~~", "events\tfamily\tfields\ttemplate"]
                     out += [(n, t) for t, n in sorted(held.items(), key=lambda kv: (-kv[1], kv[0]))]
                     out.append("~~~")
                 out.append("")
         if res and res.get("findings"):
-            report_lines = _incident(ed, res, masker, src_name, base, con, sources=set(stage1) | set(src_runs) | run_srcs)
+            report_lines = _incident(ed, res, masker, src_name, base, con, parts=parts,
+                                     sources=set(stage1) | set(src_runs) | run_srcs)
             if report_lines is None:
                 # Only a successfully rendered report gets the section consumed by report_markdown().
                 out += ["", "### Report status", "", "(the report could not be written for this investigation)"]
@@ -468,6 +476,7 @@ def build(ed, pseudonym, inv_ps: str, report=None):
                     "the canonical fields it filled. Identical templates are counted together."] + samples
         out = _share_templates(out)
         own = [x for f in (res or {}).get("findings") or [] for x in (f.get("title"), f.get("criterion"))]
+        delivery.stage('leak-check')
         out = withhold(out, values, names, own)
         # Only fixed prose, checked numbers/booleans and a validated app commit bypass the case-value filter.
         report = report if report is not None else stored_report(ed)
@@ -1203,9 +1212,9 @@ def keep_parts(out, parts, generation):
         return
 
 
-def _published_parts(ed, base):
+def _published_parts(ed):
     """The published report's digest section inputs, when they were made with this code, from this report
-    generation and with this time base; None otherwise."""
+    generation; the reader also checks the time base."""
     from voyager import published
     from voyager.analyzers.incident import workspace
     if ed is None:
@@ -1214,7 +1223,7 @@ def _published_parts(ed, base):
         parts = json.loads(published.path(ed, PARTS).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    if not isinstance(parts, dict) or parts.get("versions") != versions() or parts.get("base") != base \
+    if not isinstance(parts, dict) or parts.get("versions") != versions() \
             or not parts.get("generation") or parts["generation"] != workspace.report_generation(ed):
         return None
     return parts
@@ -1225,20 +1234,21 @@ def _common():
     return keywords() | STOPWORDS | _report_words() | _TEMPLATE_WORDS  # a word, not a value (as _known)
 
 
-def _incident(ed, res, masker, src_name, base, con, sources=()) -> list[str] | None:
+def _incident(ed, res, masker, src_name, base, con, sources=(), parts=None) -> list[str] | None:
     """Release 11.3 (owner: feed the generated report back, sanitised, to judge how it reads): the incident report
     as the app writes it, its sources as pseudonyms, the entity map's values, its hosts and anything else that
     looks like a value as the digest's typed placeholders, its times as offsets. Payloads stay as they read; the
     withhold check still runs over every line. None means no report was produced. The published report's own
     section inputs are read when they match; only without them is the case analysed again."""
-    parts = _published_parts(ed, base)
-    if parts is None:
+    if parts is None or parts.get('base') != base:
+        delivery.stage('analysis')
         from voyager.analyzers import incident
         try:
             res, model, _, _ = incident.prepare(ed, res)
         except Exception:                                # noqa: BLE001 - the digest goes on without the report
             return None
         from voyager.analyzers.incident import workspace as ws_mod
+        delivery.stage('snapshot')
         snap_err = ""
         try:
             snap = ws_mod.snapshot(res, model, ed=ed)
@@ -1250,6 +1260,7 @@ def _incident(ed, res, masker, src_name, base, con, sources=()) -> list[str] | N
         except Exception:                                # noqa: BLE001 - the digest goes on without the report
             return None
     from voyager.sources.shape import STOPWORDS
+    delivery.stage('masking')
     common = _common()
     labels = {}
     for source, idx, st in parts["sources"]:

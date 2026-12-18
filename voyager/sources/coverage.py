@@ -107,6 +107,38 @@ def mapper_runs(db: Path):
     return res
 
 
+def mapper_sources(db):
+    """Beacon membership only. Seek to each next run in the kind key, never sum or join its families."""
+    if not db.is_file():
+        return set()
+    used = set()
+    try:
+        con = sqlite3.connect(db.resolve().as_uri() + '?mode=ro', uri=True, timeout=1.0)
+        try:
+            have = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if 'kind' not in have:
+                return used
+            source = dict(con.execute('SELECT run, st FROM anom_run')) if 'anom_run' in have else {}
+            # Counts are nonnegative. One positive kind proves membership even if other tags are empty.
+            for run, in con.execute('''WITH RECURSIVE runs(r) AS (
+                    SELECT min(run) FROM kind UNION ALL
+                    SELECT (SELECT min(run) FROM kind WHERE run > r) FROM runs WHERE r IS NOT NULL)
+                    SELECT r FROM runs WHERE EXISTS (SELECT 1 FROM kind WHERE run = r AND n > 0)'''):
+                st = source.get(run)
+                if st is None:
+                    try:
+                        st = json.loads((db.parent / run / 'node.json').read_text(encoding='utf-8')).get('sourcetype')
+                    except (OSError, ValueError, AttributeError):
+                        continue
+                if st and st != 'unknown':
+                    used.add(str(st))
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return set()
+    return used
+
+
 def all_runs(root):
     """[(created, investigation, run, [summary])] of every investigation under root: its mapper.db and its graph.db."""
     runs = []

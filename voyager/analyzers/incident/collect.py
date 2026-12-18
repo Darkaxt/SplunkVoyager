@@ -319,6 +319,9 @@ def prepare(ed, res=None, log=None, *, auth_handoff=None, memo=None):
             memo["detect"] = detect.analyse(ed)
         res = copy.deepcopy(memo["detect"])
     res = dict(res or detect.analyse(ed))
+    if auth_handoff is not None:
+        from voyager.sources import digest_inputs
+        auth_handoff['detections'] = digest_inputs.projection(res)
     net_f = network.findings(ed.parent)
     res["findings"] = list(res["findings"]) + net_f      # K3: the network analysis runs
     plog.emit(f"Stage 1/7 done in {plog.elapsed(t1)}: {len(res['findings']):,} findings "
