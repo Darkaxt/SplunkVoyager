@@ -217,14 +217,21 @@ def _scoped_credentials(steps, hits, source, lo, hi, accepts):
     return list(found.values())
 
 
-def _window_credentials(e, hits, cache):
-    """Only a particular occurrence, not a credential's aggregated hosts or dates, can place it in a window."""
+def _window_credentials(e, hits, cache, labels=None):
+    """Only a particular occurrence, not a credential's aggregated hosts or dates, can place it in a window. A change
+    of a searched password's events names it by its label (labels: the password, lowercased, to its label), never
+    its value, which no event's entities hold: its rows of that password in the window are its own."""
     subject = _split_vals(e["obj"]["f"].get("value"))
     entities = e["_base_ents"]
     hosts = {v for typ, v in entities if typ == "host"}
     lo, hi = e["t"], e["t1"]
     if lo is None or hi is None or not (subject or entities):
         return []
+    own = {str(v).lower() for v, lab in (labels or {}).items() if str(lab).strip().lower() in subject}
+    if own:
+        rows = _scoped_credentials([e["obj"], *e["inside"]], hits, e["source"], lo, hi,
+                                   lambda i: not hosts or str(hits[i].get("host") or "").lower() in hosts)
+        return [r for r in rows if str(r.get("value") or "").lower() in own]
 
     def accepts(i):
         if hosts and str(hits[i].get("host") or "").lower() not in hosts:
@@ -621,7 +628,7 @@ def build(res, model, keys=None):
             s["n"] = e["n"]
         e["sev"] = min((s["f"].get("sev") or "low" for s in mine), key=lambda x: SEV.get(x, 2))
         if e["kind"] == "change":
-            e["creds"] = _window_credentials(e, hits, hit_entities)
+            e["creds"] = _window_credentials(e, hits, hit_entities, model.get("cred_labels"))
             e.pop("_base_ents")
         else:
             e["creds"] = _detection_credentials(e, hits, hit_entities)

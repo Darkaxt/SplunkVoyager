@@ -487,6 +487,35 @@ def keyed_case(keys, raw=None, **kw):
     return e["keyed"], e.get("keyed_by")
 
 
+class PasswordWindowCredentialsTest(unittest.TestCase):
+    """A change of a searched password's events is named by its label ("password of jdoe (K1)", as detect names it),
+    never its value: the credential rows of that password inside its window are the window's, as any change's
+    subject's are."""
+
+    def test_a_password_change_window_holds_its_password_rows(self):
+        from voyager.analyzers import incident
+        from voyager.analyzers.incident import episodes
+        label = f"password of {KEY} (K1)"
+        t = P0 + 10 * H
+        c = _change("p1", WEB, t, t + H)
+        c["value"] = label
+        raw = f'{ATTACKER} - - [x] "GET /portal/login?password={PASSWORD} HTTP/1.1" 200 512'
+        d = _finding("d1", "leak.secret", WEB, t + 600, t + 600, title="Credential in clear", hits=[0], value="",
+                     addresses=[ATTACKER])
+        res = {"period": [P0, P1], "kinds": {}, "keys": [KEY], "findings": [c, d],
+               "hits": [{"t": t + 600, "host": "portal-01", "raw": raw, "run": "r1", "idx": "web", "st": "access"}],
+               "windows": {"p1": _window(ATTACKER)}}
+        keys = {KEY, PASSWORD.lower()}
+        model = incident.build(res, keys)
+        model["cred_seeds"] = [PASSWORD]
+        model["cred_labels"] = {PASSWORD.lower(): label}
+        self.assertIn(PASSWORD, [r["value"] for r in model["creds"]])        # the event's row exists
+        model["episodes"] = episodes.build(res, model, keys)
+        e = ep_of(model, "p1")
+        self.assertIn("d1", [s["f"]["id"] for s in e["inside"]])           # the detection is inside the window
+        self.assertEqual([r["value"] for r in e["creds"]], [PASSWORD])
+
+
 class KeyMatchTest(unittest.TestCase):
     """#119: a key entity takes part in an episode by its typed identity (an account's user, and its domain when both
     name one; an address; a host), in its fields or in the tokens of its events after the shared decoder; never by a
