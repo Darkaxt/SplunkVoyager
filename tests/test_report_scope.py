@@ -222,10 +222,10 @@ class ScopedRegeneration(unittest.TestCase):
         self.assertEqual(self.background(), ["case-target"])
 
     def test_command_binding_only_refreshes_explicit_targets(self):
-        make_case(self.root, "case-other", ["windows"], stored=105)
-        self.sampled(make_case(self.root, "case-target", ["windows"], stored=105), self.EXPLICIT, ver=2)
-        self.assertEqual(SCOPE[106], SCOPE[100])
-        self.version(106, {106: SCOPE[106]})
+        make_case(self.root, "case-other", ["windows"], stored=106)
+        self.sampled(make_case(self.root, "case-target", ["windows"], stored=106), self.EXPLICIT, ver=2)
+        self.assertEqual(SCOPE[107], SCOPE[100])
+        self.version(107, {107: SCOPE[107]})
         self.assertEqual(self.background(), ["case-target"])
 
     def test_account_scope_does_not_need_a_server_or_missing_launch_measurement(self):
@@ -266,7 +266,7 @@ class ScopedRegeneration(unittest.TestCase):
         self.assertEqual(self.background(), ["case-context", "case-password", "case-unknown", "case-window"])
 
     def test_the_legacy_and_explicit_facts_and_their_span(self):
-        self.assertEqual(VERSION, 106)
+        self.assertEqual(VERSION, 107)
         self.assertEqual(report_scope.span(96, 97, SCOPE),
                          {"families": set(), "network": False, "unread": False, "legacy": True, "explicit": True})
         self.assertTrue(report_scope.valid({"legacy": True}))

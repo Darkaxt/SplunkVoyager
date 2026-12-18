@@ -94,6 +94,29 @@ def test_native_pid_roles_survive_a_flat_event_header(prefix):
     assert kb._windows(explicit)['process_id'] == '0x2a'
 
 
+@pytest.mark.parametrize('form', ['flat', 'encoded', 'missing', 'disagree', 'no-thread'])
+def test_flat_execution_header_is_not_the_4648_caller(form):
+    E = fixtures.ExplicitTargetCommandTest
+    src, t, host, text, ep = E.explicit(30, pid='0x1a2c')
+    text = text.replace('Computer=', 'ProcessID=91 ThreadID=17 Channel=Security Computer=')
+    if form == 'encoded':
+        text = 'base64:' + base64.b64encode(text.encode()).decode()
+    elif form == 'missing':
+        text = text.replace('ProcessId="0x1a2c"', '')
+    elif form == 'disagree':
+        text += ' ProcessId=91'
+    elif form == 'no-thread':
+        text = text.replace('ThreadID=17 ', '')
+    events = [E.launch(10, 'caller.exe'), E.launch(15, 'writer.exe', pid='91'), (src, t, host, text, ep)]
+    ka = kb.analyze_kerberos(raw_events=events)
+    expected = ['caller.exe'] if form in ('flat', 'encoded') else []
+    assert [c['command'] for c in ka['explicit_targets'][0]['commands']] == expected
+    if expected:
+        assert ka['command_binding']['pid-role-resolved'] == 1
+    elif form != 'missing':
+        assert ka['command_binding']['pid-conflict'] == 1
+
+
 def test_repeated_role_and_host_form_are_not_a_join():
     E = fixtures.ExplicitTargetCommandTest
     event = E.explicit(30, ProcessId='77')

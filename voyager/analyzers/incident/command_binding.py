@@ -107,6 +107,9 @@ def _repeat_pairs(raw, roles, leaf, extra, xml, counts):
     counts.update(found)
 
 
+_THREAD = re.compile(r'[\s,;]+Thread_?ID\s*=', re.I)
+
+
 def caller(raw, counts):
     """Use the family's decoded field and provenance. A target or system execution ID is not a caller."""
     from voyager import families
@@ -131,8 +134,27 @@ def caller(raw, counts):
     roles = {name: set() for name in allowed}
     rendered = set()
     seen = {}
+    # Flattened System.Execution has a decimal ProcessID next to ThreadID before Computer
+    # and the event data. Keep it separate even if the family projected it as process_id.
+    writer = ''
+    computer = subject_field = target_field = False
+    early_pid = False
     for match, value in pairs:
         name = match[1].lower().replace('_', '').replace(' ', '')
+        if not xml:
+            if name in ('computer', 'computername'):
+                computer = True
+            elif name in ('subjectusername', 'subjectlogonid'):
+                subject_field = True
+            elif name == 'targetservername':
+                target_field = True
+            elif (match[1] == 'ProcessID' and not (writer or computer or subject_field or target_field or rendered)
+                  and value.isdecimal() and _THREAD.match(raw, match.end())):
+                writer = _norm_pid(value)
+                writer_pos = ('ProcessID', 'dec', match.start(), match.end())
+                continue
+            elif writer and name in allowed and not (computer and subject_field and target_field):
+                early_pid = True
         if name in allowed:
             pid = _norm_pid(value)
             rendered.add(pid)
@@ -142,6 +164,20 @@ def caller(raw, counts):
                     seen.setdefault(name, {}).setdefault(pid, (_kv_shape(match[1]),
                                                                'hex' if value.lower().startswith('0x') else 'dec',
                                                                match.start(), match.end()))
+    if writer and computer and subject_field and target_field and not early_pid:
+        if key == 'processid' and canonical == writer:
+            canonical = ''
+    elif writer:
+        # Incomplete header evidence: restore both the candidate and its original diagnostic position.
+        positions = {writer: writer_pos}
+        for pid, position in seen.get('processid', {}).items():
+            if pid != writer:
+                positions[pid] = position
+                break
+        seen['processid'] = positions
+        roles['processid'].add(writer)
+        rendered.add(writer)
+        writer = ''
     if any(len(values) > 1 for values in seen.values()):
         _kv_proof(raw, seen, roles, counts)
     extra = canonical if canonical and canonical not in roles[leaf] else ''
@@ -156,7 +192,7 @@ def caller(raw, counts):
         source = 'pid-subject' if roles['subjectprocessid'] else 'pid-alias'
     elif not roles['processid'] and ids:
         source = 'pid-alias'
-    if len(ids) == 1 and len(set.union(*roles.values())) > 1:
+    if len(ids) == 1 and ((writer and writer not in ids) or len(set.union(*roles.values())) > 1):
         counts['pid-role-resolved'] += 1
     elif len(ids) > 1:
         counts['pid-repeat' if any(len(group) > 1 for group in roles.values()) else 'pid-role-conflict'] += 1
