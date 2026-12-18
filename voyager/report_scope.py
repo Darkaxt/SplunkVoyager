@@ -34,7 +34,7 @@ MARKER = "report_check.json"
 REBUILDS = "rebuild_check.json"
 # entities/: the rebuild need was checked at this version against this evidence (no table read until it changes)
 REBUILD_MARK = "rebuild_mark.json"
-_FACTS = {"families", "network", "unread", "legacy", "explicit", "account_use", "launch_proof", "scenario_keys"}
+_FACTS = {"families", "network", "unread", "legacy", "explicit", "account_use", "launch_proof", "scenario_keys", "commands"}
 _KEYS = _FACTS | {"rebuild", "module", "analyzer", "evidence"}
 
 
@@ -47,12 +47,12 @@ def valid(scope):
         and isinstance(scope.get("families", set()), (set, frozenset, list, tuple)) \
         and all(isinstance(f, str) and families.get(f) for f in scope.get("families", ())) \
         and all(isinstance(scope.get(k, False), bool) for k in ("network", "unread", "legacy", "explicit", "account_use", "launch_proof",
-                                                                "scenario_keys", "rebuild")) \
+                                                                "scenario_keys", "commands", "rebuild")) \
         and isinstance(scope.get("module", ""), str) and isinstance(scope.get("analyzer", ""), str) \
         and _evidence_ok(scope.get("evidence", {})) \
         and bool(scope.get("families") or scope.get("network") or scope.get("unread") or scope.get("legacy")
                  or scope.get("explicit") or scope.get("launch_proof") or scope.get("account_use")
-                 or scope.get("scenario_keys"))
+                 or scope.get("scenario_keys") or scope.get("commands"))
 
 
 def _evidence_ok(ev):
@@ -114,6 +114,8 @@ def span(stored, current, table):
         out["unread"] |= scope.get("unread", False)
         out["legacy"] |= scope.get("legacy", False)
         out["explicit"] |= scope.get("explicit", False)
+        if scope.get("commands"):
+            out["commands"] = True
         if scope.get("launch_proof"):
             out["launch_proof"] = True
         if scope.get("account_use"):
@@ -187,6 +189,29 @@ def facts(d):
 def _applies(got, scope):
     return bool(got["families"] & set(scope.get("families", ())) or (got["unread"] and scope.get("unread"))
                 or (got["network"] and scope.get("network")) or (got.get("legacy") and scope.get("legacy")))
+
+
+def _commands(d):
+    """Only a local report refresh; never mark an input selection as stale."""
+    db = _mapper(d)
+    if db is None:
+        return False
+    try:
+        con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=1.0)
+        try:
+            if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='an_obs'").fetchone():
+                return False
+            return bool(con.execute("""
+                SELECT 1 FROM an_obs WHERE analyzer='actions' AND kind='action'
+                    AND json_extract(body,'$.action') IN ('1','4688')
+                    AND json_extract(body,'$.fields.command_line') IS NOT NULL
+                UNION ALL SELECT 1 FROM an_obs WHERE analyzer='linux' AND (kind='exec_cmd' OR
+                    (kind='audit_group' AND json_extract(body,'$.action') IN ('execve','execveat')
+                    AND json_extract(body,'$.outcome')='success')) LIMIT 1""").fetchone())
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return None
 
 
 def _explicit(d, *, launch_proof=False, account_use=False):
@@ -464,6 +489,8 @@ def skips(d, stored, current, table):
             return False
         if got["families"] & scope["families"] or (got["unread"] and scope["unread"]) \
                 or (got["network"] and scope["network"]) or (got.get("legacy") and scope.get("legacy")):
+            return False
+        if scope.get("commands") and _commands(d) is not False:
             return False
         if scope.get("launch_proof") and _explicit(d, launch_proof=True) is not False:
             return False

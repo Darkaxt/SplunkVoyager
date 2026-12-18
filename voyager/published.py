@@ -23,7 +23,7 @@ from pathlib import Path
 from voyager.owned_discard import linked
 
 NAMES = ("incident_report.html", "incident_report.md", "incident_events.xlsx", "incident_facts.json",
-         "credentials_found.json", "explicit_accounts.json", "origin_process.json")
+         "credentials_found.json", "explicit_accounts.json", "origin_process.json", "lineage_recovery.json")
 DIR = "report"
 POINTER = "current.json"
 _GEN = re.compile(r"g\d{14}-[0-9a-f]{8}")

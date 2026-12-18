@@ -319,6 +319,15 @@ def snapshot(res, model, title=None, ed=None, log=None, ev_out=None, *, auth_pro
     t_sub = time.perf_counter()
     plog.emit("Workspace: building account profiles, exposure assessment & compromise chains...",
               stage="Incident report: accounts & graph")
+    from voyager import cred_seeds as _cs
+    from voyager.analyzers.incident import _hider, command_evidence as _cmd_ev
+    _cmask = _cs.masker(model.get("cred_seeds"), ed)
+    _hide = _hider(model.get("steps") or [])
+    command_evidence = _cmd_ev.build_command_evidence(
+        ed, kerberos_analysis, out_eps, scrubber=lambda s: _hide(_cmask(s)),
+    )
+    if isinstance(res, dict):
+        res["command_evidence"] = command_evidence
     cmd_ids_links = _correlate_commands_and_ids(out_eps)
     sources_graph = _sources_graph(res, out_eps, ents, http_analysis)
     account_profiles = _account_profiles(res, model, ed=ed)
@@ -340,6 +349,29 @@ def snapshot(res, model, title=None, ed=None, log=None, ev_out=None, *, auth_pro
         cov_map["temporal_evidence"] = ev_cov
         if isinstance(res, dict):
             res.setdefault("coverage", {})["temporal_evidence"] = ev_cov
+    # Stage B1 correlation (once, feeds C1 sampling) -> Stage C1 lineage -> attach context -> Stage B2 assessment
+    from voyager.analyzers.incident import (
+        command_assessment as _cmd_as,
+        command_correlation as _cmd_corr,
+        process_lineage as _proc_lin,
+    )
+    _cmd_corrs = _cmd_corr.correlate_command_evidence(
+        command_evidence,
+        out_eps=out_eps,
+        ev_model=ev_holder_snap.get("ev_model"),
+        kerberos_analysis=kerberos_analysis,
+        http_analysis=http_analysis,
+        windows_analysis=windows_analysis,
+        assessment=assessment,
+        model=model,
+        logon_rows=logon_rows,
+    )
+    _c1_lineage = _proc_lin.reconstruct_process_lineage(
+        ed, command_evidence, coverage=cov_map, correlations=_cmd_corrs,
+    )
+    _proc_ctx = _c1_lineage.get("process_context") or {}
+    _cmd_corr.attach_process_context(command_evidence, _cmd_corrs, _proc_ctx)
+    _cmd_as.assess_command_evidence(command_evidence, _cmd_corrs, coverage=cov_map, process_context=_proc_ctx)
     # Stage D: causal behavioural profiling, independent origins, and explainable competing hypotheses
     from voyager.analyzers.incident import behaviour as _beh
     beh_res = _beh.build_behaviour_and_hypotheses(
@@ -446,6 +478,7 @@ def snapshot(res, model, title=None, ed=None, log=None, ev_out=None, *, auth_pro
         "http_analysis": http_analysis,
         "windows_analysis": windows_analysis,
         "kerberos_analysis": kerberos_analysis,
+        "command_evidence": command_evidence,
         "explicit_accounts": model.get("explicit_accounts", []),
         "coverage": cov_map,
         "behaviour": beh_summary,
@@ -456,7 +489,8 @@ def snapshot(res, model, title=None, ed=None, log=None, ev_out=None, *, auth_pro
         "kpis": kpis,
         "how_it_started": inc.how_it_started(ep),
         "answers": _structured_answers(res, model, ep, account_profiles=account_profiles,
-                                       cmd_ids_links=cmd_ids_links, assessment=assessment),
+                                       cmd_ids_links=cmd_ids_links, assessment=assessment,
+                                       command_evidence=command_evidence),
         "episodes": out_eps,
         "links": links,
         "entities": sorted(ents.values(), key=lambda x: (not x["key"], x["typ"], str(x["value"]).lower())),

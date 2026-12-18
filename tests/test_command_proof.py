@@ -1,7 +1,7 @@
 """Offline status of the report the analyst can open, not the newest mapper transaction."""
 import sqlite3
 from contextlib import closing
-from types import SimpleNamespace
+from pathlib import Path
 
 from test_topup_r4 import _stored
 
@@ -14,7 +14,9 @@ from voyager.analyzers.incident.workspace import store
 
 def bridge():
     service = StatusBridge()
-    return service._render(SimpleNamespace(pseudonym=lambda *args: 'case'), '', service._cases())[1]
+    from voyager.sources.store import SourcesStore
+    with closing(SourcesStore(Path(":memory:"))) as store:
+        return service._render(store, '', service._cases())[1]
 
 
 def test_published_gap_proof_without_reanalysis(tmp_path, monkeypatch):

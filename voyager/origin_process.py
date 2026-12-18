@@ -88,8 +88,12 @@ def _sources(ed, case, seed, con):
 
 def plan(ed, *, display=None):
     """Only sources actually pulled for this key: its event source and known process sources."""
+    if not (ed / 'mapper.db').is_file():
+        return {}
+    from voyager import lineage_recovery
     rows = common.read_json(published.path(ed, FOUND), [])
-    if not rows or not (ed / 'mapper.db').is_file():
+    has_recovery = bool(common.read_json(published.path(ed, lineage_recovery.FOUND), []))
+    if not rows and not has_recovery:
         return {}
     case = common.read_json(ed / 'case.json', {})
     if case.get('recreate'):
@@ -122,6 +126,7 @@ def plan(ed, *, display=None):
                 display[0][run] = identity[3], covered, windows
             if windows:
                 todo[run] = identity, sorted(windows)
+        todo.update(lineage_recovery.plan_recovery(ed, con, case, roots, blocked, targets, todo, display=display))
     return todo
 
 
@@ -175,12 +180,18 @@ class _Actions(pull.WindowSink):
         self.attempt, self.before_submit = attempt, ready
         self.idx, self.st, _, self.host = identity
         self.windows = set(windows)
+        from voyager import lineage_recovery
+        self.linkage_only = lineage_recovery.is_recovery_route(run)
         self.actions = topup.module('actions')
         if not self.actions:
             raise topup.Refused('process parser unavailable')
         super().__init__(attempt.ed / 'mapper.db', run)
         try:
             self.actions.open(self.con)
+            from voyager import process_linkage as _pl
+            _pl.open(self.con)
+            self._pl_seen = 0
+            self._pl_linked = 0
             self.number = self.con.execute('SELECT coalesce(max(n),0) FROM pull_window WHERE run=?', (run,)).fetchone()[0]
         except BaseException:
             self.close()
@@ -196,6 +207,8 @@ class _Actions(pull.WindowSink):
         if self.span not in self.windows:
             raise topup.Refused('unplanned process interval')
         self.counts = Counter()
+        self._pl_seen = 0
+        self._pl_linked = 0
         self.before = _sizes(self.path)
 
     def accepts(self, event, reading):
@@ -218,17 +231,36 @@ class _Actions(pull.WindowSink):
                 continue
             if not self.accepts(event, r):
                 continue
-            if self.actions.observe(self.con, self.run, r):
+            if self.linkage_only:
+                from voyager import process_linkage as _pl
+                row = _pl.extract(r)
+                if row:
+                    self._pl_seen += 1
+                    if _pl.observe(self.con, self.run, r):
+                        self._pl_linked += 1
+                    self.counts[r['family'], r['event_type'], r['view']] += 1
+                    self.counts['', '', 'seen'] += 1
+            elif self.actions.observe(self.con, self.run, r):
+                from voyager import process_linkage as _pl
+                self._pl_seen += 1
+                if _pl.observe(self.con, self.run, r):
+                    self._pl_linked += 1
                 self.counts[r['family'], r['event_type'], r['view']] += 1
                 self.counts['', '', 'seen'] += 1
 
     def commit(self, w, records):
         self.before_submit()
         self.number += 1
-        self.con.executemany('INSERT INTO an_cov VALUES (?,?,?,?,?,?) ON CONFLICT DO UPDATE SET n=n+excluded.n',
-                             [('actions', self.run, *key, count) for key, count in self.counts.items()])
-        self.con.execute('INSERT INTO an_win VALUES (?,?,?,?)',
-                         ('actions', self.run, self.number, self.actions.selection_version))
+        if not self.linkage_only:
+            self.con.executemany('INSERT INTO an_cov VALUES (?,?,?,?,?,?) ON CONFLICT DO UPDATE SET n=n+excluded.n',
+                                 [('actions', self.run, *key, count) for key, count in self.counts.items()])
+            self.con.execute('INSERT INTO an_win VALUES (?,?,?,?)',
+                             ('actions', self.run, self.number, self.actions.selection_version))
+        from voyager import process_linkage as _pl
+        _pl.record_window(
+            self.con, self.run, self.number, self.span[0], self.span[1],
+            self._pl_seen, self._pl_linked,
+        )
         topup.bump(self.con)
         with self.attempt.boundary():
             super().commit(dict(w, n=self.number), records)
@@ -247,6 +279,11 @@ def run(args, ed, rec, halt):
     todo = plan(ed)
     if not todo or signature(todo) != rec.data.get('origin_scope'):
         raise topup.Refused('the process evidence request changed')
+    from voyager import lineage_recovery
+    has_recovery = any(lineage_recovery.is_recovery_route(r) for r in todo)
+    rec_generation = published.path(ed, lineage_recovery.FOUND) if has_recovery else None
+    if rec_generation is not None:
+        pins[rec_generation] = _pin(rec_generation)
     attempt = replay.Attempt(ed, args.job, [NAME], {r: [NAME] for r in todo}, rec,
                              lambda app: topup.check_instance(d, argv, app), halt, guard=lambda: replay._guard(d, ed))
     rec.save(admitted=True, attempt=attempt.attempt, phase='export', phase_started=time.time(), modules=attempt.plan,
@@ -263,11 +300,14 @@ def run(args, ed, rec, halt):
             raise topup.Refused('invalid process evidence location')
         source = folder.parent.parent
         current = (case, generation, source / 'node.json', source / 'manifest.json')
+        if rec_generation is not None:
+            current = (*current, rec_generation)
 
         def ready():
             attempt.ready()
             if (attempt.check(app) or cred_seeds.tag(host) in cred_seeds.unmapped(ed) or
                     published.path(ed, FOUND) != generation or
+                    (rec_generation is not None and published.path(ed, lineage_recovery.FOUND) != rec_generation) or
                     any(_pin(p) != pins[p] for p in current) or folder.resolve() != folder):
                 raise topup.Refused('the process source or investigation changed')
             attempt.ready()

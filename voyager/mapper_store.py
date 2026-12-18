@@ -181,6 +181,10 @@ class _Sink(WindowSink):
         super().__init__(path(cdir), run_of(cdir, folder))
         self.con.execute("PRAGMA cache_size = -32768")     # 32 MB of pages at most: the dedupe lookups stay in memory
         self.con.executescript(SCHEMA)
+        from voyager import process_linkage as _pl
+        _pl.open(self.con)
+        self._pl_seen = 0
+        self._pl_linked = 0
         self._init_removable()
         self.analyzers = self._opened()
         failed = self._failed_before()
@@ -255,6 +259,11 @@ class _Sink(WindowSink):
                     continue
                 self.cov[(a.name, "", "", "seen")] += 1
                 got = a.observe(self.con, self.run, r)
+                if a.name == "actions" and got is True:
+                    from voyager import process_linkage as _pl
+                    self._pl_seen += 1
+                    if _pl.observe(self.con, self.run, r):
+                        self._pl_linked += 1
             except Exception as x:               # reported once; the pull goes on without it
                 self._fail(a, "observe", x)
                 continue
@@ -279,6 +288,14 @@ class _Sink(WindowSink):
                 "INSERT OR REPLACE INTO an_win(analyzer, run, n, ver) VALUES (?,?,?,?)",
                 [(a.name, run, int(w["n"]), int(getattr(a, "selection_version", 1))) for a in self.typed],
             )
+            if any(a.name == "actions" for a in self.typed):
+                from voyager import process_linkage as _pl
+                _pl.record_window(
+                    con, run, int(w["n"]), w.get("earliest"), w.get("latest"),
+                    self._pl_seen, self._pl_linked,
+                )
+        self._pl_seen = 0
+        self._pl_linked = 0
         self.cov = Counter()
 
     def _each(self, hook, *args):
@@ -390,6 +407,7 @@ class RawSink(_Sink):
         self.kind, self.kex = {}, {}
         self.kex_n = {}                  # (tag, sig) -> this run's kind_ex rows, read once per window
         self.cov = Counter()
+        self._pl_seen = self._pl_linked = 0
         self._each("begin", self.con, self.run)
 
     def _dir_stat(self, tg: str) -> list[int]:

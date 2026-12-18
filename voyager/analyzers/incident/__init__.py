@@ -73,7 +73,7 @@ __all__ = ["actions", "_AFTER_MASK", "_AKID", "_amount", "ANALYZER", "_asset", "
 
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 108                      # use the matched computer search for undated account pulls
+REPORT_VERSION = 109                      # command groups and sampled process ancestry
 # What each bump applies to (voyager/report_scope.py): only investigations holding records it reads are written
 # again. EVERY bump adds its own entry here: "families" (the families whose records its change reads, an analyzer
 # built on them included), "network": True when it changes the network-run analysis, "unread": True when a family
@@ -120,6 +120,7 @@ REPORT_SCOPE = {
     106: {"launch_proof": True},
     107: {"launch_proof": True},
     108: {"launch_proof": True},
+    109: {"commands": True, "launch_proof": True},
 }
 
 
@@ -216,6 +217,8 @@ class Incident(Analyzer):
         gen, saved = workspace.save(ed, res, model, render, title=title, log=plog,
                                     auth_projection=auth_handoff.pop("projection", None),
                                     on_snapshot=lambda snap: report_parts.update(digest.parts_of(ed, res, model, snap) or {}))
+        from voyager import lineage_recovery
+        _write(out / lineage_recovery.FOUND, json.dumps(lineage_recovery.extract_requests(saved)))
         _write(out / "incident_report.md", _outside(markdown(title, res, model), "\n## Credentials found", "\n## ",
                                                     cmask))
         _write(out / "incident_report.html", pages["html"])

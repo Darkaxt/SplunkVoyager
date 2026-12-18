@@ -266,7 +266,7 @@ class ScopedRegeneration(unittest.TestCase):
         self.assertEqual(self.background(), ["case-context", "case-password", "case-unknown", "case-window"])
 
     def test_the_legacy_and_explicit_facts_and_their_span(self):
-        self.assertEqual(VERSION, 108)
+        self.assertEqual(VERSION, 109)
         self.assertEqual(report_scope.span(96, 97, SCOPE),
                          {"families": set(), "network": False, "unread": False, "legacy": True, "explicit": True})
         self.assertTrue(report_scope.valid({"legacy": True}))
@@ -1066,6 +1066,32 @@ def test_case_counts_saved_command_gaps_without_a_new_report_header(tmp_path):
         path.write_text("{}", encoding="utf-8")
         wb.suggested_entities(d)
         assert not wb.get_investigation(d.name)["entities"]["command_gap_groups"]
+
+
+def test_command_refresh_is_local_and_skips_unrelated_evidence(tmp_path):
+    import contextlib
+    from voyager import mapper_store
+    from voyager.analyzers.base import OBS_TABLES
+    ed = tmp_path / "entities"
+    ed.mkdir()
+    with contextlib.closing(sqlite3.connect(ed / "mapper.db")) as con:
+        con.executescript(mapper_store.SCHEMA)
+        for ddl in OBS_TABLES:
+            con.execute(ddl)
+        def skip():
+            con.commit()
+            return report_scope.skips(tmp_path, 108, 109, incident.REPORT_SCOPE)
+        assert skip()
+        for analyzer, kind, body, expected in (
+                ("actions", "action", {"action": "4689"}, True),
+                ("actions", "action", {"action": "4688", "fields": {"command_line": "example.exe"}}, False),
+                ("linux", "audit_group", {"action": "openat"}, True),
+                ("linux", "audit_group", {"action": "execve", "outcome": "success"}, False)):
+            con.execute("DELETE FROM an_obs")
+            con.execute("INSERT INTO an_obs(analyzer, kind, run, t, eid, ref, view, body) VALUES(?,?,?,?,?,?,?,?)",
+                        (analyzer, kind, "run", 1, b"e", b"r", "raw", json.dumps(body)))
+            assert skip() is expected, body
+        assert not incident.REPORT_SCOPE[109].get("rebuild")
 
 
 def test_every_shipped_bump_declares_a_valid_scope():

@@ -1,0 +1,427 @@
+"""Focused Stage A (A1 + A2) tests for canonical command evidence, compact explicit-credential rows,
+safe bounded encoded matching, reversible-token redaction, 4688 PID/same-event semantics, unlinked launches,
+late exceptions, producer->snapshot->export->digest flow, and rendered artifacts."""
+import base64
+import json
+import zipfile
+
+
+def _b64_utf16le(text: str) -> str:
+    return base64.b64encode(text.encode("utf-16le")).decode("ascii")
+
+
+def _sample_ka(n_repeats=10, late_exception=False):
+    """Synthetic kerberos_analysis with repeated 4648 commands, one exception, one same-event proof, and gaps."""
+    base_t = 1770000000.0
+    enc_secret = _b64_utf16le("Write-Host 'ping' -Password 'Sup3rSecretValue123!'")
+    cmds = [
+        {
+            "command": "powershell.exe -NoProfile -File C:\\Scripts\\sync.ps1 -Target 192.0.2.50",
+            "how": "process launch",
+            "host": "wkst01.example.test",
+            "source": "win_sec",
+            "t": base_t + i * 300,
+            "event_t": base_t + i * 300 + 1,
+            "pid": str(4000 + i),
+            "ref": f"ref-sync-{i}",
+            "count": 10 if not late_exception else 1,
+        }
+        for i in range(n_repeats)
+    ]
+    cmds.append({
+        "command": f"powershell.exe -NoProfile -EncodedCommand {enc_secret}",
+        "how": "process launch",
+        "host": "wkst01.example.test",
+        "source": "win_sec",
+        "t": base_t + (n_repeats + 2) * 300,
+        "event_t": base_t + (n_repeats + 2) * 300 + 1,
+        "pid": "9999",
+        "ref": "ref-exc-late",
+        "count": 1,
+    })
+    return enc_secret, {
+        "stats": {
+            "total_auth_events": 120,
+            "tgt_requests": 0,
+            "tgs_requests": 0,
+            "ticket_renewals": 0,
+            "preauth_failures": 0,
+            "rc4_tickets": 0,
+            "aes_tickets": 0,
+            "kerb_logons": 0,
+            "ntlm_logons": 0,
+            "explicit_4648": 115,
+            "elevated_logons": 0,
+            "distinct_spns": 0,
+            "distinct_explicit_targets": 2,
+            "findings_high": 0,
+            "findings_medium": 1,
+            "removed_window": 0,
+            "unknown_window": 0,
+        },
+        "coverage": {"status": "ok", "eligible": 120, "scanned": 120, "skipped": 0, "failed": 0, "found": 1, "reason": ""},
+        "command_reason": "history-gap",
+        "explicit_targets": [
+            {
+                "target_server": "app01.example.test",
+                "target_info": "cifs/app01.example.test",
+                "subject_account": "svc_runner",
+                "target_account": "svc_deploy",
+                "process": "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+                "hosts": ["wkst01.example.test"],
+                "src_ips": ["192.0.2.10"],
+                "t0": base_t,
+                "t1": base_t + (n_repeats + 3) * 300,
+                "count": sum(c["count"] for c in cmds) + 4,
+                "launch_history_gap": True,
+                "commands": cmds,
+                "command_gaps": [
+                    {
+                        "reason": "incomplete process launch history",
+                        "host": "wkst01.example.test",
+                        "t0": base_t + 3550,
+                        "t1": base_t + 3600,
+                        "count": 4,
+                    }
+                ],
+                "unmatched": [],
+            },
+            {
+                "target_server": "db01.example.test",
+                "target_info": "db01.example.test",
+                "subject_account": "alice",
+                "target_account": "dba_admin",
+                "process": "C:\\Windows\\System32\\cmd.exe",
+                "hosts": ["wkst02.example.test"],
+                "src_ips": ["192.0.2.20"],
+                "t0": base_t + 100,
+                "t1": base_t + 200,
+                "count": 12,
+                "launch_history_gap": False,
+                "commands": [
+                    {
+                        "command": "cmd.exe /c dir \\\\db01.example.test\\share",
+                        "how": "same event",
+                        "host": "wkst02.example.test",
+                        "source": "win_sec",
+                        "t": base_t + 110,
+                        "event_t": base_t + 110,
+                        "pid": "5150",
+                        "ref": "ref-same-1",
+                        "count": 2,
+                    }
+                ],
+                "command_gaps": [
+                    {
+                        "reason": "no matching launch in the pulled data",
+                        "host": "wkst02.example.test",
+                        "t0": base_t + 100,
+                        "t1": base_t + 200,
+                        "count": 10,
+                    }
+                ],
+                "unmatched": [],
+            },
+        ],
+        "spn_targets": [],
+        "kerb_failures": [],
+        "findings": [],
+        "blind_spots": [],
+        "encryption_breakdown": [],
+        "auth_packages": [],
+        "logon_types": [],
+        "account_summary": [],
+    }
+
+
+def _sample_unlinked_episodes():
+    base_t = 1770000000.0
+    return [
+        {
+            "id": "E1",
+            "t": base_t + 50,
+            "t1": base_t + 55,
+            "source": "linux_audit",
+            "hosts": ["srv01.example.test"],
+            "events": [
+                [
+                    base_t + 50,
+                    "srv01.example.test",
+                    "type=EXECVE cmd=curl -s https://updates.example.test/check",
+                    "linux_audit",
+                    {
+                        "command": "curl -s https://updates.example.test/check",
+                        "user": "ops_user",
+                        "pid": "1234",
+                    },
+                ]
+            ],
+            "kinds": [],
+            "ents": [],
+        }
+    ]
+
+
+def test_reversible_encoded_secret_never_leaks_and_lone_quote_safe():
+    from voyager.analyzers.incident import command_evidence as ce
+
+    case_secret = "CaseOnlyTok987!"
+    enc_case = _b64_utf16le(f"Invoke-RestMethod https://api.example.test/{case_secret}")
+    def scrubber(s):
+        return str(s).replace(case_secret, "[case-secret]")
+
+    ka = {
+        "explicit_targets": [{
+            "target_server": "api.example.test",
+            "target_info": "api.example.test",
+            "subject_account": "svc_a",
+            "target_account": "svc_b",
+            "process": "powershell.exe",
+            "hosts": ["wkst01.example.test"],
+            "src_ips": ["192.0.2.11"],
+            "t0": 1770000000.0,
+            "t1": 1770000010.0,
+            "count": 2,
+            "commands": [
+                {
+                    "command": f"powershell.exe -EncodedCommand {enc_case}",
+                    "how": "process launch",
+                    "host": "wkst01.example.test",
+                    "source": "win_sec",
+                    "t": 1770000000.0,
+                    "pid": "2222",
+                    "ref": "ref-enc-case",
+                    "count": 1,
+                },
+                {
+                    "command": '"powershell.exe',
+                    "how": "process launch",
+                    "host": "wkst01.example.test",
+                    "source": "win_sec",
+                    "t": 1770000005.0,
+                    "pid": "2223",
+                    "ref": "ref-quote",
+                    "count": 1,
+                },
+            ],
+            "command_gaps": [],
+            "unmatched": [],
+        }]
+    }
+    ka["explicit_targets"][0]["unmatched"] = [{"command": f"powershell.exe -enc {enc_case}"}]
+    model = ce.build_command_evidence(None, ka, [], scrubber=scrubber)
+    dumped = json.dumps([model, ka])
+    assert case_secret not in dumped
+    assert enc_case not in dumped  # reversible encoded token MUST be redacted!
+    for prefix in ("x" * 8200, "-enc " + _b64_utf16le("Write-Host example")):
+        value = ce.decode_and_mask_command(f"powershell.exe {prefix} -enc {enc_case}", scrubber)
+        assert enc_case not in json.dumps(value)
+    assert ce._executable_of("'") == "unknown"
+
+
+def test_4688_uses_new_process_id_and_same_event_not_launch_and_unlinked_is_executions(monkeypatch):
+    from voyager.analyzers.incident import command_evidence as ce
+    from voyager.analyzers.base import Analyzer
+
+    fake_obs = [
+        {
+            "t": 1770000500.0,
+            "ref": b"\x01\x02\x03\x04",
+            "body": {
+                "action": "4688",
+                "host": "wkst09.example.test",
+                "source": "win_sec",
+                "command_fp": "fp-whoami-001",
+                "fields": {
+                    "computer": "wkst09.example.test",
+                    "process_id": "100",        # creator PID - must NOT be used!
+                    "new_process_id": "4242",   # new process PID - MUST be used!
+                    "process": "C:\\Windows\\System32\\whoami.exe",
+                    "command_line": "whoami /all",
+                    "user": "bob",
+                },
+            },
+        },
+        # Duplicate of same launch in another observation should dedup
+        {
+            "t": 1770000500.0,
+            "ref": b"\x01\x02\x03\x04",
+            "body": {
+                "action": "4688",
+                "host": "wkst09.example.test",
+                "source": "win_sec",
+                "command_fp": "fp-whoami-001",
+                "fields": {
+                    "computer": "wkst09.example.test",
+                    "process_id": "100",
+                    "new_process_id": "4242",
+                    "process": "C:\\Windows\\System32\\whoami.exe",
+                    "command_line": "whoami /all",
+                    "user": "bob",
+                },
+            },
+        },
+    ]
+    monkeypatch.setattr(Analyzer, "observations", lambda self, ed, kind, analyzer=None: iter(fake_obs))
+
+    _, ka = _sample_ka()
+    model = ce.build_command_evidence("fake_ed", ka, _sample_unlinked_episodes())
+
+    # 1. 4688 unlinked launch uses new_process_id=4242, executable=whoami.exe, retains command_fp, counts as execution not attempt
+    whoami_groups = [g for g in model["groups"] if g["executable"] == "whoami.exe"]
+    assert len(whoami_groups) == 1
+    wg = whoami_groups[0]
+    assert wg["linked"] is False
+    assert wg["attempts"] == 0
+    assert wg["executions"] == 1
+    wv = wg["variants"][0]
+    assert wv["command_fp"] and "fp-whoami-001" not in json.dumps(model)
+    assert wv["attempts"] == 0
+    assert wv["executions"] == 1
+    assert any(inst["pid"] == "4242" and inst["instance_id"].startswith("CI-") for inst in wv["instances"])
+    assert not any(inst["pid"] == "100" for inst in wv["instances"])
+
+    # 2. Same-event proof on row 1 (db01) is NOT counted as a process launch instance
+    row1 = ka["explicit_targets"][1]
+    assert row1["command_summary"]["process_instances"] == 0
+    assert row1["command_summary"]["same_event_proofs"] == 1
+
+
+def test_late_exception_over_512_retained_and_structural_grouping():
+    from voyager.analyzers.incident import command_evidence as ce
+
+    enc_secret, ka = _sample_ka(n_repeats=550, late_exception=True)
+    model = ce.build_command_evidence(None, ka, [])
+    dumped = json.dumps(model)
+    assert "Sup3rSecretValue123!" not in dumped
+    assert enc_secret not in dumped
+
+    # Structural grouping: sync.ps1 vs -EncodedCommand are distinct structural groups
+    ps_groups = [g for g in model["groups"] if g["executable"] == "powershell.exe"]
+    assert len(ps_groups) == 2
+    exc_groups = [g for g in ps_groups if g["exception_variants"] > 0]
+    assert len(exc_groups) == 1
+    exc_v = exc_groups[0]["variants"][0]
+    assert exc_v["is_exception"] is True
+    assert exc_v["suspicious"] is True
+    # Late exception instance (after 550 repeats) and its timestamp MUST be retained
+    assert any(inst["ref"] == "ref-exc-late" and inst["instance_id"].startswith("CI-") for inst in exc_v["instances"])
+    assert exc_v["last_t"] is not None
+    # Periodic group (550 repeats) still recognized as periodic
+    sync_groups = [g for g in ps_groups if g["attempts"] == 550]
+    assert len(sync_groups) == 1
+    assert sync_groups[0]["periodicity"] == "periodic"
+
+
+def test_command_only_unlinked_case_snapshot_pdf_workbook_digest(tmp_path):
+    from voyager.analyzers.incident import command_evidence as ce
+    from voyager.analyzers.incident.pdf_report.analyses import _sec_kerberos_auth
+    from voyager.analyzers.incident import exports
+    from voyager.sources import digest as digest_mod
+
+    empty_ka = {"stats": {"total_auth_events": 0}, "explicit_targets": [], "spn_targets": [], "kerb_failures": [], "findings": []}
+    eps = _sample_unlinked_episodes()
+    cmd_ev = ce.build_command_evidence(None, empty_ka, eps)
+    snap = {
+        "kerberos_analysis": empty_ka,
+        "command_evidence": cmd_ev,
+        "assessment": {},
+        "coverage": {},
+        "gaps": [],
+    }
+
+    # PDF renders Command Evidence Summary even with 0 auth events!
+    html, count = _sec_kerberos_auth(snap, lambda s: s)
+    assert count > 0
+    assert "Command Evidence Summary" in html
+    assert "curl" in html
+
+    # Workbook contains Command evidence sheet
+    ed = tmp_path / "entities"
+    ed.mkdir()
+    xlsx_path = tmp_path / "incident_events.xlsx"
+    res = {"findings": [], "hits": [], "windows": {}, "coverage": {}}
+    exports.write_workbook(xlsx_path, res, [], ed, snap=snap)
+    with zipfile.ZipFile(xlsx_path) as zf:
+        assert "Command evidence" in zf.read("xl/workbook.xml").decode("utf-8", "replace")
+
+    # Digest _workspace_triage does NOT early-return on command-only case
+    ws_lines, _, _, _ = digest_mod._workspace_triage(
+        ed, res, {"creds": [], "keys": []}, {}, snap=snap, base=1770000000.0, allow_snapshot=False
+    )
+    joined = "\n".join(ws_lines)
+    assert "Command evidence" in joined
+    assert "updates.example.test" not in joined  # sanitized digest never leaks raw command bodies
+
+
+def test_launch_identity_survives_masking_without_exporting_fingerprints():
+    from test_kerberos import ExplicitTargetCommandTest as sample
+    from voyager.analyzers.incident import command_evidence as ce, kerberos
+    events = [sample.launch(10, "tool.exe --password MarkerA1 run"), sample.explicit(15),
+              sample.explicit(20), sample.launch(30, "tool.exe --password MarkerB2 run"), sample.explicit(35)]
+    ka = kerberos.analyze_kerberos(raw_events=events)
+    model = ce.build_command_evidence(None, ka)
+    summary = ka["explicit_targets"][0]["command_summary"]
+    assert (summary["attempts"], summary["process_instances"], summary["distinct_commands"]) == (3, 2, 2)
+    assert "Marker" not in json.dumps([ka, model])
+    assert "Command FP" not in ce.WORKBOOK_COLS
+
+
+def test_exact_launch_cadence_after_thousands_of_repetitions():
+    from voyager.analyzers.incident.command_evidence import _TimingAcc
+    clock = _TimingAcc()
+    for i in range(4097):
+        clock.add(i * 600)
+    assert clock.summary()["median_interval_s"] == 600
+
+
+def test_partial_url_encoding_masks_the_whole_secret():
+    from voyager.analyzers.incident.command_evidence import decode_and_mask_command
+    data = decode_and_mask_command("tool%20--password%20MarkerA1")
+    assert "MarkerA1" not in json.dumps(data)
+
+
+def test_pdf_no_arbitrary_variant_truncation():
+    from voyager.analyzers.incident import command_evidence as ce
+    from voyager.analyzers.incident.pdf_report.analyses import _sec_kerberos_auth
+
+    base_t = 1770000000.0
+    # 6 distinct suspicious variants in one explicit target
+    cmds = [
+        {
+            "command": f"powershell.exe -ExecutionPolicy Bypass -File C:\\Temp\\task_{i}.ps1 -Id {i}",
+            "how": "process launch",
+            "host": "wkst01.example.test",
+            "source": "win_sec",
+            "t": base_t + i * 10,
+            "pid": str(3000 + i),
+            "ref": f"ref-s-{i}",
+            "count": 1,
+        }
+        for i in range(6)
+    ]
+    ka = {
+        "stats": {"total_auth_events": 6, "explicit_4648": 6},
+        "explicit_targets": [{
+            "target_server": "srv01.example.test",
+            "target_info": "srv01.example.test",
+            "subject_account": "u1",
+            "target_account": "u2",
+            "process": "powershell.exe",
+            "hosts": ["wkst01.example.test"],
+            "src_ips": ["192.0.2.30"],
+            "t0": base_t,
+            "t1": base_t + 60,
+            "count": 6,
+            "commands": cmds,
+            "command_gaps": [],
+            "unmatched": [],
+        }],
+        "spn_targets": [],
+        "kerb_failures": [],
+        "findings": [],
+    }
+    cmd_ev = ce.build_command_evidence(None, ka, [])
+    html, _ = _sec_kerberos_auth({"kerberos_analysis": ka, "command_evidence": cmd_ev}, lambda s: s)
+    for i in range(6):
+        assert f"task_{i}.ps1" in html

@@ -220,6 +220,54 @@
         wrap.appendChild(el("p", { text: "This saved analysis lacks command results for some targets. Check the report refresh on the investigation page." }));
       }
       const cmdCell = (r) => {
+        const csum = r.command_summary;
+        if (csum) {
+          const cell = el("td", { class: "mono", style: { fontSize: "11px", whiteSpace: "pre-wrap" } });
+          cell.appendChild(el("div", { style: { fontWeight: 600 }, text: csum.preview || "—" }));
+          cell.appendChild(el("div", { class: "ws-muted", text: "Outcome: " + (csum.observed_outcome || "attempt only") }));
+          const rowGaps = r.command_gaps || [];
+          if (rowGaps.length) {
+            const gapLine = (g) => "unresolved: " + (g.reason || "unknown") +
+              (g.host ? " for " + g.host + " in " + utcSpan(g.t0, g.t1, true).replace(/\n/g, " ") : "") +
+              (g.count > 1 ? " (" + fmtNum(g.count) + ")" : "");
+            if (rowGaps.length <= 2) {
+              for (const g of rowGaps) cell.appendChild(el("div", { class: "sev-warn", text: gapLine(g) }));
+            } else {
+              const gdet = el("details", null, el("summary", { class: "sev-warn", text: "Unresolved gaps (" + rowGaps.length + " groups)" }));
+              gdet.addEventListener("toggle", () => {
+                if (!gdet.open || gdet.childElementCount > 1) return;
+                for (const g of rowGaps) gdet.appendChild(el("div", { text: gapLine(g) }));
+              });
+              cell.appendChild(gdet);
+            }
+          }
+          if ((csum.group_ids || []).length) {
+            const btn = el("button", {
+              class: "ws-mini-btn",
+              style: { marginTop: "4px" },
+              text: "Inspect command evidence (" + csum.group_ids.length + ") →",
+            });
+            btn.addEventListener("click", () => {
+              S.cmdFilterExplicitId = csum.explicit_id;
+              S.cmdFilterMode = "all";
+              S.cmdFilterQuery = "";
+              S.cmdPageLimit = 25;
+              switchTab("commands");
+            });
+            cell.appendChild(btn);
+          }
+          if (r.unmatched?.length) {
+            const detail = el("details", null, el("summary", { text: "Unmatched — not linked (" + r.unmatched.length + ")" }));
+            detail.addEventListener("toggle", () => {
+              if (!detail.open || detail.childElementCount > 1) return;
+              for (const u of r.unmatched) detail.appendChild(el("div", { text: [u.host, `PID ${u.pid}`,
+                `4648 ${utc(u.event_t, true)}`, u.launch_t != null && `launch ${utc(u.launch_t, true)}`,
+                u.command, u.reason, u.count > 1 && `${u.count} events (first shown)`].filter(Boolean).join(" · ") }));
+            });
+            cell.appendChild(detail);
+          }
+          return cell;
+        }
         const cell = el("td", { class: "mono", style: { fontSize: "11px", whiteSpace: "pre-wrap" },
         text: [...(r.commands || []).map((c) => c.command + "\n  " + [c.how, c.host, c.pid && `PID ${c.pid}`, c.source, utc(c.t, true),
             c.event_t != null && c.how !== "same event" && `same host and PID at 4648 ${utc(c.event_t, true)}`, "record " + c.ref].filter(Boolean).join(" · ")),
@@ -286,6 +334,190 @@
     }
 
     host.appendChild(wrap);
+  }
+
+  function renderCommandsTab(host) {
+    const ce = (S.snap && S.snap.command_evidence) || {};
+    const allGroups = ce.groups || [];
+    const st = ce.stats || {};
+    const wrap = el("div", { class: "dk-pad" });
+    if (!allGroups.length) {
+      wrap.appendChild(el("div", { class: "dk-empty", text: "No command evidence recorded in this investigation." }));
+      host.appendChild(wrap);
+      return;
+    }
+    const mode = S.cmdFilterMode || "all";
+    const exFilter = S.cmdFilterExplicitId || null;
+    const q = String(S.cmdFilterQuery || "").trim().toLowerCase();
+    const limit = S.cmdPageLimit || 25;
+
+    const matchText = (parts) => !q || parts.some((p) => String(p || "").toLowerCase().includes(q));
+    const filtered = [];
+    for (const g of allGroups) {
+      if (exFilter && !(g.explicit_ids || []).includes(exFilter)) continue;
+      if (mode === "linked" && !g.linked) continue;
+      if (mode === "unlinked" && g.linked) continue;
+      if (mode === "suspicious" && !(g.suspicious_variants > 0 || g.exception_variants > 0)) continue;
+      const matchedVariants = (g.variants || []).filter((v) => {
+        if (exFilter && !(v.explicit_ids || []).includes(exFilter)) return false;
+        return matchText([
+          g.group_id, g.executable, g.host, g.caller, ...(g.supplied_identities || []), g.destination,
+          v.variant_id, v.command_fp, v.command_masked, v.decoded_masked, v.provenance,
+        ]);
+      });
+      if (!matchedVariants.length) continue;
+      filtered.push({ g, variants: matchedVariants });
+    }
+
+    const bar = el("div", { class: "dk-filter-bar", style: { display: "flex", gap: "8px", flexWrap: "wrap", alignItems: "center", marginBottom: "10px" } },
+      el("strong", { text: "Command Evidence (" + filtered.length + " of " + allGroups.length + " groups · " +
+        fmtNum(st.distinct_commands || 0) + " distinct commands · " +
+        fmtNum(st.linked_attempts || 0) + " linked 4648 attempts · " +
+        fmtNum(st.unlinked_executions || 0) + " unlinked executions)" }));
+    for (const [m, lbl] of [["all", "All"], ["linked", "Linked 4648"], ["unlinked", "Unlinked executions"], ["suspicious", "Suspicious / Exceptions"]]) {
+      const b = el("button", { class: "ws-mini-btn" + (mode === m ? " on" : ""), text: lbl });
+      b.addEventListener("click", () => { S.cmdFilterMode = m; S.cmdPageLimit = 25; renderDock(); });
+      bar.appendChild(b);
+    }
+    if (exFilter) {
+      const clr = el("button", { class: "ws-mini-btn on", text: "Explicit row: " + exFilter + " ×" });
+      clr.addEventListener("click", () => { S.cmdFilterExplicitId = null; S.cmdPageLimit = 25; renderDock(); });
+      bar.appendChild(clr);
+    }
+    const qInp = el("input", { type: "search", placeholder: "Filter commands, hosts, IDs…", value: S.cmdFilterQuery || "" });
+    qInp.id = "ws-command-search";
+    qInp.addEventListener("input", () => {
+      const cursor = qInp.selectionStart;
+      S.cmdFilterQuery = qInp.value;
+      S.cmdPageLimit = 25;
+      renderDock();
+      const next = $("#ws-command-search");
+      if (next) { next.focus(); next.setSelectionRange(cursor, cursor); }
+    });
+    bar.appendChild(qInp);
+    wrap.appendChild(bar);
+
+    if (!filtered.length) {
+      wrap.appendChild(el("div", { class: "dk-empty", text: "No command groups match the active filter." }));
+      host.appendChild(wrap);
+      return;
+    }
+
+    appendCommandRows(wrap, filtered, limit);
+    host.appendChild(wrap);
+  }
+
+  function appendCommandRows(wrap, filtered, limit) {
+    const ctbl = el("table", { class: "dk-table" },
+      el("thead", null, el("tr", null,
+        el("th", { text: "Group" }), el("th", { text: "Executable & Host" }),
+        el("th", { text: "Caller → Supplied / Dest" }), el("th", { text: "Counts & Timing" }),
+        el("th", { text: "Variants & Outcome" }))));
+    const ctb = el("tbody");
+    const pageRows = filtered.slice(0, limit);
+    for (const { g, variants } of pageRows) {
+      const who = (g.caller || "—") + ((g.supplied_identities || []).length ? (" → " + g.supplied_identities.join(", ")) : "");
+      const volTxt = g.linked ? (fmtNum(g.attempts || 0) + " attempts") : (fmtNum(g.executions || 0) + " executions");
+      const vCell = el("td", { class: "mono", style: { fontSize: "11px", whiteSpace: "pre-wrap" } });
+      vCell.appendChild(el("div", { class: "ws-muted", text: g.observed_outcome || "" }));
+      const asmt = g.assessment || null;
+      if (asmt) {
+        const imp = asmt.observed_impact || {};
+        vCell.appendChild(el("div", { style: { marginTop: "3px" } },
+          el("strong", { text: (asmt.category_label || asmt.category || "Assessed") }),
+          el("span", { class: "ws-muted", text: " · risk: " + (asmt.security_risk || "?") +
+            " · malice: " + (asmt.malicious_likelihood || "?") +
+            " · abnormality: " + (asmt.operational_abnormality || "?") +
+            " · confidence: " + (asmt.evidence_confidence || "?") +
+            " · impact: " + (imp.summary || imp.status || "?") })));
+        if (asmt.most_plausible) {
+          vCell.appendChild(el("div", { text: asmt.most_plausible }));
+        }
+        const miss = asmt.missing_evidence || [];
+        if (miss.length) {
+          vCell.appendChild(el("div", { class: "ws-muted", text: "Missing / limits: " + miss.slice(0, 2).join("; ") }));
+        }
+      }
+      const det = el("details", null,
+        el("summary", { text: "Inspect " + variants.length + " masked variant(s) & assessment evidence" +
+          (g.suspicious_variants ? " · " + g.suspicious_variants + " suspicious" : "") +
+          (g.exception_variants ? " · " + g.exception_variants + " exception" : "") }));
+      let vShown = 0;
+      const mountAssessmentDetails = () => {
+        if (asmt) {
+          const box = el("div", { style: { marginTop: "4px", marginBottom: "6px", padding: "4px 6px", borderLeft: "2px solid #334155" } });
+          const addList = (title, items) => {
+            if (!items || !items.length) return;
+            box.appendChild(el("div", { style: { marginTop: "2px" } },
+              el("strong", { text: title + ": " }),
+              el("span", { text: items.join(" | ") })));
+          };
+          addList("Supporting", asmt.supporting_evidence);
+          addList("Contradicting", asmt.contradicting_evidence);
+          addList("Alternatives", asmt.alternatives);
+          addList("Missing / limits", asmt.missing_evidence);
+          const devs = (asmt.variant_deviations || []).map((d) => (d.variant_id || "?") + ": " + (d.summary || ""));
+          addList("Variant deviations", devs);
+          const corr = g.correlation || {};
+          const matches = corr.matches || [];
+          if (matches.length) {
+            const mLines = matches.map((m) =>
+              "[" + (m.relation_kind || "ref") + " · " + (m.temporal_relation || "unknown") + "] " +
+              (m.source || "") + ":" + (m.ref_id || "") + " (" + (m.matched_type || "") + "=" + (m.matched_value || "") + ") — " + (m.title || "")
+            );
+            addList("Correlated evidence (" + matches.length + ")", mLines);
+          }
+          det.appendChild(box);
+        }
+      };
+      const mountMoreVariants = () => {
+        if (vShown === 0) mountAssessmentDetails();
+        const nextEnd = Math.min(variants.length, vShown + 20);
+        for (let i = vShown; i < nextEnd; i++) {
+          const v = variants[i];
+          const tags = [];
+          if (v.suspicious) tags.push("SUSPICIOUS: " + (v.suspicious_reasons || []).join(", "));
+          if (v.is_exception) tags.push("EXCEPTION");
+          if (v.encoded) tags.push(v.encoding_kind || "encoded");
+          const vVol = v.linked ? (fmtNum(v.attempts || 0) + " attempts") : (fmtNum(v.executions || 0) + " executions");
+          const hdr = [v.variant_id, vVol, fmtNum(v.process_instances || 0) + " launches",
+            v.same_event_proofs ? (fmtNum(v.same_event_proofs) + " same-event") : "",
+            tags.length ? ("[" + tags.join(" · ") + "]") : "", v.provenance].filter(Boolean).join(" · ");
+          det.appendChild(el("div", { style: { marginTop: "4px" } },
+            el("strong", { text: hdr }),
+            el("div", { text: v.command_masked || "—" }),
+            v.decoded_masked ? el("div", { class: "ws-muted", text: "decoded (masked): " + v.decoded_masked }) : null));
+        }
+        vShown = nextEnd;
+        const oldMore = det.querySelector(".cmd-more-vars");
+        if (oldMore) oldMore.remove();
+        if (vShown < variants.length) {
+          const mb = el("button", { class: "ws-mini-btn cmd-more-vars", text: "Show more variants (" + (variants.length - vShown) + " remaining)" });
+          mb.addEventListener("click", mountMoreVariants);
+          det.appendChild(mb);
+        }
+      };
+      det.addEventListener("toggle", () => { if (det.open && vShown === 0) mountMoreVariants(); });
+      vCell.appendChild(det);
+      if (window.WS_LINEAGE && g.process_lineage) window.WS_LINEAGE.appendLineage(vCell, g);
+
+      ctb.appendChild(el("tr", { id: "ws-cmd-" + g.group_id },
+        el("td", { class: "mono", style: { fontSize: "11px" }, text: g.group_id + "\n" + (g.linked ? "linked 4648" : "unlinked") }),
+        el("td", { class: "mono", style: { fontSize: "11px" }, text: (g.executable || "—") + "\n" + (g.host || "—") }),
+        el("td", { class: "mono", style: { fontSize: "11px" }, text: who + "\n" + (g.destination || "—") }),
+        el("td", { class: "mono", style: { fontSize: "11px", whiteSpace: "pre" },
+          text: volTxt + " · " + fmtNum(g.process_instances || 0) + " inst · " +
+            fmtNum(g.distinct_commands || 0) + " distinct\n" + (g.cadence || "") + "\n" + utcSpan(g.first_t, g.last_t, false) }),
+        vCell));
+    }
+    ctbl.appendChild(ctb);
+    wrap.appendChild(ctbl);
+    if (filtered.length > limit) {
+      const more = el("button", { class: "ws-mini-btn", style: { marginTop: "8px" },
+        text: "Show more groups (" + (filtered.length - limit) + " remaining)" });
+      more.addEventListener("click", () => { S.cmdPageLimit = limit + 25; renderDock(); });
+      wrap.appendChild(more);
+    }
   }
 
   function inferCredType(c) {

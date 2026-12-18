@@ -20,6 +20,13 @@
         if (b === null || b === undefined || e1 > b) b = e1;
       }
     }
+    const cmdMarkers = (((snap.command_evidence || {}).assessment || {}).timeline_markers) || [];
+    for (const cm of cmdMarkers) {
+      if (cm && cm.t !== null && cm.t !== undefined) {
+        if (a === null || a === undefined || cm.t < a) a = cm.t;
+        if (b === null || b === undefined || cm.t > b) b = cm.t;
+      }
+    }
     if (a === null || a === undefined) { a = 0; b = 3600; }
     if (b <= a) b = a + 3600;
     S.tl.t0 = a;
@@ -177,6 +184,31 @@
       svg.appendChild(svgEl("text", {
         x: fx + 4, y: AXIS_H + 11, fill: "#f59e0b", "font-size": 10, "font-weight": 700, "pointer-events": "none",
       }, fw.id));
+    }
+
+    // Command assessment timeline markers (Stage B2)
+    const cmdMarkers = (((S.snap.command_evidence || {}).assessment || {}).timeline_markers) || [];
+    for (const cm of cmdMarkers) {
+      if (!cm || cm.t === null || cm.t === undefined || cm.t < z0 || cm.t > z1) continue;
+      const mx = xOf(cm.t);
+      const mcol = cm.category === "unauthorized_or_suspicious" ? "#ef4444" : (cm.category === "insecure_automation" ? "#f59e0b" : "#38bdf8");
+      const mk = svgEl("polygon", {
+        points: mx + "," + (AXIS_H - 9) + " " + (mx + 4.5) + "," + (AXIS_H - 4.5) + " " + mx + "," + AXIS_H + " " + (mx - 4.5) + "," + (AXIS_H - 4.5),
+        fill: mcol,
+        stroke: "#0b0e17",
+        "stroke-width": 1,
+        style: "cursor:pointer",
+      });
+      mk.addEventListener("mousemove", (ev) => showTip(ev, (cm.label || cm.group_id || "Command finding") + " · " + utc(cm.t, true)));
+      mk.addEventListener("mouseleave", hideTip);
+      mk.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        S.cmdFilterQuery = cm.group_id || "";
+        S.cmdFilterMode = "all";
+        S.cmdFilterExplicitId = null;
+        switchTab("commands");
+      });
+      svg.appendChild(mk);
     }
 
     // Playhead indicator + sliding window highlight

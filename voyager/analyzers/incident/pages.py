@@ -75,7 +75,7 @@ def _asset(rel):
 # The workspace script: app/static/js/workspace/<part>.js in load order. The page loads them in this order as plain
 # scripts sharing one global scope; the export joins them into the single strict function they were split from.
 WS_JS = ("core", "state", "graph", "layout", "overlays", "canvas", "menus", "palette", "inspector", "dock",
-         "dock-events", "dock-creds", "dock-entities", "timeline", "controls", "live")
+         "dock-events", "dock-creds", "dock-lineage", "dock-entities", "timeline", "controls", "live")
 
 
 def workspace_js():
@@ -199,6 +199,7 @@ def export_page(title, body, marked, snap=None, creds=None):
             <button data-tab="http" role="tab" hidden>HTTP &amp; Network</button>
             <button data-tab="powershell" role="tab" hidden>PowerShell &amp; Win</button>
             <button data-tab="kerberos" role="tab" hidden>Kerberos &amp; Auth</button>
+            <button data-tab="commands" role="tab" hidden>Command Evidence</button>
             <button data-tab="creds" role="tab" hidden>Credentials</button>
             <button data-tab="entities" role="tab">Entities</button>
           </div>

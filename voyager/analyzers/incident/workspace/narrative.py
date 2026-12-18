@@ -273,6 +273,22 @@ def what_happened_narrative(res, model, snap, ep=None):
             "the account was used after its password was reset."
         )
 
+    # Command evidence assessment highlights (Stage B2: surface once, distinguishing exposure/malice/malfunction)
+    cmd_asmt = ((snap or {}).get("command_evidence") or {}).get("assessment") or {}
+    cmd_hl = cmd_asmt.get("highlights") or []
+    if cmd_hl:
+        cbc = cmd_asmt.get("counts_by_category") or {}
+        parts_c = []
+        if cbc.get("unauthorized_or_suspicious"):
+            parts_c.append(f"{int(cbc['unauthorized_or_suspicious'])} suspicious/unauthorized group(s)")
+        if cbc.get("insecure_automation"):
+            parts_c.append(f"{int(cbc['insecure_automation'])} insecure automation group(s)")
+        if cbc.get("malfunction"):
+            parts_c.append(f"{int(cbc['malfunction'])} malfunctioning/failing group(s)")
+        if parts_c:
+            lim = " (parent process tree not yet reconstructed)" if cmd_asmt.get("parent_unknown_groups") else ""
+            sentences.append("Command assessment identified " + ", ".join(parts_c) + lim + ".")
+
     # (d) What is not established
     gaps = []
     if not scen_has_entry:

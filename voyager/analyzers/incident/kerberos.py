@@ -593,8 +593,13 @@ def _add_command(row, command, src, t, ref, how, host, ident=None, *, pid=None, 
     key = (ident, how) if ident is not None else (command, how, host)
     c = row["commands"].setdefault(key, {"command": command, "how": how, "host": host, "source": src, "t": t,
                                          "ref": ref, "count": 0})
+    # Carry an opaque equality key, never the stored fingerprint or a legacy masked command.
+    if ident and re.fullmatch(r"(?:r:)?[0-9a-f]{16}", ident[-1] or ""):
+        c["command_id"] = hashlib.sha256(ident[-1].encode()).hexdigest()[:16]
     c["count"] += 1
-    if pid and event_t is not None:
+    if event_t is not None:
+        if "event_t" in c and c["event_t"] != event_t:
+            c.setdefault("_attempts", [c["event_t"]]).append(event_t)
         c.update(pid=pid, event_t=min(c.get("event_t", event_t), event_t))
     if t is not None and (c["t"] is None or t < c["t"]):
         c.update(source=src, t=t, ref=ref)

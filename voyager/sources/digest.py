@@ -19,6 +19,7 @@ from urllib.parse import unquote_plus
 from voyager import families
 from voyager.analyzers.anomalies import encoded
 from voyager.sources import delivery, digest_inputs, unread
+from voyager.sources.command_summary import _command_evidence_lines
 from voyager.sources.anonymise import ValueSet, _checked_names, _found, key_ok
 from voyager.sources.shape import KEEP_CLOSE, KEEP_OPEN, keywords, normalize, pieces, segments, token
 
@@ -586,7 +587,8 @@ def _workspace_triage(ed, res, model, secrets, snap=None, base=None, seed_keys=N
         isinstance(c, dict) and str(c.get("status") or "") in ("failed", "incomplete", "skipped")
         for c in cov_map.values()
     )
-    if not creds_assess and not blast and not blind and not snap.get("gaps") and not chains.get("paths") and not ka_chk.get("total_auth_events") and not has_cov_issue:
+    has_cmd_ev = bool(((snap.get("command_evidence") or {}).get("groups")))
+    if not creds_assess and not blast and not blind and not snap.get("gaps") and not chains.get("paths") and not ka_chk.get("total_auth_events") and not has_cov_issue and not has_cmd_ev:
         return [], set(), set(), {}
 
     ref_to_secret = {}
@@ -947,6 +949,10 @@ def _workspace_triage(ed, res, model, secrets, snap=None, base=None, seed_keys=N
             )
         for kbs in (ka.get("blind_spots") or []):
             lines.append(f"- **Kerberos visibility note**: {kbs}")
+
+    cmd_ev = snap.get("command_evidence") or {}
+    if cmd_ev.get("groups"):
+        lines += _command_evidence_lines(cmd_ev)
 
     if cov_map:
         from voyager.analyzers.incident import coverage as _cov_mod

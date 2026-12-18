@@ -39,6 +39,13 @@
     const kerbCnt = kerbFindCnt || (kerbSt.kerberos_ticket_events || kerbSt.total_auth_events || 0);
     const kerbAlert = (kerbSt.findings_high || 0) > 0 || (kerbSt.rc4_tickets || 0) > 0;
 
+    const cmdEv = snap.command_evidence || {};
+    const cmdGroups = cmdEv.groups || [];
+    const cmdSt = cmdEv.stats || {};
+    const hasCmd = cmdGroups.length > 0;
+    const cmdCnt = cmdGroups.length;
+    const cmdAlert = (cmdSt.suspicious_variants || 0) > 0 || (cmdSt.exception_variants || 0) > 0;
+
     const credCnt = (S.creds || []).length;
     const clearCredCnt = (S.creds || []).filter((c) => c.verdict === "in clear" || c.verdict === "clear").length;
     const hasCreds = credCnt > 0;
@@ -62,10 +69,12 @@
     setTab("http", "HTTP & Network", httpCnt, httpCnt > 0, hasHttp);
     setTab("powershell", "PowerShell & Win", psCnt, psAlert, hasPs);
     setTab("kerberos", "Kerberos & Auth", kerbCnt, kerbAlert, hasKerb);
+    setTab("commands", "Command Evidence", cmdCnt, cmdAlert, hasCmd);
     setTab("creds", "Credentials", credCnt, clearCredCnt > 0, hasCreds);
     setTab("entities", "Entities", entCnt, false);
     if ((!hasHttp && S.activeTab === "http") || (!hasPs && S.activeTab === "powershell") ||
-        (!hasKerb && S.activeTab === "kerberos") || (!hasCreds && S.activeTab === "creds")) {
+        (!hasKerb && S.activeTab === "kerberos") || (!hasCmd && S.activeTab === "commands") ||
+        (!hasCreds && S.activeTab === "creds")) {
       switchTab("timeline");
     }
   }
@@ -79,6 +88,7 @@
     else if (S.activeTab === "http") renderHttpTab(host);
     else if (S.activeTab === "powershell") renderPowershellTab(host);
     else if (S.activeTab === "kerberos") renderKerberosTab(host);
+    else if (S.activeTab === "commands") renderCommandsTab(host);
     else if (S.activeTab === "creds") renderCredsTab(host);
     else if (S.activeTab === "entities") renderEntitiesTab(host);
   }

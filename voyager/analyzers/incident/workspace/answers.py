@@ -4,7 +4,7 @@ from voyager.analyzers.incident.workspace.episode_view import _ep_headline
 from voyager.analyzers.incident.workspace.labels import _fmt_utc_short, _short_list
 
 
-def _structured_answers(res, model, ep, account_profiles=None, cmd_ids_links=None, assessment=None):
+def _structured_answers(res, model, ep, account_profiles=None, cmd_ids_links=None, assessment=None, command_evidence=None):
     """Structured Forest-level executive answers (Compromise vs. Log Leaks, How it started, Commands, Credentials,
     Logons, Exfil, IDS): carries both the legacy plain-text summary (`text`) and scannable card fields
     (`headline`, `metrics`, `bullets`, `episodes`, `extra_episodes`) so analysts never face walls of FQDNs."""
@@ -370,5 +370,44 @@ def _structured_answers(res, model, ep, account_profiles=None, cmd_ids_links=Non
             "extra_episodes": card.get("extra_episodes") or [],
             "episodes": ep_map.get(label, []),
             "sev": sev_map.get(label, "info"),
+        })
+    cmd_asmt = ((command_evidence or {}).get("assessment") or {}) if isinstance(command_evidence, dict) else {}
+    cmd_hl = cmd_asmt.get("highlights") or []
+    if cmd_hl:
+        cbc = cmd_asmt.get("counts_by_category") or {}
+        n_susp = int(cbc.get("unauthorized_or_suspicious") or 0)
+        n_insec = int(cbc.get("insecure_automation") or 0)
+        n_malf = int(cbc.get("malfunction") or 0)
+        c_sev = "high" if n_susp else ("warn" if (n_insec or n_malf) else "info")
+        c_metrics = []
+        if n_susp:
+            c_metrics.append(f"{n_susp} suspicious/unauthorized")
+        if n_insec:
+            c_metrics.append(f"{n_insec} insecure automation")
+        if n_malf:
+            c_metrics.append(f"{n_malf} malfunction")
+        if cmd_asmt.get("corroborated_effects"):
+            c_metrics.append(f"{int(cmd_asmt['corroborated_effects'])} corroborated effect(s)")
+        c_head = " · ".join(c_metrics) if c_metrics else f"{len(cmd_hl)} command assessment highlight(s)"
+        c_bullets = [
+            {"k": f"{h.get('category_label') or h.get('category')} ({h.get('group_id')})",
+             "v": f"risk: {h.get('security_risk')} · malice: {h.get('malicious_likelihood')} · impact: {h.get('observed_impact')} — {h.get('most_plausible')}"}
+            for h in cmd_hl[:5]
+        ]
+        if cmd_asmt.get("parent_unknown_groups"):
+            c_bullets.append({
+                "k": "Evidence limit",
+                "v": f"Parent/descendant process tree unknown for {int(cmd_asmt['parent_unknown_groups'])} group(s) (Stage C).",
+            })
+        out.append({
+            "key": "command_assessment",
+            "label": "Command assessment",
+            "sev": c_sev,
+            "text": c_head,
+            "headline": c_head,
+            "metrics": c_metrics,
+            "bullets": c_bullets,
+            "episodes": [],
+            "extra_episodes": [],
         })
     return out

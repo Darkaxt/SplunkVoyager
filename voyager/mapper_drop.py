@@ -14,11 +14,12 @@ _SAMPLE_REFS = (("ent_sample", "ev"), ("co_sample", "ev"), ("kind", "ev"), ("kin
 
 def _drop_tables(con):
     """(table, key columns) for every table holding rows per run."""
-    from . import mapper_store as _ms
+    from . import mapper_store as _ms, process_linkage as _pl
     from voyager.analyzers.anomalies import TABLES as an_tables
     from voyager.analyzers.auth.store import TABLES as auth_tables
     out = []
-    for t in _ms.RUN_TABLES + tuple(an_tables) + tuple(auth_tables) + ("an_event",) + _analyzers.base.MODULE_TABLES:
+    for t in (_ms.RUN_TABLES + tuple(an_tables) + tuple(auth_tables) + ("an_event",)
+              + _analyzers.base.MODULE_TABLES + _pl.TABLES):
         info = con.execute(f"PRAGMA table_info({t})").fetchall()
         cols = [r[1] for r in info]
         if "run" not in cols:
