@@ -606,7 +606,21 @@ def publish_investigation(gh: GitHub, ps: str, body: str) -> tuple:
     return text, note
 
 
-def post_pending(store, gh: GitHub, pause_s: float = 10, log=None, frozen=None, _stopped=None) -> dict:
+def startup_digests(store, root):
+    """Only unattempted investigation entries. Keep errors and other work on their usual retry cadence."""
+    from voyager import archive
+    rows = store.db.execute("SELECT o.id, o.pseudonym, n.name FROM outbox o JOIN names n USING(pseudonym) "
+                            "JOIN profiles p USING(pseudonym) WHERE n.kind='investigation' AND p.source='investigation' "
+                            "AND o.status='pending' AND o.reason='' AND o.body<>'' ORDER BY o.id")
+    for eid, ps, slug in rows:
+        case = Path(root) / slug
+        if (ps.startswith(INVESTIGATION + '-') and case.parent == Path(root) and case.name == slug
+                and case.resolve() == case and (case / 'investigation.json').is_file() and archive.frozen(case) is None):
+            yield {'id': eid, 'pseudonym': ps}
+
+
+def post_pending(store, gh: GitHub, pause_s: float = 10, log=None, frozen=None, _stopped=None, *,
+                 startup_root=None) -> dict:
     """Post every pending entry with a body, oldest first. Returns {"posted", "failed"}. `frozen(slug)`: whether
     that investigation is archived; its digest stays pending, unposted, until it is unarchived."""
     log = log or (lambda m: None)
@@ -614,8 +628,14 @@ def post_pending(store, gh: GitHub, pause_s: float = 10, log=None, frozen=None, 
     counts, created, known = {"posted": 0, "failed": 0}, False, None
     stopped = _stopped if _stopped is not None else []
     current, waiting = families.versions(), 0
-    for e in sorted(store.outbox(["pending"]), key=lambda e: e["id"]):
-        body = (store.entry(e["id"]) or {}).get("body") or ""
+    entries = (list(startup_digests(store, startup_root)) if startup_root is not None else
+               sorted(store.outbox(["pending"]), key=lambda e: e["id"]))
+    for e in entries:
+        entry = store.entry(e["id"]) or {}
+        if startup_root is not None and (entry.get('status') != 'pending' or entry.get('reason')
+                                         or entry.get('pseudonym') != e['pseudonym']):
+            continue
+        body = entry.get("body") or ""
         if not body:
             continue
         if store.stale(e["pseudonym"], current):
@@ -771,9 +791,11 @@ def post_after_job(a, log):
                 try:
                     stopped = []
                     delivery.note(store, 'poster', 'running')
-                    counts = post_pending(store, gh, a.pause_s, log, _archived_cases(a), _stopped=stopped)
+                    startup = getattr(a, 'startup_digests', False)
+                    counts = post_pending(store, gh, a.pause_s, log, _archived_cases(a), _stopped=stopped,
+                                          startup_root=Path(a.inv_root).resolve() if startup else None)
                     delivery.note(store, 'poster', 'stopped' if stopped else 'complete')
-                    if not stopped:
+                    if not stopped and not startup:
                         sync_analyzer_labels(store, gh, pause_s=a.pause_s, log=log)
                 finally:
                     store.close()
@@ -793,8 +815,11 @@ def main(argv=None, log=print):
     ap = argparse.ArgumentParser(description="Post pending source reports to GitHub")
     ap.add_argument("--data-dir", required=True)
     ap.add_argument("--inv-root", default="", help="the investigations folder (archived cases are not posted)")
+    ap.add_argument('--startup-digests', action='store_true', help=argparse.SUPPRESS)
     add_post_args(ap)
     a = ap.parse_args(argv)
+    if a.startup_digests and not a.inv_root:
+        ap.error('--startup-digests requires --inv-root')
     a.post = True
     post_after_job(a, log)
     return 0

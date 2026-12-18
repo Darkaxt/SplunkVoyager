@@ -341,6 +341,42 @@ class PostTest(unittest.TestCase):
                             "  <details><summary>The 2 payloads</summary>", "", "- a", "", "  </details>", "",
                             "### Samples", "", "T1\tx"]) + "\n"
 
+    def test_startup_posts_only_ready_investigations_before_first_wait(self):
+        from unittest.mock import patch
+        from app.services.workbench import core, jobs, sources
+        from voyager import jobrun, secret_store
+
+        root = Path(self.tmp.name) / 'investigations'
+        settings = {'posting_enabled': False, 'source_repo': 'owner/shapes'}
+        source = self.st.pseudonym('sourcetype', 'other')
+        self.st.queue(source, 'other', 'sample', 'h', 'pending', '', {}, 'other')
+        for slug in ('held', 'failed', 'ready'):
+            (root / slug).mkdir(parents=True)
+            jobrun.write(root / slug / 'investigation.json', {'archived': {}} if slug == 'held' else {})
+            ps = self.st.pseudonym('investigation', slug)
+            self.st.queue(ps, 'investigation', self.digest_body(ps, n=1), 'h', 'pending',
+                          'network: timed out' if slug == 'failed' else '', {}, 'investigation')
+        with patch.object(core, 'INV_ROOT', root), patch.object(sources.voyager_settings, 'load', return_value=settings), \
+                patch.object(jobs, '_spawn') as spawn, patch.object(github, 'sync_analyzer_labels') as labels, \
+                patch.object(secret_store, 'get_secret', return_value=TOKEN):
+            sources.beacon_loop(lambda seconds: True)
+            spawn.assert_not_called()
+            settings['posting_enabled'] = True
+            waits = []
+            sources.beacon_loop(lambda seconds: waits.append((seconds, spawn.call_count)) or True)
+            assert waits == [(300, 1)]
+            jd, = spawn.call_args.args
+            argv = jobrun.read(jd / 'job.json')['steps'][0]['argv']
+            assert github.main(argv[argv.index('voyager.sources.github') + 1:] + ['--github-api', self.base]) == 0
+            labels.assert_not_called()
+            issue, = mock_github.STATE['issues'].values()
+            assert issue['title'] == f'Investigation {ps}'
+            assert len(self.st.outbox()) == 3
+            spawn.reset_mock()
+            with patch.object(sources, 'profiler_jobs', return_value=[]):
+                sources.beacon_loop(lambda seconds: True)
+            spawn.assert_not_called()
+
     def test_a_digest_is_published_as_files_not_comments(self):
         # owner, 2026-12-11: "why so many comments? Wouldn't it be better to publish an anonymized version of the
         # HTML report?" (#153 had 1,411 comments: each changed digest re-posted in ~50 parts)

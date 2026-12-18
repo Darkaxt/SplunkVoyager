@@ -64,7 +64,7 @@ def profiler_jobs(tail=0, kind="profiler", limit=None):
             for p in sorted(jd.glob(f"{kind}-*"), key=lambda p: p.name, reverse=True)[:limit]]
 
 
-def start_poster():
+def start_poster(*, startup=False):
     """Q4: post the outbox's pending reports now (the jobs also post after they run)."""
     post = post_args(voyager_settings.load())
     if not post:
@@ -75,6 +75,8 @@ def start_poster():
     d.mkdir(parents=True, exist_ok=True)
     argv = [PY, "-m", "voyager.sources.github", "--data-dir", str(sources_data_dir()),
             "--inv-root", str(_core.INV_ROOT), *post]
+    if startup:
+        argv.append('--startup-digests')
     jid = _jobs._new_job(d, "poster", "Post pending source reports", [{"name": "Post to GitHub", "argv": argv}],
                    lock="poster")
     _jobs._spawn(d / "jobs" / jid)
@@ -206,8 +208,25 @@ def _digest_mark(ed) -> list:
     return out
 
 
+def _startup_digests():
+    """An update can restart the app before the first beacon. Dispatch already-built reports independently."""
+    from contextlib import closing
+    from voyager.sources import github
+    from voyager.sources.store import open_sources
+    try:
+        if not post_args(voyager_settings.load()) or not (_profiler_dir() / 'sources.db').is_file():
+            return
+        with closing(open_sources(sources_data_dir())) as store:
+            if not next(github.startup_digests(store, _core.INV_ROOT.resolve()), None):
+                return
+        start_poster(startup=True)
+    except Exception as exc:  # an active poster or unavailable store must not stop the regular loop
+        logger.info('Startup digest dispatch deferred (%s)', type(exc).__name__)
+
+
 def beacon_loop(wait):
     """Keep the hourly beacon, but don't lose the digest slot to a detached job or report refresh."""
+    _startup_digests()
     delay = 300
     while not wait(delay):
         n = beacon_tick()
