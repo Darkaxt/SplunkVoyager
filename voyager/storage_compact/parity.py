@@ -135,6 +135,8 @@ def _report_parity_digest(ed: Path, errors: list | None = None, memo: dict | Non
         pulse = (lambda _msg: check(force=True)) if check else None
         plog = incident._ProgressLog(log=pulse, stage_prefix=f"{phase}: ") if phase else None
         res, model, _, _ = incident.prepare(ed, log=plog, memo=memo)
+        if plog:
+            plog.emit("Parity check: rendering the report text...", stage="Incident report: rendering HTML/MD")
         md = incident.markdown("Parity check", res, model)
         md_sha = hashlib.sha256(md.encode("utf-8")).hexdigest()
         creds_sig = [

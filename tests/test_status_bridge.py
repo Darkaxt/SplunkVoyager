@@ -302,6 +302,33 @@ def test_undated_manual_stop_and_interruption_do_not_inherit_dates_or_classes(of
     assert "Last job:" not in body and "Last failure class" not in body
 
 
+def test_running_compaction_names_its_phase_in_fixed_words(offline, monkeypatch):
+    from app.services.workbench.status import _utc
+    bridge, gh, transport, _, root = offline
+    monkeypatch.setattr(jobs, "_shown_alive", lambda *_: True)
+    jd = _record_job(root, "compact-1", kind="compact", status="running", pid=1, started="2026-12-17T14:00:00Z",
+                     steps=[{}])
+    cases = [
+        ({"stage": "network run 5/9", "done": 4, "total": 9}, "phase network runs; progress 4/9"),
+        ({"stage": "report check before pruning: Incident report: window event kinds", "done": 2571,
+          "total": 2571}, "phase report check; report step kinds; progress 2571/2571"),
+        ({"stage": "report check after round 3: Incident report: episodes"}, "phase report check; report step episodes"),
+        ({"stage": "report check after round 3: Incident report: rendering HTML/MD"},
+         "phase report check; report step render"),
+        ({"stage": "checking protected examples", "done": 3}, "phase protected examples"),
+        ({"stage": "pruning round 4", "done": 3}, "phase pruning"),
+        ({"stage": "returning freed space"}, "phase returning freed space"),
+        ({"stage": "private-alice step", "done": 1, "total": 2}, "phase other; progress 1/2"),
+    ]
+    for now, (stage, words) in enumerate(cases, 1):
+        (jd / "stage.json").write_text(json.dumps({**stage, "t": 1797501600 + now}))
+        bridge.tick(gh=gh, now=now * 4000)
+        body = transport.rows[12]["body"]
+        line = next(x for x in body.splitlines() if x.startswith("- compact: running"))
+        assert line.endswith(words + f"; stage time {_utc(1797501600 + now)}"), line
+        assert "private-" not in body and "round" not in line
+
+
 def test_early_death_after_rebuild_requeue_has_no_previous_attempt_fields(offline, monkeypatch):
     bridge, gh, transport, _, root = offline
     jd = _record_job(root, "rebuild-1", kind="rebuild", status="failed", error_class="OSError", rc=1,

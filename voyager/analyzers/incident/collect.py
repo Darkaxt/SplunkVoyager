@@ -396,6 +396,8 @@ def prepare(ed, res=None, log=None, *, auth_handoff=None, memo=None):
         ),
     )                                                                          # Z2
     from voyager.analyzers.incident import episodes
+    # named, so the finished window count is not left standing while the episodes are built
+    plog.emit("Stage 4/7: building episodes...", stage="Incident report: episodes")
     model["episodes"] = episodes.build(res, model, seeds)                      # spec R5, R6: one episode model
     plog.emit(f"Stage 4/7 done in {plog.elapsed(t4)}: {len(model['episodes']['all']):,} episodes built")
     return res, model, wins, auth_facts

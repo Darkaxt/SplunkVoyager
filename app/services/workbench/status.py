@@ -112,7 +112,7 @@ def _reason(text):
 
 _REPORT_STEPS = {
     'starting': 'starting', 'anomalies & timeline': 'timeline', 'reading auth events': 'authentication',
-    'model & credentials': 'model', 'window drivers': 'drivers', 'window event kinds': 'kinds',
+    'model & credentials': 'model', 'window drivers': 'drivers', 'window event kinds': 'kinds', 'episodes': 'episodes',
     'rendering HTML/MD': 'render', 'workspace analyzers': 'workspace', 'HTTP payloads': 'http',
     'PowerShell & Win': 'execution', 'Kerberos & Auth': 'kerberos', 'accounts & graph': 'accounts',
     'saving workspace': 'saving', 'writing workbook': 'workbook', 'done': 'publishing',
@@ -127,6 +127,28 @@ def _report_step(stage):
     if stage.startswith('Incident report: '):
         return _REPORT_STEPS.get(stage.removeprefix('Incident report: '), 'other')
     return None
+
+
+# Compaction's stages (voyager.storage_compact) in fixed words; a report check names its report step too
+_COMPACT_PHASES = (("network run ", "network runs"), ("legacy parts", "legacy parts"),
+                   ("report check ", "report check"), ("checking protected examples", "protected examples"),
+                   ("pruning round ", "pruning"), ("returning freed space", "returning freed space"),
+                   ("stopping at a safe point", "stopping"), ("recovering interrupted round", "recovering"))
+
+
+def _compact_phase(case, jid):
+    """('; phase <words>[; report step <word>]', '; stage time <utc>') of a running compaction, from one atomic
+    stage sample; ('', '') without one."""
+    sample = core._read(case / 'jobs' / jid / 'stage.json', {})
+    if not isinstance(sample, dict) or not sample.get('stage'):
+        return '', ''
+    text = str(sample['stage'])[:200]
+    phase = next((word for prefix, word in _COMPACT_PHASES if text.startswith(prefix)), 'other')
+    detail = f'; phase {phase}'
+    if phase == 'report check' and ': ' in text:
+        step = _report_step(text.split(': ', 1)[1])
+        detail += f'; report step {step}' if step else ''
+    return detail, f"; stage time {_utc(sample.get('t'))}"
 
 
 _SHEETS = {'Findings': 'findings', 'Events': 'events', 'Anomalous windows': 'windows', 'Logon events': 'logons',
@@ -284,6 +306,12 @@ class StatusBridge:
                             step = _counts(current.get("stage")) or _counts(current.get("progress"))
                             if not step and current.get("steps"):
                                 step = _counts({"done": current.get("step"), "total": len(current["steps"])})
+                            if kind == "compact" and status == "running":
+                                # after the last counted item a long final step must read differently from a
+                                # stall: the phase in fixed words, its own count only, and when the stage changed
+                                phase, stamp = _compact_phase(case, path.parent.name)
+                                detail += phase
+                                step = _counts(current.get("stage")) + stamp
                         active.append((kind, status, start, detail, step))
                 else:
                     fields = _job_fields(raw)
