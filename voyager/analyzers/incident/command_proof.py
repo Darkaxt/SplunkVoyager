@@ -201,7 +201,8 @@ def status_line(ed):
         if inside + unknown > missing:
             raise ValueError
         if missing:
-            notice = 'incomplete; dominant ' + (detail[0] if detail else 'unknown')
+            notice = ('no-launch-records' if detail and detail[0] == 'no-launch-records' else
+                      'incomplete; dominant ' + (detail[0] if detail else 'unknown'))
             if detail:
                 notice += f'\n- Command gaps: report_rev {rev}; {detail[1]}'
         if measured and targets:

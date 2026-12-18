@@ -63,6 +63,58 @@ def test_conflicting_or_metadata_ids_are_not_callers(field):
     assert not result['explicit_targets'][0]['commands']
 
 
+@pytest.mark.parametrize('field', ['ProcessId=77 SubjectProcessId=6700', 'CallerProcessId=6700 ProcessId=77',
+                                   'ClientProcessId=77 ProcessId=6700', 'ProcessId=6700 ClientProcessId=77'])
+def test_4648_caller_role_beats_other_positive_ids(field):
+    E = fixtures.ExplicitTargetCommandTest
+    src, t, host, text, ep = E.explicit(30)
+    text = text.replace('ProcessId="6700"', field)
+    events = [E.launch(10, 'caller.exe'), E.launch(10, 'other.exe', pid='77'), (src, t, host, text, ep)]
+    result = kb.analyze_kerberos(raw_events=events)
+    assert [c['command'] for c in result['explicit_targets'][0]['commands']] == ['caller.exe']
+    assert result['command_binding']['pid-role-resolved'] == 1
+
+
+def test_repeated_role_and_host_form_are_not_a_join():
+    E = fixtures.ExplicitTargetCommandTest
+    event = E.explicit(30, ProcessId='77')
+    result = kb.analyze_kerberos(raw_events=[E.launch(10, 'other.exe', host='WS01'), event])
+    row, = result['explicit_targets']
+    assert not row['commands'] and 'conflicting' in row['command_gaps'][0]['reason']
+    counts = result['command_binding']
+    assert counts['host-alternate'] == 1 and counts['host-overlap'] == 0
+    assert counts['pid-conflict'] == 1
+    head = command_proof.header(result).encode()
+    assert command_proof.reasons.read_header(head)[1][0] == 'pid-conflict'
+
+
+def test_disjoint_launch_hosts_are_reported_without_claiming_unselected_sources():
+    from app.services.workbench import summaries
+    E = fixtures.ExplicitTargetCommandTest
+    events = [E.launch(10, 'other.exe', host='other.example'), E.explicit(20), E.explicit(30, host='WS01.EXAMPLE.')]
+    result = kb.analyze_kerberos(raw_events=events)
+    counts = result['command_binding']
+    assert counts['explicit-hosts'] == 1 and counts['kept-hosts'] == 0 and counts['launch-hosts'] == 1
+    assert counts['host-overlap'] == counts['kept-overlap'] == 0 and counts['no-pulled-launch'] == 1
+    summaries.command_history({'kerberos_analysis': result})
+    assert result['command_reason'] == 'no-launch-records'
+    head = command_proof.header(result).encode()
+    assert command_proof.reasons.read_header(head)[1][0] == 'no-launch-records'
+    assert 'other.example' not in command_binding.line(head, 3, 2, 0)
+
+
+def test_no_launch_notice_survives_actual_publication(tmp_path, monkeypatch):
+    from test_topup_r4 import _stored
+    from voyager.analyzers.incident.pdf_report.analyses import _sec_kerberos_auth
+    _, ed, sp = _stored(tmp_path, monkeypatch, launch=False)
+    with closing(sqlite3.connect(ed / 'mapper.db')) as con, con:
+        con.execute("UPDATE an_win SET ver=2 WHERE analyzer='actions'")
+    incident.ANALYZER.analyze(iter(()), ed, {'entities_dir': str(ed)})
+    assert 'notice no-launch-records' in bridge() and not sp.created
+    snap = {'kerberos_analysis': kb.analyze_kerberos(ed)}
+    assert 'No process launch records for these hosts in the case.' in _sec_kerberos_auth(snap, str)[0]
+
+
 def test_naive_windows_auth_and_actions_agree_off_utc(monkeypatch):
     from datetime import datetime, timedelta, timezone
     from voyager import common
@@ -124,3 +176,5 @@ def test_legacy_replay_keeps_undated_distinct_from_verified_or_absent(tmp_path, 
     assert incident.REPORT_SCOPE[100] == {'launch_proof': True}
     assert 'pid-flat 1' in body and 'kept-starts 1' in body and 'usable-starts 1' in body
     assert 'with-command 1' in body and 'time-lost 0' in body
+    assert 'explicit-hosts 1' in body and 'kept-hosts 1' in body and 'kept-overlap 1' in body
+    assert 'no-pulled-launch 0' in body and 'host-overlap 1' in body

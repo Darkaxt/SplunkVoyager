@@ -2,7 +2,7 @@
 import re
 from collections import Counter
 
-from . import launch_coverage as lc
+from . import command_binding, launch_coverage as lc
 
 BUCKETS = ('time-lost', 'no-pid', 'no-host-launch', 'pre-window', 'rejected', 'mixed', 'other')
 _LABELS = {'no process id': 'no-pid', 'no host or time on the record': 'missing-host-or-time',
@@ -11,7 +11,8 @@ _LABELS = {'no process id': 'no-pid', 'no host or time on the record': 'missing-
            lc.READ: 'read-error', lc.LARGE: 'oversized', lc.PARSE: 'parse-error',
            'launch of another program': 'different-program', 'launch in another logon session': 'different-session',
            'launch without a command line': 'empty-command'}
-WORDS = (*_LABELS.values(), 'ambiguous', 'other')
+WORDS = (*_LABELS.values(), 'ambiguous', 'other', 'pid-conflict')
+_LABELS[command_binding.CONFLICT] = 'pid-conflict'
 REJECTED = {'ended', 'different-program', 'different-session', 'ambiguous'}
 
 
@@ -94,6 +95,8 @@ def breakdown(ka, classify=None):
 
 
 def describe(values, missing):
+    if len(values) == 5 + len(BUCKETS) + len(WORDS) - 1:  # pre-v103
+        values = (*values, 0)
     if len(values) != 5 + len(BUCKETS) + len(WORDS) or any(type(v) is not int or not 0 <= v < 2**63 for v in values):
         raise ValueError
     images, hosts, pairs, partial, measured = values[:5]
@@ -117,4 +120,7 @@ def read_header(head):
     if len(counts) != 5 or any(v >= 2**63 for v in counts) or counts[3] + counts[4] > counts[2]:
         raise ValueError
     detail = re.search(rb'<meta name="voyager-command-proof-detail" content="([0-9,]{1,1024})">', head)
-    return counts, describe(tuple(int(v) for v in detail[1].split(b',')), counts[2]) if detail else None
+    if not detail:
+        return counts, None
+    top, text = describe(tuple(int(v) for v in detail[1].split(b',')), counts[2])
+    return counts, (command_binding.notice(command_binding.read(head, counts[2], counts[1]), top), text)

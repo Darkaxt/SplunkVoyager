@@ -9,6 +9,9 @@ from .win_match import _norm_pid
 LINKS = ('linked-field', 'linked-encoded-field', 'linked-time', 'linked-combined', 'changed-pid')
 SOURCES = ('pid-flat', 'pid-xml', 'pid-classic', 'pid-subject', 'pid-alias', 'pid-conflict', 'pid-excluded',
            'pid-absent', 'pid-restored', 'kept-starts', 'usable-starts', 'with-command', 'example-starts')
+JOIN = ('pid-role-resolved', 'pid-repeat', 'pid-role-conflict', 'explicit-hosts', 'kept-hosts', 'launch-hosts',
+        'kept-overlap', 'host-overlap', 'host-alternate', 'no-pulled-launch', 'host-proof-unknown')
+CONFLICT = 'conflicting caller process IDs'
 UNDATED = 'the original pull has no verified time bounds'
 WORDS = ('host-any', 'host-form', 'numeric-pid', 'later', 'within-minute', 'within-hour', 'within-day', 'over-day',
          'no-prior', 'already-ended', 'undated-current', 'undated-old', 'undated-gap', 'missing-run', 'unknown-run',
@@ -58,21 +61,32 @@ def caller(raw, counts):
     else:
         pairs = ((m[1], next((v for v in m.group(2, 3, 4) if v is not None), '')) for m in _KV.finditer(raw)
                  if not m.start() or raw[m.start() - 1] not in '.@-')
-    ids, subject = set(), False
+    # An explicitly labelled subject/caller outranks a generic process. Client is a fallback only.
+    # Never choose between disagreeing IDs of the same role by field order or launch availability.
+    roles = {name: set() for name in allowed}
+    rendered = set()
     for name, value in pairs:
         name = name.lower().replace('_', '').replace(' ', '')
         if name in allowed:
-            ids.add(_norm_pid(value))
-            subject |= name == 'subjectprocessid'
-    restored = canonical and ids != {canonical}
+            pid = _norm_pid(value)
+            rendered.add(pid)
+            if pid:
+                roles[name].add(pid)
     if canonical:
-        ids.add(canonical)
-    ids.discard('')
+        roles[leaf].add(canonical)
+    subject = roles['subjectprocessid'] | roles['callerprocessid']
+    ids = subject or roles['processid'] or roles['clientprocessid']
     source = 'pid-xml' if xml else 'pid-flat'
-    if not canonical and subject:
-        source = 'pid-subject'
-    elif canonical and leaf != 'processid':
+    if subject:
+        source = 'pid-subject' if roles['subjectprocessid'] else 'pid-alias'
+    elif not roles['processid'] and ids:
         source = 'pid-alias'
+    if len(ids) == 1 and len(set.union(*roles.values())) > 1:
+        counts['pid-role-resolved'] += 1
+    elif len(ids) > 1:
+        counts['pid-repeat' if any(len(group) > 1 for group in roles.values()) else 'pid-role-conflict'] += 1
+    elif canonical and rendered != {canonical}:
+        counts['pid-restored'] += 1
     if not ids:
         match = re.search(r'(?im)^Process Information:[ \t]*\r?\n(?:\t[^\n]*\n)*?\t+Process ID:[ \t]*(\w+)[ \t]*\r?$', raw)
         if match and (pid := _norm_pid(match[1])):
@@ -80,26 +94,47 @@ def caller(raw, counts):
             source = 'pid-classic'
     if len(ids) != 1:
         source = 'pid-conflict' if ids else 'pid-excluded' if key else 'pid-absent'
-    elif restored:
-        counts['pid-restored'] += 1
     counts[source] += 1
-    return got, ids.pop() if len(ids) == 1 else ''
+    return got, next(iter(ids)) if len(ids) == 1 else '', source == 'pid-conflict'
 
 
 class Probe:
     def __init__(self):
-        self.counts = Counter(dict.fromkeys(WORDS + SOURCES, 0))
+        self.counts = Counter(dict.fromkeys(WORDS + SOURCES + JOIN, 0))
         self.forms = set()
         self.undated = {}
         self.failure = None
         self.host_only = Counter()
+        self.explicit, self.kept, self.recorded = set(), set(), set()
+
+    def record_host(self, host, *, explicit=False, kept=False):
+        # Records, not just joinable PIDs. Never infer upstream availability from a case's host inventory.
+        group = self.explicit if explicit else self.recorded
+        if not host or (len(group) >= 50000 and host not in group):
+            self.counts['host-proof-unknown'] = 1
+            return
+        group.add(host)
+        if kept:
+            self.kept.add(host)
 
     def finish(self, hosts):
         if hosts is not None:
             self.counts['host-any'] += sum(n for h, n in self.host_only.items() if h in hosts)
         else:
             self.counts['index-incomplete'] += sum(self.host_only.values())
-        return dict(self.counts)
+        c = self.counts
+        if hosts is None or self.failure:
+            c['host-proof-unknown'] = 1
+        # Keep positive observations even on an incomplete read, but never report absence from one.
+        c['explicit-hosts'], c['kept-hosts'], c['launch-hosts'] = map(len, (self.explicit, self.kept, self.recorded))
+        c['kept-overlap'] = len(self.explicit & self.kept)
+        c['host-overlap'] = len(self.explicit & self.recorded)
+        absent = self.explicit - self.recorded
+        forms = {(h.partition('.')[0], '.' in h) for h in self.recorded}
+        c['host-alternate'] = sum((h.partition('.')[0], '.' not in h) in forms for h in absent)
+        if not c['host-proof-unknown']:
+            c['no-pulled-launch'] = len(absent)
+        return dict(c)
 
     def linked(self, change, times, ends, starts, sess, image):
         # Attribute a recovery only where the previous key could not have linked.
@@ -180,21 +215,41 @@ def header(ka):
     probe = ka.get('command_binding')
     if not probe:
         return ''
-    values = [probe.get(k, 0) for k in WORDS + SOURCES]
+    values = [probe.get(k, 0) for k in WORDS + SOURCES + JOIN]
     if not all(type(n) is int and 0 <= n < 2**63 for n in values):
         return ''
-    return '\n<meta name="voyager-binding-v2" content="' + ','.join(map(str, values)) + '">'
+    return '\n<meta name="voyager-binding-v3" content="' + ','.join(map(str, values)) + '">'
 
 
-def line(head, rev, missing, linked):
-    match = re.search(rb'<meta name="voyager-binding-v[12]" content="([0-9,]{1,1024})">', head)
+def read(head, missing, linked):
+    match = re.search(rb'<meta name="voyager-binding-v[123]" content="([0-9,]{1,1200})">', head)
     if not match or b',,' in match[1] or match[1].strip(b',') != match[1]:
         return ''
     numbers = [int(x) for x in match[1].split(b',')]
-    words = WORDS + SOURCES if b'voyager-binding-v2' in match[0] else WORDS
+    words = WORDS + SOURCES + JOIN if b'voyager-binding-v3' in match[0] else (
+        WORDS + SOURCES if b'voyager-binding-v2' in match[0] else WORDS)
     if len(numbers) != len(words) or any(v >= 2**63 for v in numbers):
         return ''
     values = numbers[:len(WORDS)]
     if sum(values[-len(LINKS):]) > linked or max(values[:-len(LINKS)]) > missing:
         return ''
-    return f'\n- Command binding: report_rev {rev}; ' + '; '.join(f'{k} {n}' for k, n in zip(words, numbers))
+    return dict(zip(words, numbers))
+
+
+def line(head, rev, missing, linked):
+    counts = read(head, missing, linked)
+    if not counts:
+        return ''
+    if counts.get('host-proof-unknown'):
+        counts['no-pulled-launch'] = 'unknown'
+    return f'\n- Command binding: report_rev {rev}; ' + '; '.join(f'{k} {n}' for k, n in counts.items())
+
+
+def notice(counts, reason):
+    if (reason in ('unverified', 'no-match', 'no-pid', 'pid-conflict', 'no-coverage') and counts
+            and counts.get('explicit-hosts') and not counts.get('host-proof-unknown', 1)
+            and not counts.get('host-alternate', 1) and not counts.get('host-overlap', 1)
+            and not any(counts.get(k) for k in ('old-window', 'partial-window', 'undated-gap', 'undated-old'))
+            and counts.get('no-pulled-launch') == counts['explicit-hosts']):
+        return 'no-launch-records'
+    return reason

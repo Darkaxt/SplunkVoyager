@@ -258,6 +258,8 @@ def _sec_kerberos_auth(snap, scrub):
         out.append('</tbody></table>')
     if exps:
         out.append(f'<h3>Explicit Credential Destinations (Event 4648 · {len(exps)})</h3>')
+        if ka.get('command_reason') == 'no-launch-records':
+            out.append('<p>No process launch records for these hosts in the case.</p>')
         out.append('<table class="pdf-tbl"><thead><tr><th>Target Server</th><th>Process</th><th>Command</th>'
                    '<th>Subject → Target</th><th>Window (UTC)</th><th>Count</th></tr></thead><tbody>')
         for r in exps:

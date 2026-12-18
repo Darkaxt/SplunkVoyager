@@ -345,7 +345,8 @@ def command_history(snap):
     ka = snap.get("kerberos_analysis")
     if ka:
         from voyager.analyzers.incident.command_reasons import dominant
-        ka["command_reason"] = dominant(ka.get("explicit_targets") or ())
+        from voyager.analyzers.incident.command_binding import notice
+        ka["command_reason"] = notice(ka.get("command_binding"), dominant(ka.get("explicit_targets") or ()))
     return count
 
 

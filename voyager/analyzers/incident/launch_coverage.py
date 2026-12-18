@@ -3,7 +3,7 @@ import sqlite3
 from collections import defaultdict
 from pathlib import Path
 
-from .command_binding import Probe, UNDATED
+from .command_binding import CONFLICT, Probe, UNDATED
 
 
 def _rows(con, q, missing=None):
@@ -123,6 +123,8 @@ class _Coverage:
         bucket = 'other'
         if reason == 'no process id':
             bucket = 'no-pid'
+        elif reason == CONFLICT:
+            bucket = 'other'  # before the launch stream is complete, absence is not evidence
         elif t is None:
             bucket = 'time-lost'
         elif host and self.launch_hosts is not None and host not in self.launch_hosts and not times:

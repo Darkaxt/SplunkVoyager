@@ -422,7 +422,8 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       if (gap) {
         const affected = groups ? ` for ${groups.toLocaleString()} destination group${groups === 1 ? '' : 's'}` : '';
         const reason = groups == null ? rs.command_reason : last?.entities?.command_reason;
-        parts.push(`Kerberos commands: incomplete process launch history${affected}. Most common reason: ${(reason || 'history-gap').replaceAll('-', ' ')}.`);
+        if (reason === 'no-launch-records') parts.push('Kerberos commands: no process launch records for these hosts in the case.');
+        else parts.push(`Kerberos commands: incomplete process launch history${affected}. Most common reason: ${(reason || 'history-gap').replaceAll('-', ' ')}.`);
         const tl = window.Voyager?.topup?.line(rs.topup || []);   // the top-up's own state (topup.js)
         if (tl) parts.push(tl);
       } else if (groups == null && rs.report_version === 95 && !reportInfo.rebuilding) {

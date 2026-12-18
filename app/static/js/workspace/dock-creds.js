@@ -212,7 +212,8 @@
       wrap.appendChild(el("h5", { class: "dk-subhead", style: { marginTop: "12px" }, text: "Explicit Credential Destinations (Event 4648 · " + exps.length + ")" }));
       const gaps = exps.filter(r => r.launch_history_gap || r.command_gaps?.length).length;
       if (gaps) {
-        wrap.appendChild(el("p", { class: "dk-ans sev-warn", text: `Incomplete process launch history: ${gaps} of ${exps.length} destination groups affected. Most common report reason: ${(ka.command_reason || 'history-gap').replaceAll('-', ' ')}.` }));
+        wrap.appendChild(el("p", { class: "dk-ans sev-warn", text: ka.command_reason === 'no-launch-records' ?
+          'No process launch records for these hosts in the case.' : `Incomplete process launch history: ${gaps} of ${exps.length} destination groups affected. Most common report reason: ${(ka.command_reason || 'history-gap').replaceAll('-', ' ')}.` }));
       }
       // A saved snapshot from before command matching is not a negative result.
       if (exps.some(r => !r.commands?.length && !r.command_gaps?.length)) {

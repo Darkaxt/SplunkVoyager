@@ -604,10 +604,12 @@ def _kept_launches(ed, launches, cov):
     """The process launches and ends the pull kept (the actions store), into `launches` as the stored examples go:
     a launch's command was masked when it was kept, with the fingerprint of its command as read."""
     from voyager.analyzers.base import Analyzer
+    from .win_match import _norm_host
     for o in Analyzer().observations(ed, "action", analyzer="actions"):
         b = o["body"]
         if b.get("action") in ("1", "4688"):
             cov.probe.counts['kept-starts'] += 1
+            cov.probe.record_host(_norm_host((b.get('fields') or {}).get('computer') or b.get('host')), kept=True)
         if o["t"] is None:
             continue
         got = dict(b.get("fields") or {}, event_id=b.get("action") or "",
@@ -731,7 +733,9 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
     from voyager.analyzers.incident import coverage, evidence
     from voyager.analyzers.incident.win_match import _norm_host, _norm_pid
     from voyager.common import to_epoch
-    from .command_binding import caller, first_record
+    from .command_binding import CONFLICT, caller, first_record, notice
+    from .command_reasons import dominant
+    from voyager.analyzers.actions import LAUNCHES, qualified
     stats = _empty_stats()
     target_rows_by_id = []
     encryption = defaultdict(lambda: Counter())
@@ -818,6 +822,8 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
             ref = hashlib.sha1(f"{t_num}|{orig}".encode("utf-8", "replace")).digest()[:12].hex()
             if (eid in _LAUNCH_IDS or eid in _END_IDS) and eid not in EVENT_IDS and not has_hash:
                 got = _windows(raw_s)
+                if eid in LAUNCHES['windows'] and qualified(LAUNCHES['windows'][eid], got):
+                    launch_cov.probe.record_host(_norm_host(got.get("computer") or machine))
                 lau, end = _launch_of(got, machine), _end_of(got, machine)
                 if lau:
                     if t_num is not None:
@@ -963,14 +969,15 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
                     target_rows_by_id.append(x)
                 x["count"] += 1
                 # its command: on this record, else its process's launch (linked after the stream)
-                got, pid = caller(raw_s, launch_cov.probe.counts)
+                got, pid, conflict = caller(raw_s, launch_cov.probe.counts)
                 cmd = str(got.get("command_line") or "").strip()
                 h = _norm_host(got.get("computer") or machine)
+                launch_cov.probe.record_host(h, explicit=True)
                 if cmd:
                     _add_command(x, evidence.mask(cmd), src, t, ref, "same event", h,
                                  ident=("event", h, pid, _caller_session(got), _fingerprint(rkey, cmd)), pid=pid, event_t=t)
                 elif not pid or not h or t is None:
-                    reason = "no process id" if not pid else "no host or time on the record"
+                    reason = CONFLICT if conflict else "no process id" if not pid else "no host or time on the record"
                     launch_cov.unresolved(run, t, host=h, pid=pid, reason=reason)
                     _gap(x, reason)
                 else:
@@ -1219,12 +1226,13 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
         found=len(findings),
         reason="; ".join(cov_reasons),
     )
+    binding = launch_cov.probe.finish(launch_cov.launch_hosts)
     return {"stats": stats, "blind_spots": blind_spots, "findings": findings, "coverage": cov,
         "encryption_breakdown": sorted(({"code": code, "label": decode_enc_type(code)[0],
             "risk": decode_enc_type(code)[1], "tgt": counts["tgt"], "tgs": counts["tgs"],
             "total": counts["tgt"] + counts["tgs"]} for code, counts in encryption.items()),
             key=lambda x: -x["total"]),
-        "command_binding": launch_cov.probe.finish(launch_cov.launch_hosts),
+        "command_binding": binding, "command_reason": notice(binding, dominant(target_rows)),
         "command_buckets": dict(launch_cov.buckets), "account_uses": list(account_uses),
         "spn_targets": spn_rows, "explicit_targets": target_rows, "kerb_failures": failure_rows,
         "auth_packages": sorted(({"package": package, "ok": c["ok"], "fail": c["fail"],

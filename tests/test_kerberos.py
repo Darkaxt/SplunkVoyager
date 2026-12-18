@@ -833,7 +833,7 @@ class LaunchProjectionTest(unittest.TestCase):
                     status = reports.report_status(inv.name)
                 self.assertTrue(status["current"])
                 self.assertTrue(status["command_history_gap"])
-                self.assertEqual(status["command_reason"], "history-gap" if old else "no-match")
+                self.assertEqual(status["command_reason"], "history-gap" if old else "no-launch-records")
 
     def test_an_event_no_pulled_window_holds_needs_no_rebuild(self):
         """Pulling the same searches again cannot give a launch for a time no pull covered."""

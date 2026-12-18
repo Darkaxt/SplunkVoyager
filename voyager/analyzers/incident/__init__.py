@@ -73,7 +73,7 @@ __all__ = ["actions", "_AFTER_MASK", "_AKID", "_amount", "ANALYZER", "_asset", "
 
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 102                      # restore canonical caller fields in explicit credential reports
+REPORT_VERSION = 103                      # caller roles and measured launch-host overlap
 # What each bump applies to (voyager/report_scope.py): only investigations holding records it reads are written
 # again. EVERY bump adds its own entry here: "families" (the families whose records its change reads, an analyzer
 # built on them included), "network": True when it changes the network-run analysis, "unread": True when a family
@@ -114,6 +114,7 @@ REPORT_SCOPE = {
     # groups hold such a group, or a case with a password seed and linked groups or a change, is told otherwise
     101: {"scenario_keys": True},
     102: {"launch_proof": True},
+    103: {"launch_proof": True},
 }
 
 
