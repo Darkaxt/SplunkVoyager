@@ -23,7 +23,7 @@ def _cloud_obs():
             "operation": "ConsoleLogin",
             "activity": "Login",
             "outcome": "success",
-            "provider": "aws",
+            "provider": "cloud",
             "service": "signin",
             "target": "",
             "change": {},
