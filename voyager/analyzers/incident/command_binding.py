@@ -47,6 +47,45 @@ _ORIGINS = ('xml', 'kv', 'message', 'canonical')
 PAIRS = tuple(f'pid-{a}-{b}' for i, a in enumerate(_ORIGINS) for b in _ORIGINS[i:])
 
 
+_SPELLINGS = ('ProcessID', 'ProcessId', 'spaced', 'underscore', 'other')
+KV = (tuple(f'kv-{a}-{b}' for a in _SPELLINGS for b in _SPELLINGS)
+      + ('kv-subject', 'kv-caller', 'kv-client', 'kv-more', 'kv-dec-hex', 'kv-hex-dec', 'kv-dec-dec', 'kv-hex-hex',
+         'kv-thread-first', 'kv-thread-second', 'kv-image-first', 'kv-image-second', 'kv-across-target',
+         'kv-across-message', 'kv-across-subject', 'kv-across-computer', 'miss-timed', 'miss-no-time'))
+_ALL = WORDS + SOURCES + JOIN + PAIRS + KV
+
+
+def _kv_shape(name):
+    if name in ('ProcessID', 'ProcessId'):
+        return name
+    return 'spaced' if ' ' in name else 'underscore' if '_' in name else 'other'
+
+
+def _kv_proof(raw, seen, roles, counts):
+    # First two distinct numeric IDs in input order per role, never chosen for matching.
+    found = set()
+    for role, values in seen.items():
+        if len(values) < 2:
+            continue
+        if len(roles[role]) > 2:
+            found.add('kv-more')
+        a, b = values.values()
+        if role == 'processid':
+            found.add(f'kv-{a[0]}-{b[0]}')
+        else:
+            found.add('kv-' + role.removesuffix('processid'))
+        found.add(f'kv-{a[1]}-{b[1]}')
+        for pos, entry in (('first', a), ('second', b)):
+            for key, word in (('Thread_?ID', 'thread'), ('Process_?Name', 'image')):
+                if re.compile(r'[\s,;]+' + key + r'\s*=', re.I).match(raw, entry[3]):
+                    found.add(f'kv-{word}-{pos}')
+        for key, word in (('TargetServerName', 'target'), ('Message', 'message'),
+                          ('SubjectUserName|SubjectLogonId', 'subject'), ('Computer|ComputerName', 'computer')):
+            if re.compile(r'\b(?:' + key + r')\s*=', re.I).search(raw, a[3], b[2]):
+                found.add('kv-across-' + word)
+    counts.update(found)
+
+
 def _repeat_pairs(raw, roles, leaf, extra, xml, counts):
     """One count per disagreeing source pair per event, never one per spelling or occurrence.
     Only diagnose IDs already involved in a repeated role; a message cannot introduce a new candidate."""
@@ -83,21 +122,28 @@ def caller(raw, counts):
     # The family selects one field. Keep the v100 subject/section support and reject competing numeric IDs.
     xml = re.search(r'<(?:Data\s|EventID\b)', raw, re.I)
     if xml:
-        pairs = ((m[1], m[2]) for m in _XML.finditer(raw) if m[1])
+        pairs = ((m, m[2]) for m in _XML.finditer(raw) if m[1])
     else:
-        pairs = ((m[1], next((v for v in m.group(2, 3, 4) if v is not None), '')) for m in _KV.finditer(raw)
+        pairs = ((m, next((v for v in m.group(2, 3, 4) if v is not None), '')) for m in _KV.finditer(raw)
                  if not m.start() or raw[m.start() - 1] not in '.@-')
     # An explicitly labelled subject/caller outranks a generic process. Client is a fallback only.
     # Never choose between disagreeing IDs of the same role by field order or launch availability.
     roles = {name: set() for name in allowed}
     rendered = set()
-    for name, value in pairs:
-        name = name.lower().replace('_', '').replace(' ', '')
+    seen = {}
+    for match, value in pairs:
+        name = match[1].lower().replace('_', '').replace(' ', '')
         if name in allowed:
             pid = _norm_pid(value)
             rendered.add(pid)
             if pid:
                 roles[name].add(pid)
+                if not xml and len(roles[name]) <= 2:
+                    seen.setdefault(name, {}).setdefault(pid, (_kv_shape(match[1]),
+                                                               'hex' if value.lower().startswith('0x') else 'dec',
+                                                               match.start(), match.end()))
+    if any(len(values) > 1 for values in seen.values()):
+        _kv_proof(raw, seen, roles, counts)
     extra = canonical if canonical and canonical not in roles[leaf] else ''
     if canonical:
         roles[leaf].add(canonical)
@@ -129,7 +175,7 @@ def caller(raw, counts):
 
 class Probe:
     def __init__(self):
-        self.counts = Counter(dict.fromkeys(WORDS + SOURCES + JOIN + PAIRS, 0))
+        self.counts = Counter(dict.fromkeys(_ALL, 0))
         self.forms = set()
         self.undated = {}
         self.failure = None
@@ -211,6 +257,7 @@ class Probe:
             c['old-window'] += 1
         elif reason and any(part in (lc.REPLAY, lc.READ, lc.PARSE, lc.LARGE) for part in reason.split('; ')):
             c['partial-window'] += 1
+        c['miss-no-time' if t is None else 'miss-timed'] += 1
         if not pid or t is None:
             if host and (host in self.host_only or len(self.host_only) < 50000):
                 self.host_only[host] += 1
@@ -244,14 +291,14 @@ def header(ka):
     probe = ka.get('command_binding')
     if not probe:
         return ''
-    values = [probe.get(k, 0) for k in WORDS + SOURCES + JOIN + PAIRS]
+    values = [probe.get(k, 0) for k in _ALL]
     if not all(type(n) is int and 0 <= n < 2**63 for n in values):
         return ''
-    return '\n<meta name="voyager-binding-v4" content="' + ','.join(map(str, values)) + '">'
+    return '\n<meta name="voyager-binding-v5" content="' + ','.join(map(str, values)) + '">'
 
 
 def read(head, missing, linked):
-    match = re.search(rb'<meta name="voyager-binding-v[1234]" content="([0-9,]{1,1400})">', head)
+    match = re.search(rb'<meta name="voyager-binding-v[12345]" content="([0-9,]{1,2400})">', head)
     if not match or b',,' in match[1] or match[1].strip(b',') != match[1]:
         return ''
     numbers = [int(x) for x in match[1].split(b',')]
@@ -259,6 +306,8 @@ def read(head, missing, linked):
         WORDS + SOURCES if b'voyager-binding-v2' in match[0] else WORDS)
     if b'voyager-binding-v4' in match[0]:
         words = WORDS + SOURCES + JOIN + PAIRS
+    if b'voyager-binding-v5' in match[0]:
+        words = _ALL
     if len(numbers) != len(words) or any(v >= 2**63 for v in numbers):
         return ''
     values = numbers[:len(WORDS)]
@@ -273,6 +322,7 @@ def line(head, rev, missing, linked):
         return ''
     if counts.get('host-proof-unknown'):
         counts['no-pulled-launch'] = 'unknown'
+    counts = {k: v for k, v in counts.items() if v or not k.startswith('kv-')}
     return f'\n- Command binding: report_rev {rev}; ' + '; '.join(f'{k} {n}' for k, n in counts.items())
 
 

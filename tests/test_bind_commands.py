@@ -127,6 +127,23 @@ def test_repeat_provenance_counts_events_not_numeric_spellings_or_aliases():
     assert set(command_binding.read(legacy.encode(), 0, 0)) == set(old)
 
 
+def test_conflicting_kv_positions_and_event_clocks_survive_publication():
+    prefix = 'EventCode=4648 Computer=ws.example '
+    raw = prefix + 'ProcessID=921 ThreadID=11 TargetServerName=app.example ProcessId=0x29 ProcessName=example.exe'
+    encoded = 'base64:' + base64.b64encode(raw.encode()).decode()
+    same = prefix + 'TargetServerName=app.example ProcessId=881 ProcessId=881 ProcessId=882'
+    ka = kb.analyze_kerberos(raw_events=[('corp', 30, '', encoded, ''), ('corp', None, '', same, '')])
+    assert not ka['explicit_targets'][0]['commands']
+    line = command_binding.line(command_proof.header(ka).encode(), 5, 2, 0)
+    for word in ('kv-ProcessID-ProcessId', 'kv-ProcessId-ProcessId', 'kv-thread-first', 'kv-image-second',
+                 'kv-across-target', 'kv-dec-hex', 'miss-timed', 'miss-no-time'):
+        assert word + ' 1;' in line + ';'
+    assert '921' not in line and 'example.exe' not in line and 'ws.example' not in line
+    old = command_binding.WORDS + command_binding.SOURCES + command_binding.JOIN + command_binding.PAIRS
+    legacy = '<meta name="voyager-binding-v4" content="' + ','.join('0' for _ in old) + '">'
+    assert set(command_binding.read(legacy.encode(), 0, 0)) == set(old)
+
+
 def test_disjoint_launch_hosts_are_reported_without_claiming_unselected_sources():
     from app.services.workbench import summaries
     E = fixtures.ExplicitTargetCommandTest
@@ -208,6 +225,7 @@ def test_legacy_replay_keeps_undated_distinct_from_verified_or_absent(tmp_path, 
     jid = reports.queue_topup(d)
     assert jid and _run_topup(d, jid) == 0
     body = bridge()
+    assert 'miss-timed 1' in body and 'miss-no-time 0' in body
     assert 'undated-current 1' in body and 'no-prior 1' in body and 'host-any 1' in body
     assert 'numeric-pid 0' in body and run not in body and 'example.exe' not in body
     with closing(sqlite3.connect(ed / 'mapper.db')) as con:
