@@ -694,6 +694,27 @@ class TickTest(unittest.TestCase):
         self.finish()
         assert self.wb.digest_tick() == 0
 
+    def test_running_poster_misses_new_digest_then_idle_catchup_uses_same_entry(self):
+        from unittest.mock import patch
+        self.vs.save({'posting_enabled': True, 'source_repo': 'owner/shapes'})
+        deferred = set()
+        with patch.object(self.wb.sources, 'start_poster', side_effect=RuntimeError('already posting')):
+            assert self.wb.digest_tick(deferred=deferred) == 1
+        entry, = self.outbox()
+        assert deferred == {'case-a'}
+        again = set()
+        with patch.object(digest, 'build', side_effect=AssertionError('duplicate build')):
+            assert self.wb.digest_tick(only=deferred, deferred=again) == 0
+        assert self.started == [1] and not again and self.outbox() == [entry]
+        self.finish()
+        assert not self.wb.digest_tick() and self.started == [1]
+
+    def test_no_body_is_not_a_successful_digest_identity(self):
+        from unittest.mock import patch
+        with patch.object(digest, 'build', return_value=None):
+            assert not self.wb.digest_tick()
+        assert self.wb.digest_tick() == 1
+
     def test_poster_started_only_while_posting_is_on(self):
         self.vs.save({"posting_enabled": False, "source_repo": "owner/shapes"})
         self.wb.digest_tick()

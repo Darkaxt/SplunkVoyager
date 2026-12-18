@@ -388,6 +388,25 @@ def test_cache_does_not_retain_completed_job_arguments(offline):
     assert "private-large-argument" not in repr(bridge._records)
 
 
+def test_bridge_separates_digest_build_and_this_cases_outbox_without_text(offline):
+    from contextlib import closing
+    bridge, gh, transport, _, root = offline
+    case = root / 'case-a'
+    case.mkdir(parents=True)
+    (case / 'investigation.json').write_text('{}')
+    with closing(open_sources(root.parent)) as store:
+        ps = store.pseudonym('investigation', case.name)
+        store.queue(ps, 'investigation', 'private-body', 'hash', 'pending',
+                    'GitHub refused the request: private-message', {'versions': {'report': 7}}, 'investigation')
+        store.set_meta('delivery:' + ps, 'build-error')
+        store.queue('st-other', 'other', 'private-other', 'hash', 'pending', 'network: timed out', {}, 'other')
+    bridge.tick(gh=gh, now=100)
+    body = transport.rows[12]['body']
+    assert '- Digest: build-error; outbox pending; reason rejected' in body
+    assert 'private-' not in body and 'timed-out' not in body
+    assert 'Outbox: investigations 1; other 1 pending' in body and 'builder version 7' in body
+
+
 def test_bridge_reports_current_actions_unread_without_an_attempt_or_extra_posts(offline):
     import sqlite3
     from contextlib import closing

@@ -410,6 +410,8 @@ class StatusBridge:
         # The store's installation-specific pseudonym key distinguishes different installs in the same repository.
         marker = store.pseudonym("status", "installation")
         lines = [f"<!-- splunktego:{marker} -->", f"# {TITLE}", update_line, self._storage]
+        from voyager.sources import delivery
+        lines.append(delivery.pending(store))
         named = sorted((store.pseudonym("investigation", slug), fields) for slug, fields in cases.items())
         for ps, (state, active, last, failure, undated, case) in named:
             lines.append(f"\n## {ps}: {state}")
@@ -418,6 +420,7 @@ class StatusBridge:
             if last:
                 end = last[0].isoformat().replace("+00:00", "Z")
                 lines.append(f"- Last job: {last[2]}; end {end}")
+            lines.append(delivery.line(store, ps))
             lines.extend(_topup_lines(case))
             if state in ('active', 'waiting') and archive.frozen(case) is None:
                 lines.append(unread.line(case / 'entities'))

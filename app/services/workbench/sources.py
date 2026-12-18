@@ -235,10 +235,11 @@ def digest_tick(log=None, *, only=None, deferred=None):
     stamp is unchanged. The builder commit is provenance, not a reason to run again. Starts the poster when it
     queued something while posting is on. Returns how many entries it queued or refreshed. Never raises."""
     from voyager import archive, storage_compact
-    from voyager.sources import digest
+    import sqlite3
+    from voyager.sources import delivery, digest
     from voyager.sources.store import open_sources
     log = log or logger.info
-    queued = 0
+    queued, launch = 0, {}
     try:
         if not _core.INV_ROOT.is_dir():
             return 0
@@ -248,51 +249,81 @@ def digest_tick(log=None, *, only=None, deferred=None):
                 d = ed.parent
                 if only is not None and d.name not in only:
                     continue
+                ps = st.pseudonym('investigation', d.name)
                 if archive.frozen(d) is not None:          # archived: nothing is published for it
+                    delivery.note(st, ps, 'archived')
                     continue
                 try:
                     with rebuild.result_access(d, "publishing an investigation digest"):
                         if _jobs._entities_busy(d) or storage_compact.is_compaction_locked(d):
+                            delivery.note(st, ps, 'busy')
                             if deferred is not None:
                                 deferred.add(d.name)
                             continue
                         if not (ed / "mapper.db").is_file():
+                            delivery.note(st, ps, 'no-store')
                             continue
                         key = f"digest:{d.name}"
                         try:
                             want = {"mark": _digest_mark(ed), "versions": digest.versions(),
                                     "report": digest.stored_report(ed)}
                             if json.loads(st.get_meta(key) or "null") == want:
+                                if delivery.waiting(st, ps):
+                                    launch[d.name] = ps
+                                else:
+                                    delivery.note(st, ps, 'unchanged')
                                 continue
-                            ps = st.pseudonym("investigation", d.name)
+                            delivery.note(st, ps, 'building')
                             body = digest.build(ed, st.pseudonym, ps, want["report"])
                             if digest.stored_report(ed) != want["report"]:
+                                delivery.note(st, ps, 'changed')
                                 if deferred is not None:
                                     deferred.add(d.name)
                                 continue  # observe the new generation together
                         except Exception as e:                     # noqa: BLE001 - one investigation never stops the rest
+                            delivery.note(st, ps, 'build-db' if isinstance(e, sqlite3.Error) else
+                                          'build-io' if isinstance(e, OSError) else
+                                          'build-memory' if isinstance(e, MemoryError) else 'build-error')
                             log(f"Digest of an investigation not made ({type(e).__name__})")
                             continue
-                        if body:
-                            h = hashlib.sha256(body.encode("utf-8"))
-                            # Generation and file identity participate only in local deduplication.
-                            h.update(json.dumps(want["report"], sort_keys=True).encode("utf-8"))
-                            if st.queue(ps, "investigation", body, h.hexdigest(), "pending", "", {"versions": want["versions"]},
-                                        "investigation") is not None:
-                                queued += 1
+                        if not body:
+                            delivery.note(st, ps, 'no-body')
+                            continue  # no body is not a processed generation
+                        h = hashlib.sha256(body.encode("utf-8"))
+                        # Generation and file identity participate only in local deduplication.
+                        h.update(json.dumps(want["report"], sort_keys=True).encode("utf-8"))
+                        if st.queue(ps, "investigation", body, h.hexdigest(), "pending", "", {"versions": want["versions"]},
+                                    "investigation") is not None:
+                            queued += 1
+                            launch[d.name] = ps
+                            delivery.note(st, ps, 'queued')
+                        else:
+                            delivery.note(st, ps, 'duplicate')
                         want["mark"] = _digest_mark(ed)            # as the build left it (opening the store may touch it)
                         st.set_meta(key, json.dumps(want))
                 except rebuild.ResultsBusy:
+                    delivery.note(st, ps, 'busy')
                     if deferred is not None:
                         deferred.add(d.name)
-                    continue
+                except (sqlite3.Error, OSError, ValueError, TypeError) as e:
+                    st.db.rollback()
+                    delivery.note(st, ps, 'queue-error')
+                    log(f"Digest queue failed ({type(e).__name__})")
+            if launch and post_args(voyager_settings.load()):
+                try:
+                    start_poster()
+                except RuntimeError:
+                    # The other poster may already have taken its snapshot. Recheck the
+                    # same entries at catch-up, without rebuilding or requeueing their bodies.
+                    for ps in launch.values():
+                        delivery.note(st, ps, 'poster-busy')
+                    if deferred is not None:
+                        deferred.update(launch)
+                else:
+                    for ps in launch.values():
+                        delivery.note(st, ps, 'starting')
         finally:
             st.close()
-        if queued and post_args(voyager_settings.load()):
-            try:
-                start_poster()
-            except RuntimeError:                           # a poster is running: it or the next run sends it
-                pass
     except Exception as e:                                 # noqa: BLE001 - the category only, never the text
         log(f"Investigation digests not made ({type(e).__name__})")
     return queued

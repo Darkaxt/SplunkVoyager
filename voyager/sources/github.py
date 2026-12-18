@@ -688,6 +688,9 @@ def post_pending(store, gh: GitHub, pause_s: float = 10, log=None, frozen=None, 
             else:
                 set_family_label(store, gh, ps, number, log, _stopped=stopped)
             if store.mark_posted(e["id"], body, number):
+                if inv:
+                    from voyager.sources import delivery
+                    delivery.note(store, 'sent:' + ps, 'notice' if unavailable else 'report')
                 counts["posted"] += 1
                 log(f"{ps}: report unavailable notice posted to issue #{number}" if unavailable
                     else f"{ps}: posted to issue #{number}")
@@ -744,15 +747,18 @@ def post_after_job(a, log):
     """Post the outbox when `--post` is given. Never raises: a failed post must not fail the job."""
     if not a.post:
         return None
+    from voyager.sources import delivery
     try:
         from voyager import jobrun
         from voyager import secret_store
         from voyager.sources.store import open_sources
         if not a.repo:
+            delivery.poster(a.data_dir, 'no-repo')
             log("posting is on but no repository is set: entries stay pending")
             return None
         token = secret_store.get_secret(a.data_dir, "github_token")
         if not token:
+            delivery.poster(a.data_dir, 'no-token')
             log("posting is on but no GitHub token is saved: entries stay pending")
             return None
         pw = secret_store.get_secret(a.data_dir, "proxy_password") or ""
@@ -764,17 +770,21 @@ def post_after_job(a, log):
                 store = open_sources(a.data_dir)
                 try:
                     stopped = []
+                    delivery.note(store, 'poster', 'running')
                     counts = post_pending(store, gh, a.pause_s, log, _archived_cases(a), _stopped=stopped)
+                    delivery.note(store, 'poster', 'stopped' if stopped else 'complete')
                     if not stopped:
                         sync_analyzer_labels(store, gh, pause_s=a.pause_s, log=log)
                 finally:
                     store.close()
         except TimeoutError:
+            delivery.poster(a.data_dir, 'locked')
             log("another job is posting: entries stay pending for the next run")
             return None
         log(f"GitHub: posted {counts['posted']}, not posted {counts['failed']}")
         return counts
     except Exception as e:                                 # noqa: BLE001 - the category only, never the text
+        delivery.poster(a.data_dir, 'error')
         log(f"posting skipped ({type(e).__name__}); entries stay pending")
         return None
 
