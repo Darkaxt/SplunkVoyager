@@ -93,6 +93,7 @@ def _compact_kind_ex(con: sqlite3.Connection, tables: set[str], anom_hours: set[
             if undo is not None:
                 undo.rows("kind_ex", [row])
             con.execute("DELETE FROM kind_ex WHERE run = ? AND tag = ? AND sig = ? AND hr = ?", key)
+            st["freed"] = st.get("freed", 0) + common.kind_ex_bytes(row)
             if row[ev_i] is not None:
                 con.execute(f"INSERT OR IGNORE INTO {CAND_TABLE} VALUES (?)", (row[ev_i],))
             st.setdefault("touched_groups", set()).add((run, tag, sig))
@@ -128,6 +129,7 @@ def _drop_orphans(con: sqlite3.Connection, tables: set[str], undo, room, st: dic
             if undo is not None:
                 undo.rows("sample_ev", [row])
             con.execute("DELETE FROM sample_ev WHERE id = ?", (r[0],))
+            st["freed"] = st.get("freed", 0) + common.sample_ev_bytes(row[raw_i])
             st["orph_deleted"] = st.get("orph_deleted", 0) + 1
         con.execute(f"DELETE FROM {CAND_TABLE} WHERE ev = ?", (r[0],))
 
@@ -421,6 +423,7 @@ def _prune_rounds(con: sqlite3.Connection, ed: Path, db_id: str, undo_path: Path
                 rows_base = parity._pruned_counts(con, tables)
             state = {"cand_made": state.get("cand_made")}      # plan again from what is there now
         state["touched_groups"], state["touched_blocks"] = set(), set()
+        state["freed"] = 0
         progress.stage(f"pruning round {rnd + 1}", done=rnd)
         if isinstance(pre_swap_check, locking.JobCheck):
             jobrun.write(ed / UNDO_JOB, {"job": pre_swap_check.jd.name})
@@ -452,6 +455,13 @@ def _prune_rounds(con: sqlite3.Connection, ed: Path, db_id: str, undo_path: Path
                 if state.get("kind_done") and state.get("orph_done"):
                     ad = _compact_auth_blocks(con, tables, anom_hours, undo=undo, room=room, state=state)
                 finished = bool(state.get("kind_done") and state.get("orph_done") and state.get("auth_done"))
+                # the removable-bytes counter: what this round deleted comes off; once every removable row is gone
+                # what remains is zero (the examples kept now are protected ones, never counted again)
+                rows_done = bool(state.get("kind_done") and state.get("orph_done"))
+                cur = common.read_removable(con)
+                if rows_done or cur is not None:
+                    left = 0 if rows_done else max(0, cur - int(state.get("freed") or 0))
+                    recovery._set_meta_with_undo(con, undo, common.REMOVABLE_KEY, str(left))
                 round_id = undo.con.execute("SELECT v FROM u_meta_info WHERE k = 'round'").fetchone()[0]
                 recovery._set_meta_with_undo(con, undo, "compact_round", round_id)
                 recovery._set_meta_with_undo(con, undo, "compacted_at", str(time.time()))

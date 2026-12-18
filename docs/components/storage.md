@@ -101,3 +101,18 @@ patch the package only for names the workbench calls through it (`inspect_invest
 - An older entity database hands freed pages back to the disk only by a one-time rewrite that needs free space
   for twice its live data plus the reserve (a copy and its journal). That is separate from the bounded pruning
   rounds. Without the room, the space stays reusable inside the database.
+
+## Removable-bytes counter (automatic trigger)
+
+- `mapper_meta.removable_bytes` holds the bytes of rows that compaction would delete. It is kept at write time,
+  in the window's own transaction: each new hourly example past `MAX_KIND_EX_PER_SIG` in its (run, tag, sig)
+  group adds its kind_ex row, plus the event it alone stored. Sizes use pruning's own measures (`kind_ex_bytes`,
+  `sample_ev_bytes`). An example whose event is relevant is always kept and never counted. Examples kept for
+  anomalous hours are counted (anomalies are known only later), and compaction's reset takes them off again.
+- Each pruning round, undoably, subtracts what it deleted. Once the kind_ex and orphan passes are done, it sets the
+  counter to 0: what is left is protected. A new store starts at 0. A store from before the counter has no key
+  (unknown) until its first compaction.
+- The idle trigger reads free pages and the counter in one read transaction (no scan) and compares their sum with
+  the same threshold (1% of the store, 64 to 1024 MiB). An unknown or unreadable counter is never zero: free pages
+  alone must then reach the threshold. A trigger reached by removable rows alone needs only a pruning round's
+  bounded room, never the rewrite room. Auth raw-text stripping is an in-place rewrite and isn't counted.

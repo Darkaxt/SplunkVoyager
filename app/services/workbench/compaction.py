@@ -405,7 +405,10 @@ def _compact_job(p, stop_event, log, *, recovery_only=False):
 
 
 def _idle_estimate(p):
-    """Only already free SQLite pages count. Row pruning requires the manual proof, not an idle scan."""
+    """Free SQLite pages plus the rows compaction would delete (the removable-bytes counter the writer keeps), both
+    read in one read transaction, never by a scan. An unknown counter is never taken as zero: free pages alone must
+    then reach the threshold. Pruning rows needs only a round's bounded space; returning free pages of an older
+    store needs room for its rewrite."""
     from voyager import storage_compact as sc
     ed = p / "entities"
     db = ed / "mapper.db"
@@ -420,19 +423,26 @@ def _idle_estimate(p):
             con.execute("BEGIN")
             page, pages, unused, mode = (int(con.execute(f"PRAGMA {key}").fetchone()[0])
                                          for key in ("page_size", "page_count", "freelist_count", "auto_vacuum"))
+            removable = sc.common.read_removable(con)
         if page <= 0 or not 0 <= unused < pages:
             return skip("reclaimable space unknown")
         total, reclaim = pages * page, unused * page
         mib = 2**20
         threshold = max(64, min(1024, (total + 100 * mib - 1) // (100 * mib)))
-        if reclaim < threshold * mib:
+        if removable is None and reclaim < threshold * mib:
+            return skip(f"under {threshold} MiB of free pages and the removable rows unknown")
+        rows = removable or 0
+        if reclaim + rows < threshold * mib:
             return skip(f"under {threshold} MiB reclaimable")
         free = shutil.disk_usage(ed).free
-        if free < sc.FREE_RESERVE + sc.ROUND_MIN or (mode == 0 and free < 2 * (total - reclaim) + sc.FREE_RESERVE):
-            return skip("not enough disk space to return free pages")
-        if mode not in (0, 2):
-            return skip("free pages can only be reused")
-        return {"needs_compaction": True, "total_bytes": total, "reclaimable_bytes_est": reclaim}
+        if free < sc.FREE_RESERVE + sc.ROUND_MIN:
+            return skip("not enough disk space for a pruning round")
+        if rows < threshold * mib:       # the free pages are needed to reach the threshold: they must go back
+            if mode == 0 and free < 2 * (total - reclaim) + sc.FREE_RESERVE:
+                return skip("not enough disk space to return free pages")
+            if mode not in (0, 2):
+                return skip("free pages can only be reused")
+        return {"needs_compaction": True, "total_bytes": total, "reclaimable_bytes_est": reclaim + rows}
     except (sqlite3.Error, OSError, TypeError, ValueError):
         return skip("reclaimable space unknown")
 

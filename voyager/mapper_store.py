@@ -322,6 +322,7 @@ class _Sink(WindowSink):
         super().__init__(path(cdir), run_of(cdir, folder))
         self.con.execute("PRAGMA cache_size = -32768")     # 32 MB of pages at most: the dedupe lookups stay in memory
         self.con.executescript(SCHEMA)
+        self._init_removable()
         self.analyzers = self._opened()
         failed = self._failed_before()
         self.dead = [a for a in self.analyzers if a.name in failed]      # a resumed pull a module failed in: it
@@ -330,6 +331,13 @@ class _Sink(WindowSink):
 
     def _opened(self):
         return _open_analyzers(self.con)
+
+    def _init_removable(self):
+        """A new store counts its removable bytes from zero; one with examples from before the counter has none
+        (unknown) until a compaction sets what remains."""
+        from voyager.storage_compact import common as scc
+        if not self.con.execute("SELECT 1 FROM kind_ex LIMIT 1").fetchone():
+            self.con.execute("INSERT OR IGNORE INTO mapper_meta (key, value) VALUES (?, '0')", (scc.REMOVABLE_KEY,))
 
     def _failed_before(self):
         """The modules this pull already failed in (an_cov 'failed', committed before a stop): a resumed pull keeps
@@ -521,6 +529,7 @@ class RawSink(_Sink):
         self.dir_stats = {}
         self.ent_kind_bin = Counter()
         self.kind, self.kex = {}, {}
+        self.kex_n = {}                  # (tag, sig) -> this run's kind_ex rows, read once per window
         self.cov = Counter()
         self._each("begin", self.con, self.run)
 
@@ -726,10 +735,29 @@ class RawSink(_Sink):
                     cl.append(h)
                     self.texts[h] = (t, raw)
 
-    def _ev(self, h):
+    def _ev(self, h, made=None):
+        """The stored event's id; made (a list) gets whether this call stored it."""
         t, raw = self.texts[h]
-        self.con.execute("INSERT OR IGNORE INTO sample_ev (h, t, raw) VALUES (?,?,?)", (h, t, raw))
+        new = self.con.execute("INSERT OR IGNORE INTO sample_ev (h, t, raw) VALUES (?,?,?)", (h, t, raw)).rowcount == 1
+        if made is not None:
+            made.append(new)
         return self.con.execute("SELECT id FROM sample_ev WHERE h = ?", (h,)).fetchone()[0]
+
+    def _removable_example(self, con, run, tg, sig, hr, ev, h, made):
+        """Bytes a new hourly example adds to what compaction would delete: one past MAX_KIND_EX_PER_SIG in its
+        group, with the event it alone stored; an example with a relevant event is always kept (0)."""
+        from voyager.storage_compact import common as scc, protect
+        n = self.kex_n.get((tg, sig))
+        if n is None:                    # one indexed count of the group, then kept for the window
+            n = con.execute("SELECT count(*) FROM kind_ex WHERE run = ? AND tag = ? AND sig = ?",
+                            (run, tg, sig)).fetchone()[0]
+        else:
+            n += 1
+        self.kex_n[(tg, sig)] = n
+        raw = self.texts[h][1]
+        if n <= scc.MAX_KIND_EX_PER_SIG or protect.is_relevant_raw(raw or ""):
+            return 0
+        return scc.kind_ex_bytes((run, tg, sig, hr, ev)) + (scc.sample_ev_bytes(raw) if made else 0)
 
     # ------------------------------------------------------------------ authentication
     # ------------------------------------------------------------------ commit
@@ -804,11 +832,19 @@ class RawSink(_Sink):
                             (n, tmin, tmax, ev, run, tg, sig))
             con.executemany("INSERT INTO kind_bin VALUES (?,?,?,?,?) ON CONFLICT (run, tag, sig, b) "
                             "DO UPDATE SET n = n + excluded.n", [(run, tg, sig, b, x) for b, x in bins.items()])
+        removable = 0
         for (tg, sig, hr), (t, h) in self.kex.items():
             old = con.execute("SELECT e.t FROM kind_ex x JOIN sample_ev e ON e.id = x.ev WHERE x.run = ? AND x.tag = ? "
                               "AND x.sig = ? AND x.hr = ?", (run, tg, sig, hr)).fetchone()
             if old is None or t < old[0]:
-                con.execute("INSERT OR REPLACE INTO kind_ex VALUES (?,?,?,?,?)", (run, tg, sig, hr, self._ev(h)))
+                made = []
+                ev = self._ev(h, made)
+                con.execute("INSERT OR REPLACE INTO kind_ex VALUES (?,?,?,?,?)", (run, tg, sig, hr, ev))
+                if old is None:
+                    removable += self._removable_example(con, run, tg, sig, hr, ev, h, made[0])
+        if removable:
+            from voyager.storage_compact import common as scc
+            scc.add_removable(con, removable)
         if self.record_parsers:
             self._record_parsers(con, run, w)
         if self.cov or self.typed or self.dead:
