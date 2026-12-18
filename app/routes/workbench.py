@@ -742,6 +742,8 @@ def api_analyzers(slug):
 @_case_results
 def api_workspace(slug):
     """Spec R8: the investigation workspace's one store (episodes, links, entities, series, baseline marks)."""
+    import sqlite3
+    from app.services.workbench import problems
     from voyager.analyzers.incident import workspace
     try:
         d = wb.core.inv_dir(slug)
@@ -756,19 +758,57 @@ def api_workspace(slug):
     try:
         snap = workspace.read(d / "entities")
     except (FileNotFoundError, ValueError):
-        abort(404)
+        problems.record(d, "workspace", "failed", "corrupt", "read")
+        return _err("workspace snapshot could not be read", 500)
+    except sqlite3.OperationalError:
+        problems.record(d, "workspace", "failed", "locked", "read")
+        return _err("workspace store is busy; retry shortly", 503)
+    except sqlite3.DatabaseError:
+        problems.record(d, "workspace", "failed", "corrupt", "read")
+        return _err("workspace store could not be read", 500)
+    except Exception:  # noqa: BLE001 - return JSON error and record fixed reason
+        problems.record(d, "workspace", "failed", "error", "read")
+        return _err("workspace load failed", 500)
     if snap is None:
         return jsonify({"status": "error", "message": "no analysis of this investigation yet",
                         "jobs_running": wb.jobs_running(slug)}), 404
-    wb.summaries.command_history(snap)
-    snap["jobs_running"] = wb.jobs_running(slug)        # the workspace polls while jobs expand it
-    snap["keepalive"] = wb._keepalive(d)
-    snap["keepalive_url"] = wb._keepalive_url(d)
-    r = jsonify(snap)
+    try:
+        wb.summaries.command_history(snap)
+        snap["jobs_running"] = wb.jobs_running(slug)        # the workspace polls while jobs expand it
+        snap["keepalive"] = wb._keepalive(d)
+        snap["keepalive_url"] = wb._keepalive_url(d)
+        r = jsonify(snap)
+    except Exception:  # noqa: BLE001 - return JSON error and record fixed reason
+        problems.record(d, "workspace", "failed", "error", "serialize")
+        return _err("workspace serialization failed", 500)
+    problems.record(d, "workspace", "ok", step="read")
     r.headers["Cache-Control"] = "no-store"
     if tag and wb.workspace_etag(slug) == tag:
         r.set_etag(tag)
     return r
+
+
+@workbench_bp.route("/api/inv/<slug>/workspace/problem", methods=["POST"])
+def api_workspace_problem(slug):
+    """Record a browser-observed workspace or PDF failure using fixed allowlisted words only."""
+    from app.services.workbench import problems
+    try:
+        d = wb.core.inv_dir(slug)
+    except (FileNotFoundError, ValueError):
+        abort(404)
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        return _err("invalid payload", 400)
+    ok = problems.record(
+        d,
+        body.get("kind"),
+        body.get("state") or "failed",
+        body.get("reason"),
+        body.get("step"),
+    )
+    if not ok:
+        return _err("invalid problem report", 400)
+    return jsonify({"status": "ok"})
 
 
 @workbench_bp.route("/api/inv/<slug>/workspace/report")
@@ -794,6 +834,8 @@ def api_workspace_report(slug):
 def api_workspace_export(slug):
     """Spec R12: the interactive workspace as one self-contained offline HTML file (?what=workbook: Excel;
     ?what=pdf / ?what=print: printable executive HTML preview; ?what=pdf-file: direct binary .pdf download)."""
+    import sqlite3
+    from app.services.workbench import problems
     from voyager.analyzers import incident
     from voyager.analyzers.incident import pdf_binary, workspace
     try:
@@ -804,8 +846,19 @@ def api_workspace_export(slug):
     what = request.args.get("what")
     if what == "workbook":
         return _send_workbook(ed, f"{slug}-incident-events.xlsx")
-    bundle = workspace.read_bundle(ed)           # E(h): report, snapshot and credentials of one generation
+    try:
+        bundle = workspace.read_bundle(ed)           # E(h): report, snapshot and credentials of one generation
+    except sqlite3.OperationalError:
+        if what == "pdf-file":
+            problems.record(d, "pdf", "failed", "locked", "bundle")
+        return _err("workspace store is busy; retry shortly", 503)
+    except (sqlite3.DatabaseError, ValueError):
+        if what == "pdf-file":
+            problems.record(d, "pdf", "failed", "corrupt", "bundle")
+        return _err("workspace store could not be read", 500)
     if bundle is None or bundle["report"] is None:
+        if what == "pdf-file":
+            problems.record(d, "pdf", "missing", "missing", "bundle")
         return _err("no analysis of this investigation yet", 404)
     body, snap, creds = bundle["report"], bundle["snap"], bundle["creds"]
     wb.summaries.command_history(snap)
@@ -819,10 +872,15 @@ def api_workspace_export(slug):
             "mask_creds": bool(payload.get("mask_creds", False)),
             "include_base": bool(payload.get("include_base", False)),
         }
-        pdf_bytes, engine = pdf_binary.generate_pdf_report(
-            name, snap, creds=creds, marked=marked, slug=slug,
-            report_version=incident.REPORT_VERSION, positions=positions, options=options,
-        )
+        try:
+            pdf_bytes, engine = pdf_binary.generate_pdf_report(
+                name, snap, creds=creds, marked=marked, slug=slug,
+                report_version=incident.REPORT_VERSION, positions=positions, options=options,
+            )
+        except Exception:  # noqa: BLE001 - record fixed failure word and return JSON error
+            problems.record(d, "pdf", "failed", "error", "pdf")
+            return _err("PDF generation failed", 500)
+        problems.record(d, "pdf", "ok", step="pdf")
         return Response(
             pdf_bytes,
             mimetype="application/pdf",

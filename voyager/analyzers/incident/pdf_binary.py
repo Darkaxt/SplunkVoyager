@@ -555,14 +555,17 @@ def generate_pdf_report(title: str, snap: dict, creds=None, marked=None, slug: s
     falling back seamlessly to the zero-dependency pure-Python PDF 1.4 writer."""
     opts = options or {}
     if allow_browser:
-        from voyager.analyzers.incident import pdf_report
-        html_page = pdf_report.render_pdf_report(
-            title, snap, creds=creds, marked=marked, slug=slug,
-            report_version=report_version, positions=positions, options=opts,
-        )
-        data, engine = html_to_pdf_bytes(html_page)
-        if data:
-            return data, engine
+        try:
+            from voyager.analyzers.incident import pdf_report
+            html_page = pdf_report.render_pdf_report(
+                title, snap, creds=creds, marked=marked, slug=slug,
+                report_version=report_version, positions=positions, options=opts,
+            )
+            data, engine = html_to_pdf_bytes(html_page)
+            if data:
+                return data, engine
+        except Exception:  # noqa: BLE001 - fall back to pure-Python PDF writer
+            pass
     data = build_pure_python_pdf(
         title, snap, creds=creds, marked=marked,
         mask_creds=bool(opts.get("mask_creds")),

@@ -398,6 +398,8 @@ class StatusBridge:
             lines.extend(_topup_lines(case))
             if state in ('active', 'waiting') and archive.frozen(case) is None:
                 lines.append(unread.line(case / 'entities'))
+                from . import problems
+                lines.append(problems.status_line(case))
             from voyager.analyzers.incident.command_proof import status_line
             if proof := status_line(case / "entities"):
                 lines.append(proof)

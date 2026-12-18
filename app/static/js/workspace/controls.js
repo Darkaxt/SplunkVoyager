@@ -109,6 +109,9 @@
             setTimeout(() => URL.revokeObjectURL(url), 30000);
             if (st) st.textContent = "PDF ready (" + Math.max(1, Math.round(blob.size / 1024)) + " KB · " + eng + ")";
           } catch (err) {
+            if (typeof reportProblem === "function" && !(err && /^HTTP \d+$/.test(err.message || ""))) {
+              reportProblem("pdf", "failed", "network", "export");
+            }
             if (st) st.textContent = "PDF export failed: " + (err && err.message ? err.message : err);
           } finally {
             delete pdf.dataset.busy;

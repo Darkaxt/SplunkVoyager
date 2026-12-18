@@ -48,13 +48,25 @@
     syncJobStatus(snap.jobs_running || 0);
   }
 
-  function showEmpty(msg) {
+  function showEmpty(msg, heading) {
     const emp = $("#ws-empty");
     if (!emp) return;
     clearEl(emp);
-    emp.appendChild(el("strong", { text: "No analysis snapshot yet" }));
+    emp.appendChild(el("strong", { text: heading || "No analysis snapshot yet" }));
     emp.appendChild(el("div", { text: msg || "Drop an entity above or from the left palette to start mapping this investigation in Splunk." }));
     emp.hidden = false;
+  }
+
+  function reportProblem(kind, state, reason, step) {
+    if (OFFLINE || !SLUG) return;
+    try {
+      fetch("/api/inv/" + encodeURIComponent(SLUG) + "/workspace/problem", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ kind, state, reason, step }),
+        keepalive: true,
+      }).catch(() => {});
+    } catch (_) { /* ignore */ }
   }
 
   let wsFetchBusy = false;
@@ -66,7 +78,8 @@
     if (document.hidden && S.snap) return;
     wsFetchBusy = true;
     const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
-    const timer = ctrl ? setTimeout(() => ctrl.abort(), 15000) : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), 120000) : null;
+    let step = "fetch";
     try {
       const headers = wsEtag ? { "If-None-Match": wsEtag } : {};
       const r = await fetch("/api/inv/" + encodeURIComponent(SLUG) + "/workspace", {
@@ -79,9 +92,26 @@
         if (S.snap) syncJobStatus(S.snap.jobs_running || 0);
         return;
       }
-      const d = await r.json();
+      step = "parse";
+      let d = null;
+      try {
+        d = await r.json();
+      } catch (parseErr) {
+        const reason = !r.ok ? (r.status >= 500 ? "http_5xx" : "http_4xx") : "parse";
+        reportProblem("workspace", "failed", reason, step);
+        const msg = !r.ok ? ("Server error (HTTP " + r.status + ")") : ("Invalid workspace response: " + parseErr.message);
+        setStatus(msg, false);
+        if (!S.snap) showEmpty(msg, "Workspace failed to load");
+        return;
+      }
       if (!r.ok) {
         wsFailStreak = 0;
+        if (r.status >= 500) {
+          reportProblem("workspace", "failed", "http_5xx", "fetch");
+          setStatus(d.message || ("Server error (HTTP " + r.status + ")"), false);
+          if (!S.snap) showEmpty(d.message || ("Server error (HTTP " + r.status + ")"), "Workspace failed to load");
+          return;
+        }
         showEmpty(d.jobs_running ? ("Analysis running (" + d.jobs_running + " job)…") : d.message);
         if (d.jobs_running > 0) {
           setStatus(d.jobs_running + " job running…", true);
@@ -117,11 +147,18 @@
         syncJobStatus(S.snap.jobs_running);
         return;
       }
+      step = "render";
       applySnapshot(d, creds, { isRefresh: Boolean(S.snap) });
     } catch (e) {
       wsFailStreak += 1;
+      const isAbort = e && e.name === "AbortError";
+      const reason = step === "render" ? "render" : (isAbort ? "timeout" : "network");
+      reportProblem("workspace", "failed", reason, step);
       if (wsFailStreak >= 2 || !S.snap) {
-        setStatus("Offline or unreachable: " + e.message, false);
+        const prefix = step === "render" ? "Workspace render error: " : (isAbort ? "Workspace load timed out: " : "Offline or unreachable: ");
+        const msg = prefix + (e && e.message ? e.message : String(e));
+        setStatus(msg, false);
+        if (!S.snap) showEmpty(msg, "Workspace failed to load");
       }
     } finally {
       if (timer) clearTimeout(timer);
