@@ -224,7 +224,7 @@ class _Actions(pull.WindowSink):
                 raise topup.Refused('process evidence outside the selected source')
             r, status = reading_status(event)
             if not r or r['t'] is None:
-                if status not in ('not_read', 'empty'):
+                if self.linkage_only or status not in ('not_read', 'empty'):
                     self.counts['', '', status if status == 'invalid_encoding' else 'error'] += 1
                 continue
             if not (self.span[0] <= r['t'] < self.span[1]) or not self.actions.wants(r):
@@ -234,7 +234,9 @@ class _Actions(pull.WindowSink):
             if self.linkage_only:
                 from voyager import process_linkage as _pl
                 row = _pl.extract(r)
-                if row:
+                if not row:
+                    self.counts['', '', 'error'] += 1
+                else:
                     self._pl_seen += 1
                     if _pl.observe(self.con, self.run, r):
                         self._pl_linked += 1
@@ -260,6 +262,7 @@ class _Actions(pull.WindowSink):
         _pl.record_window(
             self.con, self.run, self.number, self.span[0], self.span[1],
             self._pl_seen, self._pl_linked,
+            unread=sum(self.counts['', '', k] for k in ('error', 'invalid_encoding')),
         )
         topup.bump(self.con)
         with self.attempt.boundary():

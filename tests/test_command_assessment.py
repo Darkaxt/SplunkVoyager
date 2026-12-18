@@ -369,6 +369,16 @@ def test_b2_no_circular_malice_on_repeated_encoded_benign_and_4648_periodic_not_
     assert by_host["srv-maint.example.test"]["malicious_likelihood"] != "high"
     # Periodic 4648 without proven exposure must NOT be insecure_automation
     assert by_host["srv-sync.example.test"]["category"] != "insecure_automation"
+    # The rapid burst has overlapping candidate launches. Only one failure is unique.
+    assert by_host["wkst-fail.example.test"]["category"] != "malfunction"
+    # Add a same-host session witness for each failure; now attribution is unambiguous.
+    for i, (cmd, event) in enumerate(zip(fail_exposed, ev_model["observations"])):
+        cmd["_local_session"] = hex(100 + i)
+        event["session_id"] = str(100 + i)
+    ev = ce.build_command_evidence(None, ka)
+    corr = cc.correlate_command_evidence(ev, ev_model=ev_model, kerberos_analysis=ka, model=model)
+    ca.assess_command_evidence(ev, corr)
+    by_host = {g["host"]: g["assessment"] for g in ev["groups"]}
     # Malfunction with clear exposure keeps security_risk == "high"
     assert by_host["wkst-fail.example.test"]["category"] == "malfunction"
     assert by_host["wkst-fail.example.test"]["security_risk"] == "high"
@@ -448,3 +458,50 @@ def test_b2_end_to_end_synthetic_workspace_report_answers_timeline_ui(tmp_path):
     assert "%" not in json.dumps(snap["command_evidence"].get("assessment") or {})
     if snap["command_evidence"].get("groups"):
         assert any("Command assessment" in ln for ln in lines)
+
+
+def test_shared_auth_witness_requires_one_compatible_attempt():
+    rows = [_make_explicit_row(commands=[dict(command='sync.exe', host=host, t=500, pid='501', ref=host)])
+            for host in ('one.example.com', 'two.example.com')]
+    result = ce.build_command_evidence(None, {'explicit_targets': rows})
+    event = dict(obs_id='match', kind='logon', subject_typ='account', subject_val='svc_backup',
+                 target_typ='host', target_val=rows[0]['target_server'], outcome=OUTCOME_EFFECT,
+                 source='auth', occurrences=[(510, 510, 1)])
+    cc.correlate_command_evidence(result, ev_model={'observations': [event]})
+    assert len(result['groups']) == 2
+    for g in result['groups']:
+        assert not g['correlation']['observed_effects'] and g['correlation']['context_references']
+
+
+def test_drill_through_distinguishes_target_info():
+    rows = [dict(_make_explicit_row(commands=[dict(command='sync.exe', host='one.example.com', pid='90', t=50, count=i)]),
+                 target_info=str(i)) for i in (1, 3)]
+    result = ce.build_command_evidence(None, {'explicit_targets': rows})
+    for row in rows:
+        ex = row['command_summary']['explicit_id']
+        g, = [g for g in result['groups'] if ex in g['explicit_ids']]
+        assert g['attempts'] == g['variants'][0]['attempts'] == row['count']
+
+
+def test_marker_uses_exception_time_inside_one_group():
+    cmds = [dict(command='sync.exe --job ' + ('12345' if i < 10 else '45678'), pid=str(100+i), t=500+i) for i in range(11)]
+    result = ce.build_command_evidence(None, {'explicit_targets': [_make_explicit_row(commands=cmds)]})
+    g, = result['groups']
+    assert g['exception_variants'] == 1
+    assert ca.assess_command_evidence(result)['timeline_markers'][0]['t'] == 510
+
+
+def test_cards_keep_all_findings_and_no_internal_stage(monkeypatch):
+    from voyager.analyzers import incident
+    from voyager.analyzers.incident.workspace.answers import _structured_answers
+    monkeypatch.setattr(incident, 'summary', lambda *args: [])
+    h = [{'group_id': 'CG-' + str(i)} for i in range(7)]
+    result = _structured_answers({}, {'steps': []}, {'all': [], 'groups': []}, account_profiles={},
+                                 command_evidence={'assessment': {'highlights': h, 'parent_unknown_groups': 1}})
+    assert 'CG-6' in str(result) and 'Stage C' not in str(result)
+
+
+def test_known_parent_alternative_is_not_unknown():
+    g = {'periodicity': 'periodic', 'group_id': 'CG-1', 'process_instances': 3}
+    a = ca._assess_group(g, {'parent_context': {'parent_known': True}}, {}, 3)
+    assert a['parent_known'] and 'tree unknown' not in str(a['alternatives'])

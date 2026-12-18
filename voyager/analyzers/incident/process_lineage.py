@@ -9,15 +9,15 @@ restricts C2 missing-evidence requests to relevant Windows process evidence.
 """
 from __future__ import annotations
 
-from bisect import bisect_left, bisect_right
-from collections import defaultdict, deque
+from array import array
+from collections import deque
+from .command_spool import ordered_instances
+from contextlib import closing
 import hashlib
-import json
-from pathlib import Path
-import sqlite3
 import statistics
 
-from voyager import process_linkage
+from voyager import common, lineage_recovery, process_linkage, published
+from .lineage_index import RetainedIndex, compatible as _images_compatible, image as _norm_img
 from voyager.analyzers.incident.win_match import _norm_host, _norm_pid, _short_proc
 
 _C2_LOOKBACK_S = 3600.0
@@ -29,191 +29,8 @@ def _hid(prefix: str, *parts) -> str:
     return f"{prefix}-{hashlib.blake2b(raw, digest_size=6).hexdigest()}"
 
 
-def _norm_img(val) -> str:
-    s = _short_proc(str(val or "")).strip().strip("'\"").lower()
-    return "" if s in ("", "unknown", "-", "none") else s
-
-
-def _images_compatible(a: str, b: str) -> bool:
-    na, nb = _norm_img(a), _norm_img(b)
-    if not na or not nb:
-        return True
-    return na == nb
-
-
-def _empty_index() -> dict:
-    return {
-        "starts_by_host_pid": defaultdict(list),
-        "start_ts_by_host_pid": {},
-        "by_host_guid": {},
-        "colliding_guids": set(),
-        "children_by_host_ppid": defaultdict(list),
-        "children_ts_by_host_ppid": {},
-        "children_by_host_ppguid": defaultdict(list),
-        "ends_by_host_pid": defaultdict(list),
-        "ends_by_host_guid": {},
-    }
-
-
-def _add_start_record(idx: dict, seen_starts: set, rec: dict) -> None:
-    dedupe_key = (rec["host"], rec["pid"], round(rec["start_t"], 3), rec["pguid"], rec["ppid"])
-    if dedupe_key in seen_starts:
-        return
-    seen_starts.add(dedupe_key)
-    idx["starts_by_host_pid"][(rec["host"], rec["pid"])].append(rec)
-    if rec["pguid"]:
-        gkey = (rec["host"], rec["pguid"])
-        prev = idx["by_host_guid"].get(gkey)
-        if prev is not None and (prev["pid"] != rec["pid"] or not _images_compatible(prev["proc"], rec["proc"])):
-            idx["colliding_guids"].add(gkey)
-            idx["by_host_guid"].pop(gkey, None)
-        elif gkey not in idx["colliding_guids"]:
-            idx["by_host_guid"][gkey] = rec
-    if rec["ppid"]:
-        idx["children_by_host_ppid"][(rec["host"], rec["ppid"])].append(rec)
-    if rec["ppguid"]:
-        idx["children_by_host_ppguid"][(rec["host"], rec["ppguid"])].append(rec)
-
-
-def _load_actions_fallback(con: sqlite3.Connection, idx: dict, seen_starts: set, proc_link_keys: set) -> None:
-    """Load historical Actions starts and ends when proc_link rows are absent."""
-    for run, t, ref, body_s in con.execute(
-        "SELECT run, t, ref, body FROM an_obs WHERE analyzer='actions' AND kind='action' ORDER BY t ASC"
-    ):
-        if t is None:
-            continue
-        try:
-            body = json.loads(body_s)
-        except Exception:
-            continue
-        act = str(body.get("action") or "")
-        flds = body.get("fields") if isinstance(body.get("fields"), dict) else {}
-        host = _norm_host(flds.get("computer") or body.get("host") or "")
-        if not host:
-            continue
-        if act in ("4689", "5"):
-            pid = _norm_pid(flds.get("process_id") or "")
-            if pid:
-                idx["ends_by_host_pid"][(host, pid)].append(float(t))
-        elif act in ("4688", "1"):
-            pid = _norm_pid(flds.get("new_process_id") if act == "4688" else flds.get("process_id"))
-            if not pid or (host, pid, round(float(t), 3)) in proc_link_keys:
-                continue
-            ref_s = ref.hex() if isinstance(ref, (bytes, bytearray)) else str(ref or "")
-            _add_start_record(idx, seen_starts, {
-                "node_id": _hid("PN", host, pid, f"{float(t):.3f}", "actions"),
-                "host": host, "pid": pid, "ppid": "", "pguid": "", "ppguid": "",
-                "proc": str(flds.get("process") or "unknown").strip(), "parent_proc": "",
-                "start_t": float(t), "end_t": None, "next_start": None,
-                "family": str(body.get("family") or "windows"),
-                "source": str(body.get("source") or f"windows:{act}"),
-                "ref": ref_s, "run": str(run or ""),
-            })
-
-
-def _load_linux_records(con: sqlite3.Connection, idx: dict, seen_starts: set) -> None:
-    """Load successful Linux audit_group execve/execveat launches (no failed or non-exec syscalls)."""
-    for run, t, ref, body_s in con.execute(
-        "SELECT run, t, ref, body FROM an_obs WHERE analyzer='linux' AND kind='audit_group' ORDER BY t ASC"
-    ):
-        try:
-            body = json.loads(body_s)
-        except Exception:
-            continue
-        if str(body.get("action") or "").lower() not in ("execve", "execveat"):
-            continue
-        outcome = str(body.get("outcome") or "").lower()
-        exit_code = body.get("exit")
-        if outcome != "success" or (exit_code is not None and exit_code != 0):
-            continue
-        t_raw = body.get("t") if body.get("t") is not None else t
-        if t_raw is None:
-            continue
-        host = _norm_host(body.get("host") or body.get("node") or "")
-        proc_obj = body.get("process") if isinstance(body.get("process"), dict) else {}
-        pid = _norm_pid(proc_obj.get("pid") or "")
-        ppid = _norm_pid(proc_obj.get("ppid") or "")
-        if not host or not pid:
-            continue
-        exe = str(proc_obj.get("exe") or "").strip() or "unknown"
-        ref_s = ref.hex() if isinstance(ref, (bytes, bytearray)) else str(ref or body.get("rec") or "")
-        src = " · ".join(x for x in (body.get("idx"), body.get("st")) if x) or "linux:exec"
-        _add_start_record(idx, seen_starts, {
-            "node_id": _hid("PN", host, pid, f"{float(t_raw):.3f}", "linux"),
-            "host": host, "pid": pid, "ppid": ppid, "pguid": "", "ppguid": "",
-            "proc": exe, "parent_proc": "",
-            "start_t": float(t_raw), "end_t": None, "next_start": None,
-            "family": "linux", "source": src, "ref": ref_s, "run": str(run or ""),
-        })
-
-
-def _finalize_index(idx: dict) -> dict:
-    """Sort per-(host, pid) starts/ends/children and attach end_t & next_start in O(N log N)."""
-    for key, recs in idx["starts_by_host_pid"].items():
-        recs.sort(key=lambda r: (r["start_t"], r["node_id"]))
-        idx["start_ts_by_host_pid"][key] = [r["start_t"] for r in recs]
-        ends = sorted(idx["ends_by_host_pid"].get(key, ()))
-        # O(N) backward pass for next strictly greater start_t (same-timestamp collisions stay both alive -> ambiguous)
-        nxt_strict = None
-        for i in range(len(recs) - 1, -1, -1):
-            if i + 1 < len(recs) and recs[i + 1]["start_t"] > recs[i]["start_t"]:
-                nxt_strict = recs[i + 1]["start_t"]
-            recs[i]["next_start"] = nxt_strict
-        for rec in recs:
-            nxt = rec["next_start"]
-            if rec["pguid"] and (rec["host"], rec["pguid"]) in idx["ends_by_host_guid"]:
-                et = idx["ends_by_host_guid"][(rec["host"], rec["pguid"])]
-                if et >= rec["start_t"]:
-                    rec["end_t"] = et
-                    continue
-            if ends:
-                pos = bisect_left(ends, rec["start_t"])
-                if pos < len(ends) and (nxt is None or ends[pos] <= nxt):
-                    rec["end_t"] = ends[pos]
-    for key, chs in idx["children_by_host_ppid"].items():
-        chs.sort(key=lambda r: (r["start_t"], r["node_id"]))
-        idx["children_ts_by_host_ppid"][key] = [r["start_t"] for r in chs]
-    return idx
-
-
-def _load_retained_index(ed) -> dict:
-    """Load retained process starts, ends, and linkage rows into sorted O(log N) indexes."""
-    idx = _empty_index()
-    if not ed:
-        return idx
-    db = Path(ed) / "mapper.db"
-    if not db.is_file():
-        return idx
-    seen_starts, proc_link_keys = set(), set()
-    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
-    try:
-        tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if "proc_link" in tables:
-            for run, ref, t, host, fam, act, pid, ppid, pguid, ppguid, proc, pproc in con.execute(
-                "SELECT run, ref, t, host, family, action, pid, ppid, pguid, ppguid, proc, parent_proc "
-                "FROM proc_link ORDER BY t ASC"
-            ):
-                ng = process_linkage._norm_guid(pguid)
-                npg = process_linkage._norm_guid(ppguid)
-                if act in ("4689", "5"):
-                    idx["ends_by_host_pid"][(host, pid)].append(float(t))
-                    if ng:
-                        idx["ends_by_host_guid"][(host, ng)] = float(t)
-                else:
-                    proc_link_keys.add((host, pid, round(float(t), 3)))
-                    _add_start_record(idx, seen_starts, {
-                        "node_id": _hid("PN", host, pid, f"{float(t):.3f}", ng or act),
-                        "host": host, "pid": pid, "ppid": ppid, "pguid": ng, "ppguid": npg,
-                        "proc": proc or "unknown", "parent_proc": pproc or "",
-                        "start_t": float(t), "end_t": None, "next_start": None,
-                        "family": fam, "source": f"{fam}:{act}", "ref": ref, "run": run,
-                    })
-        if "an_obs" in tables:
-            _load_actions_fallback(con, idx, seen_starts, proc_link_keys)
-            _load_linux_records(con, idx, seen_starts)
-    finally:
-        con.close()
-    return _finalize_index(idx)
+def _load_retained_index(ed, hosts=(), coverage=None):
+    return RetainedIndex(ed, hosts, coverage if coverage is not None else process_linkage.linkage_coverage(ed))
 
 
 def _is_alive_at(rec: dict, t: float) -> bool:
@@ -227,7 +44,7 @@ def _is_alive_at(rec: dict, t: float) -> bool:
 
 
 def _resolve_node(
-    idx: dict, host: str, pid: str, t: float | None,
+    idx: RetainedIndex, host: str, pid: str, t: float | None,
     *, expected_proc: str = "", expected_guid: str = "",
 ) -> tuple[dict | None, str]:
     """Strictly resolve a launch instance at timestamp t (no future grace, ended PID, or undated match)."""
@@ -237,10 +54,9 @@ def _resolve_node(
         ng = process_linkage._norm_guid(expected_guid)
         if not ng:
             return None, "zero_guid"
-        gkey = (host, ng)
-        if gkey in idx["colliding_guids"]:
+        cand, collision = idx.guid(host, ng)
+        if collision:
             return None, "guid_collision"
-        cand = idx["by_host_guid"].get(gkey)
         if not cand or not _is_alive_at(cand, t):
             return None, "no_retained_start"
         if pid and cand["pid"] != pid:
@@ -249,13 +65,7 @@ def _resolve_node(
             return None, "incompatible_image"
         return cand, "exact_guid"
 
-    key = (host, pid)
-    recs = idx["starts_by_host_pid"].get(key)
-    if not recs:
-        return None, "no_retained_start"
-    ts = idx["start_ts_by_host_pid"][key]
-    hi = bisect_right(ts, t)
-    alive = [recs[i] for i in range(hi) if _is_alive_at(recs[i], t)]
+    alive = [r for r in idx.candidates(host, pid, t) if _is_alive_at(r, t)]
     if not alive:
         return None, "no_retained_start"
     compat = [c for c in alive if _images_compatible(expected_proc, c["proc"])]
@@ -269,14 +79,13 @@ def _resolve_node(
     return None, "ambiguous_pid_reuse"
 
 
-def _resolve_parent(idx: dict, node: dict) -> tuple[dict | None, str]:
+def _resolve_parent(idx: RetainedIndex, node: dict) -> tuple[dict | None, str]:
     """Strictly resolve parent of node; conflicting/missing ppguid never falls through to PID."""
     host, t = node["host"], node["start_t"]
     if node["ppguid"]:
-        gkey = (host, node["ppguid"])
-        if gkey in idx["colliding_guids"]:
+        cand, collision = idx.guid(host, node["ppguid"])
+        if collision:
             return None, "guid_collision"
-        cand = idx["by_host_guid"].get(gkey)
         if cand is None:
             return None, "parent_guid_missing_in_retained_evidence"
         if cand["node_id"] == node["node_id"] or not _is_alive_at(cand, t):
@@ -289,15 +98,7 @@ def _resolve_parent(idx: dict, node: dict) -> tuple[dict | None, str]:
 
     if not node["ppid"]:
         return None, "missing_parent_id"
-    key = (host, node["ppid"])
-    recs = idx["starts_by_host_pid"].get(key)
-    if not recs:
-        return None, "parent_start_missing_in_retained_evidence"
-    times = idx["start_ts_by_host_pid"][key]
-    hi = bisect_right(times, t)
-    # An intervening launch closes all earlier lifetimes; keep ties for ambiguity.
-    lo = bisect_left(times, times[hi - 1]) if hi else 0
-    alive = [recs[i] for i in range(lo, hi) if recs[i]["node_id"] != node["node_id"] and _is_alive_at(recs[i], t)]
+    alive = [r for r in idx.candidates(host, node["ppid"], t) if r["node_id"] != node["node_id"] and _is_alive_at(r, t)]
     if not alive:
         return None, "parent_start_missing_in_retained_evidence"
     compat = [c for c in alive if _images_compatible(node["parent_proc"], c["proc"])]
@@ -305,10 +106,14 @@ def _resolve_parent(idx: dict, node: dict) -> tuple[dict | None, str]:
         return None, "incompatible_parent_image"
     if len(compat) > 1:
         return None, "ambiguous_pid_reuse"
+    if compat[0]["start_t"] >= t or compat[0]["end_t"] == t:
+        return None, "parent_order_unconfirmed"
+    if not idx.covered(compat[0], node):
+        return None, "parent_lifetime_coverage_gap"
     return compat[0], "pid_lifetime"
 
 
-def _walk_ancestry(idx: dict, node: dict) -> tuple[list, list, list]:
+def _walk_ancestry(idx: RetainedIndex, node: dict) -> tuple[list, list, list]:
     """Walk full acyclic ancestry chain (no silent hop cap); returns (ancestry, uncertain, gap_nodes)."""
     ancestry, uncertain, gap_nodes = [], [], []
     visited = {node["node_id"]}
@@ -317,7 +122,7 @@ def _walk_ancestry(idx: dict, node: dict) -> tuple[list, list, list]:
         parent, qual = _resolve_parent(idx, cur)
         if parent is None:
             if qual in ("ambiguous_pid_reuse", "conflicting_parent_guid", "guid_collision",
-                        "incompatible_parent_image", "zero_guid"):
+                        "incompatible_parent_image", "zero_guid", "parent_order_unconfirmed", "parent_lifetime_coverage_gap"):
                 uncertain.append({"edge": "parent", "pid": cur["ppid"], "reason": qual})
             else:
                 gap_nodes.append((cur, qual))
@@ -335,24 +140,14 @@ def _walk_ancestry(idx: dict, node: dict) -> tuple[list, list, list]:
     return ancestry, uncertain, gap_nodes
 
 
-def _walk_descendants(idx: dict, root: dict) -> list:
+def _walk_descendants(idx: RetainedIndex, root: dict) -> list:
     """BFS multi-hop descendants verified via identical _resolve_parent resolution (no hop cap)."""
     out = []
     visited = {root["node_id"]}
     q = deque([root])
     while q:
         cur = q.popleft()
-        cands = []
-        if cur["pguid"]:
-            cands.extend(idx["children_by_host_ppguid"].get((cur["host"], cur["pguid"]), ()))
-        pkey = (cur["host"], cur["pid"])
-        pid_chs = idx["children_by_host_ppid"].get(pkey)
-        if pid_chs:
-            lo = bisect_left(idx["children_ts_by_host_ppid"][pkey], cur["start_t"])
-            hi = (bisect_right(idx["children_ts_by_host_ppid"][pkey], cur["end_t"])
-                  if cur["end_t"] is not None else len(pid_chs))
-            cands.extend(pid_chs[lo:hi])
-        for ch in cands:
+        for ch in idx.children(cur):
             if ch["node_id"] in visited:
                 continue
             resolved_parent, qual = _resolve_parent(idx, ch)
@@ -372,73 +167,56 @@ def _window_status_for(link_cov: dict, *, run: str = "", t: float | None = None)
     """Scoped half-open [earliest, latest) receipt lookup; never lets unrelated runs suppress C2."""
     if t is None or not link_cov.get("windows"):
         return "historical_unmeasured"
+    if not run:
+        return "historical_unmeasured"
     statuses = set()
+    routes = {run}
+    if '/origins/' in run:
+        routes.add(lineage_recovery.recovery_route(run))
     for w in link_cov["windows"]:
-        if run and w.get("run") != run:
+        if w.get("run") not in routes:
             continue
-        if not run:
-            return "historical_unmeasured"
         lo, hi = w.get("earliest"), w.get("latest")
         if lo is not None and hi is not None and lo <= t < hi and w.get("ver") == process_linkage.LINKAGE_VERSION:
             statuses.add(w["status"])
     if "measured_with_links" in statuses:
         return "measured_with_links"
+    if "partial_or_incomplete" in statuses:
+        return "partial_or_incomplete"
     if "measured_empty" in statuses:
         return "measured_empty"
     return "historical_unmeasured"
 
 
-def _parent_transitions(idx, launches, pick):
-    # Compare immediate parents only; reserve full graph walks for the representatives.
-    previous, seen = None, set()
-    for item in launches:
-        key = item["host"], item["pid"]
-        times = idx["start_ts_by_host_pid"].get(key, ())
-        left, right = bisect_left(times, item["t"]), bisect_right(times, item["t"])
-        if right - left != 1:
-            continue
-        node = idx["starts_by_host_pid"][key][left]
-        if not _images_compatible(item["proc"], node["proc"]):
-            continue
+def _representative(g, v, inst):
+    return {
+        "instance_id": str(inst.get("instance_id") or _hid("CI", g.get("group_id"), inst.get("pid"), inst.get("launch_t"))),
+        "variant_id": str(v.get("variant_id") or ""),
+        "host": _norm_host(inst.get("host") or g.get("host") or ""),
+        "pid": _norm_pid(inst.get("pid") or ""),
+        "t": float(inst["launch_t"]),
+        "proc": str(g.get("executable") or ""),
+        "source": str(inst.get("source") or (g.get("provenance") or [""])[0]),
+        "family": str(inst.get("family") or ""),
+        "_run": str(inst.get("_run") or ""),
+        "_origin_hash": inst.get("_origin_hash") or "",
+        "suspicious_reasons": v.get("suspicious_reasons"),
+        "is_exception": v.get("is_exception"),
+    }
+
+
+def _parent_image(idx, item):
+    node, _ = _resolve_node(idx, item["host"], item["pid"], item["t"], expected_proc=item["proc"])
+    if node and node["start_t"] == item["t"]:
         parent, _ = _resolve_parent(idx, node)
-        image = _norm_img(parent["proc"]) if parent else ""
-        if not image:
-            continue
-        if previous and image != previous[0] and image not in seen:
-            pick(previous[1], "before_parent_change")
-            pick(item, "parent_change")
-        seen.add(image)
-        previous = image, item
+        if parent:
+            return _norm_img(parent["proc"])
+    return ""
 
 
 def _select_representatives(g: dict, corr: dict | None = None, idx=None) -> tuple[list, int, int]:
-    """Deterministic representative sampling: first/last/typical, before/after exposure and change,
-    failures, unusual times, and all materially distinct suspicious deviations. Excludes non-launch proofs."""
-    launches, non_launch = [], 0
-    for v in (g.get("variants") or ()):
-        reasons = list(v.get("suspicious_reasons") or ())
-        is_exc = bool(v.get("is_exception"))
-        for inst in (v.get("instances") or ()):
-            if inst.get("is_launch") is False or inst.get("launch_t") is None:
-                non_launch += 1
-                continue
-            launches.append({
-                "instance_id": str(inst.get("instance_id") or _hid("CI", g.get("group_id"), inst.get("pid"), inst.get("launch_t"))),
-                "variant_id": str(v.get("variant_id") or ""),
-                "host": _norm_host(inst.get("host") or g.get("host") or ""),
-                "pid": _norm_pid(inst.get("pid") or ""),
-                "t": float(inst["launch_t"]),
-                "proc": str(g.get("executable") or ""),
-                "source": str(inst.get("source") or (g.get("provenance") or [""])[0]),
-                "family": str(inst.get("family") or ""),
-                "_run": str(inst.get("_run") or ""),
-                "suspicious_reasons": reasons,
-                "is_exception": is_exc,
-            })
-    pop = len(launches)
-    if not launches:
-        return [], 0, non_launch
-    launches.sort(key=lambda x: (x["t"], x["instance_id"]))
+    """One pass in launch order. Keep sampled witnesses and compact intervals, not a second list of proofs."""
+    pop, non_launch, launches = ordered_instances(g)
     chosen = {}
 
     def _pick(item: dict, reason: str):
@@ -448,49 +226,100 @@ def _select_representatives(g: dict, corr: dict | None = None, idx=None) -> tupl
         elif reason not in chosen[iid]["why_sampled"]:
             chosen[iid]["why_sampled"].append(reason)
 
-    _pick(launches[0], "first_seen")
-    if pop > 1:
-        _pick(launches[-1], "last_seen")
-        _pick(launches[pop // 2], "typical")
-    if idx and pop > 1:
-        _parent_transitions(idx, launches, _pick)
-    # Before/after exposure & failure instances from B correlation
     exp_t = (corr or {}).get("earliest_exposure_t")
-    if exp_t is not None:
-        before = [x for x in launches if x["t"] < exp_t]
-        after = [x for x in launches if x["t"] >= exp_t]
-        if before:
-            _pick(before[-1], "before_exposure")
-        if after:
-            _pick(after[0], "after_exposure")
     failed = set((corr or {}).get("failure_instances") or ())
-    failures = [item for item in launches if item["instance_id"] in failed]
-    if failures:
-        _pick(failures[0], "correlated_failure")
-        _pick(failures[-1], "correlated_failure")
-    # Before/after variant change & unusual inter-arrival gap
-    for i in range(1, pop):
-        if launches[i]["variant_id"] != launches[i - 1]["variant_id"]:
-            _pick(launches[i - 1], "before_change")
-            _pick(launches[i], "after_change")
-            break
-    if pop >= 4:
-        gaps = [launches[i]["t"] - launches[i - 1]["t"] for i in range(1, pop)]
-        med = statistics.median(gaps)
-        max_gap = max(gaps)
-        if med > 0 and max_gap >= med * 2.5:
-            _pick(launches[gaps.index(max_gap) + 1], "unusual_time")
-    # All materially distinct suspicious deviations (no arbitrary cap)
-    seen_sus = set()
-    for item in launches:
+    seen_sus, seen_parents = set(), set()
+    previous = last_failure = previous_parent = max_item = before = after = None
+    max_gap, gaps = 0, array('d')
+    for i, (v, inst) in enumerate(launches):
+        item = _representative(g, v, inst)
+        if not i:
+            _pick(item, "first_seen")
+        if pop > 1 and i == pop - 1:
+            _pick(item, "last_seen")
+        if pop > 1 and i == pop // 2:
+            _pick(item, "typical")
+        if idx and pop > 1:
+            image = _parent_image(idx, item)
+            if image:
+                if previous_parent and image not in seen_parents:
+                    _pick(previous_parent, "before_parent_change")
+                    _pick(item, "parent_change")
+                seen_parents.add(image)
+                previous_parent = item
+        if exp_t is not None:
+            if item["t"] < exp_t:
+                before = item
+            elif after is None:
+                after = item
+        if item["instance_id"] in failed:
+            if not last_failure:
+                _pick(item, "correlated_failure")
+            last_failure = item
+        if previous:
+            if item["variant_id"] != previous["variant_id"] and item["variant_id"] not in seen_sus:
+                _pick(previous, "before_change")
+                _pick(item, "after_change")
+            gap = item["t"] - previous["t"]
+            gaps.append(gap)
+            if gap > max_gap:
+                max_gap, max_item = gap, item
         if (item["suspicious_reasons"] or item["is_exception"]) and item["variant_id"] not in seen_sus:
-            seen_sus.add(item["variant_id"])
             _pick(item, "suspicious_deviation")
+        seen_sus.add(item["variant_id"])
+        previous = item
+    if last_failure:
+        _pick(last_failure, "correlated_failure")
+    if before:
+        _pick(before, "before_exposure")
+    if after:
+        _pick(after, "after_exposure")
+    if pop >= 4:
+        med = statistics.median(gaps)
+        if med > 0 and max_gap >= med * 2.5:
+            _pick(max_item, "unusual_time")
     return list(chosen.values()), pop, non_launch
 
 
+def _unfinished_requests(ed, windows):
+    """Keep the original bounds across an interrupted multi-window recovery, never widen a receipt."""
+    from voyager.origin_process import _missing
+    from collections import defaultdict
+    sources = {lineage_recovery.recovery_route(w['run']): w['run'] for w in windows
+               if '/origins/' in w['run'] and not lineage_recovery.is_recovery_route(w['run'])}
+    measured, historical = defaultdict(list), defaultdict(list)
+    for w in windows:
+        span = w['earliest'], w['latest']
+        if None in span:
+            continue
+        if w['run'] in sources and w['ver'] == process_linkage.LINKAGE_VERSION:
+            measured[lineage_recovery.run_hash(sources[w['run']])].append(span)
+        elif w['status'] == 'historical_unmeasured' and '/origins/' in w['run']:
+            historical[lineage_recovery.run_hash(w['run'])].append(span)
+    pending = defaultdict(list)
+    if not ed or not measured:
+        return pending
+    previous = common.read_json(published.path(ed, lineage_recovery.FOUND), [])
+    for req in previous if isinstance(previous, list) else ():
+        if not isinstance(req, dict) or req.get('linked') is not True or req.get('window_status') != 'historical_unmeasured':
+            continue
+        key, bounds = req.get('_run'), req.get('bounds')
+        if not isinstance(key, str) or key not in measured or not isinstance(bounds, dict):
+            continue
+        lo, hi = bounds.get('earliest'), bounds.get('latest')
+        if not isinstance(lo, (int, float)) or not isinstance(hi, (int, float)) or not lo < hi:
+            continue
+        if not any(a < hi and lo < b for a, b in measured[key]):
+            continue
+        # A request clipped by the case boundary has no work beyond the historical pull.
+        if any(next(_missing(max(a, lo), min(b, hi), measured[key]), None)
+               for a, b in historical[key] if a < hi and lo < b):
+            pending[key, str(req.get('origin')), str(req.get('pid'))].append((lo, hi))
+    return pending
+
+
 def _maybe_add_c2(c2_list: list, seen_c2: set, *, g_id: str, rep: dict, cur: dict | None,
-                  reason: str, wstat: str) -> None:
+                  reason: str, wstat: str, pending: dict) -> None:
     """Restrict C2 requests strictly to relevant Windows process evidence with host, source, PID and time."""
     fam = (cur["family"] if cur else rep.get("family")) or ""
     src = (cur["source"] if cur else rep.get("source")) or ""
@@ -499,30 +328,37 @@ def _maybe_add_c2(c2_list: list, seen_c2: set, *, g_id: str, rep: dict, cur: dic
     host = (cur["host"] if cur else rep.get("host")) or ""
     pid = (cur["pid"] if cur else rep.get("pid")) or ""
     t = cur["start_t"] if cur else rep.get("t")
-    if wstat == "measured_empty" or not host or not pid or t is None or not src:
+    if not host or not pid or t is None or not src:
         return
+    run = cur["run"] if cur else rep.get("_run")
+    key = lineage_recovery.run_hash(run) if run else rep.get("_origin_hash", "")
+    lo, hi = t - _C2_LOOKBACK_S, t + _C2_LOOKAHEAD_S
+    if wstat != "historical_unmeasured":
+        prior = next(((a, b) for a, b in pending.get((key, host, pid), ()) if a <= t < b), None)
+        if not prior:
+            return
+        lo, hi = max(lo, prior[0]), min(hi, prior[1])
     c2_key = (host, rep["instance_id"], reason)
     if c2_key in seen_c2:
         return
     seen_c2.add(c2_key)
-    run = cur["run"] if cur else rep.get("_run")
     c2_list.append({
-        "_run": hashlib.sha256(run.encode()).hexdigest() if run else "",
+        "_run": key,
         "request_id": _hid("C2R", host, rep["instance_id"], reason),
         "origin": host, "instance_id": rep["instance_id"], "group_id": g_id,
         "source": src, "pid": pid,
         "ppid": cur["ppid"] if cur else "", "pguid": cur["pguid"] if cur else "",
         "ppguid": cur["ppguid"] if cur else "",
-        "reason": reason, "window_status": wstat,
-        "bounds": {"earliest": t - _C2_LOOKBACK_S, "latest": t + _C2_LOOKAHEAD_S},
+        "reason": reason if wstat == "historical_unmeasured" else "unfinished_lookback",
+        "window_status": "historical_unmeasured", "bounds": {"earliest": lo, "latest": hi},
     })
 
 
-def _reconstruct_group(g: dict, idx: dict, link_cov: dict, corr: dict | None, seen_c2: set) -> tuple[dict, dict]:
+def _reconstruct_group(g: dict, idx: RetainedIndex, link_cov: dict, corr: dict | None, seen_c2: set) -> tuple[dict, dict]:
     """Reconstruct C1 lineage for one command group and return (group_lineage, group_process_context)."""
     g_id = str(g.get("group_id") or "")
     reps, pop, non_launch = _select_representatives(g, corr, idx)
-    trees, q_parents, q_descs, group_c2 = [], [], [], []
+    trees, q_parents, q_descs, group_c2 = [], {}, {}, []
     ambiguous_edges = missing_links = sampled_with_parent = 0
 
     for rep in reps:
@@ -530,30 +366,36 @@ def _reconstruct_group(g: dict, idx: dict, link_cov: dict, corr: dict | None, se
         ancestry, descendants, uncertain, gaps = [], [], [], []
         if node is None:
             missing_links += 1
-            wstat = _window_status_for(link_cov, run=rep["_run"], t=rep["t"])
+            route = rep["_run"] or idx.origins.get(rep["_origin_hash"], "")
+            wstat = _window_status_for(link_cov, run=route, t=rep["t"])
             reason = ("historical_window_without_linkage_receipt" if wstat == "historical_unmeasured"
                       else ("measured_empty_window" if wstat == "measured_empty" else res_reason))
+            if wstat == "partial_or_incomplete":
+                reason = "partial_or_incomplete"
+            if res_reason in ("ambiguous_pid_reuse", "guid_collision", "incompatible_image"):
+                uncertain.append({"edge": "launch", "pid": rep["pid"], "reason": res_reason})
+                ambiguous_edges += 1
             gaps.append(reason)
-            _maybe_add_c2(group_c2, seen_c2, g_id=g_id, rep=rep, cur=None, reason=reason, wstat=wstat)
+            _maybe_add_c2(group_c2, seen_c2, g_id=g_id, rep=rep, cur=None, reason=reason, wstat=wstat, pending=idx.pending)
         else:
             ancestry, uncertain, gap_nodes = _walk_ancestry(idx, node)
             ambiguous_edges += len(uncertain)
             if ancestry:
                 sampled_with_parent += 1
                 for p in ancestry:
-                    if not any(x["pid"] == p["pid"] and x["start_t"] == p["start_t"] for x in q_parents):
-                        q_parents.append(p)
+                    q_parents.setdefault((p["host"], p["pid"], p["start_t"]), p)
             for cur, qual in gap_nodes:
                 missing_links += 1
                 wstat = _window_status_for(link_cov, run=cur["run"], t=cur["start_t"])
                 reason = ("historical_window_without_linkage_receipt"
                           if wstat == "historical_unmeasured" and qual == "missing_parent_id" else qual)
+                if wstat in ("partial_or_incomplete", "measured_empty"):
+                    reason = wstat
                 gaps.append(reason)
-                _maybe_add_c2(group_c2, seen_c2, g_id=g_id, rep=rep, cur=cur, reason=reason, wstat=wstat)
+                _maybe_add_c2(group_c2, seen_c2, g_id=g_id, rep=rep, cur=cur, reason=reason, wstat=wstat, pending=idx.pending)
             descendants = _walk_descendants(idx, node)
             for d in descendants:
-                if not any(x["pid"] == d["pid"] and x["start_t"] == d["start_t"] for x in q_descs):
-                    q_descs.append(d)
+                q_descs.setdefault((d["host"], d["pid"], d["start_t"]), d)
         trees.append({
             "instance_id": rep["instance_id"], "variant_id": rep["variant_id"],
             "host": rep["host"], "pid": rep["pid"], "why_sampled": rep["why_sampled"],
@@ -562,7 +404,9 @@ def _reconstruct_group(g: dict, idx: dict, link_cov: dict, corr: dict | None, se
         })
 
     unsampled = max(0, pop - len(reps))
-    all_complete = bool(reps) and sampled_with_parent == len(reps) and unsampled == 0 and ambiguous_edges == 0 and non_launch == 0
+    q_parents, q_descs = list(q_parents.values()), list(q_descs.values())
+    immediate_known = bool(reps) and sampled_with_parent == len(reps) and unsampled == 0 and ambiguous_edges == 0 and non_launch == 0
+    all_complete = immediate_known and not missing_links
     status = "qualified" if all_complete else ("partial" if q_parents else ("ambiguous" if ambiguous_edges else "unknown"))
     for request in group_c2:
         request["linked"] = bool(g.get("linked"))
@@ -578,7 +422,7 @@ def _reconstruct_group(g: dict, idx: dict, link_cov: dict, corr: dict | None, se
         "ambiguous_edges": ambiguous_edges, "missing_links": missing_links, "c2_requests": group_c2,
     }
     pctx = {
-        "status": status, "parent_known": all_complete, "descendants_known": bool(q_descs),
+        "status": status, "parent_known": immediate_known, "ancestry_complete": all_complete, "descendants_known": bool(q_descs),
         "qualified_parents": q_parents, "qualified_descendants": q_descs,
         "ambiguous_edges": ambiguous_edges, "missing_links": missing_links,
         "sampled_count": len(reps), "population_count": pop, "c2_needed": bool(group_c2),
@@ -597,24 +441,28 @@ def reconstruct_process_lineage(
     """Reconstruct C1 selective process lineage from retained evidence and build C2 requests."""
     ce = command_evidence if isinstance(command_evidence, dict) else {}
     by_group_corr = (correlations or {}).get("by_group") or {}
-    idx = _load_retained_index(ed)
     link_cov = process_linkage.linkage_coverage(ed)
-
+    groups = ce.get("groups") or ()
+    hosts = {_norm_host(g.get("host")) for g in groups if g.get("process_instances")}
     c2_requests, seen_c2, process_context, by_group = [], set(), {}, {}
-    for g in (ce.get("groups") or ()):
-        g_id = str(g.get("group_id") or "")
-        g_lin, pctx = _reconstruct_group(g, idx, link_cov, by_group_corr.get(g_id), seen_c2)
-        for variant in g.get("variants", ()):
-            for instance in variant.get("instances", ()):
-                instance.pop("_run", None)
-        g["process_lineage"] = g_lin
-        by_group[g_id] = g_lin
-        process_context[g_id] = pctx
-        c2_requests.extend(g_lin["c2_requests"])
+    with closing(_load_retained_index(ed, hosts, link_cov)) as idx:
+        idx.pending = _unfinished_requests(ed, link_cov["windows"])
+        for g in groups:
+            g_id = str(g.get("group_id") or "")
+            g_lin, pctx = _reconstruct_group(g, idx, link_cov, by_group_corr.get(g_id), seen_c2)
+            for variant in g.get("variants", ()):
+                if isinstance(variant.get("instances"), list):
+                    for instance in variant["instances"]:
+                        instance.pop("_run", None)
+            g["process_lineage"] = g_lin
+            by_group[g_id] = g_lin
+            process_context[g_id] = pctx
+            c2_requests.extend(g_lin["c2_requests"])
 
     ce["process_lineage"] = {
         "version": 1,
         "linkage_coverage": {
+            "partial_windows": link_cov["partial_windows"],
             "total_windows": link_cov["total_windows"],
             "measured_with_links_windows": link_cov["measured_with_links_windows"],
             "measured_empty_windows": link_cov["measured_empty_windows"],

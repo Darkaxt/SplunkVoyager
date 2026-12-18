@@ -323,55 +323,60 @@ def snapshot(res, model, title=None, ed=None, log=None, ev_out=None, *, auth_pro
     from voyager.analyzers.incident import _hider, command_evidence as _cmd_ev
     _cmask = _cs.masker(model.get("cred_seeds"), ed)
     _hide = _hider(model.get("steps") or [])
-    command_evidence = _cmd_ev.build_command_evidence(
-        ed, kerberos_analysis, out_eps, scrubber=lambda s: _hide(_cmask(s)),
-    )
-    if isinstance(res, dict):
-        res["command_evidence"] = command_evidence
-    cmd_ids_links = _correlate_commands_and_ids(out_eps)
-    sources_graph = _sources_graph(res, out_eps, ents, http_analysis)
-    account_profiles = _account_profiles(res, model, ed=ed)
-    assessment = _assess_exposure_and_compromise(
-        res, model, out_eps, account_profiles, http_analysis, cmd_ids_links, unpulled,
-    )
-    cred_key_map = {k.lower(): k for k in keys if k.lower() in cred_seed_low}
-    init_rels = _build_relations(out_eps, model.get("creds") or [], cred_key_map, logon_rows, http_analysis, keys,
-                                 label_to_cred=label_to_cred, cmd_ids_links=cmd_ids_links, assessment=assessment,
-                                 windows_analysis=windows_analysis)
-    ev_holder_snap = ev_out if isinstance(ev_out, dict) else {}
-    assessment["chains"] = _compute_compromise_chains(
-        res, model, init_rels, account_profiles, assessment, keys, cred_key_map=cred_key_map,
-        ed=ed, http_analysis=http_analysis, windows_analysis=windows_analysis,
-        kerberos_analysis=kerberos_analysis, ev_out=ev_holder_snap, auth_projection=auth_projection,
-    )
-    ev_cov = ev_holder_snap.get("coverage")
-    if isinstance(ev_cov, dict):
-        cov_map["temporal_evidence"] = ev_cov
+    from voyager.analyzers.incident.command_spool import proofs
+    with proofs() as proof_db:
+        command_evidence = _cmd_ev.build_command_evidence(
+            ed, kerberos_analysis, out_eps, scrubber=lambda s: _hide(_cmask(s)), proof_db=proof_db,
+        )
         if isinstance(res, dict):
-            res.setdefault("coverage", {})["temporal_evidence"] = ev_cov
-    # Stage B1 correlation (once, feeds C1 sampling) -> Stage C1 lineage -> attach context -> Stage B2 assessment
-    from voyager.analyzers.incident import (
-        command_assessment as _cmd_as,
-        command_correlation as _cmd_corr,
-        process_lineage as _proc_lin,
-    )
-    _cmd_corrs = _cmd_corr.correlate_command_evidence(
-        command_evidence,
-        out_eps=out_eps,
-        ev_model=ev_holder_snap.get("ev_model"),
-        kerberos_analysis=kerberos_analysis,
-        http_analysis=http_analysis,
-        windows_analysis=windows_analysis,
-        assessment=assessment,
-        model=model,
-        logon_rows=logon_rows,
-    )
-    _c1_lineage = _proc_lin.reconstruct_process_lineage(
-        ed, command_evidence, coverage=cov_map, correlations=_cmd_corrs,
-    )
-    _proc_ctx = _c1_lineage.get("process_context") or {}
-    _cmd_corr.attach_process_context(command_evidence, _cmd_corrs, _proc_ctx)
-    _cmd_as.assess_command_evidence(command_evidence, _cmd_corrs, coverage=cov_map, process_context=_proc_ctx)
+            res["command_evidence"] = command_evidence
+        cmd_ids_links = _correlate_commands_and_ids(out_eps)
+        sources_graph = _sources_graph(res, out_eps, ents, http_analysis)
+        account_profiles = _account_profiles(res, model, ed=ed)
+        assessment = _assess_exposure_and_compromise(
+            res, model, out_eps, account_profiles, http_analysis, cmd_ids_links, unpulled,
+        )
+        cred_key_map = {k.lower(): k for k in keys if k.lower() in cred_seed_low}
+        init_rels = _build_relations(out_eps, model.get("creds") or [], cred_key_map, logon_rows, http_analysis, keys,
+                                     label_to_cred=label_to_cred, cmd_ids_links=cmd_ids_links, assessment=assessment,
+                                     windows_analysis=windows_analysis)
+        ev_holder_snap = ev_out if isinstance(ev_out, dict) else {}
+        assessment["chains"] = _compute_compromise_chains(
+            res, model, init_rels, account_profiles, assessment, keys, cred_key_map=cred_key_map,
+            ed=ed, http_analysis=http_analysis, windows_analysis=windows_analysis,
+            kerberos_analysis=kerberos_analysis, ev_out=ev_holder_snap, auth_projection=auth_projection,
+        )
+        ev_cov = ev_holder_snap.get("coverage")
+        if isinstance(ev_cov, dict):
+            cov_map["temporal_evidence"] = ev_cov
+            if isinstance(res, dict):
+                res.setdefault("coverage", {})["temporal_evidence"] = ev_cov
+        # Stage B1 correlation (once, feeds C1 sampling) -> Stage C1 lineage -> attach context -> Stage B2 assessment
+        from voyager.analyzers.incident import (
+            command_assessment as _cmd_as,
+            command_correlation as _cmd_corr,
+            process_lineage as _proc_lin,
+        )
+        _cmd_corrs = _cmd_corr.correlate_command_evidence(
+            command_evidence, proof_db=proof_db,
+            out_eps=out_eps,
+            ev_model=ev_holder_snap.get("ev_model"),
+            kerberos_analysis=kerberos_analysis,
+            http_analysis=http_analysis,
+            windows_analysis=windows_analysis,
+            assessment=assessment,
+            model=model,
+            logon_rows=logon_rows,
+        )
+        _c1_lineage = _proc_lin.reconstruct_process_lineage(
+            ed, command_evidence, coverage=cov_map, correlations=_cmd_corrs,
+        )
+        _proc_ctx = _c1_lineage.get("process_context") or {}
+        _cmd_corr.attach_process_context(command_evidence, _cmd_corrs, _proc_ctx)
+        _cmd_as.assess_command_evidence(command_evidence, _cmd_corrs, coverage=cov_map)
+        for group_row in command_evidence["groups"]:
+            for variant in group_row["variants"]:
+                variant.pop("instances", None)
     # Stage D: causal behavioural profiling, independent origins, and explainable competing hypotheses
     from voyager.analyzers.incident import behaviour as _beh
     beh_res = _beh.build_behaviour_and_hypotheses(

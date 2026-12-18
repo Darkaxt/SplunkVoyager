@@ -286,8 +286,10 @@ def what_happened_narrative(res, model, snap, ep=None):
         if cbc.get("malfunction"):
             parts_c.append(f"{int(cbc['malfunction'])} malfunctioning/failing group(s)")
         if parts_c:
-            lim = " (parent process tree not yet reconstructed)" if cmd_asmt.get("parent_unknown_groups") else ""
+            lim = " (some parent links remain uncertain)" if cmd_asmt.get("parent_unknown_groups") else ""
             sentences.append("Command assessment identified " + ", ".join(parts_c) + lim + ".")
+        lead = cmd_hl[0]
+        sentences.append(f"Review {lead['group_id']} ({lead['executable']}): {lead['most_plausible']}")
 
     # (d) What is not established
     gaps = []

@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS proc_link (
 CREATE INDEX IF NOT EXISTS proc_link_host_pid ON proc_link(host, pid, t);
 CREATE INDEX IF NOT EXISTS proc_link_host_ppid ON proc_link(host, ppid, t) WHERE ppid != '';
 CREATE INDEX IF NOT EXISTS proc_link_guid ON proc_link(host, pguid) WHERE pguid != '';
+CREATE INDEX IF NOT EXISTS proc_link_parent_guid ON proc_link(host, ppguid, t) WHERE ppguid != '';
 CREATE TABLE IF NOT EXISTS proc_link_win (
     run TEXT NOT NULL,
     n INTEGER NOT NULL,
@@ -42,6 +43,7 @@ CREATE TABLE IF NOT EXISTS proc_link_win (
     ver INTEGER NOT NULL DEFAULT 1,
     seen INTEGER NOT NULL DEFAULT 0,
     linked INTEGER NOT NULL DEFAULT 0,
+    unread INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (run, n)
 );
 """
@@ -61,6 +63,8 @@ def _norm_guid(val) -> str:
 def open(con: sqlite3.Connection) -> None:
     """Create the linkage projection and receipt tables on demand."""
     con.executescript(_SCHEMA)
+    if not any(r[1] == "unread" for r in con.execute("PRAGMA table_info(proc_link_win)")):
+        con.execute("ALTER TABLE proc_link_win ADD COLUMN unread INTEGER NOT NULL DEFAULT 0")
 
 
 def extract(r: dict) -> dict | None:
@@ -154,12 +158,13 @@ def record_window(
     latest: float | None,
     seen: int,
     linked: int,
+    unread: int = 0,
 ) -> None:
     """Record a per-window linkage receipt inside the active pull transaction."""
     con.execute(
-        "INSERT OR REPLACE INTO proc_link_win(run, n, earliest, latest, ver, seen, linked) "
-        "VALUES (?,?,?,?,?,?,?)",
-        (run, int(n), earliest, latest, LINKAGE_VERSION, int(seen), int(linked)),
+        "INSERT OR REPLACE INTO proc_link_win(run, n, earliest, latest, ver, seen, linked, unread) "
+        "VALUES (?,?,?,?,?,?,?,?)",
+        (run, int(n), earliest, latest, LINKAGE_VERSION, int(seen), int(linked), int(unread)),
     )
 
 
@@ -171,6 +176,7 @@ def linkage_coverage(ed) -> dict:
         "measured_with_links_windows": 0,
         "measured_empty_windows": 0,
         "historical_unmeasured_windows": 0,
+        "partial_windows": 0,
         "windows": [],
     }
     if not ed:
@@ -187,13 +193,15 @@ def linkage_coverage(ed) -> dict:
         out["has_linkage_table"] = has_plw
         plw_map = {}
         if has_plw:
-            for run, n, earliest, latest, ver, seen, linked in con.execute(
-                "SELECT run, n, earliest, latest, ver, seen, linked FROM proc_link_win"
+            column = "unread" if any(r[1] == "unread" for r in con.execute("PRAGMA table_info(proc_link_win)")) else "0"
+            for run, n, earliest, latest, ver, seen, linked, unread in con.execute(
+                f"SELECT run, n, earliest, latest, ver, seen, linked, {column} FROM proc_link_win"
             ):
                 plw_map[(run, int(n))] = {
                     "ver": int(ver),
                     "seen": int(seen),
                     "linked": int(linked),
+                    "unread": int(unread),
                     "earliest": earliest,
                     "latest": latest,
                 }
@@ -212,9 +220,9 @@ def linkage_coverage(ed) -> dict:
             if rec is None or rec["ver"] != LINKAGE_VERSION:
                 status = "historical_unmeasured"
                 out["historical_unmeasured_windows"] += 1
-            elif run in unread_runs or (rec["seen"] > 0 and rec["linked"] < rec["seen"]):
+            elif rec["unread"] or run in unread_runs or (rec["seen"] > 0 and rec["linked"] < rec["seen"]):
                 status = "partial_or_incomplete"
-                out["historical_unmeasured_windows"] += 1
+                out["partial_windows"] += 1
             elif rec["linked"] > 0:
                 status = "measured_with_links"
                 out["measured_with_links_windows"] += 1
@@ -229,6 +237,7 @@ def linkage_coverage(ed) -> dict:
                 "ver": rec["ver"] if rec else 0,
                 "status": status,
                 "seen": rec["seen"] if rec else 0,
+                "unread": rec["unread"] if rec else 0,
                 "linked": rec["linked"] if rec else 0,
             })
     finally:

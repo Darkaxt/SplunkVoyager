@@ -392,12 +392,12 @@ def _structured_answers(res, model, ep, account_profiles=None, cmd_ids_links=Non
         c_bullets = [
             {"k": f"{h.get('category_label') or h.get('category')} ({h.get('group_id')})",
              "v": f"risk: {h.get('security_risk')} · malice: {h.get('malicious_likelihood')} · impact: {h.get('observed_impact')} — {h.get('most_plausible')}"}
-            for h in cmd_hl[:5]
+            for h in cmd_hl
         ]
         if cmd_asmt.get("parent_unknown_groups"):
             c_bullets.append({
                 "k": "Evidence limit",
-                "v": f"Parent/descendant process tree unknown for {int(cmd_asmt['parent_unknown_groups'])} group(s) (Stage C).",
+                "v": f"Parent/descendant process tree unknown for {int(cmd_asmt['parent_unknown_groups'])} group(s).",
             })
         out.append({
             "key": "command_assessment",

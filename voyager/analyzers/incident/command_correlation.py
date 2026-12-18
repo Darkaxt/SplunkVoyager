@@ -15,7 +15,8 @@ Strict attribution guards:
 - Stage C parent/descendant process reconstruction is explicitly marked 'unknown' when not supplied.
 """
 import re
-from bisect import bisect_right
+from .command_spool import proofs
+from .temporal.observations import _norm_session_id
 from collections import defaultdict
 
 from voyager.analyzers.incident import creds as _cr
@@ -23,7 +24,7 @@ from voyager.analyzers.incident.temporal.vocab import (
     OUTCOME_EFFECT,
     OUTCOME_FAILED,
 )
-from voyager.analyzers.incident.win_match import _norm_host
+from voyager.analyzers.incident.win_match import _norm_host, _norm_logon_id
 
 _MAX_SCAN_CHARS = 8192
 _INSTANCE_POST_S = 120.0
@@ -150,16 +151,8 @@ def extract_observables(variant: dict) -> list:
 
 def _group_instance_times(g: dict) -> list:
     """Collect concrete per-instance timestamps (launch_t or event_t) sorted ascending."""
-    ts = []
-    for v in (g.get("variants") or ()):
-        for inst in (v.get("instances") or ()):
-            t = inst.get("launch_t") if inst.get("launch_t") is not None else inst.get("event_t")
-            if t is not None:
-                ts.append(float(t))
-    if not ts and g.get("first_t") is not None:
-        ts.append(float(g["first_t"]))
-    ts.sort()
-    return ts
+    first, last = g.get("first_t"), g.get("last_t")
+    return (first, last if last is not None else first) if first is not None else ()
 
 
 def _obs_times(obs: dict) -> list:
@@ -206,11 +199,15 @@ def _temporal_records(ev_model):
         kind = obs.get("kind")
         # Only individual, typed authentication events can corroborate an account outcome.
         auth = kind in ("logon", "logon_success", "auth_fail", "kerberos") and len(accounts) == len(hosts) == 1
+        subject, _ = _endpoints(obs, "subject")
+        target, _ = _endpoints(obs, "target")
+        auth = auth and subject in ("account", "user") and target == "host"
         outcome = obs.get("outcome") if auth else None
         relation = {OUTCOME_EFFECT: "observed_effect", OUTCOME_FAILED: "failure"}.get(outcome, "context_reference")
         yield keys, dict(ref_id=str(obs["obs_id"]), source=str(obs.get("source") or "temporal"),
                          title=str(kind or "observation"), relation_kind=relation, occurrences=_obs_times(obs),
-                         hosts=hosts, accounts=accounts, session_id=obs.get("session_id"))
+                         hosts=hosts, accounts=accounts, session_id=obs.get("session_id"),
+                         origin=_norm_host(obs.get("origin_host") or obs.get("source_host")))
 
 
 def _contexts(out_eps, kerberos_analysis, http_analysis, windows_analysis, logon_rows):
@@ -277,22 +274,43 @@ def build_evidence_index(out_eps=None, *, ev_model=None, kerberos_analysis=None,
     return {"by_key": by_key, "exposures": exposures}
 
 
-def _outcomes(g, idx, observables, inst_times):
-    # Compare each actor only to that variant's own attempts, never the entire group's span.
-    times = defaultdict(list)
-    instances = defaultdict(set)
-    for v in g.get("variants") or ():
-        account = _norm_acct(v.get("supplied_identity"))
-        if not account or not v.get("linked"):
+def _attempt_index(db, groups):
+    for g in groups:
+        origin = _norm_host(g.get("host"))
+        dest = _norm_host(g.get("destination"))
+        for v in g.get("variants") or ():
+            acct = _norm_acct(v.get("supplied_identity"))
+            if not acct or not v.get("linked"):
+                continue
+            for inst in v.get("instances") or ():
+                t = inst.get("event_t")
+                if t is None or "not confirmed" in str(inst.get("how")):
+                    continue
+                for host in {origin, dest} - {""}:
+                    db.executemany("INSERT INTO attempts VALUES (?,?,?,?,?,?,?,?)", (
+                        (acct, host, at, origin, _norm_session_id(inst.get("session_id")), g["group_id"],
+                         inst.get("instance_id"), int(host != dest)) for at in inst.get("attempt_times") or (t,)))
+
+
+def _unique_attempt(db, rec, acct, host, t, kind):
+    # Logon IDs are host-local: never equate a target session with a caller session on another host.
+    session = _norm_session_id(rec.get("session_id"))
+    origin = rec.get("origin")
+    found = None
+    for src, sid, gid, iid in db.execute(
+            "SELECT origin,session,gid,iid FROM attempts WHERE account=? AND host=? AND t BETWEEN ? AND ? AND local<=?",
+            (acct, host, t - _INSTANCE_POST_S, t, int(kind == "failure"))):
+        if origin and src != origin:
             continue
-        for inst in v.get("instances") or ():
-            t = inst.get("event_t")
-            if t is not None and "not confirmed" not in str(inst.get("how")):
-                for attempt in inst.get("attempt_times") or (t,):
-                    times[account].append(float(attempt))
-                    instances[account, float(attempt)].add(inst.get("instance_id"))
-    for ts in times.values():
-        ts.sort()
+        if host == src and session and sid and _norm_logon_id(sid) != _norm_logon_id(session):
+            continue
+        if found is not None:
+            return None
+        found = gid, iid
+    return found
+
+
+def _outcomes(g, idx, observables, inst_times, db):
     dest = _norm_host(g.get("destination") or "")
     origin = _norm_host(g.get("host") or "")
     seen, matches, failures, failure_instances = set(), [], set(), set()
@@ -305,18 +323,17 @@ def _outcomes(g, idx, observables, inst_times):
             kind = rec["relation_kind"]
             host = next(iter(rec.get("hosts") or ()), "")
             acct = next(iter(rec.get("accounts") or ()), "")
-            ts = times.get(acct, ())
             valid_host = host and (host == dest or (kind == "failure" and host == origin))
             matched = []
-            if ts and valid_host and kind != "context_reference":
+            if g.get("linked") and valid_host and kind != "context_reference":
                 for t, end, count in rec["occurrences"]:
                     if t != end or count != 1:
                         continue
-                    i = bisect_right(ts, t) - 1
-                    if i >= 0 and t - ts[i] <= _INSTANCE_POST_S:
+                    match = _unique_attempt(db, rec, acct, host, t, kind)
+                    if match and match[0] == g["group_id"]:
                         matched.append(t)
                         if kind == "failure":
-                            failure_instances.update(instances[acct, ts[i]])
+                            failure_instances.add(match[1])
             if not matched:
                 kind = "context_reference"
             elif kind == "failure":
@@ -343,6 +360,7 @@ def correlate_command_evidence(
     model=None,
     logon_rows=None,
     process_context=None,
+    proof_db=None,
 ) -> dict:
     """Correlate Stage A command groups against retained evidence with strict identity, role,
     and per-instance temporal guards. Never uses time-only attribution or aggregate proofs."""
@@ -356,8 +374,16 @@ def correlate_command_evidence(
         model=model,
         logon_rows=logon_rows,
     )
-    by_group = {}
     groups = (command_evidence or {}).get("groups") or ()
+    if proof_db is not None:
+        return _correlate_groups(groups, idx, process_context, proof_db)
+    with proofs() as db:
+        return _correlate_groups(groups, idx, process_context, db)
+
+
+def _correlate_groups(groups, idx, process_context, db):
+    _attempt_index(db, groups)
+    by_group = {}
     proc_ctx = process_context if isinstance(process_context, dict) else {}
 
     for g in groups:
@@ -374,7 +400,7 @@ def correlate_command_evidence(
                     obs_seen.add(k)
                     obs_all.append(o)
 
-        matches, fail_count, failure_times, failure_instances = _outcomes(g, idx, obs_all, inst_times)
+        matches, fail_count, failure_times, failure_instances = _outcomes(g, idx, obs_all, inst_times, db)
 
         # Proven clear password exposure before/after comparison
         accts = {_norm_acct(g.get("caller") or "")} | {_norm_acct(a) for a in (g.get("supplied_identities") or ())}

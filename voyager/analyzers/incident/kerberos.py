@@ -586,7 +586,7 @@ def _pair_unkeyed(bucket):
                 del bucket[k]
 
 
-def _add_command(row, command, src, t, ref, how, host, ident=None, *, pid=None, event_t=None):
+def _add_command(row, command, src, t, ref, how, host, ident=None, *, pid=None, event_t=None, runs=()):
     """One proof per launch (its host, PID, time, session and command fingerprint) and way, counting the events
     linked to it; one per command fingerprint, host, session and process for a command on the event itself. Without
     an identity (events from before it): one per command, way and host. The earliest record is the proof."""
@@ -596,6 +596,12 @@ def _add_command(row, command, src, t, ref, how, host, ident=None, *, pid=None, 
     # Carry an opaque equality key, never the stored fingerprint or a legacy masked command.
     if ident and re.fullmatch(r"(?:r:)?[0-9a-f]{16}", ident[-1] or ""):
         c["command_id"] = hashlib.sha256(ident[-1].encode()).hexdigest()[:16]
+    if runs:
+        eligible = {r for r in runs if re.fullmatch(r'(?:groups|seeds)/[^/]+/raw/[^/]+/origins/[0-9a-f]{24}', r)}
+        if len(eligible) == 1:
+            c["_origin_hash"] = hashlib.sha256(next(iter(eligible)).encode()).hexdigest()
+    if ident and how.startswith("process launch") and ident[2]:
+        c["_local_session"] = ident[2]
     c["count"] += 1
     if event_t is not None:
         if "event_t" in c and c["event_t"] != event_t:
@@ -734,7 +740,7 @@ def _link_launches(launches, pending, rows, cov=None):
                     how = f"{how}; not confirmed: {why}"
                 if len(origin) > 1 and origin[1]:
                     cov.probe.linked(origin[1], times, end_times, starts, sess, image)
-                _add_command(row, cmd, src, lt, ref, how, host, ident=(key, lt, lsess, fp), pid=pid, event_t=t)
+                _add_command(row, cmd, src, lt, ref, how, host, ident=(key, lt, lsess, fp), pid=pid, event_t=t, runs=runs)
                 continue
             cov.unresolved(origin[0] if origin else None, t, host=host, pid=pid, times=times, reason=reason)
             unmatched(row, host, pid, t, reason, bucket.values())

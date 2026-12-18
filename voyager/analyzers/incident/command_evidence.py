@@ -5,12 +5,14 @@ distinct command fingerprints, unknowns, suspicious variants, and observed outco
 logon or remote execution from an explicit-credential attempt (4648). Never surfaces reversible encoded secrets
 or derives executables/destinations from unmasked input. Deterministic IDs (CG-*, CV-*, CI-*, EX-*) for B/C.
 """
-import base64
+from array import array
+from itertools import groupby
+from voyager.analyzers.anomalies import encoded as codec
+from .command_spool import Instances, KeySet, volume
 import hashlib
 import math
 import re
 import statistics
-import urllib.parse
 from collections import defaultdict
 
 from voyager.analyzers.incident.evidence import mask as _mask_text
@@ -25,7 +27,7 @@ _MAX_DECODE_ROUNDS = 2
 
 _PS_ENC_RE = re.compile(r"(?:^|\s)-(?:e|ec|enc|encodedcommand)\s+['\"]?([A-Za-z0-9+/=]{16,})['\"]?", re.I)
 _PCT_RE = re.compile(r"%[0-9a-fA-F]{2}")
-_B64_TOKEN_RE = re.compile(r"\b([A-Za-z0-9+/]{28,}={0,2})\b")
+_B64_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9+/_-])([A-Za-z0-9+/_-]{28,}={0,2})(?![A-Za-z0-9+/_-])")
 _SECRET_ARG_RE = re.compile(
     r"(?i)(?:^|[\s;,&|])(?:/|-|--)?(password|passwd|pwd|pass|secret|token|apikey|api_key|access_token|auth|credential)\b"
     r"(?:\s*[:=]\s*|\s+)(?:'[^']*'|\"[^\"]*\"|[^\s'\"]+)"
@@ -61,88 +63,54 @@ def _scrub(text: str, scrubber=None) -> str:
     return out
 
 
-def _safe_b64_decode(token: str, utf16: bool = False) -> str:
-    if not token or len(token) > _MAX_SCAN_CHARS:
-        return ""
-    padded = token + ("=" * ((4 - len(token) % 4) % 4))
-    try:
-        raw = base64.b64decode(padded, validate=True)
-    except Exception:
-        return ""
-    if not raw or len(raw) > _MAX_DECODE_BYTES:
-        return ""
-    for enc in (("utf-16le",) if utf16 else ("utf-8", "utf-16le")):
-        try:
-            text = raw.decode(enc, errors="strict")
-            printable = sum(1 for ch in text if ch.isprintable() or ch in "\r\n\t")
-            if text.strip() and printable / max(len(text), 1) >= 0.85:
-                return text.strip()
-        except UnicodeDecodeError:
-            continue
-    return ""
+def _display(text, scrubber):
+    # Detection has a budget, display protection does not. Never expose a reversible
+    # carrier in either the original or an intermediate decoding layer.
+    if _PCT_RE.search(text) or codec._HTML.search(text):
+        return "[encoded payload]"
+    text = codec.redact_blobs(text)
+    text = codec._PS_BLOB.sub(" [encoded payload]", text)
+    text = _B64_TOKEN_RE.sub(lambda m: m[0] if re.fullmatch(r"[a-fA-F0-9]{32}|[a-fA-F0-9]{40}|[a-fA-F0-9]{64}", m[0])
+                             else "[encoded payload]", text)
+    return _scrub(text, scrubber)
+
+
+def _decoded_views(text):
+    pending = [text[:_MAX_SCAN_CHARS]]
+    seen = set(pending)
+    left = _MAX_DECODE_BYTES
+    for _ in range(_MAX_DECODE_ROUNDS):
+        following = []
+        for part in pending:
+            def candidates():
+                for normalized in codec._syntax(part):
+                    yield "url_encoded", normalized
+                for pattern in (codec._PS_BLOB, codec._BASE64, _B64_TOKEN_RE):
+                    for match in pattern.finditer(part):
+                        token = match[1] or match[2]
+                        ps = pattern is codec._PS_BLOB and not match[1]
+                        data = codec.base64_bytes(token, left)
+                        yield ("powershell_base64" if ps else "base64"), codec._text_bytes(data, "utf-16le" if ps else "utf-8")
+            for kind, decoded in candidates():
+                if not decoded or decoded in seen or len(decoded) > left:
+                    continue
+                left -= len(decoded)
+                seen.add(decoded)
+                following.append(decoded)
+                yield kind, decoded
+                if not left:
+                    return
+        pending = following
 
 
 def decode_and_mask_command(raw_cmd: str, scrubber=None) -> dict:
-    """Safe bounded decode + masking. Redacts reversible encoded tokens whenever their decoded payload
-    contains secrets or changes under scrubbing/masking, so encoded secrets never leak."""
+    """Keep every display view masked even when detection runs out of budget."""
     s = str(raw_cmd or "").strip()
-    if not s:
-        return {
-            "command_masked": "",
-            "encoded": False,
-            "encoding_kind": "",
-            "decoded_masked": "",
-            "suspicious_reasons": [],
-        }
-    scan = s[:_MAX_SCAN_CHARS]
-    encoded = False
-    kind = ""
-    decoded_raw = ""
-    raw_token = ""
-
-    m_ps = _PS_ENC_RE.search(scan)
-    if m_ps:
-        dec = _safe_b64_decode(m_ps.group(1), utf16=True)
-        if dec:
-            encoded, kind, decoded_raw, raw_token = True, "powershell_base64", dec, m_ps.group(1)
-
-    if not encoded and _PCT_RE.search(scan):
-        try:
-            unq = urllib.parse.unquote(scan)
-            if unq != scan:
-                encoded, kind, decoded_raw = True, "url_encoded", unq[:_MAX_DECODE_BYTES]
-        except Exception:
-            pass
-
-    if not encoded:
-        m_b64 = _B64_TOKEN_RE.search(scan)
-        if m_b64:
-            dec = _safe_b64_decode(m_b64.group(1), utf16=False)
-            if dec and len(dec) >= 8:
-                encoded, kind, decoded_raw, raw_token = True, "base64", dec, m_b64.group(1)
-
-    if encoded and decoded_raw and _MAX_DECODE_ROUNDS >= 2:
-        m_ps2 = _PS_ENC_RE.search(decoded_raw[:_MAX_SCAN_CHARS])
-        if m_ps2:
-            dec2 = _safe_b64_decode(m_ps2.group(1), utf16=True)
-            if dec2:
-                kind = f"{kind}+powershell_base64"
-                decoded_raw = dec2
-
-    decoded_masked = _scrub(decoded_raw, scrubber) if decoded_raw else ""
-    secret_in_decoded = bool(decoded_raw and decoded_masked != decoded_raw)
-    cmd_for_mask = s
-    if encoded and secret_in_decoded:
-        tag = f"[encoded-redacted:{kind}]"
-        cmd_for_mask = cmd_for_mask.replace(raw_token, tag) if raw_token else tag
-    # Decoding is bounded, but display protection covers every encoded switch, including
-    # later or oversized arguments that could not be inspected. Never echo the carrier.
-    def hide_carrier(match):
-        start, end = match.span(1)
-        return match[0][:start - match.start()] + "[encoded payload]" + match[0][end - match.start():]
-
-    cmd_for_mask = _PS_ENC_RE.sub(hide_carrier, cmd_for_mask)
-    command_masked = _scrub(cmd_for_mask, scrubber)
+    views = list(_decoded_views(s))
+    encoded = bool(views or codec._PS_BLOB.search(s) or codec._BASE64.search(s) or _PCT_RE.search(s))
+    kind = "+".join(dict.fromkeys(k for k, _ in views))
+    decoded_masked = "\n".join(dict.fromkeys(_display(v, scrubber) for _, v in views))
+    command_masked = _display(s, scrubber)
 
     reasons = []
     combined_for_rules = command_masked + ("\n" + decoded_masked if decoded_masked else "")
@@ -219,7 +187,7 @@ class _TimingAcc:
         self.first_t = None
         self.last_t = None
         self.count = 0
-        self._samples = []
+        self._samples = array("d")
 
     def add(self, t):
         if t is None:
@@ -291,6 +259,8 @@ def _iter_explicit_observations(exps, explicit_meta, linked_refs):
             yield {
                 "command": str(c.get("command") or "").strip(),
                 "command_fp": str(c.get("command_id") or ""),
+                "_origin_hash": c.pop("_origin_hash", ""),
+                "session_id": c.pop("_local_session", ""),
                 "attempt_times": c.pop("_attempts", None),
                 "_proof": c,
                 "process": str(row.get("process") or ""),
@@ -352,6 +322,7 @@ def _iter_actions_launches(ed, linked_refs):
             "event_t": None,
             "source": str(b.get("source") or "actions"),
             "family": str(b.get("family") or "windows"),
+            "action": action, "session_id": lau[2] if lau else "",
             "_run": str(o.get("run") or ""),
             "ref": ref,
             "caller": str(flds.get("subject_account") or flds.get("user") or flds.get("subject_user") or "").strip(),
@@ -362,6 +333,32 @@ def _iter_actions_launches(ed, linked_refs):
             "count": 1,
             "how": "retained process launch",
         }
+
+
+def _reconciled_actions(ed, linked_refs):
+    # Actions are time-ordered. Reconcile only an isolated cross-provider pair sharing
+    # the keyed original command and image, never two precise timestamps by proximity.
+    observations = _iter_actions_launches(ed, linked_refs)
+    for second, rows in groupby(observations, lambda x: math.floor(x["t"]) if x["t"] is not None else None):
+        coarse = {}
+        for row in rows:
+            if second is None or not row["command_fp"] or not row["process"] or not row["pid"]:
+                yield row
+                continue
+            key = row["host"], row["pid"], row["command_fp"], row["process"].lower()
+            if row["t"] == second or key in coarse:
+                coarse.setdefault(key, []).append(row)
+            else:
+                yield row
+        for pair in coarse.values():
+            if len(pair) == 2 and {r["action"] for r in pair} == {"4688", "1"} and all(
+                    len({r[k].lower() for r in pair if r[k]}) <= 1 for k in ("session_id", "caller")):
+                row = pair[-1]
+                row["precision_pair"] = pair[0]["t"] != row["t"]
+                row["other_source"] = pair[0]["source"]
+                yield row
+            else:
+                yield from pair
 
 
 def _iter_linux_launches(ed):
@@ -432,7 +429,7 @@ def _iter_episode_commands(out_eps):
     for ep in (out_eps or ()):
         ep_hosts = [str(h).strip() for h in (ep.get("hosts") or ()) if h]
         ep_src = str(ep.get("source") or "episode")
-        for ev in (ep.get("events") or ()):
+        for i, ev in enumerate(ep.get("events") or ()):
             t_ev = ev[0] if len(ev) > 0 else ep.get("t")
             h_ev = ev[1] if len(ev) > 1 and ev[1] else (ep_hosts[0] if ep_hosts else "")
             flds = ev[4] if len(ev) > 4 and isinstance(ev[4], dict) else {}
@@ -448,30 +445,77 @@ def _iter_episode_commands(out_eps):
                 "t": float(t_ev) if t_ev is not None else None,
                 "event_t": None,
                 "source": ep_src,
-                "ref": str(ep.get("id") or "ep"),
+                "ref": f"{ep.get('id') or ep.get('n') or 'ep'}:{i}",
+                "_exhibit": ev,
+                "witness": str(ep.get("id") or ep.get("n") or ""),
+                "record_only": True,
                 "caller": str(flds.get("user") or "").strip(),
                 "supplied_identity": "",
                 "destination": "",
                 "linked": False,
                 "explicit_id": "",
                 "count": 1,
-                "how": "episode execution",
+                "how": "episode reference",
             }
 
 
-def _duplicate(state, obs, host, cmd_fp, masked_cmd):
+def _duplicate(state, obs, host, cmd_fp):
     dedup_key = (host, obs["pid"], obs["t"], obs["ref"] or cmd_fp, obs["linked"], obs["explicit_id"])
     if dedup_key in state["seen_obs"]:
         return True
     state["seen_obs"].add(dedup_key)
-    if obs["how"] != "same event" and obs["pid"] and obs["t"] is not None:
+    if obs["how"] != "same event" and not obs.get("record_only") and obs["pid"] and obs["t"] is not None:
         launch = host, obs["pid"], obs["t"]
         if not obs["linked"] and (launch, cmd_fp) in state["seen_launches"]:
             return True
-        if obs["how"] == "episode execution" and (launch, masked_cmd) in state["seen_launches"]:
-            return True
-        state["seen_launches"].update(((launch, cmd_fp), (launch, masked_cmd)))
+        state["seen_launches"].add((launch, cmd_fp))
     return False
+
+
+def _add_proof(state, v, obs, inst_id, is_launch):
+    db, v_id, g_id = state["db"], v["variant_id"], v["group_id"]
+    host, origin, cmd_fp = v["host"], v["provenance"], v["command_fp"]
+    if obs["linked"]:
+        v["attempts"] += obs["count"]
+    elif is_launch:
+        v["executions"] += obs["count"]
+    else:
+        v["records"] += obs["count"]
+    if inst_id not in v["instances"]:
+        v["_timing"].add(obs["t"])
+        inst_rec = {
+            "instance_id": inst_id,
+            "host": host,
+            "pid": obs["pid"],
+            "launch_t": obs["t"] if is_launch else None,
+            "event_t": obs["t"] if obs.get("record_only") else obs["event_t"],
+            "session_id": obs.get("session_id", ""),
+            "source": origin,
+            "ref": obs["ref"],
+            "how": obs["how"],
+            "is_launch": is_launch,
+        }
+        if obs.get("family"):
+            inst_rec["family"] = obs["family"]
+        if obs.get("_origin_hash"):
+            inst_rec["_origin_hash"] = obs["_origin_hash"]
+        if obs.get("_run"):
+            inst_rec["_run"] = obs["_run"]
+        v["instances"][inst_id] = inst_rec
+    if obs.get("attempt_times"):
+        inst_rec = v["instances"][inst_id]
+        inst_rec["attempt_times"] = sorted(set(obs["attempt_times"]) | set(inst_rec.get("attempt_times", ())))
+        v["instances"][inst_id] = inst_rec
+    if obs["explicit_id"]:
+        ex_id = obs["explicit_id"]
+        v["explicit_ids"].add(ex_id)
+        state["ex_variants"][ex_id].add(v_id)
+        state["ex_groups"][ex_id].add(g_id)
+        state["ex_fps"][ex_id].add(cmd_fp)
+        if is_launch:
+            state["ex_launch_instances"].setdefault(ex_id, KeySet(db, ex_id) if db is not None else set()).add(inst_id)
+        else:
+            state["ex_same_event"].setdefault(ex_id, KeySet(db, "same" + ex_id) if db is not None else set()).add(inst_id)
 
 
 def _ingest_observation(state, obs, scrubber):
@@ -480,11 +524,23 @@ def _ingest_observation(state, obs, scrubber):
     masked_cmd = dec["command_masked"]
     if "_proof" in obs:
         obs["_proof"]["command"] = masked_cmd
+    # Only the report exhibit is changed, not the retained source record. A summary
+    # or escaped request copy must not restore a carrier hidden in the command cell.
+    exhibit = obs.get("_exhibit")
+    if exhibit and obs["command"] != masked_cmd:
+        fields = exhibit[4]
+        for key, text in fields.items():
+            if isinstance(text, str) and key in ("command", "command_line", "script_block"):
+                fields[key] = _display(text, scrubber)
+        if isinstance(exhibit, list):
+            for i in (2, 3):
+                if isinstance(exhibit[i], str):
+                    exhibit[i] = _display(exhibit[i].replace(obs["command"], masked_cmd), scrubber)
     masked_proc = _scrub(obs["process"], scrubber)
     cmd_fp = obs["command_fp"] or _hid("FP", masked_cmd, dec["decoded_masked"])
 
     host = obs["host"] or "unknown"
-    if _duplicate(state, obs, host, cmd_fp, masked_cmd):
+    if _duplicate(state, obs, host, cmd_fp):
         return
 
     exe = _executable_of(masked_cmd, masked_proc)
@@ -495,8 +551,10 @@ def _ingest_observation(state, obs, scrubber):
     origin = obs["source"] or "unknown"
     tmpl = _structural_template(masked_cmd, exe)
 
-    v_id = _hid("CV", exe, cmd_fp, host, caller, supplied, dest, origin, "L" if obs["linked"] else "U")
-    g_id = _hid("CG", exe, tmpl, host, caller, dest, "L" if obs["linked"] else "U")
+    scope = obs["explicit_id"] or ("record" if obs.get("record_only") else "launch")
+    g_id = _hid("CG", exe, tmpl, host, caller, dest, scope)
+    v_id = _hid("CV", g_id, cmd_fp, supplied, origin)
+    db = state["db"]
     is_launch = obs["how"] != "same event" and not obs.get("record_only")
     outcome = ATTEMPT_ONLY_OUTCOME if obs["linked"] else EXECUTION_OBSERVED_OUTCOME
     if obs.get("record_only"):
@@ -529,50 +587,17 @@ def _ingest_observation(state, obs, scrubber):
             "observed_outcome": outcome,
             "attempts": 0,
             "executions": 0,
+            "records": 0,
             "process_instances": 0,
             "same_event_proofs": 0,
             "first_t": None,
             "last_t": None,
             "explicit_ids": set(),
-            "instances": {},
+            "instances": Instances(db, v_id, g_id) if db is not None else {},
             "_timing": _TimingAcc(),
         }
 
-    if obs["linked"]:
-        v["attempts"] += obs["count"]
-    elif is_launch:
-        v["executions"] += obs["count"]
-    if obs["t"] is not None and inst_id not in v["instances"]:
-        v["_timing"].add(obs["t"])
-    if inst_id not in v["instances"]:
-        inst_rec = {
-            "instance_id": inst_id,
-            "host": host,
-            "pid": obs["pid"],
-            "launch_t": obs["t"] if is_launch else None,
-            "event_t": obs["event_t"],
-            "source": origin,
-            "ref": obs["ref"],
-            "how": obs["how"],
-            "is_launch": is_launch,
-        }
-        if obs.get("family"):
-            inst_rec["family"] = obs["family"]
-        if obs.get("_run"):
-            inst_rec["_run"] = obs["_run"]
-        v["instances"][inst_id] = inst_rec
-    if obs.get("attempt_times"):
-        v["instances"][inst_id]["attempt_times"] = sorted(set(obs["attempt_times"]))
-    if obs["explicit_id"]:
-        ex_id = obs["explicit_id"]
-        v["explicit_ids"].add(ex_id)
-        state["ex_variants"][ex_id].add(v_id)
-        state["ex_groups"][ex_id].add(g_id)
-        state["ex_fps"][ex_id].add(cmd_fp)
-        if is_launch:
-            state["ex_launch_instances"][ex_id].add(inst_id)
-        else:
-            state["ex_same_event"][ex_id].add(inst_id)
+    _add_proof(state, v, obs, inst_id, is_launch)
 
     g = state["groups"].get(g_id)
     if g is None:
@@ -589,10 +614,13 @@ def _ingest_observation(state, obs, scrubber):
             "observed_outcome": ATTEMPT_ONLY_OUTCOME if obs["linked"] else EXECUTION_OBSERVED_OUTCOME,
             "attempts": 0,
             "executions": 0,
+            "records": 0,
             "explicit_ids": set(),
             "_variant_ids": set(),
-            "_launch_instances": set(),
-            "_same_event": set(),
+            "witnesses": set(),
+            "precision_pairs": 0,
+            "_launch_instances": KeySet(db, g_id) if db is not None else set(),
+            "_same_event": KeySet(db, "same" + g_id) if db is not None else set(),
             "_fps": set(),
             "_timing": _TimingAcc(),
         }
@@ -602,6 +630,13 @@ def _ingest_observation(state, obs, scrubber):
         g["attempts"] += obs["count"]
     elif is_launch:
         g["executions"] += obs["count"]
+    else:
+        g["records"] += obs["count"]
+    if obs.get("other_source"):
+        g["provenances"].add(obs["other_source"])
+        g["precision_pairs"] += int(obs["precision_pair"])
+    if obs.get("witness"):
+        g["witnesses"].add(obs["witness"])
     if supplied:
         g["supplied_identities"].add(supplied)
     if origin:
@@ -625,30 +660,31 @@ def _finalize_groups(state):
     cohort_max = defaultdict(int)
 
     for g in state["groups"].values():
-        vol = g["attempts"] if g["linked"] else g["executions"]
+        vol = volume(g)
         cohort_key = (g["executable"], g["host"], g["caller"], g["linked"])
         cohort_max[cohort_key] = max(cohort_max[cohort_key], vol)
 
     for g_id, g in state["groups"].items():
         v_list = [variants_by_id[vid] for vid in g["_variant_ids"]]
-        v_list.sort(key=lambda x: (-(x["attempts"] or x["executions"]), x["_timing"].first_t is None,
+        v_list.sort(key=lambda x: (-volume(x), x["_timing"].first_t is None,
                                    x["_timing"].first_t or 0.0, x["variant_id"]))
-        max_vol = max((v["attempts"] or v["executions"] for v in v_list), default=0)
+        max_vol = max((volume(v) for v in v_list), default=0)
         cohort_key = (g["executable"], g["host"], g["caller"], g["linked"])
         dom_vol = max(max_vol, cohort_max[cohort_key])
         changes, exceptions = [], []
 
         for idx, v in enumerate(v_list):
             t_info = v.pop("_timing").summary()
-            inst_list = sorted(v["instances"].values(), key=lambda x: (x["launch_t"] is None, x["launch_t"] or 0.0, x["instance_id"]))
-            v["instances"] = inst_list
-            v["process_instances"] = sum(1 for x in inst_list if x["is_launch"])
-            v["same_event_proofs"] = sum(1 for x in inst_list if x["how"] == "same event")
+            if isinstance(v["instances"], dict):
+                v["instances"] = sorted(v["instances"].values(), key=lambda x: (x["launch_t"] is None, x["launch_t"] or 0, x["instance_id"]))
+            for inst in v["instances"]:
+                v["process_instances"] += int(inst["is_launch"])
+                v["same_event_proofs"] += int(inst["how"] == "same event")
             v["explicit_ids"] = sorted(v["explicit_ids"])
             v["first_t"] = t_info["first_t"]
             v["last_t"] = t_info["last_t"]
             v["timing"] = t_info
-            vol = v["attempts"] if v["linked"] else v["executions"]
+            vol = volume(v)
             is_rare = dom_vol >= 3 and vol <= max(1, dom_vol // 5)
             if is_rare:
                 v["is_exception"] = True
@@ -670,6 +706,9 @@ def _finalize_groups(state):
             "observed_outcome": g["observed_outcome"],
             "attempts": g["attempts"],
             "executions": g["executions"],
+            "records": g["records"],
+            "witnesses": sorted(g["witnesses"]),
+            "precision_pairs": g["precision_pairs"],
             "process_instances": len(g["_launch_instances"]),
             "same_event_proofs": len(g["_same_event"]),
             "distinct_commands": len(g["_fps"]),
@@ -687,7 +726,7 @@ def _finalize_groups(state):
         })
 
     groups_out.sort(key=lambda x: (-x["suspicious_variants"], -x["exception_variants"],
-                                   -(x["attempts"] or x["executions"]), x["group_id"]))
+                                   -volume(x), x["group_id"]))
     return groups_out
 
 
@@ -747,24 +786,27 @@ def _attach_explicit_summaries(state, explicit_meta):
     return explicit_links, linked_attempts_total, unresolved_attempts_total
 
 
-def build_command_evidence(ed, kerberos_analysis, out_eps=None, *, scrubber=None, cmask=None) -> dict:
+def build_command_evidence(ed, kerberos_analysis, out_eps=None, *, scrubber=None, cmask=None, proof_db=None) -> dict:
     """Build the canonical Stage A command_evidence model and attach compact command_summary to each
     kerberos_analysis['explicit_targets'] row in place."""
     ka = kerberos_analysis if isinstance(kerberos_analysis, dict) else {}
     exps = ka.get("explicit_targets") or []
     active_scrubber = scrubber or cmask
     explicit_meta = {}
-    linked_refs = set()
+    def keys(scope):
+        return KeySet(proof_db, scope) if proof_db is not None else set()
+    linked_refs = keys("refs")
     state = {
+        "db": proof_db,
         "variants": {},
         "groups": {},
-        "seen_obs": set(),
-        "seen_launches": set(),
+        "seen_obs": keys("obs"),
+        "seen_launches": keys("launch"),
         "ex_variants": defaultdict(set),
         "ex_groups": defaultdict(set),
         "ex_fps": defaultdict(set),
-        "ex_launch_instances": defaultdict(set),
-        "ex_same_event": defaultdict(set),
+        "ex_launch_instances": {},
+        "ex_same_event": {},
     }
 
     for obs in _iter_explicit_observations(exps, explicit_meta, linked_refs):
@@ -773,7 +815,7 @@ def build_command_evidence(ed, kerberos_analysis, out_eps=None, *, scrubber=None
         for proof in row.get("unmatched") or ():
             if proof.get("command"):
                 proof["command"] = decode_and_mask_command(proof["command"], active_scrubber)["command_masked"]
-    for obs in _iter_actions_launches(ed, linked_refs):
+    for obs in _reconciled_actions(ed, linked_refs):
         _ingest_observation(state, obs, active_scrubber)
     for obs in _iter_linux_launches(ed):
         _ingest_observation(state, obs, active_scrubber)
@@ -791,6 +833,7 @@ def build_command_evidence(ed, kerberos_analysis, out_eps=None, *, scrubber=None
             "variants": len(state["variants"]),
             "distinct_commands": len({v["command_fp"] for v in all_variants}),
             "linked_groups": sum(1 for g in groups_out if g["linked"]),
+            "records": sum(g["records"] for g in groups_out),
             "unlinked_executions": sum(g["executions"] for g in groups_out if not g["linked"]),
             "unlinked_launches": sum(g["process_instances"] for g in groups_out if not g["linked"]),
             "linked_attempts": linked_attempts_total,
@@ -808,7 +851,7 @@ WORKBOOK_COLS = [
     "Destination", "Attempts", "Executions", "Process Instances", "Same-Event Proofs", "First (UTC)", "Last (UTC)",
     "Timing", "Suspicious", "Exception", "Provenance", "Masked Command", "Observed Outcome", "Explicit Refs",
     "Assessment Category", "Security Risk", "Malicious Likelihood", "Operational Abnormality",
-    "Evidence Confidence", "Observed Impact", "Plausible Explanation", "Missing Evidence",
+    "Evidence Confidence", "Observed Impact", "Plausible Explanation", "Missing Evidence", "Unconfirmed Records",
 ]
 
 
@@ -849,4 +892,5 @@ def workbook_rows(command_evidence):
                 imp.get("status") or "",
                 a.get("most_plausible") or "",
                 "; ".join(a.get("missing_evidence") or ()),
+                int(v.get("records") or 0),
             ]

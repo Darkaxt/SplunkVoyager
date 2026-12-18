@@ -324,10 +324,12 @@ def _sec_kerberos_auth(snap, scrub):
                 who_g += " → " + _e(scrub(sup_g))
             dst_g = _e(scrub(g.get("destination") or "—"))
             vol_lbl = f'{int(g.get("attempts") or 0):,} attempts' if g.get("linked") else f'{int(g.get("executions") or 0):,} executions'
+            if g.get("records"):
+                vol_lbl = f'{g["records"]:,} recorded (launch unconfirmed)'
             cnt_g = (f'{vol_lbl} · {int(g.get("process_instances") or 0):,} inst · '
                      f'{int(g.get("distinct_commands") or 0):,} distinct<br>'
                      f'<span class="small">{_e(g.get("cadence") or "")} · '
-                     f'{"linked 4648" if g.get("linked") else "unlinked launch"}</span>')
+                     f'{"linked 4648" if g.get("linked") else "unlinked evidence"}</span>')
             variants = g.get("variants") or []
             # Show dominant representative + ALL suspicious or exception variants (never arbitrarily cut off exceptions)
             relevant = []
@@ -345,7 +347,7 @@ def _sec_kerberos_auth(snap, scrub):
                 if v.get("encoded"):
                     tags.append(str(v.get("encoding_kind") or "encoded"))
                 tag_s = (" [" + ", ".join(tags) + "]") if tags else ""
-                v_vol = int(v.get("attempts") or 0) if v.get("linked") else int(v.get("executions") or 0)
+                v_vol = int(v.get("attempts") or 0) if v.get("linked") else int(v.get("executions") or v.get("records") or 0)
                 v_lines.append(f'<span class="mono">{_e(v.get("variant_id") or "")}</span> ({v_vol:,}x){_e(tag_s)}: '
                                f'{_e(scrub(v.get("command_masked") or ""))}')
             if omitted > 0:
@@ -365,7 +367,7 @@ def _sec_kerberos_auth(snap, scrub):
                 v_lines.insert(0, f'<span class="small">{a_hdr}<br>{_e(scrub(asmt.get("most_plausible") or ""))}</span>')
                 miss = asmt.get("missing_evidence") or []
                 if miss:
-                    v_lines.insert(1, f'<span class="small"><em>Limits:</em> {_e(scrub("; ".join(miss[:2])))}</span>')
+                    v_lines.insert(1, f'<span class="small"><em>Limits:</em> {_e(scrub("; ".join(miss)))}</span>')
             out.append(
                 f'<tr id="cmd-{_e(gid)}"><td class="mono">{_e(gid)}</td>'
                 f'<td class="mono">{_e(scrub(g.get("executable") or "—"))}<br><span class="small">{_e(scrub(g.get("host") or "—"))}</span></td>'

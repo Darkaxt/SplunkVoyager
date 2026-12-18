@@ -315,7 +315,7 @@ def test_c1_ancestry_descendants_pid_reuse_rejection_and_b_wiring(tmp_path):
 
     # Stage B wiring via process_context before assessment
     corrs = command_correlation.correlate_command_evidence(ce, process_context=pctx)
-    summary = command_assessment.assess_command_evidence(ce, corrs, process_context=pctx)
+    summary = command_assessment.assess_command_evidence(ce, corrs)
     assert ce["groups"][0]["assessment"]["parent_known"] is True
     assert ce["groups"][1]["assessment"]["parent_known"] is False
     assert summary["parent_unknown_groups"] == 1
@@ -399,7 +399,8 @@ def test_resolve_node_and_parent_strict_rejections(tmp_path):
     parent, preason = process_lineage._resolve_parent(idx, bad_node)
     assert parent is None
     # Zero GUID must NOT be indexed as a valid GUID
-    assert ("wkst1.example.test", "00000000-0000-0000-0000-000000000000") not in idx["by_host_guid"]
+    assert idx.guid("wkst1.example.test", "00000000-0000-0000-0000-000000000000") == (None, False)
+    idx.close()
 
 
 def test_multihop_descendants_pid_reuse_isolation_and_no_16_hop_cap(tmp_path):
@@ -547,6 +548,7 @@ def test_scoped_receipts_never_suppress_other_host_and_linux_wired_without_c2(tm
     assert "hostb.example.test" in hosts
     timer = [g for g in ce["groups"] if g["host"] == "timer.example.com"]
     assert len(timer) == 1 and not timer[0]["process_instances"]
+    assert timer[0]["records"] == timer[0]["variants"][0]["records"] == 1
     assert "lin01.example.test" in hosts
     # Only the successful execve (/usr/bin/id) should be in command_evidence for lin01 (NOT failed or openat)
     lin_groups = [g for g in ce["groups"] if g["host"] == "lin01.example.test"]
@@ -631,3 +633,73 @@ def test_partial_sample_does_not_mark_whole_group_parent_known(tmp_path):
     pctx = res["process_context"]["CG-part"]
     assert pctx["parent_known"] is False
     assert pctx["status"] == "partial"
+
+
+def _index_fixture(tmp_path, rows):
+    with closing(sqlite3.connect(tmp_path / 'mapper.db')) as con:
+        process_linkage.open(con)
+        con.executemany("INSERT INTO proc_link VALUES ('r',?,?, 'sample.example.com','windows',?,?,?,?,?,?,?)", rows)
+        con.commit()
+    return process_lineage._load_retained_index(tmp_path)
+
+
+def test_duplicate_telemetry_keeps_the_richer_identity(tmp_path):
+    idx = _index_fixture(tmp_path, [('a', 100, '4688', '50', '4', '', '', 'task.exe', 'init.exe'),
+                                    ('b', 100, '1', '50', '4', '11111111', '22222222', 'task.exe', 'init.exe')])
+    node, why = process_lineage._resolve_node(idx, 'sample.example.com', '50', 100)
+    assert node and node['pguid'] == '11111111', why
+    idx.close()
+
+
+def test_pid_only_parent_requires_order_and_coverage(tmp_path):
+    idx = _index_fixture(tmp_path, [('a', 100, '4688', '50', '4', '', '', 'task.exe', 'init.exe'),
+                                    ('b', 100, '4688', '51', '50', '', '', 'job.exe', 'task.exe'),
+                                    ('c', 110, '4688', '52', '50', '', '', 'late.exe', 'task.exe')])
+    for pid, t in [('51', 100), ('52', 110)]:
+        child, _ = process_lineage._resolve_node(idx, 'sample.example.com', pid, t)
+        assert process_lineage._resolve_parent(idx, child)[0] is None
+    idx.close()
+
+
+def test_conflicting_parents_and_submillisecond_reuse_survive(tmp_path):
+    idx = _index_fixture(tmp_path, [('a', 100, '1', '50', '4', '11111111', '22222222', 'task.exe', 'init.exe'),
+                                    ('b', 100, '1', '50', '4', '11111111', '33333333', 'task.exe', 'init.exe'),
+                                    ('c', 100.0001, '4688', '52', '4', '', '', 'one.exe', 'init.exe'),
+                                    ('d', 100.0002, '4688', '52', '4', '', '', 'two.exe', 'init.exe')])
+    assert process_lineage._resolve_node(idx, 'sample.example.com', '50', 100)[0] is None
+    assert process_lineage._resolve_node(idx, 'sample.example.com', '52', 101)[0]['proc'] == 'two.exe'
+    idx.close()
+
+
+def test_index_does_not_materialize_unrequested_pids(tmp_path):
+    idx = _index_fixture(tmp_path, [(str(i), 100, '4688', str(i), '4', '', '', 'task.exe', '') for i in range(10, 510)])
+    assert idx.records.cache_info().currsize == 0
+    assert process_lineage._resolve_node(idx, 'sample.example.com', '50', 100)[0]
+    idx.close()
+
+
+def test_precision_pair_uses_command_identity_without_collapsing_other_launches(tmp_path):
+    from voyager.analyzers.incident import command_evidence
+    host = 'sample.example.com'
+    folder = tmp_path / 'seeds/s1/raw/idx_win__win_security'
+    folder.mkdir(parents=True)
+    t = 1700000010
+    rows = [_win_4688(host, '71', '4', 'task.exe', 'init.exe', 'task.exe daily', t, 'first'),
+            _sysmon_1(host, '71', '4', '12345678', '', 'task.exe', 'init.exe', 'task.exe daily', t + .2, 'second'),
+            _win_4688(host, '71', '4', 'task.exe', 'init.exe', 'task.exe other', t + .8, 'third')]
+    with closing(mapper_store.RawSink(tmp_path, folder, {'index': 'idx_win', 'sourcetype': 'win:security'})) as sink:
+        w = {'n': 1, 'earliest': t - 10, 'latest': t + 60}
+        sink.begin(w)
+        sink.on_rows(rows)
+        sink.commit(w, len(rows))
+    result = command_evidence.build_command_evidence(tmp_path, {})
+    assert result['stats']['unlinked_executions'] == 2
+    assert result['stats']['distinct_commands'] == 2
+    assert any(g.get('precision_pairs') for g in result['groups'])
+
+
+def test_different_full_paths_are_not_duplicate_images(tmp_path):
+    idx = _index_fixture(tmp_path, [('a', 100, '4688', '50', '4', '', '', 'C:/one/task.exe', 'init.exe'),
+                                    ('b', 100, '1', '50', '4', '11111111', '22222222', 'C:/two/task.exe', 'init.exe')])
+    with closing(idx):
+        assert process_lineage._resolve_node(idx, 'sample.example.com', '50', 100)[0] is None

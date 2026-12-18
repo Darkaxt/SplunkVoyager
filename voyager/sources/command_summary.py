@@ -17,6 +17,7 @@ def _command_evidence_lines(cmd_ev):
             f"linked 4648 attempts: {int(st.get('linked_attempts') or 0):,} · "
             f"unresolved 4648 attempts: {int(st.get('unresolved_attempts') or 0):,} · "
             f"unlinked executions: {int(st.get('unlinked_executions') or 0):,} · "
+            f"unconfirmed records: {int(st.get('records') or 0):,} · "
             f"suspicious variants: {int(st.get('suspicious_variants') or 0):,} · "
             f"exception variants: {int(st.get('exception_variants') or 0):,} · "
             f"periodic groups: {periodic:,} · burst groups: {burst:,}."

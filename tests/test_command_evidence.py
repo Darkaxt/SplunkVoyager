@@ -425,3 +425,45 @@ def test_pdf_no_arbitrary_variant_truncation():
     html, _ = _sec_kerberos_auth({"kerberos_analysis": ka, "command_evidence": cmd_ev}, lambda s: s)
     for i in range(6):
         assert f"task_{i}.ps1" in html
+
+
+def test_multiple_and_nested_carriers_fail_closed():
+    from voyager.analyzers.incident.command_evidence import decode_and_mask_command
+    secret = 'SyntheticHiddenValue77'
+    b = base64.b64encode(('task --password ' + secret).encode()).decode()
+    benign = _b64_utf16le('Write-Host example')
+    for cmd in ('tool LongDirectoryIdentifierWithoutSpaces ' + b,
+                'tool -enc ' + benign + ' ' + b + ' task%20--password%20' + secret,
+                'tool -enc ' + _b64_utf16le('tool ' + b), 'tool ' + 'x' * 8300 + ' ' + b):
+        dumped = json.dumps(decode_and_mask_command(cmd))
+        assert secret not in dumped and b.rstrip('=') not in dumped
+
+
+def test_request_exhibit_is_not_a_launch():
+    from voyager.analyzers.incident import command_evidence as ce, command_assessment as ca
+    ep = {'id': 'E7', 'source': 'request', 'events': [[12, 'server.example.com', '', '', {'command': 'sync example'}]]}
+    result = ce.build_command_evidence(None, {}, [ep])
+    ca.assess_command_evidence(result)
+    g, = result['groups']
+    assert g['process_instances'] == g['executions'] == 0
+    assert g['records'] == 1 and g['assessment']['observed_impact']['status'] == 'record_only'
+    assert 'E7' in g['witnesses']
+
+
+def test_missing_evidence_in_pdf_is_not_cut():
+    from voyager.analyzers.incident import command_evidence as ce
+    from voyager.analyzers.incident.pdf_report.analyses import _sec_kerberos_auth
+    ev = ce.build_command_evidence(None, {}, _sample_unlinked_episodes())
+    ev['groups'][0]['assessment'] = {'missing_evidence': ['first', 'second', 'last limit']}
+    assert 'last limit' in _sec_kerberos_auth({'command_evidence': ev}, str)[0]
+
+
+def test_encoded_episode_copies_and_workbook_are_safe():
+    from voyager.analyzers.incident import command_evidence as ce
+    from voyager.analyzers.incident.pdf_report.analyses import _sec_kerberos_auth
+    payload = base64.b64encode(b'task --password SampleOnlyValue77').decode()
+    cmd = 'task --label IdentifierThatIsMoreThanThirtyCharacters ' + payload
+    ep = {'id': 'E8', 'source': 'request', 'events': [[12, 'server.example.com', 'request ' + cmd, cmd, {'command': cmd}]]}
+    result = ce.build_command_evidence(None, {}, [ep])
+    pdf, _ = _sec_kerberos_auth({'command_evidence': result}, str)
+    assert payload not in json.dumps([result, list(ce.workbook_rows(result)), pdf, ep])

@@ -8,6 +8,7 @@ alone as expected noise, never lowers credential exposure risk because attempts 
 invents percentages or inflates confidence from duplicate/repeated events.
 """
 from collections import Counter, defaultdict
+from .command_spool import volume
 
 CATEGORIES = (
     "expected_noise",
@@ -45,9 +46,8 @@ def _variant_deviations(g: dict, cohort_dom_vol: int, exp_rel: str) -> list:
     """Evaluate genuine variant-level deviations (rare outliers amid repeats, post-exposure emergence,
     or active high-risk patterns) without circularly trusting Stage A's repeated-suspicious exception flag."""
     devs = []
-    linked = bool(g.get("linked"))
     for v in (g.get("variants") or ()):
-        vol = int(v.get("attempts") or 0) if linked else int(v.get("executions") or 0)
+        vol = volume(v)
         reasons = set(v.get("suspicious_reasons") or ())
         active_reasons = sorted(reasons & _ACTIVE_MALICIOUS_REASONS)
         is_rare = cohort_dom_vol >= 3 and vol <= max(1, cohort_dom_vol // 5)
@@ -194,7 +194,7 @@ def _assess_group(g: dict, corr: dict, explicit_by_id: dict, cohort_dom_vol: int
         )
         operational_abnormality = "anomalous"
         most_plausible = (
-            "Suspicious or potentially unauthorized command execution"
+            "Suspicious command content; authorization and outcome require separate verification"
             + (" diverging as a rare outlier from a repeated baseline" if has_rare_outlier else "")
             + (" following proven clear credential exposure" if exp_rel == "after_exposure_only" else "")
             + "."
@@ -266,7 +266,7 @@ def _assess_group(g: dict, corr: dict, explicit_by_id: dict, cohort_dom_vol: int
         operational_abnormality = "normal_recurring" if periodicity == "periodic" else "elevated"
         most_plausible = "Routine command activity with corroborating context and no suspicious indicators, exposure, or failures."
         alternatives = [
-            "Living-off-the-land activity blending into routine commands (parent process tree unknown).",
+            "Misuse of an authorized tool can resemble routine activity even with the same parent.",
         ]
 
     if parent_change and operational_abnormality in ("unknown", "normal_recurring"):
@@ -299,12 +299,22 @@ def _assess_group(g: dict, corr: dict, explicit_by_id: dict, cohort_dom_vol: int
     }
 
 
+def _finding_time(g, assessment, corr):
+    if assessment["category"] == "malfunction" and corr.get("failure_times"):
+        return min(corr["failure_times"])
+    deviations = assessment["variant_deviations"]
+    for field in ("active_reasons", "is_rare"):
+        ids = {d["variant_id"] for d in deviations if d[field]}
+        if ids:
+            return min((v["first_t"] for v in g["variants"] if v["variant_id"] in ids and v.get("first_t") is not None), default=None)
+    return g.get("first_t")
+
+
 def assess_command_evidence(
     command_evidence: dict,
     correlations: dict = None,
     *,
     coverage: dict = None,
-    process_context: dict = None,
 ) -> dict:
     """Assess all Stage A command groups and attach per-group and top-level assessment to command_evidence."""
     ce = command_evidence if isinstance(command_evidence, dict) else {}
@@ -319,7 +329,7 @@ def assess_command_evidence(
     # Compute true cohort dominant volume for variant-level outlier detection
     cohort_max = defaultdict(int)
     for g in groups:
-        vol = int(g.get("attempts") or 0) if g.get("linked") else int(g.get("executions") or 0)
+        vol = volume(g)
         ck = (g.get("executable"), g.get("host"), g.get("caller"), bool(g.get("linked")))
         cohort_max[ck] = max(cohort_max[ck], vol)
 
@@ -355,15 +365,19 @@ def assess_command_evidence(
                 "first_t": g.get("first_t"),
                 "last_t": g.get("last_t"),
             }
+            hl["finding_t"] = _finding_time(g, a, corr)
             highlights.append(hl)
-            if g.get("first_t") is not None:
+            if hl["finding_t"] is not None:
                 timeline_markers.append({
-                    "t": g["first_t"],
+                    "t": hl["finding_t"],
                     "group_id": g_id,
                     "label": f"{a['category_label']}: {g.get('executable') or 'command'} on {g.get('host') or 'host'}",
                     "category": a["category"],
                 })
 
+    priority = {"unauthorized_or_suspicious": 0, "insecure_automation": 1, "malfunction": 2}
+    highlights.sort(key=lambda h: (priority.get(h["category"], 3), h["finding_t"] is None, h["finding_t"], h["group_id"]))
+    timeline_markers.sort(key=lambda h: (h["t"], h["group_id"]))
     summary = {
         "version": 1,
         "counts_by_category": {cat: int(counts.get(cat, 0)) for cat in CATEGORIES},

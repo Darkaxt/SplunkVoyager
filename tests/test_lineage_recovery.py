@@ -238,6 +238,8 @@ def test_c2_no_repeat_on_empty_or_partial_window(tmp_path, monkeypatch):
             "SELECT seen, linked FROM proc_link_win WHERE run=?", (rec_route,)
         ).fetchone()
         assert win_row == (0, 0)
+    from voyager.analyzers.incident import workspace
+    assert not lineage_recovery.extract_requests(workspace.read(ed))
 
 
 def test_c2_stop_and_archive_guards(tmp_path, monkeypatch):
@@ -339,6 +341,7 @@ def test_c2_real_historical_workflow_end_to_end_recovers_parent_tree(tmp_path, m
         for p in ((g.get('process_lineage') or {}).get('qualified_parents') or [])
     ]
     assert '153' in parents
+    assert all('instances' not in v for g in groups for v in g['variants'])
     assert op.plan(ed) == {}
 
 
@@ -383,3 +386,30 @@ def test_c2_partial_committed_interval_does_not_resubmit_on_resume(tmp_path, mon
     c_lo, c_hi = committed[0]
     for r_lo, r_hi in resumed_todo[rec_route][1]:
         assert r_hi <= c_lo or r_lo >= c_hi
+
+
+def test_recovery_parse_error_is_partial_not_empty(tmp_path, monkeypatch):
+    from voyager import lineage_recovery, process_linkage
+    from voyager.analyzers import incident, base
+    d, ed, sp, E, origin_run, lo, hi, launch = _setup_historical_origin(tmp_path, monkeypatch)
+    incident.ANALYZER.analyze(iter(()), ed, {'entities_dir': str(ed)})
+    jid = reports.refresh_report(d.name, include_creds=False)
+    sp.events = [launch]
+    monkeypatch.setattr(base, 'reading_status', lambda *a, **k: (None, 'error'))
+    assert _run_topup(d, jid) == 0
+    receipts = [w for w in process_linkage.linkage_coverage(ed)['windows'] if w['run'] == lineage_recovery.recovery_route(origin_run)]
+    assert receipts and all(w['status'] == 'partial_or_incomplete' for w in receipts)
+    assert not op.plan(ed)
+
+
+def test_missing_index_node_keeps_proven_origin_route(tmp_path, monkeypatch):
+    from voyager import lineage_recovery
+    from voyager.analyzers.incident import kerberos, process_lineage, command_evidence
+    d, ed, sp, E, origin_run, lo, hi, launch = _setup_historical_origin(tmp_path, monkeypatch)
+    ka = kerberos.analyze_kerberos(ed)
+    assert origin_run not in json.dumps(ka)
+    ce = command_evidence.build_command_evidence(ed, ka)
+    process_lineage.reconstruct_process_lineage(None, ce)
+    requests = lineage_recovery.extract_requests({'command_evidence': ce})
+    assert requests and requests[0]['_run'] == lineage_recovery.run_hash(origin_run)
+    assert origin_run not in json.dumps(ka)

@@ -369,12 +369,13 @@
       filtered.push({ g, variants: matchedVariants });
     }
 
+    const scope = exFilter && (ce.explicit_links || []).find(row => row.explicit_id === exFilter);
     const bar = el("div", { class: "dk-filter-bar", style: { display: "flex", gap: "8px", flexWrap: "wrap", alignItems: "center", marginBottom: "10px" } },
-      el("strong", { text: "Command Evidence (" + filtered.length + " of " + allGroups.length + " groups · " +
+      el("strong", { text: scope ? "Command Evidence · " + scope.preview : "Command Evidence (" + filtered.length + " of " + allGroups.length + " groups · " +
         fmtNum(st.distinct_commands || 0) + " distinct commands · " +
         fmtNum(st.linked_attempts || 0) + " linked 4648 attempts · " +
-        fmtNum(st.unlinked_executions || 0) + " unlinked executions)" }));
-    for (const [m, lbl] of [["all", "All"], ["linked", "Linked 4648"], ["unlinked", "Unlinked executions"], ["suspicious", "Suspicious / Exceptions"]]) {
+        fmtNum(st.unlinked_executions || 0) + " unlinked executions · " + fmtNum(st.records || 0) + " unconfirmed records)" }));
+    for (const [m, lbl] of [["all", "All"], ["linked", "Linked 4648"], ["unlinked", "Unlinked evidence"], ["suspicious", "Suspicious / Exceptions"]]) {
       const b = el("button", { class: "ws-mini-btn" + (mode === m ? " on" : ""), text: lbl });
       b.addEventListener("click", () => { S.cmdFilterMode = m; S.cmdPageLimit = 25; renderDock(); });
       bar.appendChild(b);
@@ -408,6 +409,8 @@
   }
 
   function appendCommandRows(wrap, filtered, limit) {
+    const volumeText = row => row.records ? fmtNum(row.records) + " records (launch unconfirmed)" :
+      row.linked ? fmtNum(row.attempts || 0) + " attempts" : fmtNum(row.executions || 0) + " executions";
     const ctbl = el("table", { class: "dk-table" },
       el("thead", null, el("tr", null,
         el("th", { text: "Group" }), el("th", { text: "Executable & Host" }),
@@ -417,9 +420,12 @@
     const pageRows = filtered.slice(0, limit);
     for (const { g, variants } of pageRows) {
       const who = (g.caller || "—") + ((g.supplied_identities || []).length ? (" → " + g.supplied_identities.join(", ")) : "");
-      const volTxt = g.linked ? (fmtNum(g.attempts || 0) + " attempts") : (fmtNum(g.executions || 0) + " executions");
+      const volTxt = volumeText(g);
       const vCell = el("td", { class: "mono", style: { fontSize: "11px", whiteSpace: "pre-wrap" } });
       vCell.appendChild(el("div", { class: "ws-muted", text: g.observed_outcome || "" }));
+      if (g.precision_pairs) vCell.appendChild(el("div", { class: "ws-muted",
+        text: fmtNum(g.precision_pairs) + " probable cross-source duplicate(s); timestamp precision differs." }));
+      if ((g.witnesses || []).length) vCell.appendChild(el("div", { text: "Episode references: " + g.witnesses.join(", ") }));
       const asmt = g.assessment || null;
       if (asmt) {
         const imp = asmt.observed_impact || {};
@@ -435,7 +441,7 @@
         }
         const miss = asmt.missing_evidence || [];
         if (miss.length) {
-          vCell.appendChild(el("div", { class: "ws-muted", text: "Missing / limits: " + miss.slice(0, 2).join("; ") }));
+          vCell.appendChild(el("div", { class: "ws-muted", text: "Missing / limits: " + miss.join("; ") }));
         }
       }
       const det = el("details", null,
@@ -479,7 +485,7 @@
           if (v.suspicious) tags.push("SUSPICIOUS: " + (v.suspicious_reasons || []).join(", "));
           if (v.is_exception) tags.push("EXCEPTION");
           if (v.encoded) tags.push(v.encoding_kind || "encoded");
-          const vVol = v.linked ? (fmtNum(v.attempts || 0) + " attempts") : (fmtNum(v.executions || 0) + " executions");
+          const vVol = volumeText(v);
           const hdr = [v.variant_id, vVol, fmtNum(v.process_instances || 0) + " launches",
             v.same_event_proofs ? (fmtNum(v.same_event_proofs) + " same-event") : "",
             tags.length ? ("[" + tags.join(" · ") + "]") : "", v.provenance].filter(Boolean).join(" · ");
