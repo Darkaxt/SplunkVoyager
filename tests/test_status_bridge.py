@@ -388,6 +388,27 @@ def test_cache_does_not_retain_completed_job_arguments(offline):
     assert "private-large-argument" not in repr(bridge._records)
 
 
+def test_previous_digest_build_is_stale_until_this_run_starts(offline, monkeypatch):
+    from contextlib import closing
+    from voyager.sources import delivery
+    bridge, gh, transport, _, root = offline
+    case = root / 'case-a'
+    case.mkdir(parents=True)
+    (case / 'investigation.json').write_text('{}')
+    with closing(open_sources(root.parent)) as store:
+        ps = store.pseudonym('investigation', case.name)
+        store.set_meta('delivery:' + ps, 'building')
+        bridge.tick(gh=gh, now=100)
+        assert '- Digest: stale (previous run);' in transport.rows[12]['body']
+        delivery.note(store, ps, 'building')
+        assert '- Digest: building;' in delivery.line(store, ps)
+        monkeypatch.setattr(delivery, '_RUN', 'private-next-run')
+        assert '- Digest: stale (previous run);' in delivery.line(store, ps)
+        delivery.note(store, ps, 'building')
+        line = delivery.line(store, ps)
+        assert '- Digest: building;' in line and 'private-' not in line
+
+
 def test_bridge_separates_digest_build_and_this_cases_outbox_without_text(offline):
     from contextlib import closing
     bridge, gh, transport, _, root = offline

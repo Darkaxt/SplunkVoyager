@@ -1,6 +1,10 @@
 """Local digest progress and the fixed vocabulary allowed on the status bridge."""
 import json
 import sqlite3
+import uuid
+
+_RUN = uuid.uuid4().hex  # The app builds digests; the separate poster owns its own progress.
+_TRANSIENT = {'building', 'starting', 'poster-busy', 'busy'}
 
 BUILD = {'archived', 'busy', 'no-store', 'building', 'changed', 'build-error', 'build-io', 'build-db',
          'build-memory', 'no-body', 'unchanged', 'queued', 'duplicate', 'queue-error', 'poster-busy', 'starting'}
@@ -10,6 +14,8 @@ POST = {'running', 'complete', 'locked', 'no-token', 'no-repo', 'error', 'stoppe
 def note(store, ps, state):
     # Diagnostics must not prevent a build, delivery, or a status update.
     key = 'delivery:' + ps
+    if state in _TRANSIENT:
+        state = f'{state}:{_RUN}'
     try:
         if store.get_meta(key) != state:
             store.set_meta(key, state)
@@ -57,7 +63,11 @@ def pending(store):
 
 def line(store, ps):
     try:
-        build = store.get_meta('delivery:' + ps)
+        build, _, run = (store.get_meta('delivery:' + ps) or '').partition(':')
+        if build in _TRANSIENT and run != _RUN:
+            build = 'stale (previous run)'
+        elif build not in BUILD:
+            build = 'unknown'
         poster_state = store.get_meta('delivery:poster')
         result = store.get_meta('delivery:sent:' + ps)
         row = store.db.execute('SELECT status,reason FROM outbox WHERE pseudonym=? ORDER BY id DESC LIMIT 1',
@@ -68,7 +78,7 @@ def line(store, ps):
             version = json.loads(profile[0])['versions']['report'] if profile else None
         except (ValueError, KeyError, TypeError):
             version = None
-        return (f"- Digest: {build if build in BUILD else 'unknown'}; "
+        return (f"- Digest: {build}; "
                 f"outbox {status if status in (*store.OPEN, 'empty') else 'unknown'}; reason {_reason(reason)}; "
                 f"last sent {result if result in ('report', 'notice') else 'unknown'}; "
                 f"poster {poster_state if poster_state in POST else 'unknown'}; "
