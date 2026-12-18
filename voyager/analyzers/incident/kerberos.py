@@ -9,7 +9,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from voyager.pivot_graph import valid_entity
-from .launch_coverage import (Q_INCOMPLETE as Q_INCOMPLETE, Q_REBUILD, REBUILD, _Coverage, _launch_coverage,
+from .launch_coverage import (Q_INCOMPLETE as Q_INCOMPLETE, Q_REBUILD, REBUILD, UNDATED, _Coverage, _launch_coverage,
                               _rows, unmatched)
 
 KERB_STATUS = {
@@ -710,7 +710,15 @@ def _link_launches(launches, pending, rows, cov=None):
                 lt, lsess, cmd, src, ref, _, fp, runs = one
                 how = "process launch" if sess and lsess else "process launch, logon session not confirmed"
                 why = span.qualify(lt, t)
-                if not why and runs and (not origin or origin[0] not in runs):
+                if why == UNDATED:
+                    # The old account search lacks dates, not the events. Only a host search that
+                    # supplied this exact launch can independently cover its lifetime through 4648.
+                    process_runs = [run for run in sorted(runs) if re.fullmatch(
+                        r'(?:groups|seeds)/[^/]+/raw/[^/]+/origins/[0-9a-f]{24}', run)]
+                    if process_runs:
+                        reasons = [cov.for_run(run).qualify(lt, t) for run in process_runs]
+                        why = None if None in reasons else reasons[0]
+                elif not why and runs and (not origin or origin[0] not in runs):
                     # A copy from any fully covered launch pull suffices. Unrelated pulls never vote.
                     reasons = [cov.for_run(run).qualify(lt, t) for run in sorted(runs)]
                     if all(reasons):

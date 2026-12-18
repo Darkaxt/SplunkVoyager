@@ -64,6 +64,25 @@ def test_origin_stream_links_without_raw_storage_or_repeated_pull(tmp_path, monk
     assert len(jobrun.read(ed / 'case.json')['seeds']) == 1
 
 
+def test_matching_origin_covers_launch_to_event_despite_undated_account_chunks(tmp_path, monkeypatch):
+    from voyager.analyzers.incident import kerberos
+    d, ed, sp, jid = _queue(tmp_path, monkeypatch)
+    E = fixtures.ExplicitTargetCommandTest
+    launch = win(E.launch(10, 'example.exe'))
+    sp.events = [launch]
+    with closing(sqlite3.connect(ed / 'mapper.db')) as con, con:
+        con.execute("UPDATE pull_window SET earliest=NULL,latest=NULL WHERE run LIKE '%/raw/%'")
+    assert _run_topup(d, jid) == 0
+    row, = workspace.read(ed)['kerberos_analysis']['explicit_targets']
+    command, = row['commands']
+    assert command['command'] == 'example.exe' and command['how'] == 'process launch'
+    with closing(sqlite3.connect(ed / 'mapper.db')) as con, con:
+        con.execute("UPDATE pull_window SET latest=? WHERE run LIKE '%/origins/%' AND earliest<=? AND latest>?",
+                    (launch['_time'] + 1, launch['_time'], launch['_time']))
+    row, = kerberos.analyze_kerberos(ed)['explicit_targets']
+    assert 'not confirmed' in row['commands'][0]['how']
+
+
 @pytest.mark.parametrize('outcome', ['found', 'empty', 'failure'])
 def test_process_only_entity_follows_the_real_search(tmp_path, monkeypatch, outcome):
     from test_topup_r4 import _node
