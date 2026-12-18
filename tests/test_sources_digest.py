@@ -1171,5 +1171,37 @@ class Release1852DigestReviewFixesTest(unittest.TestCase):
         self.assertNotIn("EventID=", summ["System / directory changes"])
 
 
+class PublishedReportDigestTest(unittest.TestCase):
+    """A digest made after a published report reads the report's section from that report's own generation: it
+    runs no second analysis (prepare, snapshot) and says the same as one built from a fresh analysis."""
+
+    @staticmethod
+    def section(body):
+        return body.split("### Incident report", 1)[1].split("\n### Samples", 1)[0]
+
+    def test_a_digest_after_a_published_report_runs_no_second_analysis(self):
+        from unittest.mock import patch
+
+        from test_incident_report import build_chain
+        from test_workspace import analyze
+
+        from voyager.analyzers import incident
+        from voyager.analyzers.incident import workspace
+        with tempfile.TemporaryDirectory() as t:
+            src = Path(t) / "src"
+            build_chain(src)
+            ed = Path(t) / "case"
+            stream_copy(src, ed)
+            fresh = self.section(digest.build(ed, fake_pseudonym, "inv-0123456789"))
+            analyze(ed, ed)                                  # the report job publishes its generation
+            with patch.object(incident, "prepare", side_effect=AssertionError("second prepare")) as prep, \
+                    patch.object(workspace, "snapshot", side_effect=AssertionError("second snapshot")) as snap:
+                body = digest.build(ed, fake_pseudonym, "inv-0123456789")
+            self.assertFalse(prep.called)
+            self.assertFalse(snap.called)
+            self.assertIn("### Incident report", body)
+            self.assertEqual(fresh, self.section(body))
+
+
 if __name__ == "__main__":
     unittest.main()

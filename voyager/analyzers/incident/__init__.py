@@ -195,7 +195,13 @@ class Incident(Analyzer):
         plog.emit("Stage 6/7: running workspace deep analyzers & saving workspace...",
                   stage="Incident report: workspace analyzers")
         # spec R8: the workspace's one store, its live report; E(h): one generation, committed at once
-        gen, saved = workspace.save(ed, res, model, render, title=title, log=plog, auth_projection=auth_handoff.pop("projection", None))
+        # the digest's section of this report is read from it, never by analysing the case again
+        from voyager.sources import digest
+        parts = {}
+        gen, saved = workspace.save(ed, res, model, render, title=title, log=plog,
+                                    auth_projection=auth_handoff.pop("projection", None),
+                                    on_snapshot=lambda snap: parts.update(digest.parts_of(ed, res, model, snap) or {}))
+        digest.keep_parts(out, parts, gen)
         _write(out / "incident_report.md", _outside(markdown(title, res, model), "\n## Credentials found", "\n## ",
                                                     cmask))
         _write(out / "incident_report.html", pages["html"])

@@ -111,7 +111,7 @@ def _value(con, key):
     return buf.getvalue()
 
 
-def save(ed, res, model, report_html=None, title=None, log=None, *, auth_projection=None):
+def save(ed, res, model, report_html=None, title=None, log=None, *, auth_projection=None, on_snapshot=None):
     """Keep the snapshot of this analysis in the investigation's store, every narrative/log text through the report's
     masks while keeping mapped key entities as their actual strings (so analysts can see and drop them on the canvas),
     the dedicated Credentials found table, and the report's body (`report_html`: the body, or a function that
@@ -120,7 +120,8 @@ def save(ed, res, model, report_html=None, title=None, log=None, *, auth_project
     E(h): one analysis is one generation. Its snapshot, credentials, report body and stored proof (the ev_* rows) are
     committed in ONE transaction, so an interrupted save leaves the previous generation whole. When the proof cannot be
     stored, the snapshot is saved alone with that failure in its coverage and the store says its proof belongs to
-    another generation (`read_bundle` then gives no proof). Returns (generation, saved snapshot)."""
+    another generation (`read_bundle` then gives no proof). Returns (generation, saved snapshot). `on_snapshot` is
+    given the snapshot as made, before any masking (the digest's section inputs are read from it then)."""
     from voyager import cred_seeds
     from voyager.analyzers.incident import _hider, _make_plog, mask
     plog = _make_plog(log)
@@ -128,6 +129,8 @@ def save(ed, res, model, report_html=None, title=None, log=None, *, auth_project
     hide = _hider(model.get("steps") or [])
     ev_holder = {}
     raw_snap = snapshot(res, model, title=title, ed=ed, log=plog, ev_out=ev_holder, auth_projection=auth_projection)
+    if on_snapshot is not None:
+        on_snapshot(raw_snap)
     orig_keys = list(raw_snap["keys"])
     orig_key_vals = [e["value"] for e in raw_snap["entities"] if e.get("key")]
     orig_rel_endpoints = [

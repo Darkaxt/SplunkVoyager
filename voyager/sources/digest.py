@@ -373,10 +373,7 @@ def build(ed, pseudonym, inv_ps: str, report=None):
             res = detect.analyse(ed)
         except Exception:                                # noqa: BLE001 - the digest goes on without detections
             res = None
-        starts = [r[0] for r in con.execute("SELECT min(tmin) FROM pt") if r[0] is not None]
-        if res and res.get("period") and res["period"][0] is not None:
-            starts.append(res["period"][0])
-        base = min(starts) if starts else None
+        base = case_base(con, res)
 
         def src_name(k):
             return f"{pseudonym('sourcetype', k[1])} | {pseudonym('index', k[0])}"
@@ -1065,53 +1062,40 @@ def _behaviour_entities(*trees):
     return out
 
 
-def _incident(ed, res, masker, src_name, base, con, sources=()) -> list[str] | None:
-    """Release 11.3 (owner: feed the generated report back, sanitised, to judge how it reads): the incident report
-    as the app writes it, its sources as pseudonyms, the entity map's values, its hosts and anything else that
-    looks like a value as the digest's typed placeholders, its times as offsets. Payloads stay as they read; the
-    withhold check still runs over every line. None means no report was produced."""
+PARTS = "digest_report.json"              # the published report's own digest section inputs, in its generation
+
+
+def case_base(con, res) -> float | None:
+    """The time the digest's offsets count from: the first mapped value or the detections' period start."""
+    starts = [r[0] for r in con.execute("SELECT min(tmin) FROM pt") if r[0] is not None]
+    if res and res.get("period") and res["period"][0] is not None:
+        starts.append(res["period"][0])
+    return min(starts) if starts else None
+
+
+def incident_parts(ed, res, model, snap, base, snap_err=""):
+    """What the digest's report section reads of one analysis (its res, model and snapshot), JSON-ready: the
+    report's lines with every credential as its placeholder, and the values the section masks. The report job keeps
+    it with the report it publishes, so a digest of that report never analyses the case again."""
     from voyager.analyzers import incident
-    try:
-        res, model, _, _ = incident.prepare(ed, res)
-    except Exception:                                    # noqa: BLE001 - the digest goes on without the report
-        return None
-    from voyager.analyzers.incident import workspace as ws_mod
-    snap_err = ""
-    try:
-        snap = ws_mod.snapshot(res, model, ed=ed)
-    except Exception as exc:                             # noqa: BLE001 - report class + function only, never message/values
-        snap = None
-        snap_err = f"(summary paragraph unavailable: {type(exc).__name__} in snapshot)"
-    try:
-        # L5: each credential value as a placeholder (the same one wherever the value appears), never the value;
-        # its verdict and shape stay in its row
-        secrets = {}
-        md = incident.markdown("Incident report", res, model,
-                               secret=lambda r: secrets.setdefault(r["value"], f"SECRET_{len(secrets) + 1}"),
-                               examples=False)          # Z2: a raw example's own times and values stay out
-    except Exception:                                    # noqa: BLE001 - the digest goes on without the report
-        return None
+    from voyager.sources.shape import STOPWORDS
+    # L5: each credential value as a placeholder (the same one wherever the value appears), never the value;
+    # its verdict and shape stay in its row
+    secrets = {}
+    md = incident.markdown("Incident report", res, model,
+                           secret=lambda r: secrets.setdefault(r["value"], f"SECRET_{len(secrets) + 1}"),
+                           examples=False)              # Z2: a raw example's own times and values stay out
     ws_lines, ws_hosts, ws_accounts, ws_extra = _workspace_triage(
         ed, res, model, secrets, snap=snap, base=base, seed_keys=model.get("keys") or (),
         allow_snapshot=False,
     )
     # the story paragraph is the report's own (the snapshot sets it); only a failed snapshot is said here
     narrative = snap_err if snap is None else ""
-    labels = {}
-    for f in res["findings"]:
-        labels[f["source"]] = src_name((f["idx"], f["st"])).replace(" | ", " (") + ")"
-    for lab in res.get("series") or {}:
-        idx, _, st = lab.partition(" · ")
-        labels.setdefault(lab, src_name((idx, st)).replace(" | ", " (") + ")")
-    for idx, st in sources:                              # every pulled source, wherever a line names it by label
-        if idx and st:
-            labels.setdefault(f"{idx} · {st}", src_name((idx, st)).replace(" | ", " (") + ")")
     hosts = {h for s in model["steps"] for h in s["hosts"]} | ws_hosts
     # Release 12: the logons' hosts and accounts, and every value an anomalous window names, as placeholders too
     hosts |= {r[1] for r in res["logons"]["rows"] if r[1]} | set(res["logons"].get("src_hosts") or ())
     accounts = {r[0].lower() for r in res["logons"]["rows"] if r[0]} | ws_accounts
-    from voyager.sources.shape import STOPWORDS, keywords
-    common = keywords() | STOPWORDS | _report_words() | _TEMPLATE_WORDS  # a word, not a value (as _known)
+    common = _common()
     hosts = {h for h in hosts if str(h or "").strip().lower() not in common}
     firm = _firm(model.get("creds") or [], common)
     # Harvest any account named as "<cred_field> of <account>" in cred_kinds (e.g. "j_password of <account>")
@@ -1138,7 +1122,6 @@ def _incident(ed, res, masker, src_name, base, con, sources=()) -> list[str] | N
                 sig_t = t_f.partition(":")[2].strip()
                 if sig_t and _sanitize_ids_signature(sig_t) == "a custom rule":
                     ids_custom_sigs.add(sig_t)
-    ids_custom_sorted = sorted(ids_custom_sigs, key=len, reverse=True)
 
     extra = dict(ws_extra)
     for c in (res.get("windows") or {}).values():
@@ -1161,12 +1144,6 @@ def _incident(ed, res, masker, src_name, base, con, sources=()) -> list[str] | N
         elif val_b.lower() not in common:
             hosts.add(val_b)
 
-    def offset(m):
-        t = datetime.strptime(m.group(1)[:16], "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc).timestamp()
-        return _offset(t, base)
-    lines = ["", "### Incident report", "", "The incident report this investigation's analyzers write, as it reads: "
-             "sources as pseudonyms, values as the placeholders above, times as offsets.", ""]
-
     # Incident report opens with `What happened` (narrative + Key figures + scenario); Workspace Triage sits BELOW!
     md_lines = md.splitlines()[1:]
     if narrative:
@@ -1179,10 +1156,110 @@ def _incident(ed, res, masker, src_name, base, con, sources=()) -> list[str] | N
         if ln.startswith("## Credentials found") or ln.startswith("## Scope"):
             insert_at = idx_ln
             break
-    ordered_lines = md_lines[:insert_at] + ([""] + ws_lines if ws_lines else []) + md_lines[insert_at:]
+    return {"lines": md_lines[:insert_at] + ([""] + ws_lines if ws_lines else []) + md_lines[insert_at:],
+            "sources": [[f["source"], f["idx"], f["st"]] for f in res["findings"]],
+            "series": list(res.get("series") or {}), "hosts": sorted(hosts, key=str), "accounts": sorted(accounts, key=str),
+            "firm": firm, "extra": extra, "ids": sorted(ids_custom_sigs, key=len, reverse=True)}
+
+
+def parts_of(ed, res, model, snap):
+    """The report job, as its snapshot is made: the digest section inputs of this analysis, stamped with the code
+    and time base they were made with; None when they cannot be made (the digest then analyses the case itself)."""
+    from voyager import mapper_store as ms
+    try:
+        rd = ms.Reader(ed)
+        try:
+            base = case_base(rd.con, res)
+        finally:
+            rd.close()
+        parts = incident_parts(ed, res, model, snap, base)
+        parts.update({"versions": versions(), "base": base})
+        return parts
+    except Exception:                                    # noqa: BLE001 - the digest falls back to its own analysis
+        return None
+
+
+def keep_parts(out, parts, generation):
+    """The report job: the digest section inputs beside the report it publishes (`out`, its generation folder),
+    with the workspace generation they belong to; nothing when there are none or they cannot be written."""
+    if not parts:
+        return
+    try:
+        tmp = Path(out) / f"{PARTS}.tmp"
+        tmp.write_text(json.dumps({**parts, "generation": generation}), encoding="utf-8")
+        tmp.replace(Path(out) / PARTS)
+    except (OSError, TypeError, ValueError):             # the digest falls back to its own analysis
+        return
+
+
+def _published_parts(ed, base):
+    """The published report's digest section inputs, when they were made with this code, from this report
+    generation and with this time base; None otherwise."""
+    from voyager import published
+    from voyager.analyzers.incident import workspace
+    if ed is None:
+        return None
+    try:
+        parts = json.loads(published.path(ed, PARTS).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(parts, dict) or parts.get("versions") != versions() or parts.get("base") != base \
+            or not parts.get("generation") or parts["generation"] != workspace.report_generation(ed):
+        return None
+    return parts
+
+
+def _common():
+    from voyager.sources.shape import STOPWORDS, keywords
+    return keywords() | STOPWORDS | _report_words() | _TEMPLATE_WORDS  # a word, not a value (as _known)
+
+
+def _incident(ed, res, masker, src_name, base, con, sources=()) -> list[str] | None:
+    """Release 11.3 (owner: feed the generated report back, sanitised, to judge how it reads): the incident report
+    as the app writes it, its sources as pseudonyms, the entity map's values, its hosts and anything else that
+    looks like a value as the digest's typed placeholders, its times as offsets. Payloads stay as they read; the
+    withhold check still runs over every line. None means no report was produced. The published report's own
+    section inputs are read when they match; only without them is the case analysed again."""
+    parts = _published_parts(ed, base)
+    if parts is None:
+        from voyager.analyzers import incident
+        try:
+            res, model, _, _ = incident.prepare(ed, res)
+        except Exception:                                # noqa: BLE001 - the digest goes on without the report
+            return None
+        from voyager.analyzers.incident import workspace as ws_mod
+        snap_err = ""
+        try:
+            snap = ws_mod.snapshot(res, model, ed=ed)
+        except Exception as exc:                         # noqa: BLE001 - report class + function only, never message/values
+            snap = None
+            snap_err = f"(summary paragraph unavailable: {type(exc).__name__} in snapshot)"
+        try:
+            parts = incident_parts(ed, res, model, snap, base, snap_err)
+        except Exception:                                # noqa: BLE001 - the digest goes on without the report
+            return None
+    from voyager.sources.shape import STOPWORDS
+    common = _common()
+    labels = {}
+    for source, idx, st in parts["sources"]:
+        labels[source] = src_name((idx, st)).replace(" | ", " (") + ")"
+    for lab in parts["series"]:
+        idx, _, st = lab.partition(" · ")
+        labels.setdefault(lab, src_name((idx, st)).replace(" | ", " (") + ")")
+    for idx, st in sources:                              # every pulled source, wherever a line names it by label
+        if idx and st:
+            labels.setdefault(f"{idx} · {st}", src_name((idx, st)).replace(" | ", " (") + ")")
+    hosts, accounts, firm, extra = set(parts["hosts"]), set(parts["accounts"]), dict(parts["firm"]), parts["extra"]
+    ids_custom_sorted = parts["ids"]
+
+    def offset(m):
+        t = datetime.strptime(m.group(1)[:16], "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc).timestamp()
+        return _offset(t, base)
+    lines = ["", "### Incident report", "", "The incident report this investigation's analyzers write, as it reads: "
+             "sources as pseudonyms, values as the placeholders above, times as offsets.", ""]
 
     body = []
-    for line in ordered_lines:
+    for line in parts["lines"]:
         if line.startswith("## "):
             line = "#### " + line[3:]
         elif line.startswith("### "):
