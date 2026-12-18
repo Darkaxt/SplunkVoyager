@@ -46,7 +46,7 @@ def _selection(ed, run, gid, folder):
         return {'index': idx, 'sourcetype': st, 'seeds': sorted(slots)}
 
 
-def original(ed, run, pinned=None):
+def original(ed, run, pinned=None, *, selection_only=False):
     """Only the generator's quoted source pair and numeric slot tags are inputs. The hash must match in full."""
     from voyager import pivot_graph as pg, splunk_export as se
     out = ed / run
@@ -100,6 +100,13 @@ def original(ed, run, pinned=None):
         return None, NODE
     # Pruning compacts group.values but deliberately preserves each surviving search tag (gi).
     # The digest below binds the value to its actual slot; the list is not a slot-indexed array.
+    if selection_only:
+        slots = {i: members[i]['value'] for i in take if i in members}
+        if any(i < 0 or not isinstance(v, str) or not v or (values is not None and v not in values)
+               for i, v in slots.items()):
+            return None, MEMBERS
+        # A fresh selection, never an assertion that we reproduced the old query.
+        return (idx, st, slots, (group.get('search') or {}).get('no_variants') is False), None
     if not set(take) <= members.keys():
         return None, REMOVED
     for i in take:
@@ -117,7 +124,7 @@ def original(ed, run, pinned=None):
         if se.query_hash(q) == m['query_sha256']:
             if m.get('masked') and text and se.mask_text(q, [v for s in masks for _, v in pg.variants(s)]) != text:
                 return None, MASK
-            return (q, masks, {'index': idx, 'sourcetype': st, 'seeds': list(map(str, take))}), None
+            return (q, masks, {'index': idx, 'sourcetype': st, 'seeds': list(map(str, take)), 'expanded': expand}), None
     return None, QUERY
 
 

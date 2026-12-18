@@ -426,6 +426,9 @@ def _attempt(args, d, ed, rec, halt):
     names = [n.strip() for n in (args.analyzers or "").split(",") if n.strip()]
     if names != rec.data.get("names"):
         raise topup.Refused("the requested modules changed since queueing")
+    if names == ['survivors']:
+        from voyager import survivor_pulls
+        return survivor_pulls.run(args, ed, rec, halt)
     if names == ["origins"]:
         from voyager import origin_process
         return origin_process.run(args, ed, rec, halt)

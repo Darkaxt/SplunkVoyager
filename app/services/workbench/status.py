@@ -258,6 +258,7 @@ def _topup_lines(case):
             outcome = rec.get("outcome")
             if outcome not in ("ok", "partial", "refused", "failed", "stopped", "archived"):
                 outcome = "unknown"  # no terminal record does not imply a live job
+            removed = 0
             planned = fetched = gapped = "unknown"
             missing = legacy = 'unknown'
             reasons = set()
@@ -274,20 +275,42 @@ def _topup_lines(case):
                     fetched += p.get("exported") is True
                     unit = p.get("units", {}).get(name, "")
                     if unit.startswith("not updated"):
+                        if _reason(unit) == 'removed-slot':
+                            removed += 1
+                            continue
                         gapped += 1
                         reasons.add(_reason(unit))
             if outcome in ("refused", "failed") or not reasons:
                 reasons.add(_reason(rec.get("reason")))
+            extra = f'removed {removed}; ' if removed else ''
+            if removed and outcome == 'partial' and not gapped:
+                outcome = 'removed'
             result = rec.get('report_result')
             if result not in ('published', 'deferred', 'failed'):
                 result = 'unknown'
             error = rec.get('report_error')
             category = f' ({error})' if result == 'failed' and isinstance(error, str) and error in ERROR_CLASSES else ''
-            lines.append(f"- Top-up {name}: {outcome}; planned {planned}; fetched {fetched}; gapped {gapped}; "
+            lines.append(f"- Top-up {name}: {outcome}; planned {planned}; fetched {fetched}; gapped {gapped}; {extra}"
                          f"reason {','.join(sorted(reasons))}; topup_rev {rev if type(rev) is int else 'unknown'}"
                          f"; missing-node {missing}; legacy {legacy}; attempt local report {result}{category}; report_rev {published}")
             if name == 'origins':
                 lines.append(_origin_storage(rec))
+        from voyager import survivor_pulls as sp
+        counts = sp.summary(case / 'entities')
+        if rev is None or counts.get('revision') != rev:
+            counts = {}
+        last = next((r for _, r in reversed(attempts) if sp.NAME in r.get('names', [])), {})
+        if counts or last:
+            state = last.get('outcome')
+            if state not in ('ok', 'partial', 'failed', 'stopped', 'refused', 'archived'):
+                state = 'unknown'
+            pulls = last.get('pulls') or {}
+            fetched = sum(p.get('exported') is True for p in pulls.values())
+            lines.append(f"- Remaining: removed pulls {counts.get('removed', 'unknown')}; "
+                         f"survivor windows covered {counts.get('covered', 'unknown')}; "
+                         f"uncovered {counts.get('uncovered', 'unknown')}; "
+                         f"unverified pulls {counts.get('unknown', 'unknown')}; new pulls fetched {fetched}; "
+                         f"attempt {state}; reason {_reason(last.get('reason'))}")
         return lines
     except (OSError, ValueError, TypeError, AttributeError):
         return ["- Top-up: unknown"]

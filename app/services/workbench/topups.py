@@ -137,6 +137,19 @@ def topup_state(d, *, reporting=None):
                 reason = UNREAD['oversized']
                 st['unread'][reason + '; their replayable pull cannot be identified, so they cannot be recovered'] = (
                     st['unread'].pop(reason))
+            from voyager import survivor_pulls as sp, topup_legacy
+            removed = st['reasons'].pop(topup_legacy.REMOVED, 0) if name == 'actions' else 0
+            if removed:
+                left['not_updated'] -= removed
+                why, owner = _latch(attempts, sp.NAME, topup.revision(ed))
+                summary = sp.summary(ed)
+                if why:
+                    out.append(dict(analyzer=sp.NAME, module=sp.TITLE, state='paused', reason=why, job=owner))
+                elif summary.get('uncovered') or summary.get('unknown'):
+                    out.append(dict(analyzer=sp.NAME, module=sp.TITLE, state='unknown',
+                                    reason='remaining search windows lack verified coverage'))
+                if not any(left.values()):
+                    continue
             if WORDS.keys() & st['reasons'].keys():
                 st['research'] = True
         else:
@@ -199,7 +212,7 @@ def queue_origins(d, argv):
     return None
 
 
-def _start(d, names, version, module, supersedes=None, reporting=None, origin_plan=None):
+def _start(d, names, version, module, supersedes=None, reporting=None, origin_plan=None, survivor_scope=None):
     """A new top-up job: one step, no case lock taken by the app (its runner takes it), its record, spawned."""
     from voyager import rebuild as _rb, topup
     argv = topup.transport(d) or []
@@ -211,6 +224,8 @@ def _start(d, names, version, module, supersedes=None, reporting=None, origin_pl
     jid = _jobs._new_job(d, "entities", title, steps, lock=None, meta=meta)
     jd = d / "jobs" / jid
     rec = topup.Record(topup.home(d, jid) / topup.RECORD)
+    if survivor_scope:
+        rec.data['survivor_scope'] = survivor_scope
     if origin_plan:
         from voyager import origin_process as op
         rec.data['origin_scope'] = op.signature(origin_plan)
@@ -226,6 +241,31 @@ def _start(d, names, version, module, supersedes=None, reporting=None, origin_pl
         rec.save(outcome="failed", reason=f"it could not be started ({e})")
         _jobs._modify_job(jd, lambda job: job.update(status="failed", error=rec.data["reason"]))
     return jid
+
+
+def _survivors(d, reporting=None, resume=None):
+    from voyager import archive, origin_process, survivor_pulls as sp, topup
+    from voyager.topup_legacy import REMOVED
+    ed = d / 'entities'
+    try:
+        if (not (ed / 'topup').is_dir() or archive.frozen(d) is not None
+                or REMOVED not in topup.reasons(ed, ['actions'])
+                or not topup.module('actions')):
+            return None
+        attempts, rev = _attempts(d), topup.revision(ed)
+        if _latch(attempts, 'actions', rev, reporting)[0] or _latch(attempts, sp.NAME, rev, reporting)[1] != resume:
+            return None
+        todo, counts = sp.plan(ed)
+        sp.snapshot(ed, counts)
+        argv = topup.transport(d)
+        if (todo and argv and topup.applicability(d, 'actions')[0] is True
+                and not any(topup.check_instance(d, argv, app) for app in {v[0][2] for v in todo.values()})):
+            return _start(d, [sp.NAME], _typed()['actions'][0], sp.TITLE, supersedes=resume, reporting=reporting,
+                          survivor_scope=origin_process.signature(todo))
+    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as exc:
+        from app.config import logger
+        logger.warning('Cannot plan remaining searches: %s', type(exc).__name__)
+    return None
 
 
 def queue_topup(d, *, reporting=None):
@@ -251,7 +291,7 @@ def queue_topup(d, *, reporting=None):
             return None
         due = [s for s in topup_state(d, reporting=reporting) if s["state"] == "eligible"]
         if not due:
-            return None
+            return _survivors(d, reporting=reporting)
         top = max(due, key=lambda s: s["version"])
         return _start(d, sorted(s["analyzer"] for s in due), top["version"], top["module"], reporting=reporting)
 
@@ -270,6 +310,11 @@ def resume_topup(d, jid):
         names = [n for n in rec.get("names", ()) if _latch(attempts, n, rev)[1] == jid]
         if not names:
             raise RuntimeError("This update is no longer paused. Refresh the investigation.")
+        if names == ['survivors']:
+            queued = _survivors(d, resume=jid)
+            if not queued:
+                raise RuntimeError('No eligible search remains for these values.')
+            return queued
         if names == ['origins']:
             from voyager import origin_process as op
             todo = op.plan(d / 'entities')

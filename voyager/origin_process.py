@@ -198,6 +198,9 @@ class _Actions(pull.WindowSink):
         self.counts = Counter()
         self.before = _sizes(self.path)
 
+    def accepts(self, event, reading):
+        return _norm_host(reading['fields'].get('computer') or reading['host']) == self.host
+
     def on_rows(self, rows):
         from voyager.analyzers.base import reading_status
         self.attempt.ready()
@@ -213,7 +216,7 @@ class _Actions(pull.WindowSink):
                 continue
             if not (self.span[0] <= r['t'] < self.span[1]) or not self.actions.wants(r):
                 continue
-            if _norm_host(r['fields'].get('computer') or r['host']) != self.host:
+            if not self.accepts(event, r):
                 continue
             if self.actions.observe(self.con, self.run, r):
                 self.counts[r['family'], r['event_type'], r['view']] += 1
