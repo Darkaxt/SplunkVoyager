@@ -546,8 +546,9 @@ def publish_investigation(gh: GitHub, ps: str, body: str) -> tuple:
     (and as files in the repository when the token allows Contents: write) for LLM evaluation and
     self-improvement — never flooded across dozens of continuation comments.
     Returns (the issue's concise sanitized body, the one-line note of an update)."""
-    from voyager.sources import digest
+    from voyager.sources import digest, unread
     md = digest.report_markdown(body, ps)
+    counts = next((line for line in body.splitlines() if unread.LINE.fullmatch(line)), None)
     heading = f"<!-- splunktego:{ps} -->\n## Investigation {ps}"
     provenance = "\n".join(digest.issue_provenance(body))
     if provenance:
@@ -556,6 +557,8 @@ def publish_investigation(gh: GitHub, ps: str, body: str) -> tuple:
     legacy_diagnostic = "(the report could not be written for this investigation)"
     if report_text == legacy_diagnostic or not any(
             line.strip() and not line.startswith("#") for line in report_text.splitlines()):
+        if counts:
+            heading += "\n\n### Module Coverage\n\n" + counts
         return heading + "\n\n" + _REPORT_UNAVAILABLE + "\n", _REPORT_UNAVAILABLE
     texts = {"incident_report.html": digest.report_html(md), "incident_report.md": md, "digest.md": body}
     sha, files_ok = "", True
@@ -590,7 +593,11 @@ def publish_investigation(gh: GitHub, ps: str, body: str) -> tuple:
         if a >= 0:
             b = md.find("\n## ", a + 1)
             keep.append("#" + md[a + 1:b if b >= 0 else len(md)].strip())
-    text = _issue_summary(heading + "\n\n" + intro, keep or [report_text])
+    opening = heading + "\n\n" + intro
+    text = _issue_summary(opening, keep or [report_text])
+    if counts and counts not in text.splitlines():
+        # Triage may be absent or trimmed to fit the issue. Reserve the line in the opening then.
+        text = _issue_summary(opening + "\n\n### Module Coverage\n\n" + counts, keep or [report_text])
     note = (
         f"New run{f' (commit {sha[:7]})' if sha else ''}: {files}."
         if files_ok else

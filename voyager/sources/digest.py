@@ -18,10 +18,11 @@ from urllib.parse import unquote_plus
 
 from voyager import families
 from voyager.analyzers.anomalies import encoded
+from voyager.sources import unread
 from voyager.sources.anonymise import ValueSet, _checked_names, _found, key_ok
 from voyager.sources.shape import KEEP_CLOSE, KEEP_OPEN, keywords, normalize, pieces, segments, token
 
-VERSION = 39                                      # distinguish an unavailable report from generated report content
+VERSION = 40                                      # live unread counts alongside saved coverage
 
 # Fixed OS, protocol and report-template words that must never be replaced as a host/entity placeholder.
 _TEMPLATE_WORDS = frozenset({
@@ -112,7 +113,8 @@ def stored_report(ed):
     """Local-only observation: a workspace generation and the standalone report's own bounded stamp."""
     from voyager.analyzers.incident import workspace
 
-    return {"generation": workspace.report_generation(ed), "file": workspace.report_file_stamp(ed)}
+    return {"generation": workspace.report_generation(ed), "file": workspace.report_file_stamp(ed),
+            "unread": unread.line(ed)}
 
 
 _LOCAL_REFRESH = "Local refresh: generation agreement, collection revision and ranges unknown."
@@ -468,7 +470,16 @@ def build(ed, pseudonym, inv_ps: str, report=None):
         own = [x for f in (res or {}).get("findings") or [] for x in (f.get("title"), f.get("criterion"))]
         out = withhold(out, values, names, own)
         # Only fixed prose, checked numbers/booleans and a validated app commit bypass the case-value filter.
-        out[provenance_at:provenance_at] = ["", *_provenance(report if report is not None else stored_report(ed), v["report"])]
+        report = report if report is not None else stored_report(ed)
+        line = report.get("unread", unread.UNKNOWN)
+        if not isinstance(line, str) or not unread.LINE.fullmatch(line):
+            line = unread.UNKNOWN
+        # Saved report parts can predate the latest successful re-read.
+        if "##### Module Coverage" in out:
+            out.insert(out.index("##### Module Coverage") + 2, line)
+        else:
+            out[provenance_at:provenance_at] = ["", "### Module Coverage", "", line]
+        out[provenance_at:provenance_at] = ["", *_provenance(report, v["report"])]
         return "\n".join(out).rstrip("\n") + "\n"
     finally:
         values.close()

@@ -572,6 +572,37 @@ class TickTest(unittest.TestCase):
         (e,) = self.outbox()
         self.assertEqual(e["action"], "comment")
 
+    def test_unread_change_alone_refreshes_the_investigation_issue_once(self):
+        import sqlite3
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from voyager.analyzers.base import OBS_TABLES
+
+        ed = self.wb.core.INV_ROOT / 'case-a' / 'entities'
+        with closing(sqlite3.connect(ed / 'mapper.db')) as db, patch.object(
+                self.wb.sources, '_digest_mark', return_value=[]):
+            with db:
+                for sql in OBS_TABLES:
+                    db.execute(sql)
+                db.execute("INSERT INTO an_cov VALUES ('actions','private-run','','','oversized',6)")
+                db.execute("INSERT INTO an_cov VALUES ('actions','private-run','','','invalid_encoding',2)")
+            for old, action in ((6, 'issue'), (0, 'comment')):
+                with db:
+                    db.execute("UPDATE an_cov SET n=? WHERE view='oversized'", (old,))
+                assert self.wb.digest_tick() == 1
+                entry, = self.outbox()
+                assert entry['action'] == action
+                with closing(open_sources(self.data)) as st:
+                    body = st.entry(entry['id'])['body']
+                line = (f'- Unread: actions {old + 2}; old-limit {old}; invalid-encoding 2; '
+                        'error 0; not-read 0; lacking 0')
+                assert line in body.splitlines() and 'private-run' not in body
+                gh = SimpleNamespace(repo='owner/shapes', put_file=lambda *args: '')
+                issue, _ = github.publish_investigation(gh, entry['pseudonym'], body)
+                assert issue.splitlines().count(line) == 1
+                self.finish()
+                assert self.wb.digest_tick() == 0
+
     def test_stored_report_change_is_published_without_mapper_change(self):
         from unittest.mock import patch
 
@@ -1201,6 +1232,8 @@ class PublishedReportDigestTest(unittest.TestCase):
             self.assertFalse(snap.called)
             self.assertIn("### Incident report", body)
             self.assertEqual(fresh, self.section(body))
+            coverage = self.section(body).split('##### Module Coverage', 1)[1].split('##### ', 1)[0]
+            self.assertIn('- Unread: actions ', coverage)
 
 
 if __name__ == "__main__":
