@@ -4,7 +4,7 @@ Nothing here decides what a top-up reads or admits it: the store says what is le
 admits its attempt at dispatch (voyager.topup_replay). The page reads topup_state(), which writes nothing. One
 successor may wait for a finished fetch to yield its unpublished report. Only one attempt may read or publish
 at a time. An attempt that was refused, failed, was stopped by the owner, or died
-three times without the store moving latches its module until the owner's Resume (resume_topup) is admitted."""
+three times without the store moving latches its module until Resume is admitted, except for one recovery of the old progress rename bug."""
 import time
 from pathlib import Path
 
@@ -138,19 +138,41 @@ def topup_state(d, *, reporting=None):
     return out
 
 
+def _progress_failure(attempts, owner):
+    """Only the old writer's exact rename, once. A queued successor spends the retry even if it dies."""
+    from voyager import topup
+    if any(r.get('supersedes') == owner for _, r in attempts):
+        return False
+    for home, rec in attempts:
+        if home.name != owner:
+            continue
+        if (rec.get('job') != owner or rec.get('names') != ['origins'] or rec.get('supersedes')
+                or rec.get('outcome') != 'failed' or topup.stopped(home) or (home / 'cancel').exists()):
+            return False
+        path = str(home / topup.RECORD)
+        reason = rec.get('reason')
+        return (isinstance(reason, str) and reason.startswith(('PermissionError: [WinError 5] ',
+                                                              'PermissionError: [WinError 32] '))
+                and reason.endswith(f": {path + '.tmp'!r} -> {path!r}"))
+    return False
+
+
 def queue_origins(d, argv):
     """Called under case admission after normal evidence recovery and account expansion."""
     import sqlite3
     from voyager import origin_process as op, topup
     ed = d / 'entities'
     attempts = _attempts(d)
-    if (not argv or any(_live(*a) for a in attempts) or
-            any(_latch(attempts, name, topup.revision(ed))[0] for name in (op.NAME, 'actions'))):
+    if not argv or any(_live(*a) for a in attempts):
+        return None
+    rev = topup.revision(ed)
+    why, owner = _latch(attempts, op.NAME, rev)
+    if _latch(attempts, 'actions', rev)[0] or (why and not _progress_failure(attempts, owner)):
         return None
     try:
         todo = op.plan(ed)
         if todo and not any(topup.check_instance(d, argv, app) for app in {i[2] for i, _ in todo.values()}):
-            return _start(d, [op.NAME], 105, op.TITLE, origin_scope=op.signature(todo))
+            return _start(d, [op.NAME], 105, op.TITLE, supersedes=owner, origin_scope=op.signature(todo))
     except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as exc:
         from app.config import logger
         logger.warning('Cannot plan process history: %s', type(exc).__name__)

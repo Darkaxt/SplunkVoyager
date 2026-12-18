@@ -125,14 +125,12 @@ def signature(todo):
     return hashlib.sha256(json.dumps(todo, sort_keys=True).encode()).hexdigest()
 
 
-def _query(idx, st, host):
-    from voyager.pivot_graph import spl_quote
-    name = spl_quote(host)
-    return (f'index={spl_quote(idx)} sourcetype={spl_quote(st)} '
-            f'(Computer={name} OR Computer="{host}." OR ComputerName={name} OR host={name}) '
-            '((EventCode IN (4688,4689) OR EventID IN (4688,4689)) OR '
-            '((EventCode IN (1,5) OR EventID IN (1,5)) AND "Sysmon")) '
-            '| fields _time _raw index sourcetype host')
+def _query(idx, st, names):
+    # Search raw candidates like group_query. Only the local parser decides event type and exact computer.
+    from voyager.pivot_graph import seed_terms, spl_quote
+    terms = seed_terms([('computer', name) for name in names])
+    return (f'index={spl_quote(idx)} sourcetype={spl_quote(st)} {terms} '
+            '(4688 OR 4689 OR ("Sysmon" AND (1 OR 5))) | fields _time _raw index sourcetype host')
 
 
 def _pin(path):
@@ -273,8 +271,9 @@ def run(args, ed, rec, halt):
         rec.pull(route, temp, windows)
         try:
             with closing(_Actions(attempt, route, identity, windows, ready)) as sink:
-                rc = replay._export(args, _query(idx, st, host), temp, str(windows[0][0]), str(windows[-1][1]),
-                                    windows, [host], sink, app, ready)
+                names = [host, host.split('.')[0]] if '.' in host else [host]
+                rc = replay._export(args, _query(idx, st, names), temp, str(windows[0][0]), str(windows[-1][1]),
+                                    windows, names, sink, app, ready)
                 if rc or sink.windows:
                     return 'failed', 'unfinished process evidence search', 1
             # Closing the writer can checkpoint WAL pages into the database after the last commit.

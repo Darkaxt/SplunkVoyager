@@ -47,7 +47,9 @@ def test_origin_stream_links_without_raw_storage_or_repeated_pull(tmp_path, monk
     for call in create.call_args_list:
         q = call.args[1]
         assert 'index="main"' in q and 'sourcetype="corp:win"' in q
-        assert f'Computer="{E.HOST.lower()}"' in q and '4688' in q and '4689' in q
+        assert f'("{E.HOST.lower()}" OR "{E.HOST.split(".")[0].lower()}")' in q
+        assert '4688 OR 4689' in q and 'Sysmon' in q
+        assert q.split('|')[0].count('=') == 2 and ' IN ' not in q
         assert 'app02.example' not in q and 'alice' not in q and 'bob' not in q
     with closing(sqlite3.connect(ed / 'mapper.db')) as con:
         kept = con.execute("SELECT body FROM an_obs WHERE run LIKE '%/origins/%'").fetchall()
@@ -60,6 +62,70 @@ def test_origin_stream_links_without_raw_storage_or_repeated_pull(tmp_path, monk
     jobrun.modify(d / 'jobs' / jid / 'job.json', lambda j: j.update(status='done'))
     assert reports.refresh_report(d.name, include_creds=False) is None
     assert len(jobrun.read(ed / 'case.json')['seeds']) == 1
+
+
+def test_progress_reader_does_not_abort_or_repeat_an_export(tmp_path, monkeypatch):
+    import os
+    d, ed, sp, jid = _queue(tmp_path, monkeypatch)
+    path = topup.home(d, jid) / topup.RECORD
+    replace = os.replace
+    denied = []
+
+    def contend(src, dst):
+        if dst == path and not denied and any(p['done'] for p in jobrun.read(src)['pulls'].values()):
+            denied.append(src)
+            if os.name == 'nt':
+                with path.open('rb'):
+                    return replace(src, dst)
+            raise PermissionError('open reader')
+        return replace(src, dst)
+
+    monkeypatch.setattr(os, 'replace', contend)
+    with mock.patch.object(sp, 'create', wraps=sp.create) as create:
+        assert _run_topup(d, jid) == 0
+    assert denied and not denied[0].exists() and create.call_count == 2
+    assert jobrun.read(path)['outcome'] == 'ok'
+
+
+@pytest.mark.parametrize('code', [5, 32, 87])
+def test_old_progress_failure_recovers_only_uncommitted_windows_once(tmp_path, monkeypatch, code):
+    d, ed, sp, jid = _queue(tmp_path, monkeypatch)
+    path = topup.home(d, jid) / topup.RECORD
+    sp.events = []
+    reason = f'[WinError {code}] denied: {str(path) + ".tmp"!r} -> {str(path)!r}'
+    with mock.patch.object(topup.Record, 'window', side_effect=PermissionError(reason)):
+        assert _run_topup(d, jid) == 1
+    jobrun.modify(d / 'jobs' / jid / 'job.json', lambda j: j.update(status='failed'))
+    with closing(sqlite3.connect(ed / 'mapper.db')) as con:
+        saved, = con.execute("SELECT earliest,latest FROM pull_window WHERE run LIKE '%/origins/%'").fetchall()
+    retry = reports.refresh_report(d.name, include_creds=False)
+    if code == 87:
+        assert retry is None
+        return
+    assert retry and jobrun.read(d / 'jobs' / retry / 'job.json')['meta']['resume_of'] == jid
+    with mock.patch.object(sp, 'create', wraps=sp.create) as create:
+        assert _run_topup(d, retry) == 0
+    call, = create.call_args_list
+    assert (int(call.args[2]), int(call.args[3])) != saved
+    assert jobrun.read(path)['outcome'] == 'failed'
+    jobrun.modify(d / 'jobs' / retry / 'job.json', lambda j: j.update(status='done'))
+    assert reports.refresh_report(d.name, include_creds=False) is None
+
+
+@pytest.mark.parametrize('block', ['stop', 'wrong-file', 'already-tried'])
+def test_progress_recovery_respects_latches(tmp_path, monkeypatch, block):
+    d, ed, sp, jid = _queue(tmp_path, monkeypatch)
+    home = topup.home(d, jid)
+    path = home / topup.RECORD
+    target = home / 'other.json' if block == 'wrong-file' else path
+    reason = f'PermissionError: [WinError 5] denied: {str(target) + ".tmp"!r} -> {str(target)!r}'
+    topup.Record(path).save(admitted=True, outcome='failed', reason=reason,
+                            supersedes='prior' if block == 'already-tried' else None)
+    jobrun.modify(d / 'jobs' / jid / 'job.json', lambda j: j.update(status='failed'))
+    if block == 'stop':
+        topup.mark_stop(home)
+    assert reports.refresh_report(d.name, include_creds=False) is None
+    assert not sp.created
 
 
 def test_extension_adds_only_missing_interval_even_when_export_numbers_restart(tmp_path, monkeypatch):

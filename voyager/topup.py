@@ -449,10 +449,8 @@ class Record:
     def save(self, **kv):
         self.data.update(kv)
         self.data["rev"] = int(self.data.get("rev") or 0) + 1
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_name(self.path.name + ".tmp")
-        tmp.write_text(json.dumps(self.data, indent=1, sort_keys=True), encoding="utf-8")
-        os.replace(tmp, self.path)
+        from voyager.common import write_json_atomic
+        write_json_atomic(self.path, self.data, indent=1, sort_keys=True)
 
     def pull(self, run, rdir, wins):
         self.data["pulls"].setdefault(run, {}).update(dir=str(rdir), windows=len(wins), done=0, exported=False, units={})
