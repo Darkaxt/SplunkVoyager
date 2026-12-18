@@ -374,7 +374,8 @@ def build(ed, pseudonym, inv_ps: str, report=None):
         masker = _Masker(seed_of, _Banned(values, names), names, seed_bare=seed_bare)
 
         delivery.stage('saved-report')
-        parts = _published_parts(ed)
+        v = versions()
+        parts, reason = digest_inputs.published_parts(ed, PARTS, v)
         try:
             res = digest_inputs.detections(ed, parts, lambda saved: case_base(con, saved))
         except Exception:                                # noqa: BLE001 - the digest goes on without detections
@@ -385,7 +386,6 @@ def build(ed, pseudonym, inv_ps: str, report=None):
         def src_name(k):
             return f"{pseudonym('sourcetype', k[1])} | {pseudonym('index', k[0])}"
 
-        v = versions()
         out = [f"<!-- splunktego:{inv_ps} -->", f"## Investigation {inv_ps}", "",
                f"Digest {v['digest']} · families " + ", ".join(f"{n} {x}" for n, x in sorted(v["families"].items()))
                + f" · rules {v['rules']}. Times are offsets from the investigation's first event; sources are their "
@@ -462,7 +462,8 @@ def build(ed, pseudonym, inv_ps: str, report=None):
                     out += [(n, t) for t, n in sorted(held.items(), key=lambda kv: (-kv[1], kv[0]))]
                     out.append("~~~")
                 out.append("")
-        if res and res.get("findings"):
+        if (res and res.get("findings")) or (parts and parts['base'] == base):
+            delivery.fallback('base' if parts and parts['base'] != base else reason)
             report_lines = _incident(ed, res, masker, src_name, base, con, parts=parts,
                                      sources=set(stage1) | set(src_runs) | run_srcs)
             if report_lines is None:
@@ -1210,23 +1211,6 @@ def keep_parts(out, parts, generation):
         tmp.replace(Path(out) / PARTS)
     except (OSError, TypeError, ValueError):             # the digest falls back to its own analysis
         return
-
-
-def _published_parts(ed):
-    """The published report's digest section inputs, when they were made with this code, from this report
-    generation; the reader also checks the time base."""
-    from voyager import published
-    from voyager.analyzers.incident import workspace
-    if ed is None:
-        return None
-    try:
-        parts = json.loads(published.path(ed, PARTS).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(parts, dict) or parts.get("versions") != versions() \
-            or not parts.get("generation") or parts["generation"] != workspace.report_generation(ed):
-        return None
-    return parts
 
 
 def _common():

@@ -24,6 +24,40 @@ def projection(res):
             'findings': [{k: row[k] for k in fields if k in row} for row in res['findings']]}
 
 
+def published_parts(ed, filename, current):
+    """The report text belongs to the published generation, not to the digest renderer's release."""
+    from voyager import published, report_scope, topup
+    from voyager.analyzers import incident
+    from voyager.analyzers.incident import workspace
+    try:
+        parts = json.loads(published.path(ed, filename).read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return None, 'parts-missing'
+    except (OSError, ValueError):
+        return None, 'parts-unreadable'
+    lists = ('lines', 'sources', 'series', 'hosts', 'accounts', 'ids')
+    if (not isinstance(parts, dict) or not isinstance(parts.get('versions'), dict) or 'base' not in parts
+            or not all(isinstance(parts.get(k), list) for k in lists) or not parts['lines']
+            or not all(isinstance(parts.get(k), dict) for k in ('firm', 'extra'))):
+        return None, 'parts-unreadable'
+    if not parts.get('generation') or parts['generation'] != workspace.report_generation(ed):
+        return None, 'generation'
+    rev = topup.revision(ed)
+    if rev is None or rev != topup.published_rev(ed):
+        return None, 'generation'
+    stored, complete, _ = workspace.report_file_stamp(ed)
+    target = current['report']
+    if not complete or stored != parts['versions'].get('report') or type(stored) is not int or stored > target:
+        return None, 'version'
+    if stored < target and (ed.name != 'entities' or not report_scope.skips(
+            ed.parent, stored, target, incident.REPORT_SCOPE)):
+        return None, 'version'
+    # The optional detection projection has independent dependencies. Older reports have no projection.
+    if any(parts['versions'].get(k) != current[k] for k in ('rules', 'families')):
+        parts.pop('detections', None)
+    return parts, 'none'
+
+
 def detections(ed, parts, base_of):
     from voyager.analyzers.anomalies import detect
     delivery.stage('detections')

@@ -8,6 +8,8 @@ from datetime import datetime, timezone
 
 # The bridge samples the same app process. Never persist an interrupted operation as live.
 _ACTIVE = {}
+_FALLBACK = {}  # Last build in this process only, so a short fallback remains visible after posting.
+_REASONS = {'none', 'parts-missing', 'parts-unreadable', 'version', 'generation', 'base'}
 _CURRENT = ContextVar('delivery_operation', default=None)
 _STAGES = {'starting', 'resources', 'profiles', 'coverage', 'nodes', 'sampling', 'sending', 'values', 'sources',
            'detections', 'saved-report', 'pairs', 'samples', 'templates', 'analysis', 'snapshot', 'masking', 'leak-check'}
@@ -19,6 +21,7 @@ def _now():
 
 @contextmanager
 def tracking(key):
+    _FALLBACK.pop(key, None)
     token = _CURRENT.set(key)
     start = _now()
     _ACTIVE[key] = ('starting', start, start)
@@ -33,6 +36,12 @@ def stage(name):
     key = _CURRENT.get()
     if key is not None and name in _STAGES:
         _ACTIVE[key] = (name, _ACTIVE[key][1], _now())
+
+
+def fallback(reason):
+    key = _CURRENT.get()
+    if key is not None and reason in _REASONS:
+        _FALLBACK[key] = reason
 
 
 def progress(key):
@@ -123,6 +132,7 @@ def line(store, ps):
                 f"outbox {status if status in (*store.OPEN, 'empty') else 'unknown'}; reason {_reason(reason)}; "
                 f"last sent {result if result in ('report', 'notice') else 'unknown'}; "
                 f"poster {poster_state if poster_state in POST else 'unknown'}; "
-                f"builder version {version if type(version) is int and version > 0 else 'unknown'}{live}")
+                f"builder version {version if type(version) is int and version > 0 else 'unknown'}{live}; "
+                f"fallback {_FALLBACK.get(ps, 'unknown')}")
     except sqlite3.Error:
         return '- Digest: unknown'

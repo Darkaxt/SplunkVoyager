@@ -1318,6 +1318,72 @@ class PublishedReportDigestTest(unittest.TestCase):
     def section(body):
         return body.split("### Incident report", 1)[1].split("\n### Samples", 1)[0]
 
+    def test_scope_current_report_survives_digest_and_rule_changes(self):
+        import json
+        from unittest.mock import patch
+        from test_incident_report import build_chain
+        from test_workspace import analyze
+        from voyager import published
+        from voyager.analyzers import incident
+        from voyager.analyzers.anomalies import detect
+        from voyager.sources import delivery
+        with tempfile.TemporaryDirectory() as t, closing(open_sources(t)) as store:
+            src = Path(t) / 'src'
+            build_chain(src)
+            ed = Path(t) / 'case' / 'entities'
+            ed.parent.mkdir()
+            stream_copy(src, ed)
+            analyze(ed, ed)
+            ps = store.pseudonym('investigation', 'case')
+            original = digest.build(ed, fake_pseudonym, ps)
+            path = published.path(ed, digest.PARTS)
+            parts = json.loads(path.read_text(encoding='utf-8'))
+            parts.pop('detections', None)  # pre-projection publication
+            parts['versions']['digest'] -= 1
+            parts['versions']['rules'] = 'earlier'
+            path.write_text(json.dumps(parts), encoding='utf-8')
+            new = incident.REPORT_VERSION + 1
+            with patch.object(incident, 'REPORT_VERSION', new), \
+                    patch.dict(incident.REPORT_SCOPE, {new: {'display_only': True}}), \
+                    patch.object(incident, 'prepare', side_effect=AssertionError('second prepare')) as prep, \
+                    patch.object(detect, 'analyse', wraps=detect.analyse) as scan, delivery.tracking(ps):
+                body = digest.build(ed, fake_pseudonym, ps)
+                prep.assert_not_called()
+                scan.assert_called_once_with(ed)
+                assert self.section(body) == self.section(original)
+                assert 'fallback none' in delivery.line(store, ps)
+
+    def test_fallback_names_only_the_failed_report_guard(self):
+        import json
+        from unittest.mock import patch
+        from test_incident_report import build_chain
+        from test_workspace import analyze
+        from voyager import published
+        from voyager.analyzers import incident
+        from voyager.sources import delivery
+        with tempfile.TemporaryDirectory() as t, closing(open_sources(t)) as store:
+            src = Path(t) / 'src'
+            build_chain(src)
+            ed = Path(t) / 'case'
+            stream_copy(src, ed)
+            ps = store.pseudonym('investigation', 'case')
+            analyze(ed, ed)
+            path = published.path(ed, digest.PARTS)
+            parts = json.loads(path.read_text(encoding='utf-8'))
+            for reason, text in [('parts-unreadable', 'private-input'),
+                                 ('generation', json.dumps(dict(parts, generation='private-generation'))),
+                                 ('version', json.dumps(dict(parts, versions={'report': 1}))),
+                                 ('base', json.dumps(dict(parts, base=-1))), ('parts-missing', None)]:
+                if text is None:
+                    path.unlink()
+                else:
+                    path.write_text(text, encoding='utf-8')
+                with delivery.tracking(ps), patch.object(incident, 'prepare', side_effect=ValueError) as prep:
+                    digest.build(ed, fake_pseudonym, ps)
+                    prep.assert_called_once()
+                line = delivery.line(store, ps)
+                assert 'fallback ' + reason in line and 'private-' not in line
+
     def test_a_digest_after_a_published_report_runs_no_second_analysis(self):
         from unittest.mock import patch
 
