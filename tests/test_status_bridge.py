@@ -388,6 +388,42 @@ def test_cache_does_not_retain_completed_job_arguments(offline):
     assert "private-large-argument" not in repr(bridge._records)
 
 
+def test_bridge_reports_current_actions_unread_without_an_attempt_or_extra_posts(offline):
+    import sqlite3
+    from contextlib import closing
+    from voyager.analyzers.base import OBS_TABLES
+    bridge, gh, transport, _, root = offline
+    ed = root / 'case' / 'entities'
+    ed.mkdir(parents=True)
+    (ed.parent / 'investigation.json').write_text('{}')
+    (root / 'empty').mkdir()
+    (root / 'empty' / 'investigation.json').write_text('{}')
+    with closing(sqlite3.connect(ed / 'mapper.db')) as con:
+        for sql in OBS_TABLES:
+            con.execute(sql)
+        with con:
+            con.executemany("INSERT INTO an_cov VALUES (?, ?, '', '', ?, ?)", [
+                ('actions', 'private-a', 'oversized', 3), ('actions', 'private-b', 'oversized', 4),
+                ('actions', 'private-a', 'invalid_encoding', 2), ('actions', 'private-a', 'error', 1),
+                ('actions', 'private-b', 'private-view', 97), ('other', 'private-b', 'oversized', 89)])
+        bridge.tick(gh=gh, now=100)
+        body = transport.rows[12]['body']
+        assert '- Unread: actions 10; old-limit 7; invalid-encoding 2; error 1; not-read 0; lacking 0' in body
+        assert '- Unread: actions unknown' in body and 'private-' not in body
+        with con:
+            con.execute("DELETE FROM an_cov WHERE analyzer='actions'")
+            con.execute("INSERT INTO an_win VALUES ('actions', 'private-a', 1, 2)")
+        bridge.tick(gh=gh, now=101)
+        assert transport.rows[12]['body'] == body
+        bridge.tick(gh=gh, now=3700)
+        assert '- Unread: actions 0; old-limit 0; invalid-encoding 0; error 0; not-read 0; lacking 0' in transport.rows[12]['body']
+        with con:
+            con.execute("INSERT INTO an_cov VALUES ('actions','private-a','','','error','private-value')")
+        bridge.tick(gh=gh, now=7300)
+        assert transport.rows[12]['body'].count('- Unread: actions unknown') == 2
+        assert 'private-' not in transport.rows[12]['body']
+
+
 def test_bridge_topup_attempt_counts_are_module_specific_and_fixed_words(offline):
     from voyager import topup
     bridge, _, _, _, root = offline

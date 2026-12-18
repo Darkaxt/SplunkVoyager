@@ -239,6 +239,34 @@ def _origin_storage(rec):
     return text
 
 
+def _unread_line(case):
+    """Current Actions coverage, independent of job history and report publication. Never emit stored labels."""
+    import sqlite3
+    from contextlib import closing
+    from voyager.analyzers.incident.workspace.store import _connect_ro
+    words = {'oversized': 'old-limit', 'invalid_encoding': 'invalid-encoding', 'error': 'error',
+             'not_read': 'not-read', 'lacking': 'lacking'}
+    unknown = '- Unread: actions unknown'
+    counts = dict.fromkeys(words, 0)
+    try:
+        db = _connect_ro(case / 'entities', timeout=0.1)
+        if db is None:
+            return unknown
+        with closing(db):
+            db.execute('BEGIN')
+            for view, n in db.execute("SELECT view, n FROM an_cov WHERE analyzer='actions' AND view IN (?,?,?,?,?)",
+                                      tuple(words)):
+                if type(n) is not int or n < 0:
+                    return unknown
+                counts[view] += n
+            if not any(counts.values()) and not db.execute(
+                    "SELECT 1 FROM an_win WHERE analyzer='actions' LIMIT 1").fetchone():
+                return unknown  # no measurement is not a measured zero
+    except (OSError, sqlite3.Error):
+        return unknown
+    return f'- Unread: actions {sum(counts.values())}' + ''.join(f'; {words[k]} {n}' for k, n in counts.items())
+
+
 def _topup_lines(case):
     """Last attempt per typed module. Counts are pulls, not windows or jobs; fetched can also be gapped."""
     from voyager import topup
@@ -396,6 +424,8 @@ class StatusBridge:
                 end = last[0].isoformat().replace("+00:00", "Z")
                 lines.append(f"- Last job: {last[2]}; end {end}")
             lines.extend(_topup_lines(case))
+            if state in ('active', 'waiting') and archive.frozen(case) is None:
+                lines.append(_unread_line(case))
             from voyager.analyzers.incident.command_proof import status_line
             if proof := status_line(case / "entities"):
                 lines.append(proof)
