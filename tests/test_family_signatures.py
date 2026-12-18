@@ -55,11 +55,11 @@ class SignatureTest(unittest.TestCase):
     def test_app_signature_ignores_quoted_kv_values_and_keeps_real_levels(self):
         app = families.get("app")
         quoted_kv = (
-            'sys_id="00112233445566778899aabbccddeeff",sys_updated_on="2026-12-18 10:00:00",'
+            'id="00112233445566778899aabbccddeeff",updated="2026-12-18 10:00:00",'
             'payload="sync completed with error retry and info trace",state="ready",'
             'topic="corp.notice.events",queue="default"',
-            'sys_id="11223344556677889900aabbccddeeff",name="critical warning check",'
-            'topic="corp.debug.bus",payload="no fatal issues"',
+            'id="11223344556677889900aabbccddeeff",updated="2026-12-18 10:00:00",'
+            'name="critical warning check",topic="corp.debug.bus",payload="no fatal issues"',
         )
         for raw in quoted_kv:
             with self.subTest(kind="negative", raw=raw):
