@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import heapq
+from itertools import chain
 import ipaddress
 import json
 import re
@@ -577,6 +578,10 @@ class Tracing(Analyzer):
     def _collect_groups(self, entities_dir):
         """Disk-backed bounded SQLite deduplication and streaming cross-tier grouping (A5 #118: no caps, no
         whole-table fetchall or Python sort over group keys)."""
+        obs = iter(self.observations(entities_dir, kind="trace_span"))
+        first = next(obs, None)
+        if first is None:                # no span: no scratch store is made (a case without tracing records)
+            return
         with tempfile.TemporaryDirectory(prefix="sv-tracing-join-") as tmpdir:
             db = sqlite3.connect(str(Path(tmpdir) / "join.db"))
             try:
@@ -593,7 +598,7 @@ class Tracing(Analyzer):
                     "CREATE INDEX opq_hop_by_ok ON opq_hop(ok);"
                 )
                 any_rows = False
-                for o in self.observations(entities_dir, kind="trace_span"):
+                for o in chain((first,), obs):
                     any_rows = True
                     b = o["body"]
                     k = f"{b['rec']}\x1f{b['t']}"

@@ -25,6 +25,7 @@ import re
 import sqlite3
 import tempfile
 from bisect import bisect_left
+from itertools import chain
 from collections import defaultdict
 from pathlib import Path
 
@@ -835,6 +836,10 @@ class Cloud(Analyzer):
     def _iter_dedup(self, entities_dir, *, kind=None, skip_routine_reads=False, only_confirmed_facts=False):
         """Disk-backed bounded deduplication stream (A4 #103): merges plain/Base64/URL proof refs (including child
         index) without materialising all observations in memory, immediately filtering routine reads or non-fact rows."""
+        obs = iter(self.observations(entities_dir, kind=kind))
+        first = next(obs, None)
+        if first is None:                # no observation: no scratch store is made (a case without cloud records)
+            return
         with tempfile.TemporaryDirectory(prefix="sv-cloud-dedup-") as tmpdir:
             db = sqlite3.connect(str(Path(tmpdir) / "dedup.db"))
             try:
@@ -844,7 +849,7 @@ class Cloud(Analyzer):
                     "CREATE TABLE prf(k TEXT, eid TEXT, ref TEXT, child INTEGER NOT NULL, PRIMARY KEY (k, eid, ref, child));"
                     "CREATE INDEX grp_ord ON grp(t, kind, rec);"
                 )
-                for o in self.observations(entities_dir, kind=kind):
+                for o in chain((first,), obs):
                     okind = o["kind"]
                     b = o["body"]
                     if skip_routine_reads and okind != "cloud_console":
