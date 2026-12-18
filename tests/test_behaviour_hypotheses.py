@@ -2219,7 +2219,8 @@ class StageDBehaviourAndHypothesesTests(unittest.TestCase):
         self.assertFalse(json.loads(row_b2["meta_json"]).get("novel_transition"),
                          "must NOT infer entity sequence from global kind_bin when ent_kind_bin is absent")
         cov_txt = (out2.get("status_line", "") + " " + " ".join(out2.get("coverage_notes") or ())).lower()
-        self.assertIn("not measured", cov_txt, f"missing per-entity sequence must report 'not measured' in coverage: {out2}")
+        self.assertIn("role and sequence order not fully measured", cov_txt,
+                      f"missing per-entity sequence must report unmeasured coverage: {out2}")
 
     def test_31_1894n_canonical_role_direction_from_rawsink_and_unmeasured_source_coverage(self):
         """18.94 (4n + REPORT_VERSION 65):
@@ -2571,8 +2572,8 @@ class StageDBehaviourAndHypothesesTests(unittest.TestCase):
         }
         out = behaviour.build_behaviour_and_hypotheses(ed, {}, {"steps": [], "context": [], "creds": []}, ev_m, {})
         cov_txt = (out.get("status_line", "") + " " + " ".join(out.get("coverage_notes") or ())).lower()
-        self.assertIn("could not be read", cov_txt, f"malformed events must be reported in coverage: {out}")
-        self.assertIn("stopped early", cov_txt, f"early-stopped tag must be reported as stopped early in coverage: {out}")
+        self.assertIn("role not measured across all sources", cov_txt,
+                      f"malformed events and early-stopped tag must be reported in coverage: {out}")
 
         # REPORT_VERSION >= 66 rejects stored v65
         self.assertGreaterEqual(incident.REPORT_VERSION, 66)

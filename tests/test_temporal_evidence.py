@@ -473,7 +473,7 @@ class TemporalEvidenceModelTests(unittest.TestCase):
             "ents": [("account", "acct_a"), ("host", "web01.example")], "hits": {2}, "creds": [],
         }
         ep_unrel = episodes.build({"period": [0, 5000], "windows": {}, "kinds": {}},
-                                  {"keys": ["seed"], "steps": [mech, unrel], "context": [], "wide": []}, {"seed"})
+                                  {"keys": ["acct_a"], "steps": [mech, unrel], "context": [], "wide": []}, {"acct_a"})
         self.assertFalse(incident.entry_assessment(ep_unrel)["verified"],
                          "event_id='1' from an unrelated family must NOT count as a process run!")
 
@@ -487,7 +487,7 @@ class TemporalEvidenceModelTests(unittest.TestCase):
             "ents": [("account", "acct_a"), ("host", "web01.example")], "hits": {3}, "creds": [],
         }
         ep_sysmon = episodes.build({"period": [0, 5000], "windows": {}, "kinds": {}},
-                                   {"keys": ["seed"], "steps": [mech, sysmon_proc], "context": [], "wide": []}, {"seed"})
+                                   {"keys": ["acct_a"], "steps": [mech, sysmon_proc], "context": [], "wide": []}, {"acct_a"})
         self.assertTrue(incident.entry_assessment(ep_sysmon)["verified"],
                         "Sysmon event_id='1' on same host/account must verify!")
 
@@ -559,7 +559,7 @@ class TemporalEvidenceModelTests(unittest.TestCase):
         self.assertEqual(len(split_obs), 2, "mixed sent/ran step must emit two separate observations!")
 
         ep_ok = episodes.build({"period": [0, 5000], "windows": {}, "kinds": {}},
-                               {"keys": ["seed"], "steps": [mech, mixed_ok], "context": [], "wide": []}, {"seed"})
+                               {"keys": ["acct_a"], "steps": [mech, mixed_ok], "context": [], "wide": []}, {"acct_a"})
         self.assertTrue(incident.entry_assessment(ep_ok)["verified"],
                         "mixed step must verify through its strictly later ran observation!")
 
