@@ -75,6 +75,25 @@ def test_4648_caller_role_beats_other_positive_ids(field):
     assert result['command_binding']['pid-role-resolved'] == 1
 
 
+@pytest.mark.parametrize('prefix', ['', 'EventCode={eid} Computer=relay.example '])
+def test_native_pid_roles_survive_a_flat_event_header(prefix):
+    def event(eid, data):
+        return (prefix.format(eid=eid) + f'<Event><System><EventID>{eid}</EventID>'
+                '<Execution ProcessID="99" ThreadID="12"/><Computer>ws.example</Computer></System>'
+                f'<EventData>{data}</EventData></Event>')
+
+    explicit = event(4648, '<Data Name="ProcessId">0x2a</Data><Data Name="TargetServerName">app.example</Data>')
+    launch = event(4688, '<Data Name="ProcessId">0x11</Data><Data Name="NewProcessId">0x2a</Data>'
+                   '<Data Name="CommandLine">example.exe</Data>')
+    result = kb.analyze_kerberos(raw_events=[('corp', 10, '', launch, ''), ('corp', 20, '', explicit, '')])
+    row, = result['explicit_targets']
+    assert result['command_binding']['pid-repeat'] == 0
+    assert [c['command'] for c in row['commands']] == ['example.exe']
+    got = kb._windows(launch)
+    assert (got['computer'], got['process_id'], got['new_process_id']) == ('ws.example', '0x11', '0x2a')
+    assert kb._windows(explicit)['process_id'] == '0x2a'
+
+
 def test_repeated_role_and_host_form_are_not_a_join():
     E = fixtures.ExplicitTargetCommandTest
     event = E.explicit(30, ProcessId='77')

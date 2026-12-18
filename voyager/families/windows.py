@@ -15,6 +15,28 @@ _VALIDATION_PACKAGE_KEYS = frozenset({
 _EVENT_ID_PATH = "System.EventID"
 
 
+def _native_record(payload, fmt):
+    """A flat event header can make a native record look like key=value, including Execution's PID.
+    Only unwrap a whole Event after a metadata header, never XML inside a command or message."""
+    if fmt != "kv" or "<Event" not in payload or "<Execution" not in payload:
+        return None
+    start = payload.find("<")
+    header, xml = payload[:start], payload[start:]
+    if not re.fullmatch(r'(?:(?:EventCode|EventID|Computer|ComputerName|host|source|sourcetype|index)='
+                        r'(?:"[^"<>]*"|[^\s"<>]+)\s+)*', header, re.I):
+        return None
+    if not re.match(r'(?:<\?xml\s[^>]*\?>\s*)?<Event[\s>]', xml) or "<!DOCTYPE" in xml:
+        return None
+    from voyager.sources.shape import fields
+    pairs = fields(xml, "xml")
+    ids = [value for key, value in pairs if key == "Event.System.EventID"]
+    if len(ids) != 1 or ids[0] not in {"4648", "4688", "4689"}:
+        return None
+    if any(value != ids[0] for value in re.findall(r'(?:^|\s)Event(?:Code|ID)="?(\d+)', header, re.I)):
+        return None
+    return xml, pairs
+
+
 def _native_provider(fmt, payload, pairs, eid_key):
     """(key, value) of the event's own `<Provider Name=...>`: only in an XML payload, and only the exact sibling of
     the one native `System/EventID` the event was classified by (same System element, same path). A wrapper's or
@@ -227,6 +249,10 @@ class Windows(Family):
 
     def parse(self, raw, fmt, pairs):
         payload, payload_fmt, payload_pairs, _ = unwrap(raw, fmt, pairs)
+        if native_record := _native_record(payload, payload_fmt):
+            raw, pairs = native_record
+            payload, payload_pairs = raw, pairs
+            fmt = payload_fmt = "xml"
         endpoint = _endpoint_xml(payload)
         if endpoint is None:
             for decoded in decoded_records(payload):
