@@ -192,14 +192,14 @@ def queue_origins(d, argv):
     try:
         todo = op.plan(ed)
         if todo and not any(topup.check_instance(d, argv, app) for app in {i[2] for i, _ in todo.values()}):
-            return _start(d, [op.NAME], 105, op.TITLE, supersedes=owner, origin_scope=op.signature(todo))
+            return _start(d, [op.NAME], 105, op.TITLE, supersedes=owner, origin_plan=todo)
     except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as exc:
         from app.config import logger
         logger.warning('Cannot plan process history: %s', type(exc).__name__)
     return None
 
 
-def _start(d, names, version, module, supersedes=None, reporting=None, origin_scope=None):
+def _start(d, names, version, module, supersedes=None, reporting=None, origin_plan=None):
     """A new top-up job: one step, no case lock taken by the app (its runner takes it), its record, spawned."""
     from voyager import rebuild as _rb, topup
     argv = topup.transport(d) or []
@@ -211,8 +211,13 @@ def _start(d, names, version, module, supersedes=None, reporting=None, origin_sc
     jid = _jobs._new_job(d, "entities", title, steps, lock=None, meta=meta)
     jd = d / "jobs" / jid
     rec = topup.Record(topup.home(d, jid) / topup.RECORD)
+    if origin_plan:
+        from voyager import origin_process as op
+        rec.data['origin_scope'] = op.signature(origin_plan)
+        rec.data['routes'] = {run: [identity[3], len(wins), wins[0][0], wins[-1][1]]
+                              for run, (identity, wins) in origin_plan.items()}
     rec.save(job=jid, queued=time.time(), version=version, module=module, follows=reporting,
-             origin_scope=origin_scope, names=list(names), sel={n: _selection(n) for n in names}, supersedes=supersedes,
+             names=list(names), sel={n: _selection(n) for n in names}, supersedes=supersedes,
              transport={k[2:]: _rb._arg(argv, k) for k in ("--base", "--locale", "--app") if _rb._arg(argv, k)})
     _jobs._modify_job(jd, lambda job: job["steps"][0]["argv"].extend(["--job", jid]))
     try:
@@ -270,7 +275,7 @@ def resume_topup(d, jid):
             todo = op.plan(d / 'entities')
             if not todo:
                 raise RuntimeError('No outstanding process history for these accounts.')
-            return _start(d, names, rec["version"], rec["module"], supersedes=jid, origin_scope=op.signature(todo))
+            return _start(d, names, rec["version"], rec["module"], supersedes=jid, origin_plan=todo)
         return _start(d, names, rec["version"], rec["module"], supersedes=jid)
 
 

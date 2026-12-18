@@ -151,7 +151,7 @@ def note_rebuild(d, jid):
         report_scope.save_rebuilds(d, rec)
 
 
-def report_status(slug):
+def report_status(slug, *, busy=None):
     """Report freshness and bounded-retry recovery status for one investigation."""
     from voyager.analyzers import incident
     d = _core.inv_dir(slug)
@@ -162,8 +162,12 @@ def report_status(slug):
                                       ([None, False, None], False, None))
     except OSError:
         stamp, history_gap, reason = [None, False, None], False, None
-    current = has_input and _report_current(d, evaluate=False, stamp=stamp)
-    rev = _rev(d) if has_input else 0
+    # Storage supplies its existing busy check. Direct freshness checks before the
+    # first attempt need only the report header, not a plan for a possible search.
+    attempted = (d / 'entities' / 'topup').is_dir()
+    deferred = busy and attempted
+    current = None if deferred else has_input and _report_current(d, evaluate=False, stamp=stamp)
+    rev = None if deferred else _rev(d) if has_input else 0
     active = False
     auto_failed = 0
     last_error = ""
@@ -182,7 +186,7 @@ def report_status(slug):
             st = st_info.get("status")
             if st in ("queued", "running", "waiting"):
                 active = True
-            elif same and (st in ("failed", "stopped", "cancelled") or (st == "done" and not current)):
+            elif same and not deferred and (st in ("failed", "stopped", "cancelled") or (st == "done" and not current)):
                 if not meta.get("manual_retry"):
                     auto_failed += 1
                 if st_info.get("error"):
@@ -190,11 +194,17 @@ def report_status(slug):
     retry = bool(has_input and not current and not active and auto_failed >= REPORT_AUTO_RETRIES)
     # A missing mark may just mean the scope check has not run yet. Do not promise a job or a rebuild.
     state = None
-    if has_input and not current:
+    if has_input and not current and (not deferred or active):
         state = ("active" if active else "retry" if retry else
                  "waiting_compaction" if not COMPACT_FIRST.is_set() else "pending")
     from . import origin_view
-    states = _topup_status(d)
+    if busy:
+        states, origins = origin_view.progress(d) if attempted else ([], None)
+    elif busy is False or attempted:
+        states = _topup_status(d)
+        origins = origin_view.status(d, states) if has_input else None
+    else:
+        states, origins = [], None
     return {
         "refresh_state": state,
         "report_version": stamp[0] if stamp[1] else None,
@@ -209,7 +219,7 @@ def report_status(slug):
         "last_error": last_error,
         "rebuild": _rebuild_status(d),
         "topup": states,
-        "origins": origin_view.status(d, states) if has_input else None,
+        "origins": origins,
     }
 
 

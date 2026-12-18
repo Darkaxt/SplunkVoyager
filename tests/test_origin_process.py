@@ -83,6 +83,29 @@ def test_matching_origin_covers_launch_to_event_despite_undated_account_chunks(t
     assert 'not confirmed' in row['commands'][0]['how']
 
 
+def test_busy_process_progress_does_not_open_the_mapper(tmp_path, monkeypatch):
+    d, ed, sp, jid = _queue(tmp_path, monkeypatch)
+    sp.events = [win(fixtures.ExplicitTargetCommandTest.launch(10, 'example.exe'))]
+    original = topup.Record.window
+    progress = []
+
+    def check():
+        with mock.patch.object(sqlite3, 'connect', side_effect=AssertionError('busy store')) as connect:
+            status = reports.report_status(d.name, busy=True)
+            connect.assert_not_called()
+        row, = status['origins']['hosts']
+        progress.append((row['state'], row['done'], row['total']))
+
+    def observe(record, run):
+        original(record, run)
+        check()
+
+    check()
+    monkeypatch.setattr(topup.Record, 'window', observe)
+    assert _run_topup(d, jid) == 0
+    assert progress[:2] == [('queued', 0, 2), ('searching', 1, 2)]
+
+
 @pytest.mark.parametrize('outcome', ['found', 'empty', 'failure'])
 def test_process_only_entity_follows_the_real_search(tmp_path, monkeypatch, outcome):
     from test_topup_r4 import _node

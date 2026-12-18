@@ -108,6 +108,39 @@ def _view(d, states):
     return {'hosts': [hosts[k] for k in sorted(hosts)], 'reason': None if hosts else _empty(ed)}
 
 
+def progress(d):
+    """A busy case: show the current attempt's own windows, not a fresh database plan."""
+    if (d / rebuild.MARK).exists():
+        return [], status(d, [])
+    try:
+        return _progress(d)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return [], {'hosts': [], 'reason': 'process search progress unavailable'}
+
+
+def _progress(d):
+    for home, rec in reversed(topups._attempts(d)):
+        if not topups._live(home, rec):
+            continue
+        done, total = topup.Record(home / topup.RECORD).progress()
+        states = [dict(analyzer=name, module=rec.get('module'), reason=rec.get('waiting'), job=home.name,
+                       state='waiting' if not rec.get('started') or rec.get('waiting') else 'fetching',
+                       progress=dict(done=done, total=total) if total else None) for name in rec.get('names', ())]
+        hosts = {}
+        for run, (host, n, lo, hi) in (rec.get('routes') or {}).items():
+            row = hosts.setdefault(host, dict(host=host, done=0, total=0, earliest=lo, latest=hi,
+                                              starts=0, ends=0, state='queued'))
+            pull = rec['pulls'].get(run, {})
+            row['done'] += pull.get('done', 0)
+            row['total'] += n
+            row['earliest'] = min(lo, row['earliest'])
+            row['latest'] = max(hi, row['latest'])
+            if pull:
+                row['state'] = 'searching'
+        return states, {'hosts': list(hosts.values())} if hosts else None
+    return [], None
+
+
 def status(d, states):
     if (d / rebuild.MARK).exists():
         return {'hosts': [], 'reason': 'the investigation is being replaced'}

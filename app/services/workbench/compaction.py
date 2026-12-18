@@ -58,7 +58,7 @@ def storage_info(slug, *, summary=False):
     if info["interrupted_recovery"]:
         info["recovery_pending"] = False      # never offer owner disposal of an unproven round
     info["last_compaction"] = _last_compaction(d)
-    info["report_status"] = _reports.report_status(slug)
+    info["report_status"] = _reports.report_status(slug, busy=bool(reason))
     return info
 
 
@@ -66,7 +66,7 @@ def rebuild_summary(slug):
     """#110: the storage summary while a rebuild holds the investigation: that it is busy, and the report status with
     the rebuild badge (small files only); nothing is measured and no store is opened."""
     return {"busy": True, "busy_reason": rebuild.BUSY, "rebuilding": True,
-            "report_status": _reports.report_status(slug)}
+            "report_status": _reports.report_status(slug, busy=True)}
 
 
 def parser_refresh_preview(slug):
