@@ -582,7 +582,9 @@ class Tracing(Analyzer):
         first = next(obs, None)
         if first is None:                # no span: no scratch store is made (a case without tracing records)
             return
-        with tempfile.TemporaryDirectory(prefix="sv-tracing-join-") as tmpdir:
+        scratch = Path(entities_dir) / ".scratch"
+        scratch.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="sv-tracing-join-", dir=scratch) as tmpdir:
             db = sqlite3.connect(str(Path(tmpdir) / "join.db"))
             try:
                 db.executescript(

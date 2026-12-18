@@ -840,7 +840,9 @@ class Cloud(Analyzer):
         first = next(obs, None)
         if first is None:                # no observation: no scratch store is made (a case without cloud records)
             return
-        with tempfile.TemporaryDirectory(prefix="sv-cloud-dedup-") as tmpdir:
+        scratch = Path(entities_dir) / ".scratch"
+        scratch.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="sv-cloud-dedup-", dir=scratch) as tmpdir:
             db = sqlite3.connect(str(Path(tmpdir) / "dedup.db"))
             try:
                 db.executescript(
