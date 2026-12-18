@@ -1117,9 +1117,9 @@ def test_d7_size_against_main():
     base = {"app/static/js/workbench.js": 94177, "voyager/pivot_graph.py": 127813, "voyager/mapper_store.py": 73964}
     for f, n in base.items():
         assert (ROOT / f).stat().st_size - n <= 2048, f
-    for f in ("voyager/topup.py", "voyager/topup_replay.py", "voyager/topup_unit.py", "app/static/js/topup.js",
-              "app/static/js/workbench_inv_storage.js", "app/static/js/workbench_inv_findings.js",
-              "app/static/js/workbench_inv.js"):
+    for f in ("voyager/topup.py", "voyager/topup_replay.py", "voyager/topup_unit.py", "voyager/mapper_legacy.py",
+              "app/static/js/topup.js", "app/static/js/workbench_inv_storage.js",
+              "app/static/js/workbench_inv_findings.js", "app/static/js/workbench_inv.js"):
         p = ROOT / f
         assert p.stat().st_size <= 49152 and len(p.read_text(encoding="utf-8").splitlines()) <= 1000, f
 
