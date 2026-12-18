@@ -206,7 +206,29 @@ def _digest_mark(ed) -> list:
     return out
 
 
-def digest_tick(log=None):
+def beacon_loop(wait):
+    """Keep the hourly beacon, but don't lose the digest slot to a detached job or report refresh."""
+    delay = 300
+    while not wait(delay):
+        n = beacon_tick()
+        if n:
+            logger.info(f"Beacon issue #{n} updated")
+        due = time.monotonic() + 3600
+        only = None
+        while True:
+            deferred = set()
+            q = digest_tick(only=only, deferred=deferred)
+            if q:
+                logger.info(f"{q} investigation digest(s) queued")
+            delay = max(0, due - time.monotonic())
+            if not deferred or delay <= 60:
+                break
+            if wait(60):
+                return
+            only = deferred
+
+
+def digest_tick(log=None, *, only=None, deferred=None):
     """F5, the feedback-autoupgrade loop: the app's hourly check digests each investigation's entity map into the
     source outbox (issue `Investigation inv-...`), again only when its input, stored report or renderer changed.
     An investigation with active entity jobs waits. A new report generation is published even when its visible
@@ -224,11 +246,17 @@ def digest_tick(log=None):
         try:
             for ed in sorted(_core.INV_ROOT.glob("*/entities")):
                 d = ed.parent
+                if only is not None and d.name not in only:
+                    continue
                 if archive.frozen(d) is not None:          # archived: nothing is published for it
                     continue
                 try:
                     with rebuild.result_access(d, "publishing an investigation digest"):
-                        if not (ed / "mapper.db").is_file() or _jobs._entities_busy(d) or storage_compact.is_compaction_locked(d):
+                        if _jobs._entities_busy(d) or storage_compact.is_compaction_locked(d):
+                            if deferred is not None:
+                                deferred.add(d.name)
+                            continue
+                        if not (ed / "mapper.db").is_file():
                             continue
                         key = f"digest:{d.name}"
                         try:
@@ -239,7 +267,9 @@ def digest_tick(log=None):
                             ps = st.pseudonym("investigation", d.name)
                             body = digest.build(ed, st.pseudonym, ps, want["report"])
                             if digest.stored_report(ed) != want["report"]:
-                                continue  # the next tick can observe the new generation together
+                                if deferred is not None:
+                                    deferred.add(d.name)
+                                continue  # observe the new generation together
                         except Exception as e:                     # noqa: BLE001 - one investigation never stops the rest
                             log(f"Digest of an investigation not made ({type(e).__name__})")
                             continue
@@ -253,6 +283,8 @@ def digest_tick(log=None):
                         want["mark"] = _digest_mark(ed)            # as the build left it (opening the store may touch it)
                         st.set_meta(key, json.dumps(want))
                 except rebuild.ResultsBusy:
+                    if deferred is not None:
+                        deferred.add(d.name)
                     continue
         finally:
             st.close()

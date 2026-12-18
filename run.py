@@ -376,22 +376,8 @@ def start_application(open_browser=True):
                 health.tracker.record_issue("profiler", f"Profiler check failed: {type(e).__name__}", severity="warn")
     threading.Thread(target=source_profiler, daemon=True, name="profiler").start()
 
-    def beacon():
-        """Release 8.1: five minutes after start, then every hour, rewrite the beacon issue while posting is on; F5:
-        then digest the investigations whose entity map or digest logic changed."""
-        import time as _t
-        from app.services import workbench as _wb
-        delay = 300
-        while True:
-            _t.sleep(delay)
-            delay = 3600
-            n = _wb.beacon_tick()
-            if n:
-                logger.info(f"Beacon issue #{n} updated")
-            q = _wb.digest_tick()                   # F5: investigations report back (never raises)
-            if q:
-                logger.info(f"{q} investigation digest(s) queued")
-    threading.Thread(target=beacon, daemon=True, name="beacon").start()
+    from app.services.workbench.sources import beacon_loop
+    threading.Thread(target=beacon_loop, args=(RESTART.wait,), daemon=True, name="beacon").start()
 
     from app.services.workbench.status import StatusBridge
     threading.Thread(target=StatusBridge().loop, args=(RESTART,), daemon=True, name="status-bridge").start()

@@ -658,6 +658,42 @@ class TickTest(unittest.TestCase):
         self.assertEqual(self.wb.digest_tick(), 0)
         self.assertEqual(self.outbox(), [])
 
+    def test_busy_hourly_digest_catches_up_after_detached_report_without_another_beacon(self):
+        from unittest.mock import patch
+        from voyager import published
+        from voyager.analyzers import incident
+
+        ed = self.wb.core.INV_ROOT / 'case-a' / 'entities'
+        self.assertEqual(self.wb.digest_tick(), 1)
+        self.finish()
+        self.vs.save({'posting_enabled': True, 'source_repo': 'owner/shapes'})
+        busy = ['entities-1']
+        waits = []
+
+        def wait(seconds):
+            waits.append(seconds)
+            if len(waits) == 2:
+                self.assertEqual(self.outbox(), [])
+                g = published.begin(ed)
+                (g / 'incident_report.html').write_text(
+                    f'<meta name="voyager-report" content="{incident.REPORT_VERSION}">' + ' ' * 512 + '</html>',
+                    encoding='utf-8')
+                published.commit(ed, g)
+                busy.clear()
+            return len(waits) >= 3
+
+        with patch.object(self.wb.jobs, '_entities_busy', return_value=busy), \
+                patch.object(self.wb.sources, 'beacon_tick', return_value=None) as send:
+            self.wb.sources.beacon_loop(wait)
+        send.assert_called_once()
+        assert waits[0] == 300 and waits[1] == 60 and waits[2] > 3500
+        entry, = self.outbox()
+        with closing(open_sources(self.data)) as st:
+            assert f'Standalone report HTML: version {incident.REPORT_VERSION}; complete yes.' in st.entry(entry['id'])['body']
+        assert self.started == [1]
+        self.finish()
+        assert self.wb.digest_tick() == 0
+
     def test_poster_started_only_while_posting_is_on(self):
         self.vs.save({"posting_enabled": False, "source_repo": "owner/shapes"})
         self.wb.digest_tick()
