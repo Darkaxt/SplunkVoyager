@@ -793,13 +793,21 @@ def _stat_wal_into(h, p):
 
 
 def workspace_etag(slug):
-    """Cheap stat-only ETag for /api/inv/<slug>/workspace so polling an unchanged snapshot returns 304
-    without opening mapper.db or re-serializing multi-MB workspace JSON."""
+    """Poll the published generation, not every unrelated pull's WAL writes. Legacy stores use file stats."""
+    import sqlite3
+    from voyager.analyzers.incident.workspace.store import report_generation
     d = _core.inv_dir(slug)
     ed = d / "entities"
     h = hashlib.sha1(_BOOT.encode())
-    _stat_into(h, ed / "mapper.db")
-    _stat_wal_into(h, ed / "mapper.db-wal")
+    try:
+        generation = report_generation(ed)
+    except (OSError, sqlite3.Error):
+        generation = None
+    if generation:
+        h.update(f"snapshot|{generation}\n".encode())
+    else:
+        _stat_into(h, ed / "mapper.db")
+        _stat_wal_into(h, ed / "mapper.db-wal")
     _stat_into(h, d / "investigation.json")
     with _summaries._DB_CACHE_LOCK:
         rev = _ws_rev.get(slug, 0)

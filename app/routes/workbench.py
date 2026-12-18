@@ -779,6 +779,8 @@ def api_workspace_report(slug):
     from voyager.analyzers.incident import workspace
     try:
         ed = wb.core.inv_dir(slug) / "entities"
+        if request.args.get("creds") == "1":
+            return jsonify({"creds": workspace.read_creds(ed)})
         body = workspace.read_report(ed)
     except (FileNotFoundError, ValueError):
         abort(404)

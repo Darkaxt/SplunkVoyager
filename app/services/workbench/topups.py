@@ -86,6 +86,13 @@ def topup_state(d, *, reporting=None):
         return []
     out, attempts = [], _attempts(d)
     for name, (v, scope) in sorted(_typed().items()):
+        # A fully measured Actions store with no gaps has no status to show. Check
+        # the small ledgers before reading every kind to establish applicability.
+        unread = {}
+        left = topup.left(ed, [name], unread_by_view=unread) if name == 'actions' else None
+        if left is not None and not any(left.values()) and not any(
+                name in rec.get('names', ()) and _live(home, rec) for home, rec in attempts):
+            continue
         applies, w = topup.applicability(d, name)
         if applies is False:
             continue
@@ -101,8 +108,10 @@ def topup_state(d, *, reporting=None):
             out.append(st)
             continue
         todo = topup.plan(ed, [name]) if w else {}
-        unread = {}
-        left = topup.left(ed, [name], unread_by_view=unread) if w is not None else None
+        if w is None:
+            left = None
+        elif left is None:
+            left = topup.left(ed, [name], unread_by_view=unread)
         if left is None:
             st.update(state="unknown", reason="whether its records need it cannot be known here")
         elif todo:

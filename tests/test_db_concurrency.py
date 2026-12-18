@@ -194,6 +194,7 @@ class PollingCacheAndEtagTest(unittest.TestCase):
                     with con:
                         snap = {"written": 1.0, "episodes": [{"id": "E1", "key": "r|s|1"}], "keys": ["alice"]}
                         con.execute("INSERT OR REPLACE INTO ws_snapshot VALUES ('snapshot', ?)", (json.dumps(snap),))
+                        con.execute("INSERT INTO ws_snapshot VALUES ('generation','one')")
                 finally:
                     con.close()
 
@@ -209,9 +210,12 @@ class PollingCacheAndEtagTest(unittest.TestCase):
                     self.assertTrue(etag)
                     self.assertEqual(lp.call_count, 0)
 
-                    # Unchanged poll returns 304 without reading mapper.db
+                    # A pull writes to the same database but did not change the snapshot.
+                    with sqlite3.connect(ed / "mapper.db") as writer:
+                        writer.execute("CREATE TABLE unrelated(n)")
+                    writer.close()
                     with mock.patch("voyager.analyzers.incident.workspace.read",
-                                    side_effect=AssertionError("304 must not read mapper.db")):
+                                    side_effect=AssertionError("304 must not read the snapshot")):
                         r2 = client.get(f"/api/inv/{slug}/workspace", headers={**hdr, "If-None-Match": etag})
                     self.assertEqual(r2.status_code, 304)
                     self.assertEqual(lp.call_count, 0)

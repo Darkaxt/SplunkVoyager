@@ -539,6 +539,8 @@ class RouteTest(unittest.TestCase):
         got = self.client().get("/api/inv/case/workspace/report").get_json()
         self.assertIn('data-ep="E4"', got["html"])
         self.assertIn("div.card", got["css"])
+        light = self.client().get("/api/inv/case/workspace/report?creds=1").get_json()
+        self.assertEqual(light, {"creds": got["creds"]})
         self.assertNotIn(SECRET, got["html"][:got["html"].index("<h2>Credentials found</h2>")])
         self.assertTrue(any(SECRET in c["value"] for c in got["creds"]))
 

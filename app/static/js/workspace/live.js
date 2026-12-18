@@ -103,7 +103,7 @@
         return;
       }
       try {
-        const cr = await fetch("/api/inv/" + encodeURIComponent(SLUG) + "/workspace/report", {
+        const cr = await fetch("/api/inv/" + encodeURIComponent(SLUG) + "/workspace/report?creds=1", {
           cache: "no-store",
           signal: ctrl ? ctrl.signal : undefined,
         });
