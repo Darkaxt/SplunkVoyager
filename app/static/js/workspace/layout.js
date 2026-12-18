@@ -136,26 +136,67 @@
         const maxR = Math.max(220, Math.sqrt(M) * k * 1.15);
         const iters = M <= 2 ? 40 : (M > 140 ? 100 : 180);
         const disp = new Map();
+        const tLayoutStart = (typeof performance !== "undefined" && performance.now) ? performance.now() : Date.now();
+        const useGrid = M > 250;
+        const cellSize = k * 2.0;
 
         for (let it = 0; it < iters; it++) {
+          if (it > 0 && it % 5 === 0) {
+            const nowMs = (typeof performance !== "undefined" && performance.now) ? performance.now() : Date.now();
+            if (nowMs - tLayoutStart > 400) break;
+          }
           const temp = (1 - it / iters) * (k * 0.65);
           for (const n of comp) disp.set(n.id, { x: 0, y: 0 });
-          for (let i = 0; i < M; i++) {
-            const u = comp[i], pu = local.get(u.id), du = disp.get(u.id);
-            for (let j = i + 1; j < M; j++) {
-              const v = comp[j], pv = local.get(v.id), dv = disp.get(v.id);
-              const dx = pu.x - pv.x, dy = pu.y - pv.y;
-              const dist = Math.hypot(dx, dy) || 0.01;
-              const minD = (u.r + v.r) * 2.8;
-              const f = (k * k) / dist * (dist < minD ? 2.0 : 0.72);
-              const fx = (dx / dist) * f, fy = (dy / dist) * f;
-              du.x += fx; du.y += fy;
-              dv.x -= fx; dv.y -= fy;
-              // Gentle same-source cohesion so entities from the same log source form tidy zones
-              if (u.primarySource && u.primarySource === v.primarySource && dist > k * 0.9) {
-                const pull = (dist - k * 0.9) * 0.12;
-                du.x -= (dx / dist) * pull; du.y -= (dy / dist) * pull;
-                dv.x += (dx / dist) * pull; dv.y += (dy / dist) * pull;
+          if (useGrid) {
+            const grid = new Map();
+            for (let i = 0; i < M; i++) {
+              const u = comp[i], pu = local.get(u.id);
+              const gx = Math.floor(pu.x / cellSize), gy = Math.floor(pu.y / cellSize);
+              const key = gx + "," + gy;
+              let bucket = grid.get(key);
+              if (!bucket) { bucket = []; grid.set(key, bucket); }
+              bucket.push(i);
+            }
+            for (let i = 0; i < M; i++) {
+              const u = comp[i], pu = local.get(u.id), du = disp.get(u.id);
+              const gx = Math.floor(pu.x / cellSize), gy = Math.floor(pu.y / cellSize);
+              for (let ox = -1; ox <= 1; ox++) {
+                for (let oy = -1; oy <= 1; oy++) {
+                  const bucket = grid.get((gx + ox) + "," + (gy + oy));
+                  if (!bucket) continue;
+                  for (let bi = 0; bi < bucket.length; bi++) {
+                    const j = bucket[bi];
+                    if (j <= i) continue;
+                    const v = comp[j], pv = local.get(v.id), dv = disp.get(v.id);
+                    const dx = pu.x - pv.x, dy = pu.y - pv.y;
+                    const dist = Math.hypot(dx, dy) || 0.01;
+                    const minD = (u.r + v.r) * 2.8;
+                    const f = (k * k) / dist * (dist < minD ? 2.0 : 0.72);
+                    const fx = (dx / dist) * f, fy = (dy / dist) * f;
+                    du.x += fx; du.y += fy;
+                    dv.x -= fx; dv.y -= fy;
+                  }
+                }
+              }
+            }
+          } else {
+            for (let i = 0; i < M; i++) {
+              const u = comp[i], pu = local.get(u.id), du = disp.get(u.id);
+              for (let j = i + 1; j < M; j++) {
+                const v = comp[j], pv = local.get(v.id), dv = disp.get(v.id);
+                const dx = pu.x - pv.x, dy = pu.y - pv.y;
+                const dist = Math.hypot(dx, dy) || 0.01;
+                const minD = (u.r + v.r) * 2.8;
+                const f = (k * k) / dist * (dist < minD ? 2.0 : 0.72);
+                const fx = (dx / dist) * f, fy = (dy / dist) * f;
+                du.x += fx; du.y += fy;
+                dv.x -= fx; dv.y -= fy;
+                // Gentle same-source cohesion so entities from the same log source form tidy zones
+                if (u.primarySource && u.primarySource === v.primarySource && dist > k * 0.9) {
+                  const pull = (dist - k * 0.9) * 0.12;
+                  du.x -= (dx / dist) * pull; du.y -= (dy / dist) * pull;
+                  dv.x += (dx / dist) * pull; dv.y += (dy / dist) * pull;
+                }
               }
             }
           }

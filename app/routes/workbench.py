@@ -755,6 +755,7 @@ def api_workspace(slug):
         r.set_etag(tag)
         r.headers["Cache-Control"] = "no-store"
         return r
+    problems.start(d, "workspace", "read")
     try:
         snap = workspace.read(d / "entities")
     except (FileNotFoundError, ValueError):
@@ -846,6 +847,8 @@ def api_workspace_export(slug):
     what = request.args.get("what")
     if what == "workbook":
         return _send_workbook(ed, f"{slug}-incident-events.xlsx")
+    if what == "pdf-file":
+        problems.start(d, "pdf", "pdf")
     try:
         bundle = workspace.read_bundle(ed)           # E(h): report, snapshot and credentials of one generation
     except sqlite3.OperationalError:

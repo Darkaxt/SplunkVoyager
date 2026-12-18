@@ -106,6 +106,13 @@
       }
       if (!r.ok) {
         wsFailStreak = 0;
+        if (r.status === 409 || r.status === 503) {
+          const msg = d.message || "Workspace busy; retrying…";
+          setStatus(msg, true);
+          if (!S.snap) showEmpty(msg, "Workspace busy");
+          startPolling();
+          return;
+        }
         if (r.status >= 500) {
           reportProblem("workspace", "failed", "http_5xx", "fetch");
           setStatus(d.message || ("Server error (HTTP " + r.status + ")"), false);

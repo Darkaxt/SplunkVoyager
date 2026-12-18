@@ -30,9 +30,11 @@ def _browser_candidates() -> list[str]:
     seen, out = set(), []
 
     def add(p):
-        if p and p not in seen and os.path.isfile(p):
-            seen.add(p)
-            out.append(p)
+        if p and os.path.isfile(p):
+            key = os.path.normcase(os.path.realpath(p))
+            if key not in seen:
+                seen.add(key)
+                out.append(p)
 
     from voyager.voyager_settings import env
     env_browser = (env("VOYAGER_PDF_BROWSER") or "").strip()
@@ -101,7 +103,11 @@ def html_to_pdf_bytes(html_text: str, timeout_s: float = 45.0, browser: str | No
         return b"", ""
 
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    overall_deadline = time.monotonic() + timeout_s
     for exe in cands:
+        remaining = overall_deadline - time.monotonic()
+        if remaining <= 1.0:
+            break
         td = Path(tempfile.mkdtemp(prefix="voyager-pdf-"))
         try:
             html_path = td / "report.html"
@@ -127,7 +133,6 @@ def html_to_pdf_bytes(html_text: str, timeout_s: float = 45.0, browser: str | No
                 f"--print-to-pdf={pdf_path}",
                 html_path.as_uri(),
             ]
-            t0 = time.monotonic()
             proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.DEVNULL,
@@ -135,17 +140,19 @@ def html_to_pdf_bytes(html_text: str, timeout_s: float = 45.0, browser: str | No
                 creationflags=flags,
             )
             try:
-                proc.wait(timeout=timeout_s)
+                proc.wait(timeout=remaining)
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=5)
                 continue
 
             # On Windows, Edge's launcher stub can return immediately while its headless worker finishes
-            # writing report.pdf asynchronously. Wait until %PDF-...%%EOF is present and size stabilizes.
-            deadline = t0 + timeout_s
+            # writing report.pdf asynchronously. Wait until %PDF-...%%EOF is present and size stabilizes,
+            # but bail out promptly if the browser exited with an error or never created the file.
+            exit_at = time.monotonic()
+            no_file_limit = 0.5 if proc.returncode else 5.0
             last_size, stable_hits, data = -1, 0, b""
-            while time.monotonic() < deadline:
+            while time.monotonic() < overall_deadline:
                 cand = _read_complete_pdf(pdf_path)
                 if cand:
                     if len(cand) == last_size:
@@ -156,6 +163,8 @@ def html_to_pdf_bytes(html_text: str, timeout_s: float = 45.0, browser: str | No
                     else:
                         last_size = len(cand)
                         stable_hits = 0
+                elif not pdf_path.exists() and (time.monotonic() - exit_at) >= no_file_limit:
+                    break
                 time.sleep(0.12)
             if data:
                 return data, Path(exe).stem.lower()

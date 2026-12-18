@@ -156,3 +156,45 @@ def test_problem_endpoint_sanitises_and_status_bridge_renders_line(tmp_path, mon
     StatusBridge().tick(gh=gh, now=1766050000.0)
     assert "- Problems: workspace failed timeout; pdf failed error; last " in gh.body
     assert "example.com" not in gh.body
+
+
+def test_problems_start_and_finish_duration(tmp_path):
+    from app.services.workbench import problems
+
+    case = tmp_path / "case-beta"
+    case.mkdir()
+    assert problems.start(case, "workspace", "read", now=1766000000.0)
+    line_running = problems.status_line(case)
+    assert "workspace running since 2025-12-17T19:33:20Z" in line_running
+    assert "last 2025-12-17T19:33:20Z" in line_running
+
+    assert problems.record(case, "workspace", "ok", step="read", now=1766000004.0)
+    line_done = problems.status_line(case)
+    assert "workspace ok 4s" in line_done
+
+    assert problems.start(case, "pdf", "pdf", now=1766000010.0)
+    assert "pdf running since 2025-12-17T19:33:30Z" in problems.status_line(case)
+    assert problems.record(case, "pdf", "failed", "timeout", "pdf", now=1766000193.0)
+    assert "pdf failed timeout 183s" in problems.status_line(case)
+
+
+def test_html_to_pdf_bytes_bails_promptly_on_nonzero_exit(tmp_path, monkeypatch):
+    import subprocess
+    import time
+
+    fake_exe = tmp_path / "fake-browser.exe"
+    fake_exe.write_bytes(b"")
+
+    class FakeProc:
+        returncode = 1
+        def wait(self, timeout=None):
+            return 1
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: FakeProc())
+    t0 = time.monotonic()
+    data, engine = pdf_binary.html_to_pdf_bytes("<html></html>", timeout_s=30.0, browser=str(fake_exe))
+    elapsed = time.monotonic() - t0
+    assert data == b"" and engine == ""
+    assert elapsed < 3.0
