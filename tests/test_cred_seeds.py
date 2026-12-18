@@ -20,7 +20,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 
 CLEAR = "Zq7!mPw2xL"          # in clear, 10 characters: searched
 SHORT = "ab1!x"               # in clear, 5 characters: not searched
-NEXT = "Tr0ub4dor&3"          # found in clear by the first search: searched in the second round
+NEXT = "Tr0ub4dor&3"          # found in clear by the first search: left to a later job (one round per job)
 HMAC = "hmac-sha256:" + "9f2c" * 16
 TAG = "cred-" + hashlib.sha256(CLEAR.encode()).hexdigest()[:8]
 
@@ -122,7 +122,7 @@ class PendingTest(unittest.TestCase):
 
 
 class LoopTest(unittest.TestCase):
-    """Y1: search, graph, report; again while the report finds new ones; the values never on a command line."""
+    """Y1: search, graph, report: one round per job; the values never on a command line."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -165,9 +165,12 @@ class LoopTest(unittest.TestCase):
         from voyager import cred_seeds
         return cred_seeds.loop(self.ed, ["py", "-m", "x", "seeds", "case"], ["py", "-m", "x", "report"], run=run)
 
-    def test_two_rounds_then_stop(self):
+    def test_one_credential_round_per_job(self):
+        """545f837 follow-up: a password the round's report finds (NEXT) is not searched in the same job."""
+        from voyager import cred_seeds
         self.assertEqual(self.loop(self.fake()), 0)
-        self.assertEqual([c[3] for c in self.calls], ["seeds", "report"] * 2)       # R13: no graph build
+        self.assertEqual([c[3] for c in self.calls], ["seeds", "report"])           # R13: no graph build
+        self.assertEqual(cred_seeds.pending(self.ed), [NEXT])                        # a later job's round
         seeds = [c for c in self.calls if c[3] == "seeds"]
         self.assertTrue(all(c[-1] == "--credentials" for c in seeds))
         for c in self.calls:
@@ -507,12 +510,17 @@ class WorkbenchTest(unittest.TestCase):
     def steps(self, jid):
         return json.loads((self.d / "jobs" / jid / "job.json").read_text())["steps"]
 
-    def test_jobs_do_not_auto_search_credentials_without_confirmation(self):
-        st1 = self.steps(self.wb.start_entities("case", ["198.51.100.7"]))
-        self.assertEqual(st1[-1]["name"], "Incident report")
-        st2 = self.steps(self.wb._report_job(self.d))
-        self.assertEqual(st2[-1]["name"], "Incident report")
-        self.assertNotIn("voyager.cred_seeds", json.dumps(st1 + st2))
+    def check_last(self, jid):
+        st = self.steps(jid)
+        self.assertEqual(st[-1]["name"], "Search what the report found")
+        self.assertEqual(st[-1]["argv"][1:3], ["-m", "voyager.cred_seeds"])
+        self.assertEqual(st[-2]["name"], "Incident report")
+        self.assertNotIn(CLEAR, json.dumps(st))
+
+    def test_jobs_end_with_the_step(self):
+        """The owner's rule (auto-expansion = leaked passwords, 2026-12-11; Auto-add, 2026-12-17): undoes 545f837."""
+        self.check_last(self.wb.start_entities("case", ["198.51.100.7"]))
+        self.check_last(self.wb._report_job(self.d))
 
     def test_no_instance_no_step(self):
         with mock.patch.object(self.wb.core, "_common_export_args", side_effect=ValueError("no instance")):
@@ -571,20 +579,25 @@ class WorkbenchTest(unittest.TestCase):
         self.assertNotIn(cred_seeds.tag(CLEAR), cred_seeds.unmapped(self.ed))
         self.assertEqual(cred_seeds.pending(self.ed), [CLEAR])
 
-    def test_opening_queues_suggested_credentials_instead_of_auto_searching(self):
+    def test_opening_queues_a_pending_search_once(self):
+        """A current report with a password in clear not searched yet queues its search (no confirmation), once:
+        the same set is never queued again, even after that job ended; a dismissed password is never searched."""
+        from voyager import cred_seeds
         from voyager.analyzers import incident
         res = {"period": [None, None], "hits": [], "findings": []}
         published.path(self.ed, "incident_report.html").write_text(
             incident.render_html("Case", res, incident.build(res, set())), encoding="utf-8")
         write(self.ed / "case.json", {"seeds": [{"value": "203.0.113.9", "slug": "01_ip", "done": True}]})
-        # Current report + pending password does NOT auto-trigger a Splunk search
+        jid = self.wb.refresh_report("case")
+        self.assertIsNotNone(jid)
+        self.check_last(jid)
         self.assertIsNone(self.wb.refresh_report("case"))
-        sug = self.wb.get_investigation("case")["entities"]["suggested"]
-        self.assertEqual([(s["kind"], s["value"]) for s in sug], [("credential", CLEAR)])
-        # Discarding removes it permanently from suggested entities
-        rem = self.wb.discard_suggested("case", [CLEAR])
-        self.assertEqual(rem, [])
-        self.assertEqual(self.wb.get_investigation("case")["entities"]["suggested"], [])
+        from voyager import jobrun
+        jobrun.modify(self.d / "jobs" / jid / "job.json", lambda j: j.update(status="done"))
+        self.assertIsNone(self.wb.refresh_report("case"))                  # not searched twice
+        self.assertEqual(self.wb.get_investigation("case")["entities"]["suggested"], [])   # searched, not suggested
+        cred_seeds.dismiss(self.ed, [CLEAR])
+        self.assertEqual(cred_seeds.pending_all(self.ed), [])
 
     def test_suggested_entities_aggregates_high_signal_ips_and_excludes_low_signal_and_blocklisted(self):
         import sqlite3
@@ -637,8 +650,8 @@ class WorkbenchTest(unittest.TestCase):
         bl = blocklist.Blocklist("192.0.2.99")
         sug = self.wb.suggested_entities(self.d, bl=bl)
         vals = {s["value"]: s for s in sug}
-        self.assertIn(CLEAR, vals)
-        self.assertEqual(vals[CLEAR]["kind"], "credential")
+        self.assertNotIn(CLEAR, vals)          # a password in clear is searched on its own, never a suggestion
+        self.assertEqual({s["kind"] for s in sug}, {"attacker_ip"})
         self.assertIn("198.51.100.11", vals)   # network exploitation
         self.assertIn("198.51.100.21", vals)   # HTTP log extraction
         self.assertIn("198.51.100.31", vals)   # high IDS alert

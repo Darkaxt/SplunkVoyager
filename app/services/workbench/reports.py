@@ -294,8 +294,10 @@ def refresh_report(slug, include_creds=True):
         gone = cred_seeds.auto_added(d / "entities", prune_stale=current)
         if gone and not _jobs._entities_busy(d):
             return _entities.delete_entities(slug, [v for _, v in gone], include_creds=include_creds)
-        # Release 18.48: detected clear passwords and high-signal attacker IPs wait in the Suggested Entities
-        # confirmation queue instead of triggering automatic Splunk searches.
+        # Y1: a password in clear not searched yet (a network run found it, or a search stopped) is searched on its
+        # own, once per set (no confirmation: 545f837 had gated it; attacker IPs stay suggestions, never searched).
+        can_search = include_creds and _cred_step(d) is not None
+        pend = sorted(cred_seeds.tag(v) for v in cred_seeds.pending_all(d / "entities")) if can_search else []
         # Auto-resume any already-mapped incomplete seeds in ONE combined Splunk search once per set.
         inc = _summaries._incomplete_seeds(d / "entities", automatic=True) if (include_creds and _cred_step(d) is not None) else []
         inc_tags = sorted(cred_seeds.tag(v) for v in inc)
@@ -306,12 +308,14 @@ def refresh_report(slug, include_creds=True):
                 return priority_topup(d)
             return None
         jobs = d / "jobs"
-        inc_tried = False
+        inc_tried = creds_tried = False
         for jd in (sorted(p for p in jobs.iterdir() if p.is_dir()) if jobs.is_dir() else ()):
             job = _read(jd / "job.json", {}) or {}
             meta = job.get("meta") or {}
             if inc_tags and meta.get("resume_incomplete") == inc_tags:
                 inc_tried = True
+            if pend and meta.get("creds") == pend:
+                creds_tried = True                  # never the same passwords searched twice
             if job.get("lock") == "entities" and job.get("status") in ("queued", "running", "waiting") and \
                     _jobs.job_status(d, jd.name, tail=0)["status"] in ("queued", "running", "waiting"):
                 return None
@@ -323,7 +327,9 @@ def refresh_report(slug, include_creds=True):
             return _entities.start_entities(slug, [], include_incomplete=True,
                                   title=f"Search {len(inc)} incomplete value(s)",
                                   extra_meta={"resume_incomplete": inc_tags,
-                                              "report": incident.REPORT_VERSION})
+                                              "report": incident.REPORT_VERSION, "creds": pend})
+        if pend and not creds_tried:
+            return _entities._report_job(d, meta={"report": incident.REPORT_VERSION, "creds": pend})
         if current:
             return queue_accounts(d)
         auto_attempts, rev = 0, _rev(d)

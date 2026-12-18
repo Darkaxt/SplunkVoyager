@@ -199,3 +199,10 @@ def _cred_step(d):
                      "--report", json.dumps(_report_step(d)["argv"])],
             "progress": [str(ed / "groups" / "*" / "stage1" / "manifest.json"),
                          str(ed / "groups" / "*" / "raw" / "*" / "manifest.json")]}
+
+
+def _with_creds(d, steps):
+    """Y1 (the owner's rule: auto-expansion covers leaked passwords): an entity or report job ends with the search of
+    the passwords its report found in clear (545f837 had gated them behind a confirmation the owner never asked for)."""
+    c = _cred_step(d)
+    return steps + [c] if c else steps

@@ -463,9 +463,14 @@ def incomplete(ed):
 
 def loop(ed, seeds, report, run=None):
     """Prune any stale auto-added seeds dropped by the just-written report, then automatically search any
-    incomplete entities and pending clear passwords together (with URL-encoding variants) and rewrite the report
-    until nothing new is pending. Returns 0, the failed step's exit code, or 1 when a credential search mapped
-    none of its values (it would loop)."""
+    incomplete entities and pending clear passwords together (with URL-encoding variants) and rewrite the report,
+    one round of each per job. Returns 0, the failed step's exit code, or 1 when a credential search mapped none of
+    its values.
+
+    One round per job (more conservative than the loop before 545f837, which searched until nothing new was found):
+    a password the round's own report finds is left to a later job. Known residual: that later job's round still
+    searches it, so a password first seen in the events of a password searched on its own is reached one refresh
+    later (one hop per job, not one hop in total); the credential rows do not record which seed's events held them."""
     run = run or (lambda argv: subprocess.call(argv))
     pruned = prune(ed)
     if pruned:
@@ -475,12 +480,12 @@ def loop(ed, seeds, report, run=None):
         if rc:
             return rc
     rounds = 0
-    tried_inc = False
+    tried_inc = tried_creds = False
     while True:
         inc = [] if tried_inc else incomplete(ed)
-        todo = pending_all(ed)
+        todo = [] if tried_creds else pending_all(ed)
         if not inc and not todo:
-            print(f"No incomplete entities or passwords in clear left to search ({rounds} round(s)).", flush=True)
+            print(f"Nothing more for this job to search ({rounds} round(s)).", flush=True)
             return 0
         rounds += 1
         flags = []
@@ -490,6 +495,7 @@ def loop(ed, seeds, report, run=None):
             flags.append("--incomplete")
             bits.append(f"{len(inc)} incomplete value(s)")
         if todo:
+            tried_creds = True
             flags.append("--credentials")
             bits.append(f"{len(todo)} password(s): " + ", ".join(label(v, ed) for v in todo))
         print(f"Round {rounds}: searching " + " and ".join(bits), flush=True)

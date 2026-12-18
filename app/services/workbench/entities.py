@@ -4,7 +4,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .core import PY, _case_writer, _entity_progress, _read, _report_step, _write
+from .core import PY, _case_writer, _entity_progress, _read, _report_step, _with_creds, _write
 from . import core as _core, jobs as _jobs, summaries as _summaries
 
 
@@ -48,9 +48,9 @@ def start_entities(slug, values, earliest=None, latest=None, include="", max_eve
         name = f"Search {values[0][:60]}" if len(values) == 1 else f"Search {len(values)} values together"
     else:
         name = f"Search {len(inc)} incomplete value(s) together"
-    steps = [{"name": name, "argv": argv,
-              "progress": _entity_progress(ed)},
-             _report_step(d)]
+    steps = _with_creds(d, [{"name": name, "argv": argv,
+                             "progress": _entity_progress(ed)},
+                            _report_step(d)])
     if not title.strip():
         title = ("Map " + ", ".join(values))[:100] if values else f"Search {len(inc)} incomplete value(s)"
     else:
@@ -238,7 +238,7 @@ def _report_job(d, meta=None, include_creds=True):
     if not _has_report_input(d):
         _drop_report(d)                     # nothing left to tell: no report of what is gone
         return None
-    steps = [_report_step(d)]
+    steps = _with_creds(d, [_report_step(d)]) if include_creds else [_report_step(d)]
     jid = _jobs._new_job(d, "entities", "Incident report", steps, lock="entities", meta=meta)
     _jobs._spawn(d / "jobs" / jid)
     return jid

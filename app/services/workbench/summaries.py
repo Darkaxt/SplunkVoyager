@@ -357,8 +357,9 @@ def command_gap_groups(d, sig, *, reason=False):
 
 
 def suggested_entities(d, bl=None):
-    """Detected candidate entities (clear-text passwords and high-signal malicious IPs) awaiting explicit user
-    confirmation before being searched in Splunk. Excludes already-mapped seeds, discarded values, and blocklisted IPs.
+    """Detected candidate entities (high-signal malicious IPs) awaiting explicit user confirmation before being
+    searched in Splunk. Excludes already-mapped seeds, discarded values, and blocklisted IPs. Passwords in clear are
+    not suggestions: the owner's rule searches them on their own (Y1).
 
     Cached by file fingerprints so frequent /api/inv/<slug> polling avoids re-parsing multi-MB workspace snapshots
     and gracefully returns the last cached result if a database is briefly locked."""
@@ -382,30 +383,6 @@ def suggested_entities(d, bl=None):
     dismissed = cred_seeds.unmapped(ed)
 
     out = []
-    # 1. Plain-text passwords from credentials_found.json (same strict filter as cred_seeds.pending)
-    found_rows = {str(r.get("value") or "").strip(): r for r in cred_seeds.found(ed)
-                  if isinstance(r, dict) and (r.get("value") or "").strip()}
-    for val in cred_seeds.pending(ed):
-        r = found_rows.get(val) or {}
-        bits = []
-        if r.get("ref"):
-            bits.append(str(r["ref"]))
-        acct = str(r.get("account") or "").strip()
-        if acct and acct.lower() != "not named":
-            bits.append(f"account {acct}")
-        if r.get("shape"):
-            bits.append(str(r["shape"]))
-        elif r.get("fields"):
-            bits.append(", ".join(str(x) for x in list(r["fields"])[:2]))
-        out.append({
-            "kind": "credential",
-            "kind_label": "Credential",
-            "value": val,
-            "meta": " · ".join(bits) if bits else "clear-text password",
-            "severity": "high",
-            "sources": ["Credentials"],
-        })
-
     # 2. High-signal malicious IPs: exploitation/extraction HTTP attackers (network runs + HTTP logs),
     # high-severity IDS alert sources, and Kerberos/Windows auth attack source IPs.
     ip_info = {}
