@@ -101,7 +101,8 @@ def topup_state(d, *, reporting=None):
             out.append(st)
             continue
         todo = topup.plan(ed, [name]) if w else {}
-        left = topup.left(ed, [name]) if w is not None else None
+        unread = {}
+        left = topup.left(ed, [name], unread_by_view=unread) if w is not None else None
         if left is None:
             st.update(state="unknown", reason="whether its records need it cannot be known here")
         elif todo:
@@ -116,7 +117,9 @@ def topup_state(d, *, reporting=None):
                 st.update(state="ineligible" if why else "eligible", reason=why)
         elif any(left.values()):
             from voyager.topup_legacy import WORDS
-            st.update(state="gaps", left=left, reasons=topup.reasons(ed, [name]))
+            from voyager.analyzers.base import UNREAD
+            st.update(state="gaps", left=left, reasons=topup.reasons(ed, [name]),
+                      unread={UNREAD[k]: n for k, n in unread.items() if n})
             if WORDS.keys() & st['reasons'].keys():
                 st['research'] = True
         else:

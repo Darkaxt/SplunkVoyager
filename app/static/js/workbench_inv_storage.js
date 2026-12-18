@@ -60,6 +60,10 @@
         parts.push(last?.summaries_loading ? 'Checking saved Kerberos command coverage…'
           : 'Kerberos command coverage unavailable here. See Kerberos & Auth in the workspace.');
       }
+      const view = rs.origins;
+      if (view && (view.hosts.length || gap || rs.topup?.some(s => s.analyzer === 'actions') || rs.report_version >= 105)) {
+        parts.push(window.Voyager.topup.origins(view));
+      }
       box.textContent = parts.join(' ');
       box.hidden = !parts.length;
     }
@@ -69,6 +73,18 @@
       try {
         const s = await api(`${base}/storage?summary=1`);
         reportInfo = s;
+        const originBox = $('#em-origins');
+        if (originBox) {
+          const hosts = s.report_status?.origins?.hosts || [];
+          originBox.hidden = !hosts.length;
+          const rows = document.createDocumentFragment();
+          for (const host of hosts) {
+            rows.append(Object.assign(document.createElement('div'), {
+              className: 'pill mono', textContent: window.Voyager.topup.originRow(host),
+            }));
+          }
+          originBox.replaceChildren(rows);
+        }
         renderReportState();
         const maintMenu = $('#inv-maint-menu');
         if (maintMenu) maintMenu.classList.toggle('has-warn', !!(s.recovery_pending || s.interrupted_recovery));

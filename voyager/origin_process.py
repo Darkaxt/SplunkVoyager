@@ -86,7 +86,7 @@ def _sources(ed, case, seed, con):
         yield run, idx, st, app, bounds, bool(known)
 
 
-def plan(ed):
+def plan(ed, *, display=None):
     """Only sources actually pulled for this key: its event source and known process sources."""
     rows = common.read_json(published.path(ed, FOUND), [])
     if not rows or not (ed / 'mapper.db').is_file():
@@ -101,6 +101,8 @@ def plan(ed):
         for key, host, source in rows:
             if key not in roots or not host or host != _computer(host) or cred_seeds.tag(host) in blocked:
                 continue
+            if display is not None:
+                display[1].add(host)
             if key not in sources:
                 sources[key] = list(_sources(ed, case, roots[key], con))
             for run, idx, st, app, bounds, known in sources[key]:
@@ -116,6 +118,8 @@ def plan(ed):
             windows = []
             for lo, hi in sorted(ranges):
                 windows.extend(_missing(lo, hi, covered + windows))
+            if display is not None:
+                display[0][run] = identity[3], covered, windows
             if windows:
                 todo[run] = identity, sorted(windows)
     return todo
@@ -242,6 +246,7 @@ def run(args, ed, rec, halt):
     attempt = replay.Attempt(ed, args.job, [NAME], {r: [NAME] for r in todo}, rec,
                              lambda app: topup.check_instance(d, argv, app), halt, guard=lambda: replay._guard(d, ed))
     rec.save(admitted=True, attempt=attempt.attempt, phase='export', phase_started=time.time(), modules=attempt.plan,
+             computers={r: identity[3] for r, (identity, _) in todo.items()},
              plan={r: len(wins) for r, (_, wins) in todo.items()})
     for route in todo:
         source = (ed / route).parent.parent

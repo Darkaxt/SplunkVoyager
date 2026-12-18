@@ -27,6 +27,13 @@
     const left = s.left || {};
     const parts = LEFT.filter(([k]) => left[k]).map(([k, w]) => `${left[k]} ${w}`);
     const reasons = Object.keys(s.reasons || {});
+    if (left.unread) {
+      const breakdown = Object.entries(s.unread || {}).map(([why, n]) => `${n} ${why}`);
+      reasons.push(`${breakdown.join(', ') || 'parser details unavailable'}; repeating the search cannot repair unread records`);
+    }
+    if (left.failed) reasons.push('analysis failed; automatic retry paused');
+    if (left.windows || left.pulls) reasons.push('no replayable group search for this selection');
+    if (left.not_updated && !reasons.length) reasons.push('no verified replay path');
     return (parts.join(', ') || 'some records not read') + (reasons.length ? ` (${reasons.join('; ')})` : '');
   }
 
@@ -43,6 +50,7 @@
     unknown: (m, s) => `The update for ${m} cannot be checked${why(s)}.`,
     gaps: (m, s) => `The update for ${m} finished with gaps: ${gaps(s)}. `
       + 'What was held is kept; the report says where it is incomplete.'
+      + (s.left?.not_updated && s.unread ? ' Automatic recovery cannot replay the affected pulls.' : '')
       + (s.research ? ' To replace an affected entity’s records, use its ↻ Discard and search again… action.' : ''),
   };
 
@@ -62,5 +70,24 @@
   }
 
   window.Voyager = window.Voyager || {};
-  window.Voyager.topup = { line, badge };
+  function originRow(s) {
+    const label = `${s.host} · process-only`;
+    if (!s.total) return `${label}: unavailable — ${s.reason}.`;
+    const unread = Object.entries(s.unread || {}).map(([why, n]) => `${n} ${why}`).join(', ');
+    const result = s.starts || s.ends ? `found ${s.starts} start(s), ${s.ends} end(s)`
+      : unread ? 'no usable process records' : 'nothing found';
+    const state = s.state === 'pending' ? 'pending scheduler checks' : s.state;
+    const dates = [s.earliest, s.latest].map(t => new Date(t * 1000).toLocaleString()).join(' → ');
+    return `${label}: ${state} ${s.done}/${s.total} windows (${dates})${why(s)}`
+      + (state === 'done' || s.starts || s.ends ? ` — ${result}` : '')
+      + (unread ? `; ${unread}; a repeat search cannot fix decoding` : '') + '.';
+  }
+
+  function origins(view) {
+    if (!view) return '';
+    return view.hosts.length ? view.hosts.map(originRow).join(' ')
+      : `No process-only search: ${view.reason}.`;
+  }
+
+  window.Voyager.topup = { line, badge, origins, originRow };
 }());

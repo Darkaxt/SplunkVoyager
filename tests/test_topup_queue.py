@@ -38,7 +38,7 @@ def root(tmp_path, monkeypatch):
     monkeypatch.setattr(report_scope, "facts", lambda d: WINDOWS)
     monkeypatch.setattr(report_scope, "_unmeasured", lambda d, a: True)
     monkeypatch.setattr(topup, "plan", lambda ed, names: {"groups/g1/raw/a": list(names)})
-    monkeypatch.setattr(topup, "left", lambda ed, names: {"windows": 1, "pulls": 0, "not_updated": 0, "unread": 0,
+    monkeypatch.setattr(topup, "left", lambda ed, names, *, unread_by_view=None: {"windows": 1, "pulls": 0, "not_updated": 0, "unread": 0,
                                                           "failed": 0})
     monkeypatch.setattr(topup, "revision", lambda ed: 0)
     settings = {"now": _settings(LAB)}

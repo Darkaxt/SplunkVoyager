@@ -528,7 +528,7 @@ def root(tmp_path, monkeypatch):
     store = {"plan": {RUN: ["typed_t"]}, "left": {"windows": 1, "pulls": 0, "not_updated": 0, "unread": 0,
                                                    "failed": 0}, "rev": 0, "check": None}
     monkeypatch.setattr(topup, "plan", lambda ed, names: store["plan"])
-    monkeypatch.setattr(topup, "left", lambda ed, names: store["left"])
+    monkeypatch.setattr(topup, "left", lambda ed, names, *, unread_by_view=None: store["left"])
     monkeypatch.setattr(topup, "reasons", lambda ed, names: {"not read: the pull's search changed": 1})
     monkeypatch.setattr(topup, "revision", lambda ed: store["rev"])
     monkeypatch.setattr(topup, "check_instance", lambda d, argv, app=None: store["check"])

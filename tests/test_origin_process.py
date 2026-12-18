@@ -64,6 +64,63 @@ def test_origin_stream_links_without_raw_storage_or_repeated_pull(tmp_path, monk
     assert len(jobrun.read(ed / 'case.json')['seeds']) == 1
 
 
+@pytest.mark.parametrize('outcome', ['found', 'empty', 'failure'])
+def test_process_only_entity_follows_the_real_search(tmp_path, monkeypatch, outcome):
+    from test_topup_r4 import _node
+    d, ed, sp, jid = _queue(tmp_path, monkeypatch)
+    E = fixtures.ExplicitTargetCommandTest
+
+    def row():
+        view = reports.report_status(d.name)['origins']
+        item, = view['hosts']
+        assert item['host'] == E.HOST.lower() and item['total'] == 2
+        text, = _node(view, 'origins')
+        assert item['host'] in text and 'process-only' in text
+        return item, text
+
+    assert 'queued' in row()[1]
+    sp.events = [win(E.launch(10, 'example.exe'))] if outcome == 'found' else []
+    original = topup.Record.window
+    during = []
+
+    def observe(record, run):
+        original(record, run)
+        during.append(row()[1])
+        if outcome == 'failure':
+            raise OSError('synthetic interruption')
+
+    monkeypatch.setattr(topup.Record, 'window', observe)
+    assert _run_topup(d, jid) == int(outcome == 'failure')
+    assert 'searching 1/2' in during[0]
+    item, text = row()
+    if outcome == 'failure':
+        assert 'failed' in text and 'synthetic interruption' in text
+    else:
+        assert item['done'] == 2 and item['starts'] == int(outcome == 'found')
+        assert ('found 1 start' if outcome == 'found' else 'nothing found') in text
+    assert len(jobrun.read(ed / 'case.json')['seeds']) == 1
+
+
+def test_unread_records_are_not_host_searches(tmp_path, monkeypatch):
+    from test_topup_r4 import _node, _stored
+    from voyager import published, origin_process as op
+    from voyager.analyzers import incident
+    d, ed, sp = _stored(tmp_path, monkeypatch)
+    with closing(sqlite3.connect(ed / 'mapper.db')) as con, con:
+        con.execute("UPDATE an_win SET ver=2 WHERE analyzer='actions'")
+        con.execute("INSERT INTO an_cov VALUES ('actions','sample','','','oversized',3)")
+    incident.ANALYZER.analyze(iter(()), ed, {'entities_dir': str(ed)})
+    jobrun.write(published.path(ed, op.FOUND), [])
+    from app.services.workbench import compaction
+    empty = '<meta name="voyager-command-proof" content="0,0,0,0,0">'
+    published.path(ed, 'incident_report.html').write_text(empty, encoding='utf-8')
+    rs = compaction.storage_info(d.name, summary=True)['report_status']
+    badge, = _node(rs['topup'], 'badge')
+    assert '3 too large to decode' in badge and 'cannot' in badge and 'rebuild' not in badge.lower()
+    text, = _node(rs['origins'], 'origins')
+    assert 'no explicit-credential targets' in text and not sp.created
+
+
 def test_progress_reader_does_not_abort_or_repeat_an_export(tmp_path, monkeypatch):
     import os
     d, ed, sp, jid = _queue(tmp_path, monkeypatch)

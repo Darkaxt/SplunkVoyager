@@ -193,6 +193,8 @@ def report_status(slug):
     if has_input and not current:
         state = ("active" if active else "retry" if retry else
                  "waiting_compaction" if not COMPACT_FIRST.is_set() else "pending")
+    from . import origin_view
+    states = _topup_status(d)
     return {
         "refresh_state": state,
         "report_version": stamp[0] if stamp[1] else None,
@@ -206,7 +208,8 @@ def report_status(slug):
         "needs_manual_retry": retry,
         "last_error": last_error,
         "rebuild": _rebuild_status(d),
-        "topup": _topup_status(d),
+        "topup": states,
+        "origins": origin_view.status(d, states) if has_input else None,
     }
 
 

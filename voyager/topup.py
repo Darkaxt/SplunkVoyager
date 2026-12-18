@@ -135,7 +135,7 @@ def windows(ed, runs):
     return {r: sorted(got.get(r, [])) for r in runs}
 
 
-def left(ed, names):
+def left(ed, names, *, unread_by_view=None):
     """What the named modules still lack, by kind, each counted in its own unit (R7):
     - "windows": windows not measured under the current selection, in pulls not otherwise accounted for (any search);
     - "pulls": an earlier version's pulls, with no window records, not measured under it;
@@ -168,9 +168,11 @@ def left(ed, names):
             pulls |= {r for r in legacy - other if not any(v == cur for (vr, _), v in ver.items() if vr == r)}
             gap |= set(gaps)
             bad |= failed
-            unread += sum(n for (n,) in _rows(
-                con, f"SELECT coalesce(sum(n), 0) FROM an_cov WHERE analyzer = ? AND view IN ({','.join('?' * len(UNREAD))})",
-                (a.name, *UNREAD)))
+            for view, n in _rows(con, f"SELECT view,sum(n) FROM an_cov WHERE analyzer = ? AND view IN "
+                                 f"({','.join('?' * len(UNREAD))}) GROUP BY view", (a.name, *UNREAD)):
+                unread += n
+                if unread_by_view is not None:
+                    unread_by_view[view] = unread_by_view.get(view, 0) + n
     except sqlite3.Error:
         return None
     finally:
