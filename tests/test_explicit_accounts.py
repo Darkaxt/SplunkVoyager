@@ -57,7 +57,8 @@ def test_automatic_account_pull_uses_ordinary_search_and_does_not_repeat(tmp_pat
     assert not cred_seeds.auto_added(ed, prune_stale=True)
     jobrun.modify(d / "jobs" / jid / "job.json", lambda j: j.update(status="done"))
     incident.ANALYZER.analyze(iter(()), ed, {"entities_dir": str(ed)})
-    assert reports.refresh_report(d.name) is None
+    next_job = reports.refresh_report(d.name)
+    assert jobrun.read(d / 'jobs' / next_job / 'job.json')['meta']['analyzers'] == ['origins']
 
 
 def test_account_scope_rechecks_dismissal_before_search(tmp_path, monkeypatch):
@@ -100,7 +101,11 @@ def test_automatic_account_search_respects_case_boundaries(tmp_path, monkeypatch
         monkeypatch.setattr(voyager_settings, "load", lambda: {"instances": []})
     else:
         cred_seeds.dismiss(ed, ["bob"])
-    assert reports.refresh_report(d.name) is None
+    jid = reports.refresh_report(d.name)
+    if block == 'dismissed':
+        assert jobrun.read(d / 'jobs' / jid / 'job.json')['meta']['analyzers'] == ['origins']
+    else:
+        assert jid is None
     assert not sp.created
 
 

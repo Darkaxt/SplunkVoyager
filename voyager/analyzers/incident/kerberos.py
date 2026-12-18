@@ -741,6 +741,7 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
     encryption = defaultdict(lambda: Counter())
     spns, targets, failures, accounts = {}, {}, {}, {}
     account_uses = {}
+    origin_events = set()
     packages, types = defaultdict(Counter), defaultdict(Counter)
 
     # Bounded online finding accumulators & disk-backed event spool (zero O(N) Python containers)
@@ -973,6 +974,9 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
                 cmd = str(got.get("command_line") or "").strip()
                 h = _norm_host(got.get("computer") or machine)
                 launch_cov.probe.record_host(h, explicit=True)
+                if not cmd and (got.get("computer") or f["computer"]):
+                    origin_events.add((x["_id"], f["subject_account"], f["subject_domain"], f["target_account"],
+                                       f["target_domain"], h, _same_source(src)))
                 if cmd:
                     _add_command(x, evidence.mask(cmd), src, t, ref, "same event", h,
                                  ident=("event", h, pid, _caller_session(got), _fingerprint(rkey, cmd)), pid=pid, event_t=t)
@@ -1234,6 +1238,7 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
             key=lambda x: -x["total"]),
         "command_binding": binding, "command_reason": notice(binding, dominant(target_rows)),
         "command_buckets": dict(launch_cov.buckets), "account_uses": list(account_uses),
+        "origin_events": [e[1:] for e in origin_events if target_rows_by_id[e[0]]["command_gaps"]],
         "spn_targets": spn_rows, "explicit_targets": target_rows, "kerb_failures": failure_rows,
         "auth_packages": sorted(({"package": package, "ok": c["ok"], "fail": c["fail"],
             "total": c["ok"] + c["fail"], "pct": round(100 * (c["ok"] + c["fail"]) /

@@ -233,7 +233,7 @@ def _topup_lines(case):
         # Bounded header of the currently published HTML, independent of the last attempt and later local retries.
         published = topup.published_rev(case / 'entities') or "unknown"
         lines = []
-        for name in sorted(topups._typed()):  # names exclusively from installed report scopes
+        for name in sorted(set(topups._typed()) | {"origins"}):  # installed modules and the process-only top-up
             rec = next((r for _, r in reversed(attempts) if name in r.get("names", [])), None)
             if rec is None:
                 continue

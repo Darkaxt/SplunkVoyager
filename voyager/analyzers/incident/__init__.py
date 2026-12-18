@@ -73,7 +73,7 @@ __all__ = ["actions", "_AFTER_MASK", "_AKID", "_amount", "ANALYZER", "_asset", "
 
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 104                      # native process roles under flat event headers
+REPORT_VERSION = 105                      # process evidence for key-account origin computers
 # What each bump applies to (voyager/report_scope.py): only investigations holding records it reads are written
 # again. EVERY bump adds its own entry here: "families" (the families whose records its change reads, an analyzer
 # built on them included), "network": True when it changes the network-run analysis, "unread": True when a family
@@ -116,6 +116,7 @@ REPORT_SCOPE = {
     102: {"launch_proof": True},
     103: {"launch_proof": True},
     104: {"launch_proof": True},
+    105: {"launch_proof": True},
 }
 
 
@@ -173,9 +174,12 @@ class Incident(Analyzer):
         res["evidence_rev"] = rev
         title = options.get("title") or self.title
         out = Path(out_dir)
-        from voyager import common, cred_seeds, explicit_accounts
+        from voyager import common, cred_seeds, explicit_accounts, origin_process
         ka = res.get("kerberos_analysis") or {}
-        model["explicit_accounts"] = explicit_accounts.rows(common.read_json(Path(ed) / "case.json", {}), ka)
+        case = common.read_json(ed / "case.json", {})
+        model["explicit_accounts"] = explicit_accounts.rows(case, ka)
+        origins = origin_process.requests(case, ka.pop("origin_events", ()))
+        _write(out / origin_process.FOUND, json.dumps(origins))
         ka.pop("account_uses", None)  # only the eligible pairs go into the local report
         _write(out / explicit_accounts.FOUND, json.dumps(model["explicit_accounts"]))
         from voyager.analyzers.incident import creds as cr

@@ -1,0 +1,250 @@
+"""One-hop process evidence for key-account 4648s. No host seed, graph ingestion or raw replay files."""
+from collections import Counter
+from contextlib import closing
+import hashlib
+import json
+from pathlib import Path
+import re
+import time
+
+from voyager import common, cred_seeds, explicit_accounts, published, pull, topup
+from voyager.analyzers.incident.temporal.principals import PrincipalResolver
+from voyager.analyzers.incident.win_match import _norm_host
+
+FOUND = 'origin_process.json'
+NAME = 'origins'
+TITLE = 'process history for explicit credentials'
+
+
+def _computer(value):
+    host = _norm_host(value)
+    if (re.fullmatch(r'[a-z0-9_][a-z0-9_-]*(?:\.[a-z0-9_][a-z0-9_-]*)*', host)
+            and not re.fullmatch(r'[0-9.]+', host) and host not in {'localhost', 'unknown', 'none', 'null'}):
+        return host
+    return None
+
+
+def requests(case, events):
+    """Resolve direct key participation before discarding the local account and source context."""
+    keys = explicit_accounts._roots(case)
+    resolver = PrincipalResolver()
+    for key in keys:
+        resolver.observe(key)
+    for caller, realm, target, domain, host, source in events:
+        resolver.observe(caller, domain=realm)
+        resolver.observe(target, domain=domain)
+    roots = {resolver.resolve(k): hashlib.sha256(k.encode()).hexdigest() for k in keys}
+    wanted = set()
+    for caller, realm, target, domain, host, source in events:
+        if not _computer(host) or not source:
+            continue
+        for account, dom in ((caller, realm), (target, domain)):
+            who = resolver.resolve(account, domain=dom)
+            if who and who in roots:
+                wanted.add((roots[who], _computer(host), source))
+    return sorted(wanted)
+
+
+def _missing(lo, hi, covered):
+    """Keep disjoint completed slices on Resume and on range extensions, including empty results."""
+    for a, b in sorted([*covered, (hi, hi)]):
+        end = min(hi, int(a))
+        while lo < end:
+            yield lo, min(end, lo + 86400)
+            lo = min(end, lo + 86400)
+        lo = max(lo, int(b))
+
+
+def _sources(ed, case, seed, con):
+    from voyager import pivot_graph as pg
+    bounds = pg.search_bounds(ed, case, seed)
+    if not bounds or bounds[0] >= bounds[1]:
+        return
+    for path, _ in pg.seed_raw(ed, seed):
+        node = Path(path)
+        folder = node.parent
+        if folder.resolve() != folder or not folder.is_relative_to(ed) or node.is_symlink():
+            continue
+        meta = common.read_json(node, {})
+        idx, st = meta.get('index'), meta.get('sourcetype')
+        if not all(isinstance(s, str) and s and not re.search(r'[\x00-\x1f*?"|`\\]', s) for s in (idx, st)):
+            continue
+        run = folder.relative_to(ed).as_posix()
+        if (len(run.split('/')) != 4 or run.split('/')[0] not in ('groups', 'seeds')
+                or run.split('/')[2] != 'raw' or pg.slug(f'{idx}__{st}', 90) != folder.name):
+            continue
+        if not con.execute('SELECT 1 FROM pull_window WHERE run=? LIMIT 1', (run,)).fetchone():
+            continue
+        manifest = folder / 'manifest.json'
+        if manifest.is_symlink():
+            continue
+        app = common.read_json(manifest, {}).get('app')
+        if topup.app_error(app):
+            continue
+        known = con.execute("SELECT 1 FROM an_cov WHERE analyzer='actions' AND run=? AND family='windows' "
+                            "AND event_type IN ('1','5','4688','4689') AND n>0 LIMIT 1", (run,)).fetchone()
+        yield run, idx, st, app, bounds, bool(known)
+
+
+def plan(ed):
+    """Only sources actually pulled for this key: its event source and known process sources."""
+    rows = common.read_json(published.path(ed, FOUND), [])
+    if not rows or not (ed / 'mapper.db').is_file():
+        return {}
+    case = common.read_json(ed / 'case.json', {})
+    if case.get('recreate'):
+        return {}
+    blocked = cred_seeds.unmapped(ed)
+    roots = {hashlib.sha256(key.encode()).hexdigest(): seed for key, seed in explicit_accounts._roots(case).items()}
+    sources, targets, todo = {}, {}, {}
+    with closing(topup._open(ed)) as con:
+        for key, host, source in rows:
+            if key not in roots or not host or host != _computer(host) or cred_seeds.tag(host) in blocked:
+                continue
+            if key not in sources:
+                sources[key] = list(_sources(ed, case, roots[key], con))
+            for run, idx, st, app, bounds, known in sources[key]:
+                if st.lower() != source and not known:
+                    continue
+                identity = (idx, st, app, host)
+                parent, ranges = targets.setdefault(identity, (run, []))
+                ranges.append(bounds)
+        for identity, (parent, ranges) in targets.items():
+            token = hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:24]
+            run = f'{parent}/origins/{token}'
+            covered = list(con.execute('SELECT earliest,latest FROM pull_window WHERE run=?', (run,)))
+            windows = []
+            for lo, hi in sorted(ranges):
+                windows.extend(_missing(lo, hi, covered + windows))
+            if windows:
+                todo[run] = identity, sorted(windows)
+    return todo
+
+
+def signature(todo):
+    return hashlib.sha256(json.dumps(todo, sort_keys=True).encode()).hexdigest()
+
+
+def _query(idx, st, host):
+    from voyager.pivot_graph import spl_quote
+    name = spl_quote(host)
+    return (f'index={spl_quote(idx)} sourcetype={spl_quote(st)} '
+            f'(Computer={name} OR Computer="{host}." OR ComputerName={name} OR host={name}) '
+            '((EventCode IN (4688,4689) OR EventID IN (4688,4689)) OR '
+            '((EventCode IN (1,5) OR EventID IN (1,5)) AND "Sysmon")) '
+            '| fields _time _raw index sourcetype host')
+
+
+class _Actions(pull.WindowSink):
+    """One bounded transaction per interval. Only the existing masked action projection reaches disk."""
+    def __init__(self, attempt, run, identity, windows, ready):
+        self.attempt, self.before_submit = attempt, ready
+        self.idx, self.st, _, self.host = identity
+        self.windows = set(windows)
+        self.actions = topup.module('actions')
+        if not self.actions:
+            raise topup.Refused('process parser unavailable')
+        super().__init__(attempt.ed / 'mapper.db', run)
+        try:
+            self.actions.open(self.con)
+            self.number = self.con.execute('SELECT coalesce(max(n),0) FROM pull_window WHERE run=?', (run,)).fetchone()[0]
+        except BaseException:
+            self.close()
+            raise
+
+    def done(self, n):
+        # Export numbers restart at one. Only plan() can skip a committed absolute interval.
+        return False
+
+    def on_begin(self, w):
+        self.attempt.ready()
+        self.span = float(w['earliest']), float(w['latest'])
+        if self.span not in self.windows:
+            raise topup.Refused('unplanned process interval')
+        self.counts = Counter()
+
+    def on_rows(self, rows):
+        from voyager.analyzers.base import reading_status
+        self.attempt.ready()
+        from voyager.mapper_store import _unwrap
+        for row in rows:
+            event = _unwrap(row)
+            if (event.get('index'), event.get('sourcetype')) != (self.idx, self.st):
+                raise topup.Refused('process evidence outside the selected source')
+            r, status = reading_status(event)
+            if not r or r['t'] is None:
+                self.counts['', '', 'oversized' if status == 'oversized' else 'error'] += 1
+                continue
+            if not (self.span[0] <= r['t'] < self.span[1]) or not self.actions.wants(r):
+                continue
+            if _norm_host(r['fields'].get('computer') or r['host']) != self.host:
+                continue
+            if self.actions.observe(self.con, self.run, r):
+                self.counts[r['family'], r['event_type'], r['view']] += 1
+                self.counts['', '', 'seen'] += 1
+
+    def commit(self, w, records):
+        self.before_submit()
+        self.number += 1
+        self.con.executemany('INSERT INTO an_cov VALUES (?,?,?,?,?,?) ON CONFLICT DO UPDATE SET n=n+excluded.n',
+                             [('actions', self.run, *key, count) for key, count in self.counts.items()])
+        self.con.execute('INSERT INTO an_win VALUES (?,?,?,?)',
+                         ('actions', self.run, self.number, self.actions.selection_version))
+        topup.bump(self.con)
+        with self.attempt.boundary():
+            super().commit(dict(w, n=self.number), records)
+        self.windows.remove(self.span)
+        self.attempt.record.window(self.run)
+
+
+def run(args, ed, rec, halt):
+    from voyager import topup_replay as replay
+    d, argv = ed.parent, replay._argv(args)
+    replay._guard(d, ed)
+    generation = published.path(ed, FOUND)
+    case = ed / 'case.json'
+    pins = {p: p.stat() for p in (generation, case)}
+    todo = plan(ed)
+    if not todo or signature(todo) != rec.data.get('origin_scope'):
+        raise topup.Refused('the process evidence request changed')
+    attempt = replay.Attempt(ed, args.job, [NAME], {r: [NAME] for r in todo}, rec,
+                             lambda app: topup.check_instance(d, argv, app), halt, guard=lambda: replay._guard(d, ed))
+    rec.save(admitted=True, attempt=attempt.attempt, phase='export', phase_started=time.time(), modules=attempt.plan,
+             plan={r: len(wins) for r, (_, wins) in todo.items()})
+    for route in todo:
+        source = (ed / route).parent.parent
+        for p in (source / 'node.json', source / 'manifest.json'):
+            pins[p] = p.stat()
+    for route, (identity, windows) in todo.items():
+        idx, st, app, host = identity
+        folder = ed / route
+        if folder.resolve() != folder or not folder.is_relative_to(ed):
+            raise topup.Refused('invalid process evidence location')
+        source = folder.parent.parent
+        current = (case, generation, source / 'node.json', source / 'manifest.json')
+
+        def ready():
+            attempt.ready()
+            if (attempt.check(app) or cred_seeds.tag(host) in cred_seeds.unmapped(ed) or
+                    published.path(ed, FOUND) != generation or
+                    any(p.stat() != pins[p] for p in current) or folder.resolve() != folder):
+                raise topup.Refused('the process source or investigation changed')
+            attempt.ready()
+            return True
+
+        ready()
+        temp = folder / '.topup' / attempt.attempt
+        if temp.resolve() != temp or temp.exists():
+            raise topup.Refused('invalid process export location')
+        rec.pull(route, temp, windows)
+        try:
+            with closing(_Actions(attempt, route, identity, windows, ready)) as sink:
+                rc = replay._export(args, _query(idx, st, host), temp, str(windows[0][0]), str(windows[-1][1]),
+                                    windows, [host], sink, app, ready)
+                if rc or sink.windows:
+                    return 'failed', 'unfinished process evidence search', 1
+            rec.data['pulls'][route]['exported'] = True
+            rec.unit(route, NAME, 'committed')
+        finally:
+            rec.drop(route)
+    return 'ok', None, 0

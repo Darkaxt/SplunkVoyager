@@ -48,9 +48,10 @@
 
   const known = (states) => (Array.isArray(states) ? states : []).filter((s) => s && BADGE[s.state]);
 
-  // The command-history line: only Actions supplies launch evidence.
+  // The origin search supplies launch evidence even when earlier account pulls still have gaps.
   function line(states) {
-    const s = known(states).find(item => item.analyzer === 'actions');
+    const all = known(states);
+    const s = all.find(item => item.analyzer === 'origins') || all.find(item => item.analyzer === 'actions');
     return s ? LINE[s.state](s) : null;
   }
 

@@ -245,12 +245,17 @@ def queue_accounts(d):
     except (RuntimeError, ValueError, OSError, TypeError, KeyError) as e:
         logger.warning("Cannot plan explicit account search for %s: %s", d.name, e)
         return None
-    if not pending or not _report_current(d, evaluate=False):
+    if not _report_current(d, evaluate=False):
         return None
+    if not pending:
+        from .topups import queue_origins
+        return queue_origins(d, argv)
     scope = pending[0]
     for path in (d / "jobs").glob("entities-*/job.json"):
         if ((_read(path, {}) or {}).get("meta") or {}).get("account_scope") == scope:
-            return None  # never auto-retry a stopped or failed batch
+            # Never auto-retry a stopped or failed account batch. The origin top-up is independent.
+            from .topups import queue_origins
+            return queue_origins(d, argv)
     title = "Search accounts: explicit-credential use"
     command = [_core.PY, "-m", "voyager.pivot_graph", "explicit-accounts", str(ed), "--scope", scope, *argv]
     steps = [{"name": title, "argv": command, "progress": _core._entity_progress(ed)}, _core._report_step(d)]

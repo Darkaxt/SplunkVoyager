@@ -122,10 +122,42 @@ def topup_state(d, *, reporting=None):
         else:
             continue
         out.append(st)
+    from voyager import origin_process as op
+    if not any(op.NAME in rec.get('names', ()) for _, rec in attempts):
+        return out
+    live = [(home, rec) for home, rec in attempts if op.NAME in rec.get('names', ()) and _live(home, rec)]
+    why, owner = _latch(attempts, op.NAME, topup.revision(ed))
+    if live or why:
+        home, rec = live[-1] if live else (None, {})
+        progress = topup.Record(home / topup.RECORD).progress() if home else (0, 0)
+        out.append(dict(state=('fetching' if rec.get('started') and not rec.get('waiting') else 'waiting')
+                        if home else 'paused', version=105, module=op.TITLE, analyzer=op.NAME,
+                        reason=rec.get('waiting') if home else why, left=None, reasons=None,
+                        job=home.name if home else owner,
+                        progress=dict(done=progress[0], total=progress[1]) if progress[1] else None))
     return out
 
 
-def _start(d, names, version, module, supersedes=None, reporting=None):
+def queue_origins(d, argv):
+    """Called under case admission after normal evidence recovery and account expansion."""
+    import sqlite3
+    from voyager import origin_process as op, topup
+    ed = d / 'entities'
+    attempts = _attempts(d)
+    if (not argv or any(_live(*a) for a in attempts) or
+            any(_latch(attempts, name, topup.revision(ed))[0] for name in (op.NAME, 'actions'))):
+        return None
+    try:
+        todo = op.plan(ed)
+        if todo and not any(topup.check_instance(d, argv, app) for app in {i[2] for i, _ in todo.values()}):
+            return _start(d, [op.NAME], 105, op.TITLE, origin_scope=op.signature(todo))
+    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as exc:
+        from app.config import logger
+        logger.warning('Cannot plan process history: %s', type(exc).__name__)
+    return None
+
+
+def _start(d, names, version, module, supersedes=None, reporting=None, origin_scope=None):
     """A new top-up job: one step, no case lock taken by the app (its runner takes it), its record, spawned."""
     from voyager import rebuild as _rb, topup
     argv = topup.transport(d) or []
@@ -138,7 +170,7 @@ def _start(d, names, version, module, supersedes=None, reporting=None):
     jd = d / "jobs" / jid
     rec = topup.Record(topup.home(d, jid) / topup.RECORD)
     rec.save(job=jid, queued=time.time(), version=version, module=module, follows=reporting,
-             names=list(names), sel={n: _selection(n) for n in names}, supersedes=supersedes,
+             origin_scope=origin_scope, names=list(names), sel={n: _selection(n) for n in names}, supersedes=supersedes,
              transport={k[2:]: _rb._arg(argv, k) for k in ("--base", "--locale", "--app") if _rb._arg(argv, k)})
     _jobs._modify_job(jd, lambda job: job["steps"][0]["argv"].extend(["--job", jid]))
     try:
@@ -191,6 +223,12 @@ def resume_topup(d, jid):
         names = [n for n in rec.get("names", ()) if _latch(attempts, n, rev)[1] == jid]
         if not names:
             raise RuntimeError("This update is no longer paused. Refresh the investigation.")
+        if names == ['origins']:
+            from voyager import origin_process as op
+            todo = op.plan(d / 'entities')
+            if not todo:
+                raise RuntimeError('No outstanding process history for these accounts.')
+            return _start(d, names, rec["version"], rec["module"], supersedes=jid, origin_scope=op.signature(todo))
         return _start(d, names, rec["version"], rec["module"], supersedes=jid)
 
 
