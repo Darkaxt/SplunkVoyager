@@ -160,9 +160,11 @@ def test_background_schedulers_skip_an_archived_case(root):
     with mock.patch.object(wb.reports, "refresh_report", return_value=None) as refresh:
         wb.refresh_stale_reports(wait=False)
     assert [c.args[0] for c in refresh.call_args_list] == ["case-b"]
-    with mock.patch.object(storage_compact, "inspect_investigation", return_value={}) as inspect:
+    # the idle pass measures each case it may compact with _idle_estimate (3ca4589; inspect_investigation before)
+    with mock.patch.object(wb.compaction, "_idle_estimate", return_value={}) as inspect,             mock.patch.object(storage_compact, "inspect_investigation", return_value={}) as full:
         wb.compaction._compact_pass(None, None)
     assert [c.args[0].name for c in inspect.call_args_list] == ["case-b"]
+    full.assert_not_called()                             # never the full inspection on an idle pass
     with mock.patch.object(digest, "build", return_value="") as build, \
             mock.patch.object(wb.sources, "post_args", return_value=None):
         wb.digest_tick()
