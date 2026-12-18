@@ -56,8 +56,9 @@ class LayoutTest(unittest.TestCase):
         names = "|".join(MOVED)
         found = [f"{rel}:{n}" for rel, text in library_files() for n, line in enumerate(text.splitlines(), 1)
                  if re.search(rf'["/](voyager/[a-z_/]+|{names})\.py"', line) and "EXPORTER" not in line
-                 # A recognizer for saved pre-package commands, not a launch.
-                 and not (rel.as_posix() == "voyager/rebuild.py" and 'Path(args[1]).name == "splunk_export.py"' in line)]
+                 # Recognizers for saved pre-package commands, not launches.
+                 and not (rel.as_posix() == "voyager/rebuild.py" and 'Path(args[1]).name == "splunk_export.py"' in line)
+                 and not (rel.as_posix() == "voyager/pivot_graph.py" and 'Path(a).name == "pivot_graph.py"' in line)]
         self.assertEqual(found, [])
 
     def test_templates_under_templates_reports(self):
