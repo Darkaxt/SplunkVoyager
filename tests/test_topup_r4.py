@@ -1028,9 +1028,9 @@ def _node(states_, *calls):
     js = (ROOT / "app" / "static" / "js" / "topup.js").read_text(encoding="utf-8")
     prog = ("globalThis.window = globalThis;\n" + js + "\nconst s = " + json.dumps(states_) + ";\n"
             + "console.log(JSON.stringify([" + ", ".join(f"window.Voyager.topup.{c}(s)" for c in calls) + "]));")
-    out = subprocess.run(["node", "-"], input=prog, capture_output=True, text=True, timeout=60)
-    assert out.returncode == 0, out.stderr
-    return json.loads(out.stdout)
+    out = subprocess.run(["node", "-"], input=prog.encode("utf-8"), capture_output=True, timeout=60)
+    assert out.returncode == 0, out.stderr.decode("utf-8", "replace")
+    return json.loads(out.stdout.decode("utf-8"))
 
 
 @pytest.mark.skipif(not __import__("shutil").which("node"), reason="node is not installed")
@@ -1097,9 +1097,9 @@ def test_a10_169_a_top_up_transition_or_progress_refreshes_both_notices():
             + " progress: done === null ? null : {done, total: 3}}]});\n"
             + "console.log(JSON.stringify([key(inv('queued', null)), key(inv('running', 0)), key(inv('running', 1)),"
             + " key(inv('stopped', 1))]));")
-    out = subprocess.run(["node", "-"], input=prog, capture_output=True, text=True, timeout=60)
-    assert out.returncode == 0, out.stderr
-    assert len(set(json.loads(out.stdout))) == 4
+    out = subprocess.run(["node", "-"], input=prog.encode("utf-8"), capture_output=True, timeout=60)
+    assert out.returncode == 0, out.stderr.decode("utf-8", "replace")
+    assert len(set(json.loads(out.stdout.decode("utf-8")))) == 4
 
 
 def test_d7_topup_js_loads_before_workbench_js_and_the_notices_use_it():
