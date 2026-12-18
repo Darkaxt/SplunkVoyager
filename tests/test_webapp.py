@@ -694,8 +694,13 @@ process.on('beforeExit', () => {
         with tempfile.TemporaryDirectory() as td:
             hpath = Path(td) / "harness.js"
             hpath.write_text(harness, encoding="utf-8")
+            js_dir = ROOT / "app" / "static" / "js"
             proc = subprocess.run(
-                ["node", "-r", str(hpath), str(ROOT / "app" / "static" / "js" / "workbench.js")],
+                ["node", "-r", str(hpath),
+                 "-r", str(js_dir / "workbench.js"),
+                 "-r", str(js_dir / "workbench_inv_storage.js"),
+                 "-r", str(js_dir / "workbench_inv_findings.js"),
+                 str(js_dir / "workbench_inv.js")],
                 capture_output=True, text=True, timeout=15,
             )
             self.assertEqual(proc.returncode, 0, f"workbench.js menu test failed:\n{proc.stdout}\n{proc.stderr}")

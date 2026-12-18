@@ -292,7 +292,8 @@ class WorkbenchExtendToNowTests(unittest.TestCase):
 
     def test_the_page_offers_extend_to_now_and_shows_absolute_coverage(self):
         root = Path(__file__).resolve().parent.parent
-        js = (root / "app" / "static" / "js" / "workbench.js").read_text(encoding="utf-8")
+        js = "\n".join((root / "app" / "static" / "js" / f).read_text(encoding="utf-8")
+                       for f in ("workbench_inv.js", "workbench_inv_findings.js"))
         tpl = (root / "app" / "templates" / "investigation.html").read_text(encoding="utf-8")
         self.assertIn('id="em-extend-now"', tpl)
         self.assertIn("data-ext-net-now", js)

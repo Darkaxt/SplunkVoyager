@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-JS = (ROOT / "app" / "static" / "js" / "workbench.js").read_text(encoding="utf-8")
+JS = (ROOT / "app" / "static" / "js" / "workbench_inv.js").read_text(encoding="utf-8")
 CSS = (ROOT / "app" / "static" / "css" / "workbench.css").read_text(encoding="utf-8")
 
 

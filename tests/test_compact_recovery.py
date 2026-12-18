@@ -163,7 +163,8 @@ class CompactSettingsAndRouteTests(unittest.TestCase):
         self.assertTrue(vs.load()["auto_compact"])
         html = (ROOT / "app" / "templates" / "settings.html").read_text(encoding="utf-8")
         self.assertIn('id="s-compact"', html)
-        js = (ROOT / "app" / "static" / "js" / "workbench.js").read_text(encoding="utf-8")
+        js = "\n".join((ROOT / "app" / "static" / "js" / f).read_text(encoding="utf-8")
+                       for f in ("workbench.js", "workbench_inv_storage.js"))
         self.assertIn("auto_compact: $('#s-compact')", js)
         self.assertIn("/compact/recovery", js)
 

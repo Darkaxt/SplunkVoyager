@@ -122,7 +122,7 @@ class PageOutputsTest(unittest.TestCase):
         self.assertNotIn("inv-timeline", toolbar)          # 14.3: drawn in the report
 
     def test_page_script_lists_no_other_files(self):
-        js = (ROOT / "app" / "static" / "js" / "workbench.js").read_text(encoding="utf-8")
+        js = "\n".join(p.read_text(encoding="utf-8") for p in sorted((ROOT / "app" / "static" / "js").glob("workbench*.js")))
         for gone in ("Open graph", "All entities", "Auth events (CSV)", ".outputs"):
             self.assertNotIn(gone, js)
         self.assertIn("#inv-workbook", js)

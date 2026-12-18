@@ -336,7 +336,7 @@ class PageTest(unittest.TestCase):
                          "entities/incident_report.html")
 
     def test_network_panel_has_no_run_report(self):
-        js = (ROOT / "app" / "static" / "js" / "workbench.js").read_text(encoding="utf-8")
+        js = "\n".join(p.read_text(encoding="utf-8") for p in sorted((ROOT / "app" / "static" / "js").glob("workbench*.js")))
         self.assertNotIn(">Open report<", js)
         self.assertIn("Open attack map", js)
         self.assertNotIn("em-rebuild", js)

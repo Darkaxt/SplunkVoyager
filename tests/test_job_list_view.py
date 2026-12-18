@@ -30,8 +30,8 @@ def _jobs(running):
 
 
 def _render(jobs):
-    """The page's own jobsHtml (workbench.js) on these jobs: the ids of its rows and its text."""
-    js = (ROOT / "app" / "static" / "js" / "workbench.js").read_text(encoding="utf-8")
+    """The page's own jobsHtml (workbench_inv.js) on these jobs: the ids of its rows and its text."""
+    js = (ROOT / "app" / "static" / "js" / "workbench_inv.js").read_text(encoding="utf-8")
     keep = re.search(r"\n\s*(const shownJobs = .*?;)\n", js)
     table = re.search(r"\n\s*(function jobsHtml\(inv\) \{.*?\n    \})\n", js, re.S)
     assert keep and table

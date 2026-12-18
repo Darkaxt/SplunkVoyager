@@ -1088,7 +1088,7 @@ def test_a11_166_the_launch_line_is_the_actions_modules_own_state():
 @pytest.mark.skipif(not __import__("shutil").which("node"), reason="node is not installed")
 def test_a10_169_a_top_up_transition_or_progress_refreshes_both_notices():
     """The jobs poll's key for a storage (report state) refresh changes with a top-up's progress and its end."""
-    js = (ROOT / "app" / "static" / "js" / "workbench.js").read_text(encoding="utf-8")
+    js = (ROOT / "app" / "static" / "js" / "workbench_inv.js").read_text(encoding="utf-8")
     m = re.search(r"const storageJobs = (data => .*?);\n", js, re.S)
     assert m
     prog = ("const ACTIVE = new Set(['queued', 'running', 'waiting']);\n"
@@ -1105,7 +1105,8 @@ def test_a10_169_a_top_up_transition_or_progress_refreshes_both_notices():
 def test_d7_topup_js_loads_before_workbench_js_and_the_notices_use_it():
     html = (ROOT / "app" / "templates" / "investigation.html").read_text(encoding="utf-8")
     assert html.index("js/topup.js") < html.index("js/workbench.js")
-    js = (ROOT / "app" / "static" / "js" / "workbench.js").read_text(encoding="utf-8")
+    assert html.index("js/workbench.js") < html.index("js/workbench_inv_storage.js") < html.index("js/workbench_inv_findings.js") < html.index("js/workbench_inv.js")
+    js = "\n".join(p.read_text(encoding="utf-8") for p in sorted((ROOT / "app" / "static" / "js").glob("workbench*.js")))
     assert js.count("window.Voyager?.topup") >= 2 and "rs.topup" in js
     assert "pending release" not in js
     assert "data-rebuild-action" in js and "dataset.rebuildAction" in js            # #142 kept
@@ -1116,7 +1117,9 @@ def test_d7_size_against_main():
     base = {"app/static/js/workbench.js": 94177, "voyager/pivot_graph.py": 127813, "voyager/mapper_store.py": 73964}
     for f, n in base.items():
         assert (ROOT / f).stat().st_size - n <= 2048, f
-    for f in ("voyager/topup.py", "voyager/topup_replay.py", "voyager/topup_unit.py", "app/static/js/topup.js"):
+    for f in ("voyager/topup.py", "voyager/topup_replay.py", "voyager/topup_unit.py", "app/static/js/topup.js",
+              "app/static/js/workbench_inv_storage.js", "app/static/js/workbench_inv_findings.js",
+              "app/static/js/workbench_inv.js"):
         p = ROOT / f
         assert p.stat().st_size <= 49152 and len(p.read_text(encoding="utf-8").splitlines()) <= 1000, f
 

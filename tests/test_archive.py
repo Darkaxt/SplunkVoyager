@@ -650,7 +650,9 @@ def test_the_rebuild_badge_offers_no_rebuild_on_an_archived_case():
     follows Archive and Unarchive at once: the investigation render that applies the flag sets it too, with no
     storage read of its own."""
     from pathlib import Path
-    js = (Path(__file__).parent.parent / "app" / "static" / "js" / "workbench.js").read_text(encoding="utf-8")
+    js_dir = Path(__file__).parent.parent / "app" / "static" / "js"
+    js = "\n".join((js_dir / f).read_text(encoding="utf-8")
+                   for f in ("workbench.js", "workbench_inv_storage.js", "workbench_inv.js"))
     block = js[js.index("const rbd = rs.rebuild;"):js.index("} else if (rs.needs_manual_retry)")]
     assert "const archived = last ? !!last.archived : !!(start && start.hidden);" in block
     assert "if (!running && start) {" in block                        # rendered whatever the flag ...

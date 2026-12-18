@@ -949,7 +949,8 @@ class ExtendBackwardsTests(unittest.TestCase):
 
         root = Path(__file__).resolve().parent.parent
         tpl = (root / "app" / "templates" / "investigation.html").read_text(encoding="utf-8")
-        js = (root / "app" / "static" / "js" / "workbench.js").read_text(encoding="utf-8")
+        js = "\n".join((root / "app" / "static" / "js" / f).read_text(encoding="utf-8")
+                       for f in ("workbench_inv.js", "workbench_inv_findings.js"))
         rt = (root / "app" / "routes" / "workbench.py").read_text(encoding="utf-8")
         self.assertIn('id="r-save-extend"', tpl)
         self.assertIn('id="em-extend"', tpl)

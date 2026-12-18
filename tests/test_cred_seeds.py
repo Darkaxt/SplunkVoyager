@@ -532,7 +532,7 @@ class WorkbenchTest(unittest.TestCase):
         cred = next(s for s in seeds if s.get("credential"))
         self.assertEqual(cred["value"], CLEAR)
         self.assertEqual(cred["note"], "password K2")
-        js = (ROOT / "app" / "static" / "js" / "workbench.js").read_text(encoding="utf-8")
+        js = (ROOT / "app" / "static" / "js" / "workbench_inv.js").read_text(encoding="utf-8")
         self.assertIn("esc(s.value)", js)
 
     def test_unmap_by_value_or_legacy_tag(self):

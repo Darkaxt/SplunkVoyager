@@ -159,5 +159,8 @@
 {% block extra_js %}
 <script src="{{ url_for('static', filename='js/topup.js', v=(voyager_version.sha if voyager_version and voyager_version.sha else '1')) }}"></script>
 <script src="{{ url_for('static', filename='js/workbench.js', v=(voyager_version.sha if voyager_version and voyager_version.sha else '1')) }}"></script>
+<script src="{{ url_for('static', filename='js/workbench_inv_storage.js', v=(voyager_version.sha if voyager_version and voyager_version.sha else '1')) }}"></script>
+<script src="{{ url_for('static', filename='js/workbench_inv_findings.js', v=(voyager_version.sha if voyager_version and voyager_version.sha else '1')) }}"></script>
+<script src="{{ url_for('static', filename='js/workbench_inv.js', v=(voyager_version.sha if voyager_version and voyager_version.sha else '1')) }}"></script>
 <script>WB.invPage({{ inv.slug|tojson }});</script>
 {% endblock %}
