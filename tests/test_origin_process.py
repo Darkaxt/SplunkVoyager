@@ -33,7 +33,17 @@ def test_origin_stream_links_without_raw_storage_or_repeated_pull(tmp_path, monk
                           '_raw': f'EventCode=4689 Computer="{E.HOST}" ProcessId=6700'})
     with mock.patch.object(sp, 'create', wraps=sp.create) as create:
         assert _run_topup(d, jid) == 0
-    assert create.call_count
+    from app.services.workbench import status
+    assert create.call_count == 2
+    line, = [s for s in status._topup_lines(d) if s.startswith('- Origin storage:')]
+    assert f'admitted yes; windows 2/2; starts 1; ends {int(ended)}' in line
+    assert E.HOST not in line and 'example.exe' not in line
+    for label in ('db-delta', 'wal-max', 'window-db-max', 'window-wal-max'):
+        assert int(line.split(label + ' ')[1].split(';')[0]) >= 0
+    rec = topup.Record(topup.home(d, jid) / topup.RECORD)
+    rec.save(storage={'starts': E.HOST})
+    degraded, = [s for s in status._topup_lines(d) if s.startswith('- Origin storage:')]
+    assert 'starts unknown' in degraded and E.HOST not in degraded
     for call in create.call_args_list:
         q = call.args[1]
         assert 'index="main"' in q and 'sourcetype="corp:win"' in q
@@ -91,6 +101,24 @@ def test_origin_rechecks_scope_after_queue(tmp_path, monkeypatch, block):
         jobrun.write(node, {**jobrun.read(node), 'index': 'changed'})
     assert _run_topup(d, jid) == (0 if block == 'archive' else 2)
     assert not sp.created
+
+
+@pytest.mark.parametrize('modified', [False, True])
+def test_reading_the_source_does_not_invalidate_admission(tmp_path, monkeypatch, modified):
+    import os
+    from voyager import pivot_graph as pg
+    d, ed, sp, jid = _queue(tmp_path, monkeypatch)
+    node, = (ed / 'groups').glob('*/raw/*/node.json')
+    original = pg.exporter
+
+    def opening(args):
+        st = node.stat()
+        os.utime(node, ns=(st.st_atime_ns - 60000000000, st.st_mtime_ns + (60000000000 if modified else 0)))
+        return original(args)
+
+    monkeypatch.setattr(pg, 'exporter', opening)
+    assert _run_topup(d, jid) == (2 if modified else 0)
+    assert bool(sp.created) != modified
 
 
 def test_origin_stop_before_commit_latches_the_topup(tmp_path, monkeypatch):

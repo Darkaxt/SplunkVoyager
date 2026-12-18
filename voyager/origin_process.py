@@ -135,6 +135,38 @@ def _query(idx, st, host):
             '| fields _time _raw index sourcetype host')
 
 
+def _pin(path):
+    # Readers can update access time. Pin the file and its modification, not a read of it.
+    st = path.stat()
+    return st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns
+
+
+def _sizes(path):
+    try:
+        db = path.stat().st_size
+        try:
+            wal = Path(str(path) + '-wal').stat().st_size
+        except FileNotFoundError:
+            wal = 0
+        return db, wal
+    except OSError:
+        return None
+
+
+def _measure(rec, before, after, counts):
+    """Fixed size, piggyback on window progress. File lengths at boundaries, not bytes written."""
+    stats = rec.data.setdefault('storage', {})
+    for key, ids in (('starts', ('1', '4688')), ('ends', ('5', '4689'))):
+        stats[key] = stats.get(key, 0) + sum(n for (_, eid, _), n in counts.items() if eid in ids)
+    if before is None or after is None:
+        stats['incomplete'] = True
+        return
+    stats['db-delta'] = after[0] - stats.setdefault('initial', before[0])
+    stats['wal-max'] = max(stats.get('wal-max', 0), before[1], after[1])
+    for i, key in enumerate(('window-db-max', 'window-wal-max')):
+        stats[key] = max(stats.get(key, 0), after[i] - before[i])
+
+
 class _Actions(pull.WindowSink):
     """One bounded transaction per interval. Only the existing masked action projection reaches disk."""
     def __init__(self, attempt, run, identity, windows, ready):
@@ -162,6 +194,7 @@ class _Actions(pull.WindowSink):
         if self.span not in self.windows:
             raise topup.Refused('unplanned process interval')
         self.counts = Counter()
+        self.before = _sizes(self.path)
 
     def on_rows(self, rows):
         from voyager.analyzers.base import reading_status
@@ -194,6 +227,7 @@ class _Actions(pull.WindowSink):
         with self.attempt.boundary():
             super().commit(dict(w, n=self.number), records)
         self.windows.remove(self.span)
+        _measure(self.attempt.record, self.before, _sizes(self.path), self.counts)
         self.attempt.record.window(self.run)
 
 
@@ -203,7 +237,7 @@ def run(args, ed, rec, halt):
     replay._guard(d, ed)
     generation = published.path(ed, FOUND)
     case = ed / 'case.json'
-    pins = {p: p.stat() for p in (generation, case)}
+    pins = {p: _pin(p) for p in (generation, case)}
     todo = plan(ed)
     if not todo or signature(todo) != rec.data.get('origin_scope'):
         raise topup.Refused('the process evidence request changed')
@@ -214,7 +248,7 @@ def run(args, ed, rec, halt):
     for route in todo:
         source = (ed / route).parent.parent
         for p in (source / 'node.json', source / 'manifest.json'):
-            pins[p] = p.stat()
+            pins[p] = _pin(p)
     for route, (identity, windows) in todo.items():
         idx, st, app, host = identity
         folder = ed / route
@@ -227,7 +261,7 @@ def run(args, ed, rec, halt):
             attempt.ready()
             if (attempt.check(app) or cred_seeds.tag(host) in cred_seeds.unmapped(ed) or
                     published.path(ed, FOUND) != generation or
-                    any(p.stat() != pins[p] for p in current) or folder.resolve() != folder):
+                    any(_pin(p) != pins[p] for p in current) or folder.resolve() != folder):
                 raise topup.Refused('the process source or investigation changed')
             attempt.ready()
             return True
@@ -243,6 +277,13 @@ def run(args, ed, rec, halt):
                                     windows, [host], sink, app, ready)
                 if rc or sink.windows:
                     return 'failed', 'unfinished process evidence search', 1
+            # Closing the writer can checkpoint WAL pages into the database after the last commit.
+            stats = rec.data.get('storage', {})
+            final = _sizes(sink.path)
+            if final and 'initial' in stats:
+                stats['db-delta'] = final[0] - stats['initial']
+            else:
+                stats['incomplete'] = True
             rec.data['pulls'][route]['exported'] = True
             rec.unit(route, NAME, 'committed')
         finally:

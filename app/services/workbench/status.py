@@ -221,6 +221,24 @@ def _attempt_status(case, jid, raw, current):
     return (f'; phase {phase}; phase start {since}; runner {runner}; attempt {lock}{detail}', progress)
 
 
+def _origin_storage(rec):
+    """Only fixed words and counts. Older workers have window progress but no size samples."""
+    plan, pulls, stats = (rec.get(k) if isinstance(rec.get(k), dict) else {} for k in ('plan', 'pulls', 'storage'))
+    admitted = 'yes' if rec.get('admitted') is True else 'no' if rec.get('admitted') is False else 'unknown'
+    windows = 'unknown'
+    if plan and all(type(n) is int and n >= 0 for n in plan.values()):
+        done = [pulls.get(run, {}).get('done', 0) for run in plan]
+        if all(type(n) is int and n >= 0 for n in done):
+            windows = f'{sum(done)}/{sum(plan.values())}'
+    text = f'- Origin storage: admitted {admitted}; windows {windows}'
+    for key in ('starts', 'ends', 'db-delta', 'wal-max', 'window-db-max', 'window-wal-max'):
+        n = stats.get(key)
+        if type(n) is not int or (stats.get('incomplete') and key not in ('starts', 'ends')):
+            n = 'unknown'
+        text += f'; {key} {n}'
+    return text
+
+
 def _topup_lines(case):
     """Last attempt per typed module. Counts are pulls, not windows or jobs; fetched can also be gapped."""
     from voyager import topup
@@ -268,6 +286,8 @@ def _topup_lines(case):
             lines.append(f"- Top-up {name}: {outcome}; planned {planned}; fetched {fetched}; gapped {gapped}; "
                          f"reason {','.join(sorted(reasons))}; topup_rev {rev if type(rev) is int else 'unknown'}"
                          f"; missing-node {missing}; legacy {legacy}; attempt local report {result}{category}; report_rev {published}")
+            if name == 'origins':
+                lines.append(_origin_storage(rec))
         return lines
     except (OSError, ValueError, TypeError, AttributeError):
         return ["- Top-up: unknown"]
