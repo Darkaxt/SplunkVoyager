@@ -261,7 +261,9 @@ def _header(line):
 class App(Family):
     name = "app"
     signature = (
-        '(?i)(?:^|[\\s|\\[\\]<,:])(?:TRACE|DEBUG|INFO|INFORMATION|NOTICE|WARN|WARNING|ERROR|SEVERE|FATAL|CRITICAL|VERBOSE)(?:[\\s|\\]>:,]|$)',
+        '(?i)(?:\\[\\s*(?:TRACE|DEBUG|INFO|INFORMATION|NOTICE|WARN|WARNING|ERROR|SEVERE|FATAL|CRITICAL|VERBOSE)\\s*\\]|\\|\\s*(?:TRACE|DEBUG|INFO|INFORMATION|NOTICE|WARN|WARNING|ERROR|SEVERE|FATAL|CRITICAL|VERBOSE)\\s*\\||<(?:TRACE|DEBUG|INFO|INFORMATION|NOTICE|WARN|WARNING|ERROR|SEVERE|FATAL|CRITICAL|VERBOSE)>)',
+        '(?i)(?:(?:^|\\n)\\s*|\\d{2}:\\d{2}:\\d{2}[^\\r\\n"\']{0,60}[\\s|\\[<,:])(?:TRACE|DEBUG|INFO|INFORMATION|NOTICE|WARN|WARNING|ERROR|SEVERE|FATAL|CRITICAL|VERBOSE)(?:[\\s|\\]>:,]|$)',
+        '(?i)\\b(?:level(?:_?name)?|severity|log\\.level)\\s*[=:]\\s*["\']?(?:TRACE|DEBUG|INFO|INFORMATION|NOTICE|WARN|WARNING|ERROR|SEVERE|FATAL|CRITICAL|VERBOSE)\\b',
         '\\[(?:VRB|DBG|INF|WRN|ERR|FTL)\\]',
         '\\b(?:FINE|FINER|FINEST|CONFIG)\\b\\s+\\[',
         '\\b(?:Db|In|No|Wa|Er|Cr|Al|Em)\\(\\d+\\)',

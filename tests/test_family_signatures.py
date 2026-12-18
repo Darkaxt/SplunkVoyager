@@ -52,6 +52,31 @@ class SignatureTest(unittest.TestCase):
                 with self.subTest(family=f.name, raw=e["_raw"]):
                     self.assertFalse(matches(f, e["_raw"]))
 
+    def test_app_signature_ignores_quoted_kv_values_and_keeps_real_levels(self):
+        app = families.get("app")
+        quoted_kv = (
+            'sys_id="00112233445566778899aabbccddeeff",sys_updated_on="2026-12-18 10:00:00",'
+            'payload="sync completed with error retry and info trace",state="ready",'
+            'topic="corp.notice.events",queue="default"',
+            'sys_id="11223344556677889900aabbccddeeff",name="critical warning check",'
+            'topic="corp.debug.bus",payload="no fatal issues"',
+        )
+        for raw in quoted_kv:
+            with self.subTest(kind="negative", raw=raw):
+                self.assertFalse(matches(app, raw))
+
+        real_levels = (
+            "2026-12-18 10:00:00 [ERROR] corp.worker failed to connect to 192.0.2.10",
+            "ERROR:corp.service:connection refused from 198.51.100.5",
+            "2026-12-18T10:00:00Z INFO corp.api request handled",
+            'ts=2026-12-18T10:00:00Z host=app1.example.com level=INFO msg="started"',
+            "ts=2026-12-18T10:00:00Z severity: warning component=corp.jobs",
+            '{"ts":"2026-12-18T10:00:00Z","level":"info","msg":"started"}',
+        )
+        for raw in real_levels:
+            with self.subTest(kind="positive", raw=raw):
+                self.assertTrue(matches(app, raw))
+
 
 class SearchTest(unittest.TestCase):
     def test_stats_only_with_the_window_stated(self):
