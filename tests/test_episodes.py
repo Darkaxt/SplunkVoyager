@@ -106,6 +106,32 @@ def ep_of(model, fid):
                 or any(s["f"]["id"] == fid for s in e["inside"]))
 
 
+class KeyedScenarioRankTest(unittest.TestCase):
+    """A linked group no key entity is named in (its changes name another value) is never the most likely scenario
+    over one the key entity takes part in, however strong its detections: it is context."""
+
+    def test_a_group_the_key_entity_takes_part_in_is_the_scenario(self):
+        res = case()
+        other = "198.51.100.140"
+        t = P0 + 100 * H
+        hit = len(res["hits"])
+        res["hits"].append({"t": t, "host": "build-03", "raw": f'{other} - - [x] "GET /cgi-bin/run?c=id;uname HTTP/1.1"'
+                            f' 200 64', "run": "r1", "idx": "x", "st": "y"})
+        res["findings"].append(_finding("u1", "web.cmd", WEB, t, t, sev="high", title="Command injection",
+                                        hits=[hit], value=""))
+        c = _change("u2", "build · ci", t + 600, t + H)
+        c["value"] = "svc-batch"
+        res["findings"].append(c)
+        res["windows"]["u2"] = _window(other)
+        res["findings"].sort(key=lambda f: f["t0"])
+        groups = model_of(res)["episodes"]["groups"]
+        self.assertGreater(len(groups), 1)
+        scen = {s["f"]["id"] for e in groups[0] for s in [e["obj"]] + e["inside"]}
+        self.assertIn("a3", scen)                           # the key entity's chain
+        self.assertNotIn("u1", scen)
+        self.assertTrue(any(e["keyed_by"] for e in groups[0]))
+
+
 class EpisodeModelTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -498,6 +524,66 @@ class KeyMatchTest(unittest.TestCase):
                               (["CORP\\alice"], None, {"accounts": ["corp\\ALICE"]})):
             with self.subTest(keys=keys, raw=raw, kw=kw):
                 self.assertEqual(keyed_case(keys, raw, **kw), (True, keys))
+
+
+SPECIAL = 'Pa"ss% 2\\w=or d:x'                  # an invented password a token reader cannot read whole
+LABEL = f"password of {KEY} (K1)"
+
+
+def password_model(res, password=SPECIAL):
+    """The model of res with the invented password a credential seed (key entity) named LABEL, as collect builds it."""
+    from voyager.analyzers import incident
+    from voyager.analyzers.incident import episodes
+    keys = {KEY, password.lower()}
+    model = incident.build(res, keys)
+    model["cred_seeds"] = [password]
+    model["cred_labels"] = {password.lower(): LABEL}
+    model["episodes"] = episodes.build(res, model, keys)
+    return model
+
+
+class PasswordKeyTest(unittest.TestCase):
+    """A leaked password is a key entity (it is auto-expanded as a credential seed): a change of its own events (detect
+    names it by its label, never its value) and a detection carrying it take part in it, whatever characters it holds,
+    and are named by its label, never the password."""
+
+    def test_a_change_of_a_password_seed_is_keyed_by_its_label(self):
+        t = P0 + 10 * H
+        c = _change("p1", "build · ci", t, t + H)
+        c["value"] = LABEL
+        res = {"period": [P0, P1], "hits": [], "kinds": {}, "findings": [c], "keys": [KEY],
+               "windows": {"p1": _window("198.51.100.140")}}
+        self.assertEqual(ep_of(password_model(res), "p1")["keyed_by"], [LABEL])
+
+    def test_a_detection_carrying_the_password_is_keyed_by_its_label_never_its_value(self):
+        from voyager.analyzers.incident import episodes
+        km = episodes.KeyEntities([KEY, SPECIAL.lower()], {SPECIAL.lower(): LABEL})
+        e = {"kind": "detection", "inside": [], "creds": [{"value": SPECIAL, "n": "K1"}],
+             "obj": {"f": {"accounts": [], "addresses": []}, "hits": []}}
+        self.assertEqual({km.shown(k) for k in episodes._keyed(e, km, [])}, {LABEL})
+        t = P0 + 10 * H                                     # a plain password read from the event's text
+        raw = f"GET /login?user=svc&password={PASSWORD} HTTP/1.1"
+        f = _finding("w1", "web.sqli", WEB1, t, t + 60, sev="high", hits=[0], value="", hosts=["web-01"])
+        res = {"period": [P0, P1], "hits": [{"t": t, "host": "web-01", "raw": raw, "run": "r1", "idx": "x",
+                                              "st": "y"}], "kinds": {}, "findings": [f], "keys": [KEY], "windows": {}}
+        by = ep_of(password_model(res, PASSWORD), "w1")["keyed_by"]
+        self.assertEqual(by, [LABEL])
+
+    def test_a_chain_holding_the_password_says_so_not_independent(self):
+        from voyager.analyzers.incident.workspace.narrative import what_happened_narrative
+        res, snap = unrelated_case()
+        t = P0 + 10 * H + 600
+        c = _change("p1", "build · ci", t, t + H)
+        c["value"] = LABEL
+        res["findings"].append(c)
+        res["findings"].sort(key=lambda f: f["t0"])
+        res["windows"]["p1"] = _window(ATTACKER)
+        model = password_model(res)
+        self.assertIn("w1", {s["f"]["id"] for e in model["episodes"]["groups"][0] for s in [e["obj"]] + e["inside"]})
+        story = what_happened_narrative(res, model, snap, model["episodes"])
+        self.assertIn(f"in which {LABEL} takes part", story)
+        self.assertNotIn("appears independent", story)
+        self.assertNotIn(SPECIAL, story)
 
 
 class ScenarioCalibrationTest(unittest.TestCase):

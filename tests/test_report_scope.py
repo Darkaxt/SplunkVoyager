@@ -234,8 +234,34 @@ class ScopedRegeneration(unittest.TestCase):
         self.version(99, {99: SCOPE[99]})
         self.assertEqual(self.background(), ["case-target"])
 
+    def published(self, d, *groups, credential=False):
+        """The saved model of the case's last report: linked groups of episodes, each a list of the key entities
+        named in it; credential: a password searched as a credential seed."""
+        snap = {"episodes": [{"id": f"E{g}{i}", "key": f"k{g}{i}", "group": g, "key_entities": keys}
+                             for g, eps in enumerate(groups) for i, keys in enumerate(eps)]}
+        self.sql(d, "CREATE TABLE ws_snapshot (k TEXT PRIMARY KEY, v TEXT)",
+                 ("INSERT INTO ws_snapshot VALUES ('snapshot', ?)", (json.dumps(snap),)))
+        if credential:
+            case = d / "entities" / "case.json"
+            seeds = json.loads(case.read_text(encoding="utf-8"))["seeds"]
+            seeds.append({"value": "Example-Pass 1", "slug": "c1", "kind": "credential"})
+            case.write_text(json.dumps({"seeds": seeds}), encoding="utf-8")
+        return d
+
+    def test_scenario_keys_scope_rewrites_only_reports_whose_linked_groups_it_retells(self):
+        """v101: a password seed is a key entity of its chain, and a chain no key entity takes part in is context:
+        only a report whose linked groups could be told otherwise is written again; wording never makes it due."""
+        self.published(make_case(self.root, "case-plain", ["windows"], stored=100), [["jdoe"], []], [["jdoe"]])
+        self.published(make_case(self.root, "case-none", ["windows"], stored=100))
+        self.published(make_case(self.root, "case-alone", ["windows"], stored=100), [[]])
+        self.published(make_case(self.root, "case-password", ["windows"], stored=100), [["jdoe"]], credential=True)
+        self.published(make_case(self.root, "case-context", ["windows"], stored=100), [["jdoe"]], [[], []])
+        make_case(self.root, "case-unknown", ["windows"], stored=100)          # no saved model: unknown
+        self.version(101, {101: SCOPE[101]})
+        self.assertEqual(self.background(), ["case-context", "case-password", "case-unknown"])
+
     def test_the_legacy_and_explicit_facts_and_their_span(self):
-        self.assertEqual(VERSION, 100)
+        self.assertEqual(VERSION, 101)
         self.assertEqual(report_scope.span(96, 97, SCOPE),
                          {"families": set(), "network": False, "unread": False, "legacy": True, "explicit": True})
         self.assertTrue(report_scope.valid({"legacy": True}))

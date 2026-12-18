@@ -34,7 +34,7 @@ MARKER = "report_check.json"
 REBUILDS = "rebuild_check.json"
 # entities/: the rebuild need was checked at this version against this evidence (no table read until it changes)
 REBUILD_MARK = "rebuild_mark.json"
-_FACTS = {"families", "network", "unread", "legacy", "explicit", "account_use", "launch_proof"}
+_FACTS = {"families", "network", "unread", "legacy", "explicit", "account_use", "launch_proof", "scenario_keys"}
 _KEYS = _FACTS | {"rebuild", "module", "analyzer", "evidence"}
 
 
@@ -47,11 +47,12 @@ def valid(scope):
         and isinstance(scope.get("families", set()), (set, frozenset, list, tuple)) \
         and all(isinstance(f, str) and families.get(f) for f in scope.get("families", ())) \
         and all(isinstance(scope.get(k, False), bool) for k in ("network", "unread", "legacy", "explicit", "account_use", "launch_proof",
-                                                                "rebuild")) \
+                                                                "scenario_keys", "rebuild")) \
         and isinstance(scope.get("module", ""), str) and isinstance(scope.get("analyzer", ""), str) \
         and _evidence_ok(scope.get("evidence", {})) \
         and bool(scope.get("families") or scope.get("network") or scope.get("unread") or scope.get("legacy")
-                 or scope.get("explicit") or scope.get("launch_proof") or scope.get("account_use"))
+                 or scope.get("explicit") or scope.get("launch_proof") or scope.get("account_use")
+                 or scope.get("scenario_keys"))
 
 
 def _evidence_ok(ev):
@@ -117,6 +118,8 @@ def span(stored, current, table):
             out["launch_proof"] = True
         if scope.get("account_use"):
             out["account_use"] = True
+        if scope.get("scenario_keys"):
+            out["scenario_keys"] = True
     return out
 
 
@@ -224,6 +227,33 @@ def _explicit(d, *, launch_proof=False, account_use=False):
             return any(kerberos.explicit_target(raw) for (raw,) in con.execute("SELECT raw FROM auth_sample"))
         finally:
             con.close()
+    except Exception:           # unknown: refreshed locally, never more
+        return None
+
+
+def _scenario_keys(d):
+    """Whether the case's last report could tell its linked groups otherwise now that a searched password is a key
+    entity of the chain holding it and a group no key entity takes part in ranks after one it does: it has linked
+    groups and a password seed, or more than one linked group with one naming no key entity. Read from the saved
+    model (the workspace snapshot), never analysing again: True, False, or None when it cannot be read."""
+    ed = Path(d) / "entities"
+    if _mapper(d) is None:
+        return False
+    try:
+        from voyager import cred_seeds
+        from voyager.analyzers.incident.workspace import store
+        snap = store.read(ed, timeout=1.0)
+        if snap is None:
+            return None
+        groups = {}
+        for e in snap.get("episodes") or ():
+            if e.get("group") is not None:
+                groups.setdefault(e["group"], []).append(bool(e.get("key_entities")))
+        if not groups:
+            return False
+        if cred_seeds.credential_values(ed):
+            return True
+        return len(groups) > 1 and not all(any(g) for g in groups.values())
     except Exception:           # unknown: refreshed locally, never more
         return None
 
@@ -440,6 +470,8 @@ def skips(d, stored, current, table):
         if scope.get("account_use") and _explicit(d, account_use=True) is not False:
             return False
         if scope.get("explicit") and _explicit(d) is not False:
+            return False
+        if scope.get("scenario_keys") and _scenario_keys(d) is not False:
             return False
         # an archived case is read as usual, never marked
         _write_unfrozen(d, [(mark_path, {"checked": current, "from": stored, "state": fp})])

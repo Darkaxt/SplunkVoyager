@@ -365,11 +365,22 @@ class KeyEntities:
     by its user (exact, case-folded) and its domain when both sides name one (a side without a domain matches any);
     an address by address equality; a host or any other entity by its normalised name. Text counts only through its
     tokens, read after the shared bounded decoder (encoded.views: URL escapes, Base64, at most twelve views); never a
-    substring. Each match gives the key entities as the case names them."""
+    substring. Each match gives the key entities as the case names them. A leaked password searched as a credential
+    seed (labels: its value, lowercased, to how the report names it, "password of jdoe (K1)") is a key entity too: by
+    its whole value (a credential row's) or by its label (a change's value, as detect names it), whatever characters
+    it holds; shown(key) names it by its label, never its value."""
 
-    def __init__(self, keys):
+    def __init__(self, keys, labels=None):
         self.keys = list(dict.fromkeys(str(k).strip() for k in keys or () if str(k or "").strip()))
         self._ips, self._accts, self._names = {}, [], {}
+        self._label = {}                            # a password key -> its label
+        self._creds = {}                            # a password's value or label, case-folded -> its keys
+        for v, lab in (labels or {}).items():
+            for k in self.keys:
+                if k.casefold() == str(v).strip().casefold():
+                    self._label[k] = str(lab)
+                    for w in (k, lab):
+                        self._creds.setdefault(str(w).strip().casefold(), set()).add(k)
         for k in self.keys:
             ip = _ip(k)
             if ip is not None:
@@ -391,6 +402,14 @@ class KeyEntities:
 
     def name(self, v):
         return set(self._names.get(_name(v), ()))
+
+    def credential(self, v):
+        """A password key by its whole value or its label."""
+        return set(self._creds.get(str(v or "").strip().casefold(), ()))
+
+    def shown(self, k):
+        """How the report names a key entity: a password by its label."""
+        return self._label.get(k, k)
 
     def value(self, typ, v):
         """A typed entity: (typ, value)."""
@@ -444,10 +463,13 @@ def _keyed(e, km, hits):
     """The key entities that take part in an episode (KeyEntities): a detection's accounts, addresses, typed entities
     and hosts, then the text of its events (KeyEntities.text, its one reader: never the entities another extractor
     cut from that text, "text_ents"); a change's own value (a change is drift of the key entities: it is theirs
-    whatever it names)."""
+    whatever it names; a password's by its label); a detection's credential rows (a password key whole)."""
     if e["kind"] == "change":
-        return set().union(*(km.token(v) for v in _split_vals(e["obj"]["f"].get("value")))) if km else set()
+        return set().union(*(km.token(v) | km.credential(v) for v in _split_vals(e["obj"]["f"].get("value")))) \
+            if km else set()
     out, every = set(), len(km.keys)
+    for r in e.get("creds") or ():
+        out |= km.credential(r.get("value"))
     for s in steps_of(e):
         f = s["f"]
         for a in f.get("accounts") or ():
@@ -735,13 +757,15 @@ def build(res, model, keys=None):
         )
 
     # R1 (stage F): only a group a key entity takes part in answers how the key entity was compromised
-    km = KeyEntities(given)
+    km = KeyEntities(given, model.get("cred_labels"))
     for e in eps:
         by = _keyed(e, km, hits)
-        e["keyed_by"] = sorted(by)
+        e["keyed_by"] = sorted({km.shown(k) for k in by})          # a password by its label, never its value
         e["keyed"] = bool(by) or e["kind"] == "change" or not km
     chains, unrelated = [], []
-    for g in sorted(groups.values(), key=_group_rank):
+    # the report answers how the key entities were compromised: a group a key entity is named in comes before one
+    # only its changes hold (drift naming another value), whatever their detections; within each, the ranking above
+    for g in sorted(groups.values(), key=lambda g: (not any(e["keyed_by"] for e in g), _group_rank(g))):
         (chains if any(e["keyed"] for e in g) else unrelated).append(g)
     off = {id(e) for g in unrelated for e in g}
     first = min((g[0]["t"] for g in chains), default=None)

@@ -73,7 +73,7 @@ __all__ = ["actions", "_AFTER_MASK", "_AKID", "_amount", "ANALYZER", "_asset", "
 
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 100                      # explicit caller keys, timestamps and launch proof
+REPORT_VERSION = 101                      # a leaked password is its chain's key entity; keyless chains are context
 # What each bump applies to (voyager/report_scope.py): only investigations holding records it reads are written
 # again. EVERY bump adds its own entry here: "families" (the families whose records its change reads, an analyzer
 # built on them included), "network": True when it changes the network-run analysis, "unread": True when a family
@@ -109,6 +109,10 @@ REPORT_SCOPE = {
     98: {"launch_proof": True},
     99: {"account_use": True},
     100: {"launch_proof": True},
+    # a searched password is a key entity of the chain holding it, and a linked group no key entity takes part in
+    # ranks after one it does: only a report whose
+    # saved linked groups hold such a group, or a case with a password seed and linked groups, is told otherwise
+    101: {"scenario_keys": True},
 }
 
 

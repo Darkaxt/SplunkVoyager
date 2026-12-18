@@ -365,6 +365,8 @@ def prepare(ed, res=None, log=None, *, auth_handoff=None, memo=None):
     model = build(res, seeds)
     from voyager import cred_seeds
     model["cred_seeds"] = cred_seeds.credential_values(ed)                   # Y2, Y3
+    # each searched password as the report names it: a key entity episodes match by its value or label
+    model["cred_labels"] = {v.lower(): cred_seeds.label(v, ed) for v in model["cred_seeds"]}
     wins = model["context"]
     plog.emit(f"Stage 3/7 done in {plog.elapsed(t3)}: {len(model['steps']):,} steps, "
               f"{len(model.get('creds') or []):,} credentials, {len(wins):,} anomalous windows")
