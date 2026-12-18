@@ -600,7 +600,7 @@ def _add_command(row, command, src, t, ref, how, host, ident=None, *, pid=None, 
         c.update(source=src, t=t, ref=ref)
 
 
-def _kept_launches(ed, launches):
+def _kept_launches(ed, launches, cov):
     """The process launches and ends the pull kept (the actions store), into `launches` as the stored examples go:
     a launch's command was masked when it was kept, with the fingerprint of its command as read."""
     from voyager.analyzers.base import Analyzer
@@ -612,6 +612,7 @@ def _kept_launches(ed, launches):
                    channel="sysmon" if b.get("action") in ("1", "5") else "")
         lau, end = _launch_of(got, b.get("host") or ""), _end_of(got, b.get("host") or "")
         if lau:
+            cov.launched(lau[0])
             launches.append(f"{lau[0]}|{lau[1]}", [float(o["t"]), lau[2], lau[3], b.get("source") or "",
                                                    bytes(o["ref"]).hex(), lau[4],
                                                    b.get("command_fp") or (f"m:{lau[3]}" if lau[3] else ""),
@@ -681,7 +682,7 @@ def _link_launches(launches, pending, rows, cov=None):
             last_end = end_times[j - 1] if j else None
             if lt is None or (last_end is not None and last_end >= lt):
                 why = span.gap(last_end if last_end is not None else float("-inf"), t, last_end is not None)
-                cov.unresolved(origin[0] if origin else None, t)
+                cov.unresolved(origin[0] if origin else None, t, host=host, times=times, reason=why)
                 unmatched(row, host, pid, t, why, starts[lt].values() if lt is not None else ())
                 if why == REBUILD:
                     row["launch_history_gap"] = True
@@ -714,7 +715,7 @@ def _link_launches(launches, pending, rows, cov=None):
                     how = f"{how}; not confirmed: {why}"
                 _add_command(row, cmd, src, lt, ref, how, host, ident=(key, lt, lsess, fp), pid=pid, event_t=t)
                 continue
-            cov.unresolved(origin[0] if origin else None, t)
+            cov.unresolved(origin[0] if origin else None, t, host=host, times=times, reason=reason)
             unmatched(row, host, pid, t, reason, bucket.values())
             _gap(row, reason)
 
@@ -818,6 +819,7 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
                 got = _windows(raw_s)
                 lau, end = _launch_of(got, machine), _end_of(got, machine)
                 if lau:
+                    launch_cov.launched(lau[0])
                     launches.append(f"{lau[0]}|{lau[1]}", [t_num, lau[2], evidence.mask(lau[3]) if lau[3] else "",
                                                            src, ref, lau[4],
                                                            (rtag + _fingerprint(rkey, lau[3])) if lau[3] else "",
@@ -965,8 +967,9 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
                     _add_command(x, evidence.mask(cmd), src, t, ref, "same event", h,
                                  ident=("event", h, pid, _caller_session(got), _fingerprint(rkey, cmd)), pid=pid, event_t=t)
                 elif not pid or not h or t is None:
-                    launch_cov.unresolved(run, t)
-                    _gap(x, "no process id" if not pid else "no host or time on the record")
+                    reason = "no process id" if not pid else "no host or time on the record"
+                    launch_cov.unresolved(run, t, reason=reason)
+                    _gap(x, reason)
                 else:
                     pending.append(f"{h}|{pid}", [t, _caller_session(got), x["_id"], str(got.get("process") or ""), run])
                 if machine:
@@ -1039,7 +1042,7 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
             read_errors.append("command fingerprint key read failed")
         if ed is not None and raw_events is None:
             try:
-                _kept_launches(ed, launches)
+                _kept_launches(ed, launches, launch_cov)
             except sqlite3.Error as exc:
                 kept_failed = True
                 read_errors.append(f"kept actions read failed ({type(exc).__name__})")
@@ -1047,6 +1050,8 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
             launch_cov.default.broken = True
             for span in launch_cov.runs.values():
                 span.broken = True
+        if kept_failed or read_errors or skipped or failed:
+            launch_cov.launch_hosts = None
         _link_launches(launches, pending, target_rows_by_id, launch_cov)
         stats["removed_window"] = launch_cov.inside
         stats["unknown_window"] = launch_cov.unknown
@@ -1212,7 +1217,7 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
             "risk": decode_enc_type(code)[1], "tgt": counts["tgt"], "tgs": counts["tgs"],
             "total": counts["tgt"] + counts["tgs"]} for code, counts in encryption.items()),
             key=lambda x: -x["total"]),
-        "account_uses": list(account_uses),
+        "command_buckets": dict(launch_cov.buckets), "account_uses": list(account_uses),
         "spn_targets": spn_rows, "explicit_targets": target_rows, "kerb_failures": failure_rows,
         "auth_packages": sorted(({"package": package, "ok": c["ok"], "fail": c["fail"],
             "total": c["ok"] + c["fail"], "pct": round(100 * (c["ok"] + c["fail"]) /

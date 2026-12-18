@@ -787,6 +787,15 @@ class LaunchProjectionTest(unittest.TestCase):
         self.assertEqual(r["command_gaps"], [{"reason": NO_MATCH, "host": ExplicitTargetCommandTest.HOST,
                                               "t0": t0 + 30, "t1": t0 + 30, "count": 1}])
 
+    def test_indexed_launch_absence_and_pre_window_rejection_are_not_inferred_from_rhythm(self):
+        E = ExplicitTargetCommandTest
+        ed, _ = self.pull([E.explicit(30), E.explicit(40)])
+        self.assertEqual(analyze_kerberos(ed)["command_buckets"], {"no-host-launch": 2})
+        ed, _ = self.pull([E.launch(10, "example.exe", lid="0x14"), E.explicit(30)], windows=((20, 50),))
+        ka = analyze_kerberos(ed)
+        self.assertEqual(ka["command_buckets"], {"pre-window": 1})
+        self.assertFalse(ka["explicit_targets"][0]["commands"])
+
     def test_a_pull_made_before_launches_were_kept_needs_a_rebuild(self):
         ed, _ = self.pull([ExplicitTargetCommandTest.launch(10, "runas /user:bob cmd.exe"),
                            ExplicitTargetCommandTest.explicit(30)])
@@ -823,7 +832,8 @@ class LaunchProjectionTest(unittest.TestCase):
                 with mock.patch.object(sqlite3, "connect", side_effect=AssertionError("status opened the store")):
                     status = reports.report_status(inv.name)
                 self.assertTrue(status["current"])
-                self.assertEqual(status["command_history_gap"], old)
+                self.assertTrue(status["command_history_gap"])
+                self.assertEqual(status["command_reason"], "history-gap" if old else "no-match")
 
     def test_an_event_no_pulled_window_holds_needs_no_rebuild(self):
         """Pulling the same searches again cannot give a launch for a time no pull covered."""

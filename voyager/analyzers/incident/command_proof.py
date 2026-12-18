@@ -8,6 +8,7 @@ from functools import lru_cache
 
 from voyager import published
 
+from . import command_reasons as reasons
 from .workspace import store
 
 
@@ -32,7 +33,7 @@ def _counts(ka, classify=None):
         if classify:
             for gap in row['command_gaps']:
                 state = classify(gap)
-                if state is None:
+                if state is None or state == 'mixed':
                     unknown += gap['count']
                 elif state:
                     inside += gap['count']
@@ -45,10 +46,15 @@ def _counts(ka, classify=None):
 
 def header(ka):
     try:
-        counts = ','.join(map(str, _counts(ka)))
+        totals = _counts(ka)
+        values = reasons.breakdown(ka)
+        reasons.describe(values, totals[2])
+        counts = ','.join(map(str, totals))
+        detail = ','.join(map(str, values))
     except (KeyError, TypeError, ValueError):
-        counts = 'unknown'
-    return f'<meta name="voyager-command-proof" content="{counts}">'
+        return '<meta name="voyager-command-proof" content="unknown">'
+    return (f'<meta name="voyager-command-proof" content="{counts}">\n'
+            f'<meta name="voyager-command-proof-detail" content="{detail}">')
 
 
 def _legacy_model(con):
@@ -135,6 +141,8 @@ def _classifier(con, rev):
         a, b = gap.get('t0'), gap.get('t1')
         if type(a) not in (int, float) or type(b) not in (int, float) or b < a:
             return None
+        if all(span._covered(a, b) for span in spans):
+            return 'mixed'
         for index, span in enumerate(spans):
             other = spans[1 - index]
             j = bisect.bisect_right(other.span_starts, b) - 1
@@ -157,7 +165,9 @@ def _legacy(ed, generation, rev):
             ka = _legacy_model(con)
         except ValueError:
             return None
-        return _counts(ka, _classifier(con, rev))
+        classify = _classifier(con, rev)
+        counts = _counts(ka, classify)
+        return counts, reasons.describe(reasons.breakdown(ka, classify), counts[2])
 
 
 def status_line(ed):
@@ -174,14 +184,13 @@ def status_line(ed):
         notice = 'incomplete' if b'<meta name="voyager-command-history" content="incomplete">' in head else 'none'
         stamp = re.search(rb'<meta name="voyager-evidence" content="(\d{1,19})">', head)
         rev = _n(int(stamp[1])) if stamp else 0
-        proof = re.search(rb'<meta name="voyager-command-proof" content="([0-9,]{9,99})">', head)
-        counts = None
-        if proof:
-            counts = tuple(_n(int(x)) for x in proof[1].split(b','))
-        elif b'voyager-command-proof' not in head:
+        counts, detail = reasons.read_header(head)
+        if not detail and (counts or b'voyager-command-proof' not in head):
             gen = store.report_generation(ed)
             if gen and store.workbook_current(ed, (folder / 'incident_events.xlsx').stat(), timeout=0.1):
-                counts = _legacy(ed, gen, rev)
+                saved = _legacy(ed, gen, rev)
+                if saved and (not counts or counts[:3] == saved[0][:3]):
+                    counts, detail = counts or saved[0], saved[1]
         if published.current(ed) != folder or store._file_id((folder / 'incident_report.html').stat()) != identity:
             return '- Commands: unknown'
         prefix = f'- Commands: report_rev {rev}; '
@@ -190,6 +199,10 @@ def status_line(ed):
         targets, linked, missing, inside, unknown = counts
         if inside + unknown > missing:
             raise ValueError
+        if missing:
+            notice = 'incomplete; dominant ' + (detail[0] if detail else 'unknown')
+            if detail:
+                notice += f'\n- Command gaps: report_rev {rev}; {detail[1]}'
         return (prefix + f'targets {targets}; linked {linked}; unresolved {missing}; removed-window {inside}; '
                 f'unknown {unknown}; notice {notice}')
     except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, AttributeError, RecursionError, zlib.error):

@@ -94,17 +94,38 @@ class _Coverage:
         self.runs = runs or {}
         self.removed = set()
         self.inside = self.unknown = 0
+        self.launch_hosts = set()
+        self.buckets = defaultdict(int)
         self.default = _Span(store=store, broken=broken or len(self.runs) > 1)
         if len(self.runs) == 1:
             self.default = next(iter(self.runs.values()))
 
-    def unresolved(self, run, t):
+    def launched(self, host):
+        # Bounded negative evidence. On overflow never assert that a host had no indexed launch.
+        if self.launch_hosts is not None:
+            self.launch_hosts.add(host)
+            if len(self.launch_hosts) > 50000:
+                self.launch_hosts = None
+
+    def unresolved(self, run, t, *, host=None, times=(), reason=None):
         # Count once per event, before candidate expansion and before its pull identity is discarded.
         span = self.runs.get(run)
         if not span or t is None or not span._covered(t, t):
             self.unknown += 1
         elif run in self.removed:
             self.inside += 1
+        bucket = 'other'
+        if reason == 'no process id':
+            bucket = 'no-pid'
+        elif t is None:
+            bucket = 'time-lost'
+        elif host and self.launch_hosts is not None and host not in self.launch_hosts and not times:
+            bucket = 'no-host-launch'
+        elif times and span and span.starts and times[-1] < span.starts[0] and span._covered(t, t):
+            bucket = 'pre-window'
+        elif times and reason != 'launch without a command line':
+            bucket = 'rejected'
+        self.buckets[bucket] += 1
 
     def for_run(self, run):
         if not run:

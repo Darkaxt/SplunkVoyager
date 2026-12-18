@@ -141,6 +141,7 @@ def _investigation_results(slug, d, inv, jobs):
                        "extend": _entities.extend_info(ed, case),
                        "suggested": [dict(x) for x in suggested],
                        "command_gap_groups": _summaries.command_gap_groups(d, sig),
+                       "command_reason": _summaries.command_gap_groups(d, sig, reason=True),
                        "analyzers": [{k: v for k, v in a.items() if k != "outputs"} for a in _entities._analyzer_list(ed)]}
     return inv
 

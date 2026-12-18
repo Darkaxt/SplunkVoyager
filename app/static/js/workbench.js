@@ -421,7 +421,8 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       box.classList.toggle('warn', gap);
       if (gap) {
         const affected = groups ? ` for ${groups.toLocaleString()} destination group${groups === 1 ? '' : 's'}` : '';
-        parts.push(`Kerberos commands: incomplete process launch history${affected}. Earlier searches did not keep all launch evidence. A local report refresh cannot recover it.`);
+        const reason = groups == null ? rs.command_reason : last?.entities?.command_reason;
+        parts.push(`Kerberos commands: incomplete process launch history${affected}. Most common reason: ${(reason || 'history-gap').replaceAll('-', ' ')}.`);
         const tl = window.Voyager?.topup?.line(rs.topup || []);   // the top-up's own state (topup.js)
         if (tl) parts.push(tl);
       } else if (groups == null && rs.report_version === 95 && !reportInfo.rebuilding) {

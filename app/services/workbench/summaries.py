@@ -340,16 +340,20 @@ def command_history(snap):
             if how.endswith("; not confirmed: " + old_link):
                 command["how"] = how.removesuffix(old_link) + "incomplete launch history between the two events"
                 row["launch_history_gap"] = True
-        if row.get("launch_history_gap"):
+        if row.get("launch_history_gap") or row.get("command_gaps"):
             count += 1
+    ka = snap.get("kerberos_analysis")
+    if ka:
+        from voyager.analyzers.incident.command_reasons import dominant
+        ka["command_reason"] = dominant(ka.get("explicit_targets") or ())
     return count
 
 
-def command_gap_groups(d, sig):
+def command_gap_groups(d, sig, *, reason=False):
     """Reuse the background snapshot read, never reopen the store or reuse a previous publication's count."""
     with _DB_CACHE_LOCK:
         hit = _suggested_cache.get(str(d))
-        return hit[2] if hit and hit[0] == sig else None
+        return hit[3 if reason else 2] if hit and hit[0] == sig else None
 
 
 def suggested_entities(d, bl=None):
@@ -549,7 +553,8 @@ def suggested_entities(d, bl=None):
         with _DB_CACHE_LOCK:
             if len(_suggested_cache) > 128:
                 _suggested_cache.clear()
-            _suggested_cache[ck] = (sig, [dict(item) for item in result], groups)
+            reason = (ws.get("kerberos_analysis") or {}).get("command_reason") if groups else None
+            _suggested_cache[ck] = (sig, [dict(item) for item in result], groups, reason)
     return result
 
 

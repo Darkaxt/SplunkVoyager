@@ -158,9 +158,10 @@ def report_status(slug):
     has_input = _entities._has_report_input(d)
     from voyager.analyzers.incident.workspace.store import report_file_info
     try:
-        stamp, history_gap = report_file_info(d / "entities") if has_input else ([None, False, None], False)
+        stamp, history_gap, reason = (report_file_info(d / "entities", with_reason=True) if has_input else
+                                      ([None, False, None], False, None))
     except OSError:
-        stamp, history_gap = [None, False, None], False
+        stamp, history_gap, reason = [None, False, None], False, None
     current = has_input and _report_current(d, evaluate=False, stamp=stamp)
     rev = _rev(d) if has_input else 0
     active = False
@@ -196,6 +197,7 @@ def report_status(slug):
         "refresh_state": state,
         "report_version": stamp[0] if stamp[1] else None,
         "command_history_gap": history_gap,
+        "command_reason": reason,
         "has_input": has_input,
         "current": current,
         "active": active,

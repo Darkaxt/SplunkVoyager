@@ -362,7 +362,7 @@ def report_file_stamp(ed):
     return report_file_info(ed)[0]
 
 
-def report_file_info(ed):
+def report_file_info(ed, *, with_reason=False):
     """The stamp and command-history flag from the same published file, never the live mapper store."""
     try:
         from voyager import published
@@ -373,9 +373,17 @@ def report_file_info(ed):
             fh.seek(max(0, st.st_size - 512))
             complete = bool(match) and st.st_size >= 500 and fh.read(512).lower().rstrip().endswith(b"</html>")
             gap = complete and b'<meta name="voyager-command-history" content="incomplete">' in head
-            return [int(match[1]) if match else None, complete, _file_id(st)], gap
+            stamp = [int(match[1]) if match else None, complete, _file_id(st)]
+            if with_reason:
+                from ..command_reasons import read_header
+                try:
+                    counts, detail = read_header(head) if complete else (None, None)
+                except ValueError:
+                    counts = detail = None
+                return stamp, gap or bool(counts and counts[2]), detail[0] if detail else None
+            return stamp, gap
     except FileNotFoundError:
-        return [None, False, None], False
+        return ([None, False, None], False, None) if with_reason else ([None, False, None], False)
 
 
 def report_generation(ed):

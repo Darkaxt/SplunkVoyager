@@ -1025,7 +1025,7 @@ def test_case_counts_saved_command_gaps_without_a_new_report_header(tmp_path):
     path.write_text(json.dumps({"kerberos_analysis": {"explicit_targets": rows}}), encoding="utf-8")
     with mock.patch.object(wb.core, "INV_ROOT", tmp_path):
         wb.suggested_entities(d)
-        assert wb.get_investigation(d.name)["entities"]["command_gap_groups"] == 2
+        assert wb.get_investigation(d.name)["entities"]["command_gap_groups"] == 3
         path.write_text("{}", encoding="utf-8")
         wb.suggested_entities(d)
         assert not wb.get_investigation(d.name)["entities"]["command_gap_groups"]
