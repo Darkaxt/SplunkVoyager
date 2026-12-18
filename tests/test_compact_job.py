@@ -113,6 +113,32 @@ class CompactJobTests(unittest.TestCase):
     def test_stop_during_uncommitted_pruning_rolls_back(self):
         self._stop_in_round(True)
 
+    def test_stop_during_the_report_check_after_a_round_undoes_that_round(self):
+        # the check after a committed round rebuilds the whole report (hours on a large case): a Stop must end it at
+        # its next window or stage boundary, and the round it could not prove is undone, never left half-checked
+        jid = wb._new_job(self.inv, "compact", "Compact", [], meta={"by": "automatic", "compact": True})
+        jd = self.inv / "jobs" / jid
+        jobrun.modify(jd / "job.json", lambda j: j.update(status="running", pid=123))
+        calls = []
+
+        def proof(ed, errors=None, memo=None, *, phase="", check=None):
+            calls.append(phase)
+            if phase.startswith("report check after round"):
+                wb.stop_job(self.inv.name, jid, d=self.inv)
+                if check:                        # the report's next window or stage boundary
+                    check(force=True)
+            return ("stable", [])
+
+        with mock.patch.dict(os.environ, VOYAGER_STAGE_FILE=str(jd / "stage.json")), \
+                mock.patch.object(sc.parity, "_report_parity_digest", side_effect=proof):
+            self.assertEqual(sc.main(["compact", str(self.inv), "--automatic"]), 0)
+        result = jobrun.read(jd / "outcome.json")
+        self.assertEqual(calls[:2], ["report check before pruning", "report check after round 1"])
+        self.assertEqual((result["status"], result["rounds"], _kind_ex_rows(self.inv)), ("stopped", 0, 40))
+        self.assertIn("stopped by you", result["reason"])
+        self.assertFalse((self.inv / "entities" / sc.UNDO_NAME).exists())
+        self.assertFalse(sc.recovery._recovery_status(self.inv / "entities")[0])
+
     def test_stop_during_queue_revokes_launch_and_stale_idle_candidate(self):
         jid = wb._new_job(self.inv, "compact", "Compact", [], meta={"by": "automatic", "compact": True})
         wb.stop_job(self.inv.name, jid, d=self.inv)

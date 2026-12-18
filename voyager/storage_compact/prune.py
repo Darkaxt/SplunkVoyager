@@ -508,14 +508,31 @@ def _prune_rounds(con: sqlite3.Connection, ed: Path, db_id: str, undo_path: Path
         errs = []
         phase = f"report check after round {rnd}"
         progress.stage(phase, done=rnd)
-        parity_after = parity._report_parity_digest(ed, errs, memo=memo, phase=phase)
-        if parity_after is not None and parity_after == parity_before \
-                and int(con.execute("PRAGMA data_version").fetchone()[0]) != seen_dv:
-            # another connection committed since this round's lock: what was reused may be out of date, so the
-            # round is proven again from a fresh read (the next round plans again anyway)
-            memo = {}
-            errs = []
-            parity_after = parity._report_parity_digest(ed, errs, phase=phase)
+        try:
+            # a Stop ends the check at its next window or stage boundary (it rebuilds the whole report)
+            parity_after = parity._report_parity_digest(ed, errs, memo=memo, phase=phase, check=check)
+            if parity_after is not None and parity_after == parity_before \
+                    and int(con.execute("PRAGMA data_version").fetchone()[0]) != seen_dv:
+                # another connection committed since this round's lock: what was reused may be out of date, so the
+                # round is proven again from a fresh read (the next round plans again anyway)
+                memo = {}
+                errs = []
+                parity_after = parity._report_parity_digest(ed, errs, phase=phase, check=check)
+        except locking.StopRequested:
+            # the round was never proven: it is undone before the stop is reported, as a mismatch would be; if
+            # that fails the closed undo stays and the next compaction recovers it first
+            try:
+                recovery._apply_undo(con, undo_path)
+            except (recovery._UndoConflict, sqlite3.Error, OSError) as e:
+                r["reason"] = f"stopped before the round was proven; undoing it failed ({type(e).__name__})"
+                log(f"mapper.db pruning: {r['reason']}; the undo file was kept")
+            else:
+                recovery._remove_undo(ed)
+                rnd -= 1
+                r["rounds"] = rnd
+                r["kind_ex_dropped"] -= kd
+                r["auth_raw_stripped"] -= ad
+            raise
         measure()
         if parity_after is None or parity_after != parity_before:
             why = ("report/credentials parity mismatch" if parity_after is not None
