@@ -107,6 +107,26 @@ def test_repeated_role_and_host_form_are_not_a_join():
     assert command_proof.reasons.read_header(head)[1][0] == 'pid-conflict'
 
 
+def test_repeat_provenance_counts_events_not_numeric_spellings_or_aliases():
+    prefix = 'EventCode=4648 Computer=ws.example TargetServerName=app.example '
+    xml = ('<Event><System><EventID>4648</EventID><Computer>ws.example</Computer></System>'
+           '<EventData><Data Name="TargetServerName">app.example</Data>'
+           '<Data Name="ProcessId">500</Data><Data Name="ProcessId">501</Data></EventData></Event>')
+    events = [prefix + 'ProcessId=0x1F4 ProcessId=500 ProcessId=0x1f4',
+              prefix + 'ProcessId=500 ProcessId=501 ProcessId=502\nProcess Information:\n\tProcess ID: 0x1f4',
+              prefix + 'winlog.event_data.ProcessId=501 ProcessId=500', xml]
+    result = kb.analyze_kerberos(raw_events=[('corp', t, '', raw, '') for t, raw in enumerate(events, 1)])
+    head = command_proof.header(result).encode()
+    line = command_binding.line(head, 4, 4, 0)
+    assert 'pid-repeat 3;' in line
+    for pair in ('kv-kv', 'kv-canonical', 'xml-xml', 'kv-message'):
+        assert f'pid-{pair} 1' in line
+    assert 'ws.example' not in line and '501' not in line
+    old = command_binding.WORDS + command_binding.SOURCES + command_binding.JOIN
+    legacy = '<meta name="voyager-binding-v3" content="' + ','.join('0' for _ in old) + '">'
+    assert set(command_binding.read(legacy.encode(), 0, 0)) == set(old)
+
+
 def test_disjoint_launch_hosts_are_reported_without_claiming_unselected_sources():
     from app.services.workbench import summaries
     E = fixtures.ExplicitTargetCommandTest
@@ -129,7 +149,8 @@ def test_no_launch_notice_survives_actual_publication(tmp_path, monkeypatch):
     with closing(sqlite3.connect(ed / 'mapper.db')) as con, con:
         con.execute("UPDATE an_win SET ver=2 WHERE analyzer='actions'")
     incident.ANALYZER.analyze(iter(()), ed, {'entities_dir': str(ed)})
-    assert 'notice no-launch-records' in bridge() and not sp.created
+    line = bridge()
+    assert 'notice no-launch-records' in line and 'pid-xml-canonical 0' in line and not sp.created
     snap = {'kerberos_analysis': kb.analyze_kerberos(ed)}
     assert 'No process launch records for these hosts in the case.' in _sec_kerberos_auth(snap, str)[0]
 

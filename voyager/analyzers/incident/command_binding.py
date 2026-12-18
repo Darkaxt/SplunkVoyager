@@ -42,6 +42,32 @@ def first_record(seen, machine, text, t, item, sample, prior):
     return seen.add_bytes(digest(t))
 
 
+_MESSAGE = re.compile(r'(?im)^Process Information:[ \t]*\r?\n(?:\t[^\n]*\n)*?\t+Process ID:[ \t]*(\w+)[ \t]*\r?$')
+_ORIGINS = ('xml', 'kv', 'message', 'canonical')
+PAIRS = tuple(f'pid-{a}-{b}' for i, a in enumerate(_ORIGINS) for b in _ORIGINS[i:])
+
+
+def _repeat_pairs(raw, roles, leaf, extra, xml, counts):
+    """One count per disagreeing source pair per event, never one per spelling or occurrence.
+    Only diagnose IDs already involved in a repeated role; a message cannot introduce a new candidate."""
+    found = set()
+    for role, ids in roles.items():
+        if len(ids) < 2:
+            continue
+        # When the family merely projects a parsed value it is not a second origin.
+        canonical = {extra} if role == leaf and extra else set()
+        sources = {'xml' if xml else 'kv': ids - canonical, 'canonical': canonical}
+        if role == 'processid':
+            sources['message'] = ids.intersection(_norm_pid(m[1]) for m in _MESSAGE.finditer(raw))
+        for i, a in enumerate(_ORIGINS):
+            if not sources.get(a):
+                continue
+            for b in _ORIGINS[i:]:
+                if sources.get(b) and len(sources[a] | sources[b]) > 1:
+                    found.add(f'pid-{a}-{b}')
+    counts.update(found)
+
+
 def caller(raw, counts):
     """Use the family's decoded field and provenance. A target or system execution ID is not a caller."""
     from voyager import families
@@ -72,8 +98,11 @@ def caller(raw, counts):
             rendered.add(pid)
             if pid:
                 roles[name].add(pid)
+    extra = canonical if canonical and canonical not in roles[leaf] else ''
     if canonical:
         roles[leaf].add(canonical)
+    if any(len(group) > 1 for group in roles.values()):
+        _repeat_pairs(raw, roles, leaf, extra, xml, counts)
     subject = roles['subjectprocessid'] | roles['callerprocessid']
     ids = subject or roles['processid'] or roles['clientprocessid']
     source = 'pid-xml' if xml else 'pid-flat'
@@ -88,7 +117,7 @@ def caller(raw, counts):
     elif canonical and rendered != {canonical}:
         counts['pid-restored'] += 1
     if not ids:
-        match = re.search(r'(?im)^Process Information:[ \t]*\r?\n(?:\t[^\n]*\n)*?\t+Process ID:[ \t]*(\w+)[ \t]*\r?$', raw)
+        match = _MESSAGE.search(raw)
         if match and (pid := _norm_pid(match[1])):
             ids.add(pid)
             source = 'pid-classic'
@@ -100,7 +129,7 @@ def caller(raw, counts):
 
 class Probe:
     def __init__(self):
-        self.counts = Counter(dict.fromkeys(WORDS + SOURCES + JOIN, 0))
+        self.counts = Counter(dict.fromkeys(WORDS + SOURCES + JOIN + PAIRS, 0))
         self.forms = set()
         self.undated = {}
         self.failure = None
@@ -215,19 +244,21 @@ def header(ka):
     probe = ka.get('command_binding')
     if not probe:
         return ''
-    values = [probe.get(k, 0) for k in WORDS + SOURCES + JOIN]
+    values = [probe.get(k, 0) for k in WORDS + SOURCES + JOIN + PAIRS]
     if not all(type(n) is int and 0 <= n < 2**63 for n in values):
         return ''
-    return '\n<meta name="voyager-binding-v3" content="' + ','.join(map(str, values)) + '">'
+    return '\n<meta name="voyager-binding-v4" content="' + ','.join(map(str, values)) + '">'
 
 
 def read(head, missing, linked):
-    match = re.search(rb'<meta name="voyager-binding-v[123]" content="([0-9,]{1,1200})">', head)
+    match = re.search(rb'<meta name="voyager-binding-v[1234]" content="([0-9,]{1,1400})">', head)
     if not match or b',,' in match[1] or match[1].strip(b',') != match[1]:
         return ''
     numbers = [int(x) for x in match[1].split(b',')]
     words = WORDS + SOURCES + JOIN if b'voyager-binding-v3' in match[0] else (
         WORDS + SOURCES if b'voyager-binding-v2' in match[0] else WORDS)
+    if b'voyager-binding-v4' in match[0]:
+        words = WORDS + SOURCES + JOIN + PAIRS
     if len(numbers) != len(words) or any(v >= 2**63 for v in numbers):
         return ''
     values = numbers[:len(WORDS)]
