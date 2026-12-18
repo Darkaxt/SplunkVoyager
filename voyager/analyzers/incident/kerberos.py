@@ -681,6 +681,7 @@ def _link_launches(launches, pending, rows, cov=None):
             last_end = end_times[j - 1] if j else None
             if lt is None or (last_end is not None and last_end >= lt):
                 why = span.gap(last_end if last_end is not None else float("-inf"), t, last_end is not None)
+                cov.unresolved(origin[0] if origin else None, t)
                 unmatched(row, host, pid, t, why, starts[lt].values() if lt is not None else ())
                 if why == REBUILD:
                     row["launch_history_gap"] = True
@@ -713,6 +714,7 @@ def _link_launches(launches, pending, rows, cov=None):
                     how = f"{how}; not confirmed: {why}"
                 _add_command(row, cmd, src, lt, ref, how, host, ident=(key, lt, lsess, fp), pid=pid, event_t=t)
                 continue
+            cov.unresolved(origin[0] if origin else None, t)
             unmatched(row, host, pid, t, reason, bucket.values())
             _gap(row, reason)
 
@@ -753,6 +755,7 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
     read_errors = []
     eligible = scanned = skipped = failed = 0
     stream = raw_events if raw_events is not None else _iter_sources(ed, out_eps, errors=read_errors)
+    launch_cov = _launch_coverage(ed if raw_events is None else None)
     ckey = _command_key(ed if raw_events is None else None)
     rkey, rtag = (ckey, "") if ckey is not None else (os.urandom(32), _UNKEYED)
     with (coverage.DiskBackedDedup() as seen, coverage.DiskBackedEventSpool() as spool,
@@ -962,6 +965,7 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
                     _add_command(x, evidence.mask(cmd), src, t, ref, "same event", h,
                                  ident=("event", h, pid, _caller_session(got), _fingerprint(rkey, cmd)), pid=pid, event_t=t)
                 elif not pid or not h or t is None:
+                    launch_cov.unresolved(run, t)
                     _gap(x, "no process id" if not pid else "no host or time on the record")
                 else:
                     pending.append(f"{h}|{pid}", [t, _caller_session(got), x["_id"], str(got.get("process") or ""), run])
@@ -1039,8 +1043,13 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
             except sqlite3.Error as exc:
                 kept_failed = True
                 read_errors.append(f"kept actions read failed ({type(exc).__name__})")
-        _link_launches(launches, pending, target_rows_by_id,
-                       _launch_coverage(ed if raw_events is None else None, kept_failed))
+        if kept_failed:
+            launch_cov.default.broken = True
+            for span in launch_cov.runs.values():
+                span.broken = True
+        _link_launches(launches, pending, target_rows_by_id, launch_cov)
+        stats["removed_window"] = launch_cov.inside
+        stats["unknown_window"] = launch_cov.unknown
 
         findings = []
 

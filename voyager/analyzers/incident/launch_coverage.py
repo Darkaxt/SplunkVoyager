@@ -92,9 +92,19 @@ class _Coverage:
     """Use the event's own pull, not the union of every search covering the same clock time."""
     def __init__(self, *, store=False, broken=False, runs=None):
         self.runs = runs or {}
+        self.removed = set()
+        self.inside = self.unknown = 0
         self.default = _Span(store=store, broken=broken or len(self.runs) > 1)
         if len(self.runs) == 1:
             self.default = next(iter(self.runs.values()))
+
+    def unresolved(self, run, t):
+        # Count once per event, before candidate expansion and before its pull identity is discarded.
+        span = self.runs.get(run)
+        if not span or t is None or not span._covered(t, t):
+            self.unknown += 1
+        elif run in self.removed:
+            self.inside += 1
 
     def for_run(self, run):
         if not run:
@@ -141,7 +151,7 @@ def _launch_coverage(ed, read_failed=False):
         incomplete = [] if legacy else _rows(con, "SELECT DISTINCT run, view FROM an_cov WHERE analyzer = 'actions' AND view "
                                                   "IN ('failed', 'error', 'oversized') AND n > 0")
         # a pull a top-up could not update (#149, R4): incomplete by run, whatever its window stamps say
-        gaps = [] if ("an_gap",) not in tables else _rows(con, "SELECT run FROM an_gap WHERE analyzer = 'actions'")
+        gaps = [] if ("an_gap",) not in tables else _rows(con, "SELECT run, reason FROM an_gap WHERE analyzer = 'actions'")
     except sqlite3.Error:
         windows = None
     finally:
@@ -153,15 +163,18 @@ def _launch_coverage(ed, read_failed=False):
     issues = defaultdict(set)
     for run, view in incomplete:
         issues[run].add({"failed": READ, "error": PARSE, "oversized": LARGE}[view])
-    for (run,) in gaps:
+    for run, _ in gaps:
         issues[run].add(REPLAY)
     by_run = defaultdict(list)
     for a, b, run, measured in windows:
         bad = bool(issues.get(run))
         by_run[run].append((float(a), float(b), bad, not bad and not measured))
-    return _Coverage(store=True, broken=read_failed, runs={
+    from voyager.topup_legacy import REMOVED
+    result = _Coverage(store=True, broken=read_failed, runs={
         run: _Span(spans, store=True, broken=read_failed, reason="; ".join(sorted(issues[run])))
         for run, spans in by_run.items()})
+    result.removed = {run for run, reason in gaps if reason == REMOVED}
+    return result
 
 
 def unmatched(row, host, pid, t, reason, candidates=()):

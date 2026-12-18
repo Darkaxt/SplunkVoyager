@@ -323,6 +323,9 @@ class StatusBridge:
                 end = last[0].isoformat().replace("+00:00", "Z")
                 lines.append(f"- Last job: {last[2]}; end {end}")
             lines.extend(_topup_lines(case))
+            from voyager.analyzers.incident.command_proof import status_line
+            if proof := status_line(case / "entities"):
+                lines.append(proof)
             if total := sum(undated.values()):
                 lines.append(f"- Ended at unknown time: {total} (interrupted {undated['interrupted']}, "
                              f"stopped {undated['stopped']})")
