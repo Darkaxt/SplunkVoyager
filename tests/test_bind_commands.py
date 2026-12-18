@@ -37,6 +37,32 @@ def test_caller_pid_and_event_time(form):
         assert cause + ' 1' in command_binding.line(head, 3, 0, 1)
 
 
+@pytest.mark.parametrize('field', ['[ProcessId=6700]', 'Extra=\nProcessId=6700', 'ProcessId=6700 ClientProcessId=-',
+                                   '<Data Name="ProcessId" Type="UInt32">6700</Data>',
+                                   '<Data Name="ProcessId">"6700"</Data>', '<Data Name="ProcessId">67&#48;0</Data>'])
+def test_family_caller_survives_rendering(field):
+    E = fixtures.ExplicitTargetCommandTest
+    src, t, host, text, ep = E.explicit(30)
+    if field.startswith('<'):
+        text = (f'<Event><System><EventID>4648</EventID><Computer>{host}</Computer><Execution ProcessID="99"/>'
+                f'</System><EventData><Data Name="TargetServerName">app.example</Data>{field}</EventData></Event>')
+    else:
+        text = text.replace('ProcessId="6700"', field)
+    result = kb.analyze_kerberos(raw_events=[E.launch(10, 'example.exe'), (src, t, host, text, ep)])
+    assert [c['command'] for c in result['explicit_targets'][0]['commands']] == ['example.exe']
+    counts = result['command_binding']
+    assert counts['pid-restored'] == 1 and counts['pid-xml' if field.startswith('<') else 'pid-flat'] == 1
+
+
+@pytest.mark.parametrize('field', ['ProcessId=6700 CallerProcessId=77', 'Execution.ProcessId=6700'])
+def test_conflicting_or_metadata_ids_are_not_callers(field):
+    E = fixtures.ExplicitTargetCommandTest
+    src, t, host, text, ep = E.explicit(30)
+    text = text.replace('ProcessId="6700"', field)
+    result = kb.analyze_kerberos(raw_events=[E.launch(10, 'example.exe'), (src, t, host, text, ep)])
+    assert not result['explicit_targets'][0]['commands']
+
+
 def test_naive_windows_auth_and_actions_agree_off_utc(monkeypatch):
     from datetime import datetime, timedelta, timezone
     from voyager import common
@@ -96,3 +122,5 @@ def test_legacy_replay_keeps_undated_distinct_from_verified_or_absent(tmp_path, 
         assert con.execute('SELECT count(*) FROM pull_window WHERE earliest IS NOT NULL').fetchone() == (0,)
     assert len(sp.created) == 1
     assert incident.REPORT_SCOPE[100] == {'launch_proof': True}
+    assert 'pid-flat 1' in body and 'kept-starts 1' in body and 'usable-starts 1' in body
+    assert 'with-command 1' in body and 'time-lost 0' in body

@@ -606,12 +606,16 @@ def _kept_launches(ed, launches, cov):
     from voyager.analyzers.base import Analyzer
     for o in Analyzer().observations(ed, "action", analyzer="actions"):
         b = o["body"]
+        if b.get("action") in ("1", "4688"):
+            cov.probe.counts['kept-starts'] += 1
         if o["t"] is None:
             continue
         got = dict(b.get("fields") or {}, event_id=b.get("action") or "",
                    channel="sysmon" if b.get("action") in ("1", "5") else "")
         lau, end = _launch_of(got, b.get("host") or ""), _end_of(got, b.get("host") or "")
         if lau:
+            cov.probe.counts['usable-starts'] += 1
+            cov.probe.counts['with-command'] += int(bool(lau[3]))
             cov.launched(*lau[:2])
             launches.append(f"{lau[0]}|{lau[1]}", [float(o["t"]), lau[2], lau[3], b.get("source") or "",
                                                    bytes(o["ref"]).hex(), lau[4],
@@ -727,7 +731,7 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
     from voyager.analyzers.incident import coverage, evidence
     from voyager.analyzers.incident.win_match import _norm_host, _norm_pid
     from voyager.common import to_epoch
-    from .command_binding import caller_pid, first_record
+    from .command_binding import caller, first_record
     stats = _empty_stats()
     target_rows_by_id = []
     encryption = defaultdict(lambda: Counter())
@@ -817,6 +821,7 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
                 lau, end = _launch_of(got, machine), _end_of(got, machine)
                 if lau:
                     if t_num is not None:
+                        launch_cov.probe.counts['example-starts'] += 1
                         launch_cov.launched(*lau[:2])
                     launches.append(f"{lau[0]}|{lau[1]}", [t_num, lau[2], evidence.mask(lau[3]) if lau[3] else "",
                                                            src, ref, lau[4],
@@ -958,9 +963,9 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
                     target_rows_by_id.append(x)
                 x["count"] += 1
                 # its command: on this record, else its process's launch (linked after the stream)
-                got = _windows(raw_s)
+                got, pid = caller(raw_s, launch_cov.probe.counts)
                 cmd = str(got.get("command_line") or "").strip()
-                pid, h = caller_pid(raw_s), _norm_host(got.get("computer") or machine)
+                h = _norm_host(got.get("computer") or machine)
                 if cmd:
                     _add_command(x, evidence.mask(cmd), src, t, ref, "same event", h,
                                  ident=("event", h, pid, _caller_session(got), _fingerprint(rkey, cmd)), pid=pid, event_t=t)

@@ -7,6 +7,8 @@ from collections import Counter
 from .win_match import _norm_pid
 
 LINKS = ('linked-field', 'linked-encoded-field', 'linked-time', 'linked-combined', 'changed-pid')
+SOURCES = ('pid-flat', 'pid-xml', 'pid-classic', 'pid-subject', 'pid-alias', 'pid-conflict', 'pid-excluded',
+           'pid-absent', 'pid-restored', 'kept-starts', 'usable-starts', 'with-command', 'example-starts')
 UNDATED = 'the original pull has no verified time bounds'
 WORDS = ('host-any', 'host-form', 'numeric-pid', 'later', 'within-minute', 'within-hour', 'within-day', 'over-day',
          'no-prior', 'already-ended', 'undated-current', 'undated-old', 'undated-gap', 'missing-run', 'unknown-run',
@@ -37,25 +39,56 @@ def first_record(seen, machine, text, t, item, sample, prior):
     return seen.add_bytes(digest(t))
 
 
-def caller_pid(raw):
-    """Use named caller fields, not a target PID, provider execution PID or a PID in command text."""
+def caller(raw, counts):
+    """Use the family's decoded field and provenance. A target or system execution ID is not a caller."""
+    from voyager import families
     from .kerberos import _KV, _XML
-    if re.search(r'<(?:Data\s|EventID\b)', raw, re.I):
+    fam, got, src, _, _ = families.read_view({'_raw': raw})
+    if not fam or fam.name != 'windows':
+        got, src = {}, {}
+    key = src.get('process_id', '').lower()
+    native = re.fullmatch(r'(?:event\.)?eventdata\.data\[(\w+)\]', key)
+    leaf = native[1] if native else key.removeprefix('winlog.event_data.').removeprefix('event_data.')
+    allowed = ('processid', 'subjectprocessid', 'callerprocessid', 'clientprocessid')
+    canonical = _norm_pid(got.get('process_id')) if leaf in allowed else ''
+    # The family selects one field. Keep the v100 subject/section support and reject competing numeric IDs.
+    xml = re.search(r'<(?:Data\s|EventID\b)', raw, re.I)
+    if xml:
         pairs = ((m[1], m[2]) for m in _XML.finditer(raw) if m[1])
     else:
-        pairs = ((m[1], next((v for v in m.group(2, 3, 4) if v is not None), '')) for m in _KV.finditer(raw))
-    pids = {_norm_pid(value) for name, value in pairs
-            if name.lower().replace('_', '').replace(' ', '') in ('processid', 'subjectprocessid', 'callerprocessid', 'clientprocessid')}
-    if not pids:
+        pairs = ((m[1], next((v for v in m.group(2, 3, 4) if v is not None), '')) for m in _KV.finditer(raw)
+                 if not m.start() or raw[m.start() - 1] not in '.@-')
+    ids, subject = set(), False
+    for name, value in pairs:
+        name = name.lower().replace('_', '').replace(' ', '')
+        if name in allowed:
+            ids.add(_norm_pid(value))
+            subject |= name == 'subjectprocessid'
+    restored = canonical and ids != {canonical}
+    if canonical:
+        ids.add(canonical)
+    ids.discard('')
+    source = 'pid-xml' if xml else 'pid-flat'
+    if not canonical and subject:
+        source = 'pid-subject'
+    elif canonical and leaf != 'processid':
+        source = 'pid-alias'
+    if not ids:
         match = re.search(r'(?im)^Process Information:[ \t]*\r?\n(?:\t[^\n]*\n)*?\t+Process ID:[ \t]*(\w+)[ \t]*\r?$', raw)
-        if match:
-            return _norm_pid(match[1])
-    return pids.pop() if len(pids) == 1 else ''
+        if match and (pid := _norm_pid(match[1])):
+            ids.add(pid)
+            source = 'pid-classic'
+    if len(ids) != 1:
+        source = 'pid-conflict' if ids else 'pid-excluded' if key else 'pid-absent'
+    elif restored:
+        counts['pid-restored'] += 1
+    counts[source] += 1
+    return got, ids.pop() if len(ids) == 1 else ''
 
 
 class Probe:
     def __init__(self):
-        self.counts = Counter(dict.fromkeys(WORDS, 0))
+        self.counts = Counter(dict.fromkeys(WORDS + SOURCES, 0))
         self.forms = set()
         self.undated = {}
         self.failure = None
@@ -147,17 +180,21 @@ def header(ka):
     probe = ka.get('command_binding')
     if not probe:
         return ''
-    values = [probe.get(k, 0) for k in WORDS]
+    values = [probe.get(k, 0) for k in WORDS + SOURCES]
     if not all(type(n) is int and 0 <= n < 2**63 for n in values):
         return ''
-    return '\n<meta name="voyager-binding-v1" content="' + ','.join(map(str, values)) + '">'
+    return '\n<meta name="voyager-binding-v2" content="' + ','.join(map(str, values)) + '">'
 
 
 def line(head, rev, missing, linked):
-    match = re.search(rb'<meta name="voyager-binding-v1" content="([0-9,]{1,1024})">', head)
+    match = re.search(rb'<meta name="voyager-binding-v[12]" content="([0-9,]{1,1024})">', head)
     if not match or b',,' in match[1] or match[1].strip(b',') != match[1]:
         return ''
-    values = [int(x) for x in match[1].split(b',')]
-    if len(values) != len(WORDS) or sum(values[-len(LINKS):]) > linked or max(values[:-len(LINKS)]) > missing:
+    numbers = [int(x) for x in match[1].split(b',')]
+    words = WORDS + SOURCES if b'voyager-binding-v2' in match[0] else WORDS
+    if len(numbers) != len(words) or any(v >= 2**63 for v in numbers):
         return ''
-    return f'\n- Command binding: report_rev {rev}; ' + '; '.join(f'{k} {n}' for k, n in zip(WORDS, values))
+    values = numbers[:len(WORDS)]
+    if sum(values[-len(LINKS):]) > linked or max(values[:-len(LINKS)]) > missing:
+        return ''
+    return f'\n- Command binding: report_rev {rev}; ' + '; '.join(f'{k} {n}' for k, n in zip(words, numbers))
