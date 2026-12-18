@@ -679,13 +679,9 @@ class Linux(Analyzer):
             return True
         if kind == "sshd" and f.get("src_ip") and src_ip is None:
             return "lacking"
-        body = {
-            "source_kind": kind, "host": host, "t": t_ev, "user": user, "action": act,
-            "src_ip": src_ip, "src_port": _int_id(f.get("src_port")), "audit_ses": None,
-            "outcome": "success" if act in ("accepted", "opened") else ("failure" if act == "failed" else act),
-            "idx": r["idx"], "st": r["st"], "rec": _record_key(r),
-        }
-        self.keep(con, run, r, "session_auth", body, {"principal": user.lower() if user else None})
+        # An sshd or logind logon is read (its coverage counts it) but not kept here: the auth store (auth_block,
+        # read with mapper_store.auth_events) already holds every such event compressed, and the findings read only
+        # audit sessions. One row per logon grew the store past its raw size on brute-force volumes.
         return True
 
     # ------------------------------------------------------------------ findings
