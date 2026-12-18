@@ -233,8 +233,9 @@ def _explicit(d, *, launch_proof=False, account_use=False):
 
 def _scenario_keys(d):
     """Whether the case's last report could tell its linked groups otherwise now that a searched password is a key
-    entity of the chain holding it and a group no key entity takes part in ranks after one it does: it has linked
-    groups and a password seed, or more than one linked group with one naming no key entity. Read from the saved
+    entity of the chain holding it (and a change of its events holds its credential rows) and a group no key
+    entity takes part in ranks after one it does: it has a password seed and linked groups or a change episode, or
+    more than one linked group with one naming no key entity. Read from the saved
     model (the workspace snapshot), never analysing again: True, False, or None when it cannot be read."""
     ed = Path(d) / "entities"
     if _mapper(d) is None:
@@ -245,13 +246,12 @@ def _scenario_keys(d):
         snap = store.read(ed, timeout=1.0)
         if snap is None:
             return None
-        groups = {}
+        groups, change = {}, False
         for e in snap.get("episodes") or ():
+            change |= e.get("kind") == "change"
             if e.get("group") is not None:
                 groups.setdefault(e["group"], []).append(bool(e.get("key_entities")))
-        if not groups:
-            return False
-        if cred_seeds.credential_values(ed):
+        if (groups or change) and cred_seeds.credential_values(ed):
             return True
         return len(groups) > 1 and not all(any(g) for g in groups.values())
     except Exception:           # unknown: refreshed locally, never more

@@ -234,11 +234,12 @@ class ScopedRegeneration(unittest.TestCase):
         self.version(99, {99: SCOPE[99]})
         self.assertEqual(self.background(), ["case-target"])
 
-    def published(self, d, *groups, credential=False):
+    def published(self, d, *groups, credential=False, change=False):
         """The saved model of the case's last report: linked groups of episodes, each a list of the key entities
-        named in it; credential: a password searched as a credential seed."""
+        named in it; credential: a password searched as a credential seed; change: a change episode in no group."""
         snap = {"episodes": [{"id": f"E{g}{i}", "key": f"k{g}{i}", "group": g, "key_entities": keys}
-                             for g, eps in enumerate(groups) for i, keys in enumerate(eps)]}
+                             for g, eps in enumerate(groups) for i, keys in enumerate(eps)]
+                + ([{"id": "C1", "key": "c1", "group": None, "kind": "change", "key_entities": []}] if change else [])}
         self.sql(d, "CREATE TABLE ws_snapshot (k TEXT PRIMARY KEY, v TEXT)",
                  ("INSERT INTO ws_snapshot VALUES ('snapshot', ?)", (json.dumps(snap),)))
         if credential:
@@ -257,8 +258,11 @@ class ScopedRegeneration(unittest.TestCase):
         self.published(make_case(self.root, "case-password", ["windows"], stored=100), [["jdoe"]], credential=True)
         self.published(make_case(self.root, "case-context", ["windows"], stored=100), [["jdoe"]], [[], []])
         make_case(self.root, "case-unknown", ["windows"], stored=100)          # no saved model: unknown
+        # a password seed and a change episode: the change window may hold the password's credential rows
+        self.published(make_case(self.root, "case-window", ["windows"], stored=100), credential=True, change=True)
+        self.published(make_case(self.root, "case-nowindow", ["windows"], stored=100), change=True)
         self.version(101, {101: SCOPE[101]})
-        self.assertEqual(self.background(), ["case-context", "case-password", "case-unknown"])
+        self.assertEqual(self.background(), ["case-context", "case-password", "case-unknown", "case-window"])
 
     def test_the_legacy_and_explicit_facts_and_their_span(self):
         self.assertEqual(VERSION, 101)

@@ -109,9 +109,9 @@ REPORT_SCOPE = {
     98: {"launch_proof": True},
     99: {"account_use": True},
     100: {"launch_proof": True},
-    # a searched password is a key entity of the chain holding it, and a linked group no key entity takes part in
-    # ranks after one it does: only a report whose
-    # saved linked groups hold such a group, or a case with a password seed and linked groups, is told otherwise
+    # a searched password is a key entity of the chain holding it (and a change of its events holds its credential
+    # rows), and a linked group no key entity takes part in ranks after one it does: only a report whose saved linked
+    # groups hold such a group, or a case with a password seed and linked groups or a change, is told otherwise
     101: {"scenario_keys": True},
 }
 
