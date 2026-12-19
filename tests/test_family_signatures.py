@@ -77,6 +77,25 @@ class SignatureTest(unittest.TestCase):
             with self.subTest(kind="positive", raw=raw):
                 self.assertTrue(matches(app, raw))
 
+    def test_windows_signature_excludes_non_windows_endpoint_xml(self):
+        win = families.get("windows")
+        non_win = (
+            'Relay 17 corp.example 192.0.2.15 1 2026-04-03T08:12:34Z audit.example corp - - '
+            '[audit site="west" seq="73"] <?xml version="1.0"?> '
+            '<Audit><MachineInfo><MachineName>node01.example</MachineName><IPAddress>192.0.2.41</IPAddress>'
+            '<OSName>Linux</OSName><UserName></UserName></MachineInfo>'
+            '<Agent ProductName="Endpoint Agent" ProductVersion="1.0" ProductFamily="SEC">'
+            '<StatusEvent><EventID>1346</EventID><Severity>2</Severity></StatusEvent></Agent></Audit>'
+        )
+        win_endpoint = non_win.replace("<OSName>Linux</OSName>", "<OSName>Windows Server 2022</OSName>")
+        native_xml = (
+            '<Event><System><EventID>4624</EventID><Computer>srv01.corp.example</Computer></System>'
+            '<EventData><Data Name="TargetUserName">corp-reader</Data></EventData></Event>'
+        )
+        self.assertFalse(matches(win, non_win))
+        self.assertTrue(matches(win, win_endpoint))
+        self.assertTrue(matches(win, native_xml))
+
 
 class SearchTest(unittest.TestCase):
     def test_stats_only_with_the_window_stated(self):

@@ -59,6 +59,20 @@ def test_forwarded_endpoint_xml_scoped_to_machine_and_product(encode, wrapper):
 
 
 @pytest.mark.parametrize('encode', [str, _base64, _percent], ids=['plain', 'base64', 'percent'])
+def test_forwarded_endpoint_xml_product_named_event_tag(encode):
+    raw = encode(
+        _WIN.replace('<Agent release="2.3"><Event>',
+                     '<Agent ProductName="Endpoint Suite" ProductVersion="2.3" ProductFamily="SEC"><StatusEvent>')
+        .replace('</Event></Agent>', '</StatusEvent></Agent>')
+    )
+    _selection([raw], 'windows')
+    fam, got = read({'_raw': raw}, 'windows')
+    assert got == {'computer': 'desk.example', 'endpoint_event_id': '4720'}
+    assert fam.event_type(got) == 'endpoint 4720'
+    assert not fam.facts(got)
+
+
+@pytest.mark.parametrize('encode', [str, _base64, _percent], ids=['plain', 'base64', 'percent'])
 @pytest.mark.parametrize('raw', [
     _WIN.replace('</MachineInfo>', '</MachineInfo><MachineInfo><MachineName>other.example</MachineName>'
                  '<OSName>Unix workstation</OSName></MachineInfo>'),

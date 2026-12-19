@@ -79,6 +79,12 @@ def _endpoint_xml(raw):
     machine = machines[0]
     # Product names vary; the Event belongs directly to a sibling of the machine metadata.
     events = [event for section in root if section is not machine for event in section.findall("{*}Event")]
+    if not events:
+        events = [
+            child for section in root if section is not machine and "ProductName" in section.attrib
+            for child in section
+            if child.find("{*}EventID") is not None and child.find("{*}Severity") is not None
+        ]
     if len(events) != 1:
         return {}
     computer = machine.findtext("{*}MachineName", "").strip()
@@ -152,10 +158,11 @@ class Windows(Family):
     signature = (
         '\\bEventCode=\\d{1,5}\\b',
         '(?i)\\bEventID[\\"\']?\\s*[=:]\\s*[\\"\']?\\d{1,5}\\b',
-        '<EventID[^>]*>\\d{1,5}<',
+        '<System\\b[^>]*>[\\s\\S]*?<EventID[^>]*>\\d{1,5}<',
+        '(?i)<MachineInfo\\b[^>]*>[\\s\\S]*?<OSName>\\s*Windows\\b[\\s\\S]*?</MachineInfo>[\\s\\S]*?<EventID[^>]*>\\d{1,5}<',
         '\\bMicrosoft-Windows-[A-Za-z-]+',
     )
-    version = 13
+    version = 14
     fields = ("event_id", "endpoint_event_id", "computer", "channel", "provider", "target_account", "target_domain", "subject_account",
               "subject_domain", "subject_logon_id", "target_logon_id", "logon_type", "auth_package",
               "logon_process", "lm_package", "key_length", "elevated_token", "impersonation_level",
