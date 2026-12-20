@@ -152,6 +152,115 @@ def _unmatched(u, scrub):
     return '<span class="small">Unmatched — not linked: ' + " · ".join(_e(p) for p in parts if p) + '</span>'
 
 
+def _exp_command_cell(r, scrub):
+    csum = r.get("command_summary")
+    if csum:
+        lines = [f'<strong>{_e(csum.get("preview") or "")}</strong>']
+        gids = csum.get("group_ids") or []
+        if gids:
+            links = ", ".join(f'<a href="#cmd-{_e(gid)}">{_e(gid)}</a>' for gid in gids)
+            lines.append(f'<span class="small">Groups: {links} (full details in workbook Command evidence sheet)</span>')
+        lines.append(f'<span class="small">Outcome: {_e(csum.get("observed_outcome") or "attempt only")}</span>')
+        for g in r.get("command_gaps") or []:
+            lines.append(
+                f'<span class="small">unresolved: {_e(g.get("reason") or "")}'
+                + (f' for {_e(scrub(g["host"]))} in {_e(_utc_span(g.get("t0"), g.get("t1"), sec=True))}'
+                   if g.get("host") else '')
+                + (f' ({int(g.get("count") or 0):,})' if int(g.get("count") or 0) > 1 else '') + '</span>'
+            )
+        if csum.get("unmatched_count"):
+            lines.append(f'<span class="small">Unmatched candidates (not linked): {int(csum["unmatched_count"]):,}</span>')
+    else:
+        lines = [f'{_e(scrub(c.get("command") or ""))}<br><span class="small">{_e(c.get("how") or "")} · '
+                 f'{_e(scrub(c.get("host") or ""))} · '
+                 f'{_e(scrub(c.get("source") or ""))} · {_e(_utc(c.get("t"), True))}{_link_proof(c)} · record '
+                 f'{_e(c.get("ref") or "")}</span>' for c in r.get("commands") or []]
+        lines += [f'<span class="small">no command: {_e(g.get("reason") or "")}'
+                  + (f' for {_e(scrub(g["host"]))} in {_e(_utc_span(g.get("t0"), g.get("t1"), sec=True))}'
+                     if g.get("host") else '')
+                  + (f' ({int(g.get("count") or 0):,})' if int(g.get("count") or 0) > 1 else '') + '</span>'
+                  for g in r.get("command_gaps") or []]
+        if r.get("command_gaps"):
+            lines.extend(_unmatched(u, scrub) for u in r.get("unmatched") or [])
+    return f'<td class="mono small">{"<br>".join(lines) or "Not evaluated in this snapshot"}</td>'
+
+
+def _sec_command_evidence(snap, scrub):
+    cmd_ev = snap.get("command_evidence") or {}
+    cmd_groups = cmd_ev.get("groups") or []
+    if not cmd_groups:
+        return []
+    cst = cmd_ev.get("stats") or {}
+    out = [
+        f'<h3>Command Evidence Summary ({len(cmd_groups)} groups · {int(cst.get("distinct_commands") or 0):,} distinct commands · '
+        f'{int(cst.get("variants") or 0):,} variants)</h3>'
+        '<p class="small">Compact summary of all command groups, suspicious variants and exceptions; full per-variant evidence is in workbook sheet <strong>Command evidence</strong>.</p>',
+        '<table class="pdf-tbl"><thead><tr><th>Group</th><th>Executable &amp; Host</th>'
+        '<th>Identity &amp; Destination</th><th>Counts &amp; Timing</th><th>Representative &amp; Relevant Exceptions (Masked)</th></tr></thead><tbody>',
+    ]
+    for g in cmd_groups:
+        gid = str(g.get("group_id") or "")
+        who_g = _e(scrub(g.get("caller") or "—"))
+        sup_g = ", ".join(g.get("supplied_identities") or ())
+        if sup_g:
+            who_g += " → " + _e(scrub(sup_g))
+        dst_g = _e(scrub(g.get("destination") or "—"))
+        vol_lbl = f'{int(g.get("attempts") or 0):,} attempts' if g.get("linked") else f'{int(g.get("executions") or 0):,} executions'
+        if g.get("records"):
+            vol_lbl = f'{g["records"]:,} recorded (launch unconfirmed)'
+        cnt_g = (f'{vol_lbl} · {int(g.get("process_instances") or 0):,} inst · '
+                 f'{int(g.get("distinct_commands") or 0):,} distinct<br>'
+                 f'<span class="small">{_e(g.get("cadence") or "")} · '
+                 f'{"linked 4648" if g.get("linked") else "unlinked evidence"}</span>')
+        variants = g.get("variants") or []
+        # Show dominant representative + ALL suspicious or exception variants (never arbitrarily cut off exceptions)
+        relevant = []
+        for idx, v in enumerate(variants):
+            if idx == 0 or v.get("suspicious") or v.get("is_exception"):
+                relevant.append(v)
+        omitted = len(variants) - len(relevant)
+        v_lines = []
+        for v in relevant:
+            tags = []
+            if v.get("suspicious"):
+                tags.append("SUSPICIOUS")
+            if v.get("is_exception"):
+                tags.append("EXCEPTION")
+            if v.get("encoded"):
+                tags.append(str(v.get("encoding_kind") or "encoded"))
+            tag_s = (" [" + ", ".join(tags) + "]") if tags else ""
+            v_vol = int(v.get("attempts") or 0) if v.get("linked") else int(v.get("executions") or v.get("records") or 0)
+            v_lines.append(f'<span class="mono">{_e(v.get("variant_id") or "")}</span> ({v_vol:,}x){_e(tag_s)}: '
+                           f'{_e(scrub(v.get("command_masked") or ""))}')
+        if omitted > 0:
+            v_lines.append(f'<span class="small">+{omitted:,} additional routine variants in workbook Command evidence sheet ({_e(gid)})</span>')
+        asmt = g.get("assessment") or {}
+        if asmt:
+            imp = asmt.get("observed_impact") or {}
+            a_hdr = (
+                f'<strong>{_e(asmt.get("category_label") or asmt.get("category") or "")}</strong> '
+                f'({_e(asmt.get("category") or "")}) · '
+                f'risk: {_e(asmt.get("security_risk") or "unknown")} · '
+                f'malice: {_e(asmt.get("malicious_likelihood") or "unknown")} · '
+                f'abnormality: {_e(asmt.get("operational_abnormality") or "unknown")} · '
+                f'confidence: {_e(asmt.get("evidence_confidence") or "low")} · '
+                f'impact: {_e(imp.get("status") or "unknown")}'
+            )
+            v_lines.insert(0, f'<span class="small">{a_hdr}<br>{_e(scrub(asmt.get("most_plausible") or ""))}</span>')
+            miss = asmt.get("missing_evidence") or []
+            if miss:
+                v_lines.insert(1, f'<span class="small"><em>Limits:</em> {_e(scrub("; ".join(miss)))}</span>')
+        out.append(
+            f'<tr id="cmd-{_e(gid)}"><td class="mono">{_e(gid)}</td>'
+            f'<td class="mono">{_e(scrub(g.get("executable") or "—"))}<br><span class="small">{_e(scrub(g.get("host") or "—"))}</span></td>'
+            f'<td class="mono small">{who_g}<br>{dst_g}</td>'
+            f'<td class="mono small">{cnt_g}</td>'
+            f'<td class="mono small">{"<br>".join(v_lines)}</td></tr>'
+        )
+    out.append('</tbody></table>')
+    return out
+
+
 def _sec_kerberos_auth(snap, scrub):
     ka = snap.get("kerberos_analysis") or {}
     st = ka.get("stats") or {}
@@ -268,36 +377,7 @@ def _sec_kerberos_auth(snap, scrub):
                    '<th>Subject → Target</th><th>Window (UTC)</th><th>Count</th></tr></thead><tbody>')
         for r in exps:
             who = _e(scrub(r.get("subject_account") or "—")) + " → " + _e(scrub(r.get("target_account") or "—"))
-            csum = r.get("command_summary")
-            if csum:
-                lines = [f'<strong>{_e(csum.get("preview") or "")}</strong>']
-                gids = csum.get("group_ids") or []
-                if gids:
-                    links = ", ".join(f'<a href="#cmd-{_e(gid)}">{_e(gid)}</a>' for gid in gids)
-                    lines.append(f'<span class="small">Groups: {links} (full details in workbook Command evidence sheet)</span>')
-                lines.append(f'<span class="small">Outcome: {_e(csum.get("observed_outcome") or "attempt only")}</span>')
-                for g in r.get("command_gaps") or []:
-                    lines.append(
-                        f'<span class="small">unresolved: {_e(g.get("reason") or "")}'
-                        + (f' for {_e(scrub(g["host"]))} in {_e(_utc_span(g.get("t0"), g.get("t1"), sec=True))}'
-                           if g.get("host") else '')
-                        + (f' ({int(g.get("count") or 0):,})' if int(g.get("count") or 0) > 1 else '') + '</span>'
-                    )
-                if csum.get("unmatched_count"):
-                    lines.append(f'<span class="small">Unmatched candidates (not linked): {int(csum["unmatched_count"]):,}</span>')
-            else:
-                lines = [f'{_e(scrub(c.get("command") or ""))}<br><span class="small">{_e(c.get("how") or "")} · '
-                         f'{_e(scrub(c.get("host") or ""))} · '
-                         f'{_e(scrub(c.get("source") or ""))} · {_e(_utc(c.get("t"), True))}{_link_proof(c)} · record '
-                         f'{_e(c.get("ref") or "")}</span>' for c in r.get("commands") or []]
-                lines += [f'<span class="small">no command: {_e(g.get("reason") or "")}'
-                          + (f' for {_e(scrub(g["host"]))} in {_e(_utc_span(g.get("t0"), g.get("t1"), sec=True))}'
-                             if g.get("host") else '')
-                          + (f' ({int(g.get("count") or 0):,})' if int(g.get("count") or 0) > 1 else '') + '</span>'
-                          for g in r.get("command_gaps") or []]
-                if r.get("command_gaps"):
-                    lines.extend(_unmatched(u, scrub) for u in r.get("unmatched") or [])
-            cmd = f'<td class="mono small">{"<br>".join(lines) or "Not evaluated in this snapshot"}</td>'
+            cmd = _exp_command_cell(r, scrub)
             out.append(
                 f'<tr><td class="mono">{_e(scrub(r.get("target_server") or "—"))}</td>'
                 f'<td class="mono">{_e(scrub(r.get("process") or "—"))}</td>'
@@ -307,75 +387,7 @@ def _sec_kerberos_auth(snap, scrub):
                 f'<td class="mono">{int(r.get("count") or 0):,}</td></tr>'
             )
         out.append('</tbody></table>')
-    if cmd_groups:
-        cst = cmd_ev.get("stats") or {}
-        out.append(
-            f'<h3>Command Evidence Summary ({len(cmd_groups)} groups · {int(cst.get("distinct_commands") or 0):,} distinct commands · '
-            f'{int(cst.get("variants") or 0):,} variants)</h3>'
-            '<p class="small">Compact summary of all command groups, suspicious variants and exceptions; full per-variant evidence is in workbook sheet <strong>Command evidence</strong>.</p>'
-        )
-        out.append('<table class="pdf-tbl"><thead><tr><th>Group</th><th>Executable &amp; Host</th>'
-                   '<th>Identity &amp; Destination</th><th>Counts &amp; Timing</th><th>Representative &amp; Relevant Exceptions (Masked)</th></tr></thead><tbody>')
-        for g in cmd_groups:
-            gid = str(g.get("group_id") or "")
-            who_g = _e(scrub(g.get("caller") or "—"))
-            sup_g = ", ".join(g.get("supplied_identities") or ())
-            if sup_g:
-                who_g += " → " + _e(scrub(sup_g))
-            dst_g = _e(scrub(g.get("destination") or "—"))
-            vol_lbl = f'{int(g.get("attempts") or 0):,} attempts' if g.get("linked") else f'{int(g.get("executions") or 0):,} executions'
-            if g.get("records"):
-                vol_lbl = f'{g["records"]:,} recorded (launch unconfirmed)'
-            cnt_g = (f'{vol_lbl} · {int(g.get("process_instances") or 0):,} inst · '
-                     f'{int(g.get("distinct_commands") or 0):,} distinct<br>'
-                     f'<span class="small">{_e(g.get("cadence") or "")} · '
-                     f'{"linked 4648" if g.get("linked") else "unlinked evidence"}</span>')
-            variants = g.get("variants") or []
-            # Show dominant representative + ALL suspicious or exception variants (never arbitrarily cut off exceptions)
-            relevant = []
-            for idx, v in enumerate(variants):
-                if idx == 0 or v.get("suspicious") or v.get("is_exception"):
-                    relevant.append(v)
-            omitted = len(variants) - len(relevant)
-            v_lines = []
-            for v in relevant:
-                tags = []
-                if v.get("suspicious"):
-                    tags.append("SUSPICIOUS")
-                if v.get("is_exception"):
-                    tags.append("EXCEPTION")
-                if v.get("encoded"):
-                    tags.append(str(v.get("encoding_kind") or "encoded"))
-                tag_s = (" [" + ", ".join(tags) + "]") if tags else ""
-                v_vol = int(v.get("attempts") or 0) if v.get("linked") else int(v.get("executions") or v.get("records") or 0)
-                v_lines.append(f'<span class="mono">{_e(v.get("variant_id") or "")}</span> ({v_vol:,}x){_e(tag_s)}: '
-                               f'{_e(scrub(v.get("command_masked") or ""))}')
-            if omitted > 0:
-                v_lines.append(f'<span class="small">+{omitted:,} additional routine variants in workbook Command evidence sheet ({_e(gid)})</span>')
-            asmt = g.get("assessment") or {}
-            if asmt:
-                imp = asmt.get("observed_impact") or {}
-                a_hdr = (
-                    f'<strong>{_e(asmt.get("category_label") or asmt.get("category") or "")}</strong> '
-                    f'({_e(asmt.get("category") or "")}) · '
-                    f'risk: {_e(asmt.get("security_risk") or "unknown")} · '
-                    f'malice: {_e(asmt.get("malicious_likelihood") or "unknown")} · '
-                    f'abnormality: {_e(asmt.get("operational_abnormality") or "unknown")} · '
-                    f'confidence: {_e(asmt.get("evidence_confidence") or "low")} · '
-                    f'impact: {_e(imp.get("status") or "unknown")}'
-                )
-                v_lines.insert(0, f'<span class="small">{a_hdr}<br>{_e(scrub(asmt.get("most_plausible") or ""))}</span>')
-                miss = asmt.get("missing_evidence") or []
-                if miss:
-                    v_lines.insert(1, f'<span class="small"><em>Limits:</em> {_e(scrub("; ".join(miss)))}</span>')
-            out.append(
-                f'<tr id="cmd-{_e(gid)}"><td class="mono">{_e(gid)}</td>'
-                f'<td class="mono">{_e(scrub(g.get("executable") or "—"))}<br><span class="small">{_e(scrub(g.get("host") or "—"))}</span></td>'
-                f'<td class="mono small">{who_g}<br>{dst_g}</td>'
-                f'<td class="mono small">{cnt_g}</td>'
-                f'<td class="mono small">{"<br>".join(v_lines)}</td></tr>'
-            )
-        out.append('</tbody></table>')
+    out.extend(_sec_command_evidence(snap, scrub))
     if fails:
         out.append(f'<h3>Decoded Kerberos Failures (4771 / 4768 / 4769 · {len(fails)})</h3>')
         out.append('<table class="pdf-tbl"><thead><tr><th>Event</th><th>Status &amp; Meaning</th><th>Account</th><th>Window (UTC)</th><th>Source IPs</th><th>Count</th></tr></thead><tbody>')
