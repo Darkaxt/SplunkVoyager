@@ -311,6 +311,17 @@ class Job:
                 told = True
             time.sleep(1)
 
+    def _claim_topup(self, job, inv, pid):
+        if not (job.get("meta") or {}).get("topup"):
+            return True
+        from voyager import topup
+        rec = topup.Record(topup.home(inv, self.dir.name) / topup.RECORD)
+        if not topup.claimable(rec.data):
+            self.update(status="interrupted", ended=now(), pid=None)
+            return False
+        rec.save(runner=pid, runner_ctime=ctime(pid))
+        return True
+
     def run(self, launch_id=None):
         from voyager import archive, keep_awake, rebuild
         inv = self.dir.parent.parent
@@ -337,15 +348,8 @@ class Job:
 
         with rebuild.admission(inv):
             job = queued()
-            if job is None:
+            if job is None or not self._claim_topup(job, inv, pid):
                 return 1
-            if (job.get("meta") or {}).get("topup"):
-                from voyager import topup
-                rec = topup.Record(topup.home(inv, self.dir.name) / topup.RECORD)
-                if not topup.claimable(rec.data):
-                    self.update(status="interrupted", ended=now(), pid=None)
-                    return 1
-                rec.save(runner=pid, runner_ctime=ctime(pid))
             self.update(runner_worker=pid, runner_worker_ctime=ctime(pid))
             common.check_version(job, "This job")
         if job.get("kind") not in ("compact", "rebuild"):
