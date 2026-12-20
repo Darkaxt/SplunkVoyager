@@ -42,18 +42,26 @@ def _has_redacted_secret(g: dict) -> bool:
     return False
 
 
-def _variant_deviations(g: dict, cohort_dom_vol: int, exp_rel: str) -> list:
+def _family_peak(g):
+    dominant = g.get("dominant_volume")
+    if dominant is not None:
+        return dominant
+    return max((volume(v) for v in g.get("variants") or ()), default=0)
+
+
+def _variant_deviations(g: dict, dominant: int, exp_rel: str) -> list:
     """Evaluate genuine variant-level deviations (rare outliers amid repeats, post-exposure emergence,
     or active high-risk patterns) without circularly trusting Stage A's repeated-suspicious exception flag."""
+    from .command_evidence import rare_variant
     devs = []
     for v in (g.get("variants") or ()):
         vol = volume(v)
         reasons = set(v.get("suspicious_reasons") or ())
         active_reasons = sorted(reasons & _ACTIVE_MALICIOUS_REASONS)
-        is_rare = cohort_dom_vol >= 3 and vol <= max(1, cohort_dom_vol // 5)
+        is_rare = rare_variant(vol, dominant)
         notes = []
         if is_rare:
-            notes.append(f"rare outlier ({vol}x vs {cohort_dom_vol}x baseline)")
+            notes.append(f"rare outlier ({vol}x vs {dominant}x family baseline)")
         if active_reasons:
             notes.append(f"active high-risk patterns ({', '.join(active_reasons)})")
         if exp_rel == "after_exposure_only" and (is_rare or active_reasons):
@@ -70,7 +78,7 @@ def _variant_deviations(g: dict, cohort_dom_vol: int, exp_rel: str) -> list:
 
 
 def _explain(g, active_reasons, encoded_only, has_rare_outlier, deviations, exp_refs, exp_rel, secret_in_cmd,
-             fail_n, effects, periodicity, linked, parent_known, unresolved_n, coverage):
+             fail_n, effects, periodicity, linked, parent_known, unresolved_n, coverage, dominant, cohort_dom_vol):
     supporting = []
     contradicting = []
     missing = []
@@ -79,8 +87,12 @@ def _explain(g, active_reasons, encoded_only, has_rare_outlier, deviations, exp_
         supporting.append(f"Active high-risk command indicators: {', '.join(active_reasons)}")
     elif encoded_only:
         supporting.append("Encoded command payload observed (requires decoded/authorization review)")
+    if dominant == 1 and cohort_dom_vol >= 3:
+        count = len(g.get("variants") or ())
+        supporting.append(f"{count:,} one-off variant(s) in this family; another command family for the same "
+                          f"executable, host and caller repeats {cohort_dom_vol:,} times.")
     if has_rare_outlier:
-        supporting.append(f"{sum(1 for d in deviations if d['is_rare'])} rare variant outlier(s) amid repeated cohort baseline")
+        supporting.append(f"{sum(1 for d in deviations if d['is_rare'])} rare variant outlier(s) within this command family")
     if exp_refs:
         supporting.append(f"Proven clear password exposure ({', '.join(exp_refs)}; timing: {exp_rel.replace('_', ' ')})")
     if secret_in_cmd:
@@ -177,12 +189,13 @@ def _assess_group(g: dict, corr: dict, explicit_by_id: dict, cohort_dom_vol: int
     all_reasons = {r for v in g.get("variants") or () for r in v.get("suspicious_reasons") or ()}
     active_reasons = sorted(all_reasons & _ACTIVE_MALICIOUS_REASONS)
     encoded_only = bool(all_reasons) and not active_reasons
-    deviations = _variant_deviations(g, cohort_dom_vol, exp_rel)
+    dominant = _family_peak(g)
+    deviations = _variant_deviations(g, dominant, exp_rel)
     has_rare_outlier = any(d["is_rare"] for d in deviations)
 
     supporting, contradicting, missing, obs_impact = _explain(
         g, active_reasons, encoded_only, has_rare_outlier, deviations, exp_refs, exp_rel, secret_in_cmd,
-        fail_n, effects, periodicity, linked, parent_known, unresolved_n, coverage)
+        fail_n, effects, periodicity, linked, parent_known, unresolved_n, coverage, dominant, cohort_dom_vol)
 
     parent_change = _describe_lineage(g, parent_ctx, obs_impact, supporting, missing)
 
@@ -334,11 +347,11 @@ def assess_command_evidence(
         if ex.get("explicit_id")
     }
 
-    # Compute true cohort dominant volume for variant-level outlier detection
+    # Neighbouring families supply context only, never per-variant rarity.
     cohort_max = defaultdict(int)
     for g in groups:
         # Many different one-off arguments are not a repeated baseline.
-        vol = g.get("dominant_volume", volume(g))
+        vol = _family_peak(g)
         ck = (g.get("executable"), g.get("host"), g.get("caller"), bool(g.get("linked")))
         cohort_max[ck] = max(cohort_max[ck], vol)
 

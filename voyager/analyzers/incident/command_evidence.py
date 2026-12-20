@@ -24,8 +24,22 @@ ATTEMPT_ONLY_OUTCOME = "attempt only (not proof of logon or remote execution)"
 EXECUTION_OBSERVED_OUTCOME = "process launch observed (execution telemetry, no remote outcome proven)"
 
 
-_ENC_HINT = re.compile(r"(?i)\bfrombase64string\s*\(|(?<!\S)-(?:enc|encodedcommand)\b")
-_PS_ENC_RE = re.compile(r"(?:^|\s)-(?:e|ec|enc|encodedcommand)\s+['\"]?([A-Za-z0-9+/=]{16,})['\"]?", re.I)
+_ENC_HINT = re.compile(r"(?i)\bfrombase64string\s*\(|(?<!\S)-encodedcommand\b")
+_SHORT_HINT = re.compile(r"(?i)(?<!\S)-(?:e|ec|en|enc)(?=\s|$)")
+_PS_NAMES = {'powershell', 'powershell.exe', 'pwsh', 'pwsh.exe'}
+
+
+def _powershell(text, process=''):
+    # Match the executable token, not a program name in ordinary arguments.
+    if _short_proc(process).lower() in _PS_NAMES:
+        return True
+    text = text.lstrip()
+    if not text:
+        return False
+    token = text[1:].partition(text[0])[0] if text[0] in "'\"" else text.split(None, 1)[0]
+    return _short_proc(token).lower() in _PS_NAMES
+
+
 _PCT_RE = re.compile(r"%[A-Za-z_][A-Za-z_0-9]*%|(?:%[0-9a-fA-F]{2})+")
 _B64_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9+/_-])([A-Za-z0-9+/_-]{28,}={0,2})(?![A-Za-z0-9+/_-])")
 _SECRET_ARG_RE = re.compile(
@@ -40,7 +54,6 @@ _LONG_HEX_RE = re.compile(r"\b(?:0x)?[0-9a-fA-F]{12,}\b")
 _NUM_TOKEN_RE = re.compile(r"\b\d{5,}\b")
 
 _SUSPICIOUS_PATTERNS = (
-    ("encoded_command", re.compile(r"(?i)(?:^|\s)-(?:e|ec|enc|encodedcommand)\b|frombase64string")),
     ("hidden_or_bypass", re.compile(r"(?i)(?:-w(?:indowstyle)?\s+hidden|-ep\s+bypass|-executionpolicy\s+bypass|-nop\b.*-w\s+h)")),
     ("download_cradle", re.compile(r"(?i)(?:invoke-expression|\biex\b|downloadstring|downloadfile|bitsadmin\s+/transfer|certutil\s+-urlcache)")),
     ("credential_access", re.compile(r"(?i)(?:sekurlsa|lsadump|comsvcs\.dll.*minidump|ntdsutil|vssadmin\s+create\s+shadow|reg\s+save\s+hklm\\(?:sam|system|security))")),
@@ -77,15 +90,17 @@ def _url_view(text):
     return normalized
 
 
-def _display(text, scrubber):
+def _display(text, scrubber, process=""):
     normalized = _url_view(text) if '%' in text else text
     if codec._HTML.search(text) or (normalized != text and normalized != text.replace('+', ' ').replace('%20', ' ')):
         return "[encoded payload]"
-    if normalized != text and _scrub(normalized, scrubber) != normalized:
+    if normalized != text and (_scrub(normalized, scrubber) != normalized or _ENC_HINT.search(normalized)
+                               or (_powershell(normalized, process) and _SHORT_HINT.search(normalized))):
         return "[encoded payload]"
     # Match carriers directly; the general record helper limits its input size.
     text = codec._BASE64.sub(" [encoded payload]", text)
-    text = codec._PS_BLOB.sub(" [encoded payload]", text)
+    ps = _powershell(text, process)
+    text = codec._PS_BLOB.sub(lambda m: " [encoded payload]" if ps or _ENC_HINT.match(m[0]) else m[0], text)
     if 'frombase64string' in text.lower():
         text = codec._PS_ASSIGN.sub(' [encoded payload]', text)
     text = _B64_TOKEN_RE.sub(lambda m: m[0] if re.fullmatch(r"[a-fA-F0-9]{32}|[a-fA-F0-9]{40}|[a-fA-F0-9]{64}", m[0])
@@ -106,11 +121,18 @@ def _decode_token(token, preferred):
     return codec._text_bytes(data, preferred)
 
 
-def _decoded_views(text, status):
-    pending = [text]
+def _decoded_views(text, status, process):
+    pending = [(text, process)]
     seen = {text}
     while pending:
-        part = pending.pop()
+        part, image = pending.pop()
+        shell = _powershell(part, image)
+        hints = (_ENC_HINT, _SHORT_HINT) if shell else (_ENC_HINT,)
+        for hint in hints:
+            for marker in hint.finditer(part):
+                status['encoded'] = True
+                if not codec._PS_BLOB.match(part, marker.start()):
+                    status['incomplete'] = True
         if '%' in part or '&' in part:
             normalized = _url_view(part)
             if '�' in normalized and normalized != part:
@@ -118,11 +140,13 @@ def _decoded_views(text, status):
             normalized = codec._HTML.sub(lambda m: html.unescape(m[0]), normalized)
             if normalized not in seen:
                 seen.add(normalized)
-                pending.append(normalized)
-                yield ('spacing' if normalized == part.replace('+', ' ').replace('%20', ' ') else 'url_encoded'), normalized
+                pending.append((normalized, image))
+                yield ('spacing' if normalized == part.replace('+', ' ').replace('%20', ' ') else 'url_encoded'), normalized, image
         marked = set()
         for pattern in (codec._PS_BLOB, codec._BASE64, _B64_TOKEN_RE):
             for match in pattern.finditer(part):
+                if pattern is codec._PS_BLOB and not shell and not _ENC_HINT.match(match[0]):
+                    continue
                 ix = 1 if match[1] else 2
                 if match.span(ix) in marked:
                     continue
@@ -135,28 +159,26 @@ def _decoded_views(text, status):
                     continue
                 if decoded not in seen:
                     seen.add(decoded)
-                    pending.append(decoded)
-                    yield ('powershell_base64' if ps else 'base64'), decoded
+                    pending.append((decoded, ''))
+                    yield ('powershell_base64' if ps else 'base64'), decoded, ''
         if any(not codec._BASE64.match(part, hint.start()) for hint in codec._BASE64_PREFIX.finditer(part)):
             status['incomplete'] = True
-        if any(not codec._PS_BLOB.match(part, hint.start()) for hint in _ENC_HINT.finditer(part)):
-            status['incomplete'] = True
 
 
-def decode_and_mask_command(raw_cmd: str, scrubber=None) -> dict:
+def decode_and_mask_command(raw_cmd: str, scrubber=None, *, process="") -> dict:
     """Scan complete commands and nested carriers, exposing only scrubbed views."""
     s = str(raw_cmd or "").strip()
-    status = {'incomplete': False}
+    status = {'incomplete': False, 'encoded': False}
     views, kinds = {}, {}
-    for kind, decoded in _decoded_views(s, status):
+    for kind, decoded, image in _decoded_views(s, status, process):
         if kind != 'spacing':
             kinds[kind] = None
-        views[_display(decoded, scrubber)] = None
-    encoded = bool(kinds or codec._PS_BLOB.search(s) or codec._BASE64.search(s))
-    command_masked = _display(s, scrubber)
+        views[_display(decoded, scrubber, image)] = None
+    encoded = bool(kinds or status['encoded'] or codec._BASE64.search(s))
+    command_masked = _display(s, scrubber, process)
     reasons = [label for label, pat in _SUSPICIOUS_PATTERNS
                if pat.search(command_masked) or any(pat.search(view) for view in views)]
-    if encoded and 'encoded_command' not in reasons:
+    if encoded:
         reasons.append('encoded_command')
     return {
         'command_masked': command_masked, 'encoded': encoded, 'encoding_kind': '+'.join(kinds),
@@ -208,7 +230,6 @@ def _structural_template(cmd_masked: str, executable: str) -> str:
     s = " ".join(str(cmd_masked or "").strip().split())
     if not s:
         return executable
-    s = _PS_ENC_RE.sub(" -EncodedCommand <encoded>", s)
     s = re.sub(r"\[encoded-redacted:[^\]]+\]", "<encoded>", s)
     s = _GUID_RE.sub("<guid>", s)
     s = _LONG_HEX_RE.sub("<hex>", s)
@@ -559,7 +580,7 @@ def _add_proof(state, v, obs, inst_id, is_launch):
 
 def _ingest_observation(state, obs, scrubber):
     """Ingest one streamed observation into state with cross-source dedup and protected masking."""
-    dec = decode_and_mask_command(obs["command"], scrubber)
+    dec = decode_and_mask_command(obs["command"], scrubber, process=obs["process"])
     masked_cmd = dec["command_masked"]
     if "_proof" in obs:
         obs["_proof"]["command"] = masked_cmd
@@ -570,7 +591,7 @@ def _ingest_observation(state, obs, scrubber):
         fields = exhibit[4]
         for key, text in fields.items():
             if isinstance(text, str) and key in ("command", "command_line", "script_block"):
-                fields[key] = _display(text, scrubber)
+                fields[key] = _display(text, scrubber, obs["process"])
         if isinstance(exhibit, list):
             for i in (2, 3):
                 if isinstance(exhibit[i], str):
@@ -700,16 +721,14 @@ def _ingest_observation(state, obs, scrubber):
         g["_timing"].add(obs["t"])
 
 
+def rare_variant(count, dominant):
+    return dominant >= 3 and count <= max(1, dominant // 5)
+
+
 def _finalize_groups(state):
-    """Finalize groups and variants, detecting both intra-group and cross-group exceptions."""
+    """Compare each variant to its own template, not an unrelated repeated command."""
     variants_by_id = state["variants"]
     groups_out = []
-    cohort_max = defaultdict(int)
-
-    for g in state["groups"].values():
-        vol = g["_dominant"]
-        cohort_key = (g["executable"], g["host"], g["caller"], g["linked"])
-        cohort_max[cohort_key] = max(cohort_max[cohort_key], vol)
 
     for g_id, g in state["groups"].items():
         if state["db"] is not None:
@@ -718,8 +737,7 @@ def _finalize_groups(state):
             v_list = [variants_by_id[vid] for vid in g["_variant_ids"]]
             v_list.sort(key=lambda x: (-volume(x), x["_timing"].first_t is None,
                                        x["_timing"].first_t or 0.0, x["variant_id"]))
-        cohort_key = (g["executable"], g["host"], g["caller"], g["linked"])
-        dom_vol = cohort_max[cohort_key]
+        dom_vol = g["_dominant"]
         suspicious = 0
         incomplete = False
         changes, exceptions = [], []
@@ -744,7 +762,7 @@ def _finalize_groups(state):
             v["last_t"] = t_info["last_t"]
             v["timing"] = t_info
             vol = volume(v)
-            is_rare = dom_vol >= 3 and vol <= max(1, dom_vol // 5)
+            is_rare = rare_variant(vol, dom_vol)
             if is_rare:
                 v["is_exception"] = True
                 exceptions.append(v["variant_id"])
@@ -877,7 +895,7 @@ def build_command_evidence(ed, kerberos_analysis, out_eps=None, *, scrubber=None
     for row in exps:
         for proof in row.get("unmatched") or ():
             if proof.get("command"):
-                proof["command"] = decode_and_mask_command(proof["command"], active_scrubber)["command_masked"]
+                proof["command"] = decode_and_mask_command(proof["command"], active_scrubber, process=row.get("process"))["command_masked"]
     for obs in _reconciled_actions(ed, linked_refs):
         _ingest_observation(state, obs, active_scrubber)
     for obs in _iter_linux_launches(ed):

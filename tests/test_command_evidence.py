@@ -299,10 +299,11 @@ def test_late_exception_over_512_retained_and_structural_grouping():
     # Structural grouping: sync.ps1 vs -EncodedCommand are distinct structural groups
     ps_groups = [g for g in model["groups"] if g["executable"] == "powershell.exe"]
     assert len(ps_groups) == 2
-    exc_groups = [g for g in ps_groups if g["exception_variants"] > 0]
+    # The encoded family is still visible as suspicious, not a rare variant of a different template.
+    exc_groups = [g for g in ps_groups if g["suspicious_variants"] > 0]
     assert len(exc_groups) == 1
     exc_v = exc_groups[0]["variants"][0]
-    assert exc_v["is_exception"] is True
+    assert exc_v["is_exception"] is False
     assert exc_v["suspicious"] is True
     # Late exception instance (after 550 repeats) and its timestamp MUST be retained
     assert any(inst["ref"] == "ref-exc-late" and inst["instance_id"].startswith("CI-") for inst in exc_v["instances"])
@@ -494,7 +495,7 @@ def test_scan_tail_and_large_decoded_payload_without_negative_claims():
     text = 'task ' + 'ordinary ' * 8200 + 'https://late.example.com/run'
     assert ce._extract_destinations(text) == ['late.example.com']
     assert 'late.example.com' in {o['value'] for o in cc.extract_observables({'command_masked': text})}
-    view = ce.decode_and_mask_command('task -enc ' + _b64_utf16le(text + ' downloadstring'))
+    view = ce.decode_and_mask_command('pwsh -enc ' + _b64_utf16le(text + ' downloadstring'))
     assert 'download_cradle' in view['suspicious_reasons']
     assert 'late.example.com' in {o['value'] for o in cc.extract_observables(view)}
     ev = ce.build_command_evidence(None, {}, [{'events': [[1, 'node.example.com', '', '', {'command': 'task -EncodedCommand A'}]]}])
@@ -539,3 +540,47 @@ def test_compact_command_pdf_points_to_workbook():
     g = {'group_id': 'CG-1', 'template': 'inventory --job <num>', 'variants': [], 'variant_count': 120}
     html, _ = _sec_kerberos_auth({'command_evidence': {'groups': [g]}}, str)
     assert 'inventory --job &lt;num&gt;' in html and '120 additional routine variants' in html
+
+
+def test_short_options_require_a_powershell_executable():
+    from voyager.analyzers.incident import command_evidence as ce
+    for text in ('grep -e error app.log', "sed -e 's/a/b/' file", 'ssh -e none host', 'echo -e text',
+                 'grep -ec error', 'echo -en hello', 'other -enc value', 'grep -e powershell.exe'):
+        view = ce.decode_and_mask_command(text)
+        assert view['command_masked'] == text
+        assert not view['encoded'] and not view['scan_incomplete'] and not view['suspicious_reasons']
+    payload = _b64_utf16le('hello')
+    for exe in ('pwsh', '/usr/bin/pwsh', 'PowerShell.EXE', r'"C:\Program Files\Shell\pwsh.exe"'):
+        for opt in ('-e', '-ec', '-en', '-enc'):
+            view = ce.decode_and_mask_command(f'{exe} {opt} {payload}')
+            assert view['encoded'] and 'encoded_command' in view['suspicious_reasons']
+            assert 'hello' in view['decoded_masked'] and payload not in str(view)
+    for text in ('task -EncodedCommand ' + payload, 'task FromBase64String("SGVsbG8=")'):
+        assert ce.decode_and_mask_command(text)['encoded']
+    assert ce.decode_and_mask_command('pwsh -en !')['scan_incomplete']
+    result = ce.build_command_evidence(None, {'explicit_targets': [{'process': 'pwsh.exe', 'commands': [
+        {'command': '-ec ' + payload, 'pid': '12', 't': 11}]}]})
+    assert payload not in json.dumps(result) and result['groups'][0]['suspicious_variants'] == 1
+
+
+def test_one_off_neighbour_is_one_group_note_not_a_tree_per_variant(monkeypatch):
+    from voyager.analyzers.incident import command_assessment as ca, command_evidence as ce, command_spool, process_lineage
+    def commands(*args):
+        for i in range(320):
+            yield {'command': 'inventory status' if i < 200 else 'inventory --job ' + str(10000+i),
+                   'command_fp': '', 'process': 'inventory', 'host': 'node.example.com', 'pid': str(100+i),
+                   't': 100+i, 'event_t': None, 'source': 'corp', 'ref': str(i), 'caller': '',
+                   'supplied_identity': '', 'destination': '', 'linked': False, 'explicit_id': '',
+                   'count': 1, 'how': 'retained process launch'}
+    monkeypatch.setattr(ce, '_reconciled_actions', commands)
+    with command_spool.proofs() as db:
+        ev = ce.build_command_evidence(None, {}, proof_db=db)
+        process_lineage.reconstruct_process_lineage(None, ev)
+        ca.assess_command_evidence(ev)
+        command_spool.compact(ev)
+    group, = [g for g in ev['groups'] if g['variant_count'] == 120]
+    assert group['exception_variants'] == 0 and not group['variants']
+    assert not group['assessment']['variant_deviations'] and not ev['assessment']['highlights']
+    notes = [s for s in group['assessment']['supporting_evidence'] if 'one-off' in s]
+    assert len(notes) == 1 and '120' in notes[0]
+    assert group['process_lineage']['sampled_count'] < 10

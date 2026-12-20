@@ -73,7 +73,7 @@ __all__ = ["actions", "_AFTER_MASK", "_AKID", "_amount", "ANALYZER", "_asset", "
 
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 110                      # complete command scans and compact variant summaries
+REPORT_VERSION = 111                      # executable-aware options and family-local rarity
 # What each bump applies to (voyager/report_scope.py): only investigations holding records it reads are written
 # again. EVERY bump adds its own entry here: "families" (the families whose records its change reads, an analyzer
 # built on them included), "network": True when it changes the network-run analysis, "unread": True when a family
@@ -122,6 +122,7 @@ REPORT_SCOPE = {
     108: {"launch_proof": True},
     109: {"commands": True, "launch_proof": True},
     110: {"commands": True, "launch_proof": True},
+    111: {"commands": True, "launch_proof": True},
 }
 
 
