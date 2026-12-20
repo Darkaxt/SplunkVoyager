@@ -503,5 +503,5 @@ def test_cards_keep_all_findings_and_no_internal_stage(monkeypatch):
 
 def test_known_parent_alternative_is_not_unknown():
     g = {'periodicity': 'periodic', 'group_id': 'CG-1', 'process_instances': 3}
-    a = ca._assess_group(g, {'parent_context': {'parent_known': True}}, {}, 3)
+    a = ca._assess_group(g, {'parent_context': {'parent_known': True}}, {})
     assert a['parent_known'] and 'tree unknown' not in str(a['alternatives'])

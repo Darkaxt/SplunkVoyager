@@ -2,12 +2,12 @@
 
 Separates potential security risk, malicious likelihood, operational abnormality, evidence confidence,
 and observed impact independently. Evaluates variant-level deviations (true rare outliers amid repeats,
-post-exposure emergence, active high-risk capabilities) without circular inference from Stage A's
-suspicious/exception flags. Never treats 4648+periodicity alone as insecure, never treats missing flags
+post-exposure emergence, active high-risk capabilities) using the grouping step's frequency witness
+and independent content indicators. Never treats 4648+periodicity alone as insecure, never treats missing flags
 alone as expected noise, never lowers credential exposure risk because attempts failed, and never
 invents percentages or inflates confidence from duplicate/repeated events.
 """
-from collections import Counter, defaultdict
+from collections import Counter
 from .command_spool import volume
 
 CATEGORIES = (
@@ -42,26 +42,17 @@ def _has_redacted_secret(g: dict) -> bool:
     return False
 
 
-def _family_peak(g):
-    dominant = g.get("dominant_volume")
-    if dominant is not None:
-        return dominant
-    return max((volume(v) for v in g.get("variants") or ()), default=0)
-
-
-def _variant_deviations(g: dict, dominant: int, exp_rel: str) -> list:
-    """Evaluate genuine variant-level deviations (rare outliers amid repeats, post-exposure emergence,
-    or active high-risk patterns) without circularly trusting Stage A's repeated-suspicious exception flag."""
-    from .command_evidence import rare_variant
+def _variant_deviations(g: dict, exp_rel: str) -> list:
+    """Use the same rarity witness as lineage; independently assess active indicators."""
     devs = []
     for v in (g.get("variants") or ()):
         vol = volume(v)
         reasons = set(v.get("suspicious_reasons") or ())
         active_reasons = sorted(reasons & _ACTIVE_MALICIOUS_REASONS)
-        is_rare = rare_variant(vol, dominant)
+        is_rare = bool(g.get("rarity_note") and v.get("is_exception"))
         notes = []
         if is_rare:
-            notes.append(f"rare outlier ({vol}x vs {dominant}x family baseline)")
+            notes.append(g["rarity_note"])
         if active_reasons:
             notes.append(f"active high-risk patterns ({', '.join(active_reasons)})")
         if exp_rel == "after_exposure_only" and (is_rare or active_reasons):
@@ -77,8 +68,8 @@ def _variant_deviations(g: dict, dominant: int, exp_rel: str) -> list:
     return devs
 
 
-def _explain(g, active_reasons, encoded_only, has_rare_outlier, deviations, exp_refs, exp_rel, secret_in_cmd,
-             fail_n, effects, periodicity, linked, parent_known, unresolved_n, coverage, dominant, cohort_dom_vol):
+def _explain(g, active_reasons, encoded_only, exp_refs, exp_rel, secret_in_cmd,
+             fail_n, effects, periodicity, linked, parent_known, unresolved_n, coverage):
     supporting = []
     contradicting = []
     missing = []
@@ -87,12 +78,8 @@ def _explain(g, active_reasons, encoded_only, has_rare_outlier, deviations, exp_
         supporting.append(f"Active high-risk command indicators: {', '.join(active_reasons)}")
     elif encoded_only:
         supporting.append("Encoded command payload observed (requires decoded/authorization review)")
-    if dominant == 1 and cohort_dom_vol >= 3:
-        count = len(g.get("variants") or ())
-        supporting.append(f"{count:,} one-off variant(s) in this family; another command family for the same "
-                          f"executable, host and caller repeats {cohort_dom_vol:,} times.")
-    if has_rare_outlier:
-        supporting.append(f"{sum(1 for d in deviations if d['is_rare'])} rare variant outlier(s) within this command family")
+    if g.get("rarity_note"):
+        supporting.append(g["rarity_note"])
     if exp_refs:
         supporting.append(f"Proven clear password exposure ({', '.join(exp_refs)}; timing: {exp_rel.replace('_', ' ')})")
     if secret_in_cmd:
@@ -168,7 +155,7 @@ def _describe_lineage(g, parent_ctx, obs_impact, supporting, missing):
     return parent_change
 
 
-def _assess_group(g: dict, corr: dict, explicit_by_id: dict, cohort_dom_vol: int, coverage: dict = None) -> dict:
+def _assess_group(g: dict, corr: dict, explicit_by_id: dict, coverage: dict = None) -> dict:
     periodicity = str(g.get("periodicity") or "unknown")
     linked = bool(g.get("linked"))
     inst_n = int(g.get("process_instances") or 0)
@@ -189,13 +176,12 @@ def _assess_group(g: dict, corr: dict, explicit_by_id: dict, cohort_dom_vol: int
     all_reasons = {r for v in g.get("variants") or () for r in v.get("suspicious_reasons") or ()}
     active_reasons = sorted(all_reasons & _ACTIVE_MALICIOUS_REASONS)
     encoded_only = bool(all_reasons) and not active_reasons
-    dominant = _family_peak(g)
-    deviations = _variant_deviations(g, dominant, exp_rel)
+    deviations = _variant_deviations(g, exp_rel)
     has_rare_outlier = any(d["is_rare"] for d in deviations)
 
     supporting, contradicting, missing, obs_impact = _explain(
-        g, active_reasons, encoded_only, has_rare_outlier, deviations, exp_refs, exp_rel, secret_in_cmd,
-        fail_n, effects, periodicity, linked, parent_known, unresolved_n, coverage, dominant, cohort_dom_vol)
+        g, active_reasons, encoded_only, exp_refs, exp_rel, secret_in_cmd,
+        fail_n, effects, periodicity, linked, parent_known, unresolved_n, coverage)
 
     parent_change = _describe_lineage(g, parent_ctx, obs_impact, supporting, missing)
 
@@ -209,13 +195,13 @@ def _assess_group(g: dict, corr: dict, explicit_by_id: dict, cohort_dom_vol: int
         )
         operational_abnormality = "anomalous"
         most_plausible = (
-            "Suspicious command content; authorization and outcome require separate verification"
-            + (" diverging as a rare outlier from a repeated baseline" if has_rare_outlier else "")
+            ("Suspicious command content" if active_reasons else "Unusual command activity")
+            + (" outside the repeated baseline" if has_rare_outlier else "")
             + (" following proven clear credential exposure" if exp_rel == "after_exposure_only" else "")
-            + "."
+            + "; authorization and outcome require separate verification."
         )
         alternatives = [
-            "Authorized administrative or security testing script using bypass or download mechanisms.",
+            "Authorized administrative or security testing activity.",
             "Misconfigured deployment tool invoking non-standard arguments.",
         ]
     elif g.get("scan_incomplete"):
@@ -347,14 +333,6 @@ def assess_command_evidence(
         if ex.get("explicit_id")
     }
 
-    # Neighbouring families supply context only, never per-variant rarity.
-    cohort_max = defaultdict(int)
-    for g in groups:
-        # Many different one-off arguments are not a repeated baseline.
-        vol = _family_peak(g)
-        ck = (g.get("executable"), g.get("host"), g.get("caller"), bool(g.get("linked")))
-        cohort_max[ck] = max(cohort_max[ck], vol)
-
     counts = Counter()
     corroborated_effects = 0
     parent_unknown = 0
@@ -364,8 +342,7 @@ def assess_command_evidence(
     for g in groups:
         g_id = g.get("group_id") or ""
         corr = by_group_corr.get(g_id) or g.get("correlation") or {}
-        ck = (g.get("executable"), g.get("host"), g.get("caller"), bool(g.get("linked")))
-        a = _assess_group(g, corr, explicit_by_id, cohort_max[ck], coverage=coverage)
+        a = _assess_group(g, corr, explicit_by_id, coverage=coverage)
         g["assessment"] = a
         counts[a["category"]] += 1
         if a["observed_impact"]["status"] == "corroborated_effect":

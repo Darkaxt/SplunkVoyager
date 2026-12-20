@@ -299,11 +299,10 @@ def test_late_exception_over_512_retained_and_structural_grouping():
     # Structural grouping: sync.ps1 vs -EncodedCommand are distinct structural groups
     ps_groups = [g for g in model["groups"] if g["executable"] == "powershell.exe"]
     assert len(ps_groups) == 2
-    # The encoded family is still visible as suspicious, not a rare variant of a different template.
-    exc_groups = [g for g in ps_groups if g["suspicious_variants"] > 0]
+    exc_groups = [g for g in ps_groups if g["exception_variants"] > 0]
     assert len(exc_groups) == 1
     exc_v = exc_groups[0]["variants"][0]
-    assert exc_v["is_exception"] is False
+    assert exc_v["is_exception"] is True
     assert exc_v["suspicious"] is True
     # Late exception instance (after 550 repeats) and its timestamp MUST be retained
     assert any(inst["ref"] == "ref-exc-late" and inst["instance_id"].startswith("CI-") for inst in exc_v["instances"])
@@ -563,11 +562,22 @@ def test_short_options_require_a_powershell_executable():
     assert payload not in json.dumps(result) and result['groups'][0]['suspicious_variants'] == 1
 
 
-def test_one_off_neighbour_is_one_group_note_not_a_tree_per_variant(monkeypatch):
+def test_wrapped_and_unquoted_shell_short_payloads():
+    from voyager.analyzers.incident import command_evidence as ce
+    payload = _b64_utf16le('hello')
+    for prefix in ('cmd /c powershell', r'C:\Program Files\Shell\pwsh.exe'):
+        view = ce.decode_and_mask_command(f'{prefix} -e {payload}')
+        assert view['encoded'] and 'hello' in view['decoded_masked'] and payload not in str(view)
+    for prefix in ('cmd /c grep', 'echo powershell', r'C:\tools\grep.exe -e C:\tools\pwsh.exe'):
+        text = f'{prefix} -e error'
+        assert ce.decode_and_mask_command(text)['command_masked'] == text
+
+
+def _inventory_report(monkeypatch, lines):
     from voyager.analyzers.incident import command_assessment as ca, command_evidence as ce, command_spool, process_lineage
     def commands(*args):
-        for i in range(320):
-            yield {'command': 'inventory status' if i < 200 else 'inventory --job ' + str(10000+i),
+        for i, line in enumerate(lines):
+            yield {'command': line,
                    'command_fp': '', 'process': 'inventory', 'host': 'node.example.com', 'pid': str(100+i),
                    't': 100+i, 'event_t': None, 'source': 'corp', 'ref': str(i), 'caller': '',
                    'supplied_identity': '', 'destination': '', 'linked': False, 'explicit_id': '',
@@ -578,9 +588,52 @@ def test_one_off_neighbour_is_one_group_note_not_a_tree_per_variant(monkeypatch)
         process_lineage.reconstruct_process_lineage(None, ev)
         ca.assess_command_evidence(ev)
         command_spool.compact(ev)
+    return ev
+
+
+def test_plain_exception_beside_500_repeats_reaches_report(monkeypatch):
+    ev = _inventory_report(monkeypatch, ['inventory status'] * 500 + ['inventory export'])
+    group, = [g for g in ev['groups'] if g['executions'] == 1]
+    assert group['exception_variants'] == 1 and not group['suspicious_variants']
+    variant, = group['variants']
+    deviation, = group['assessment']['variant_deviations']
+    assert variant['is_exception'] and deviation['is_rare'] and deviation['variant_id'] == variant['variant_id']
+    highlight, = ev['assessment']['highlights']
+    marker, = ev['assessment']['timeline_markers']
+    assert highlight['group_id'] == marker['group_id'] == group['group_id'] and marker['t'] == 600
+    tree, = group['process_lineage']['trees']
+    assert 'suspicious_deviation' in tree['why_sampled']
+    from voyager.analyzers.incident import command_assessment as ca
+    after = ca._assess_group(group, {'exposure_relation': 'after_exposure_only', 'exposure_refs': ['K1']}, {})
+    assert after['category'] == 'unauthorized_or_suspicious'
+    assert 'Suspicious command content' not in after['most_plausible']
+
+
+def test_rare_family_uses_one_witness_only_while_neighbours_are_rare_together(monkeypatch):
+    lines = ['inventory status'] * 20 + ['inventory --job 12345', 'inventory --job 23456', 'inventory export']
+    ev = _inventory_report(monkeypatch, lines)
+    family, = [g for g in ev['groups'] if g['variant_count'] == 2]
+    assert len(family['variants']) == 2 and len(family['assessment']['variant_deviations']) == 1
+    assert len(ev['assessment']['highlights']) == 2
+    crowded = _inventory_report(monkeypatch, lines + ['inventory view', 'inventory list'])
+    assert not crowded['assessment']['highlights']
+
+
+def test_one_off_neighbour_is_one_group_note_not_a_tree_per_variant(monkeypatch):
+    ev = _inventory_report(monkeypatch, ['inventory status'] * 200 + [f'inventory --job {10000+i}' for i in range(120)])
     group, = [g for g in ev['groups'] if g['variant_count'] == 120]
     assert group['exception_variants'] == 0 and not group['variants']
     assert not group['assessment']['variant_deviations'] and not ev['assessment']['highlights']
     notes = [s for s in group['assessment']['supporting_evidence'] if 'one-off' in s]
     assert len(notes) == 1 and '120' in notes[0]
+    assert group['process_lineage']['sampled_count'] < 10
+
+
+def test_many_one_off_arguments_inside_repeated_family_are_one_note(monkeypatch):
+    ev = _inventory_report(monkeypatch, ['inventory --job 99999'] * 3 + [f'inventory --job {10000+i}' for i in range(1000)])
+    group, = ev['groups']
+    assert group['exception_variants'] == 0 and not group['variants']
+    assert not group['assessment']['variant_deviations'] and not ev['assessment']['highlights']
+    notes = [s for s in group['assessment']['supporting_evidence'] if 'one-off' in s]
+    assert len(notes) == 1 and '1,000' in notes[0]
     assert group['process_lineage']['sampled_count'] < 10

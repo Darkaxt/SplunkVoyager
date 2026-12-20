@@ -5,7 +5,7 @@ distinct command fingerprints, unknowns, suspicious variants, and observed outco
 logon or remote execution from an explicit-credential attempt (4648). Never surfaces reversible encoded secrets
 or derives executables/destinations from unmasked input. Deterministic IDs (CG-*, CV-*, CI-*, EX-*) for B/C.
 """
-from array import array
+from .command_groups import _TimingAcc, _finalize_groups
 from itertools import groupby
 from voyager.analyzers.anomalies import encoded as codec
 from .command_spool import Instances, KeySet, Variants, VariantStore, volume
@@ -14,7 +14,6 @@ import html
 from urllib.parse import unquote
 import math
 import re
-import statistics
 from collections import defaultdict
 
 from voyager.analyzers.incident.evidence import mask as _mask_text
@@ -29,15 +28,35 @@ _SHORT_HINT = re.compile(r"(?i)(?<!\S)-(?:e|ec|en|enc)(?=\s|$)")
 _PS_NAMES = {'powershell', 'powershell.exe', 'pwsh', 'pwsh.exe'}
 
 
-def _powershell(text, process=''):
-    # Match the executable token, not a program name in ordinary arguments.
-    if _short_proc(process).lower() in _PS_NAMES:
-        return True
+def _image(text):
     text = text.lstrip()
     if not text:
-        return False
-    token = text[1:].partition(text[0])[0] if text[0] in "'\"" else text.split(None, 1)[0]
-    return _short_proc(token).lower() in _PS_NAMES
+        return '', ''
+    if text[0] in "'\"":
+        token, _, rest = text[1:].partition(text[0])
+    else:
+        # An unquoted absolute Windows image may contain spaces. Stop at the
+        # first executable, never a later image name in another tool's arguments.
+        match = re.match(r'(?i)(?:[a-z]:[\\/]|\\\\)[^\r\n"|&<>]*?\.exe(?=\s|$)', text)
+        token = match[0] if match else text.split(None, 1)[0]
+        rest = text[len(token):]
+    return _short_proc(token).lower(), rest.lstrip()
+
+
+def _powershell(text, process=''):
+    image = _short_proc(process).lower()
+    if image in _PS_NAMES:
+        return True
+    token, rest = _image(text)
+    if token in _PS_NAMES:
+        return True
+    if token in ('cmd', 'cmd.exe') or image in ('cmd', 'cmd.exe'):
+        args = rest if token in ('cmd', 'cmd.exe') else text.lstrip()
+        wrapper = re.match(r'(?i)(?:/[ds]\s+)*/[ck]\s+', args)
+        if wrapper:
+            child = args[wrapper.end():]
+            return _image(child)[0] in _PS_NAMES or _image(child.strip('"'))[0] in _PS_NAMES
+    return False
 
 
 _PCT_RE = re.compile(r"%[A-Za-z_][A-Za-z_0-9]*%|(?:%[0-9a-fA-F]{2})+")
@@ -235,62 +254,6 @@ def _structural_template(cmd_masked: str, executable: str) -> str:
     s = _LONG_HEX_RE.sub("<hex>", s)
     s = _NUM_TOKEN_RE.sub("<num>", s)
     return s.lower()
-
-
-class _TimingAcc:
-    """Streaming timing accumulator: never drops exact first/last or late timestamps."""
-
-    def __init__(self):
-        self.first_t = None
-        self.last_t = None
-        self.count = 0
-        self._samples = array("d")
-
-    def add(self, t):
-        if t is None:
-            return
-        ft = float(t)
-        self.count += 1
-        self.first_t = ft if self.first_t is None else min(self.first_t, ft)
-        self.last_t = ft if self.last_t is None else max(self.last_t, ft)
-        # Decimating timestamps multiplies apparent intervals. Keep one float per proof.
-        self._samples.append(ft)
-
-    def summary(self) -> dict:
-        if self.count == 0 or self.first_t is None:
-            return {"first_t": None, "last_t": None, "span_s": 0.0, "periodicity": "unknown", "cadence": "no timestamps"}
-        span_s = max(0.0, self.last_t - self.first_t)
-        if self.count < 2:
-            return {"first_t": self.first_t, "last_t": self.last_t, "span_s": 0.0, "periodicity": "single", "cadence": "single observation"}
-        clean = sorted(self._samples)
-        nonzero = [clean[i] - clean[i - 1] for i in range(1, len(clean)) if clean[i] > clean[i - 1]]
-        if not nonzero:
-            return {"first_t": self.first_t, "last_t": self.last_t, "span_s": round(span_s, 1),
-                    "periodicity": "burst", "cadence": f"burst ({self.count} at same second)"}
-        med = statistics.median(nonzero)
-        in_band = sum(1 for d in nonzero if abs(d - med) <= max(5.0, 0.35 * med))
-        if self.count >= 3 and med >= 10.0 and (in_band / len(nonzero)) >= 0.7:
-            periodicity = "periodic"
-            if med >= 3600:
-                cadence = f"~every {med / 3600:.1f}h (periodic)"
-            elif med >= 60:
-                cadence = f"~every {med / 60:.1f}m (periodic)"
-            else:
-                cadence = f"~every {med:.0f}s (periodic)"
-        elif span_s <= 60.0 and self.count >= 3:
-            periodicity = "burst"
-            cadence = f"burst ({self.count} in {int(math.ceil(span_s)) or 1}s)"
-        else:
-            periodicity = "irregular"
-            cadence = f"irregular ({self.count} over {int(math.ceil(span_s))}s)"
-        return {
-            "first_t": self.first_t,
-            "last_t": self.last_t,
-            "span_s": round(span_s, 1),
-            "median_interval_s": round(med, 1),
-            "periodicity": periodicity,
-            "cadence": cadence,
-        }
 
 
 def _iter_explicit_observations(exps, explicit_meta, linked_refs):
@@ -719,96 +682,6 @@ def _ingest_observation(state, obs, scrubber):
         g["_same_event"].add(inst_id)
     if obs["t"] is not None:
         g["_timing"].add(obs["t"])
-
-
-def rare_variant(count, dominant):
-    return dominant >= 3 and count <= max(1, dominant // 5)
-
-
-def _finalize_groups(state):
-    """Compare each variant to its own template, not an unrelated repeated command."""
-    variants_by_id = state["variants"]
-    groups_out = []
-
-    for g_id, g in state["groups"].items():
-        if state["db"] is not None:
-            v_list = Variants(state["db"], g_id)
-        else:
-            v_list = [variants_by_id[vid] for vid in g["_variant_ids"]]
-            v_list.sort(key=lambda x: (-volume(x), x["_timing"].first_t is None,
-                                       x["_timing"].first_t or 0.0, x["variant_id"]))
-        dom_vol = g["_dominant"]
-        suspicious = 0
-        incomplete = False
-        changes, exceptions = [], []
-
-        for idx, v in enumerate(v_list):
-            if state["db"] is not None:
-                clock = _TimingAcc()
-                for t, in state["db"].execute('SELECT observed FROM proof WHERE variant=?', (v["variant_id"],)):
-                    clock.add(t)
-            else:
-                clock = v.pop("_timing")
-            t_info = clock.summary()
-            suspicious += int(v["suspicious"])
-            incomplete |= v["scan_incomplete"]
-            if isinstance(v["instances"], dict):
-                v["instances"] = sorted(v["instances"].values(), key=lambda x: (x["launch_t"] is None, x["launch_t"] or 0, x["instance_id"]))
-            for inst in v["instances"]:
-                v["process_instances"] += int(inst["is_launch"])
-                v["same_event_proofs"] += int(inst["how"] == "same event")
-            v["explicit_ids"] = sorted(v["explicit_ids"])
-            v["first_t"] = t_info["first_t"]
-            v["last_t"] = t_info["last_t"]
-            v["timing"] = t_info
-            vol = volume(v)
-            is_rare = rare_variant(vol, dom_vol)
-            if is_rare:
-                v["is_exception"] = True
-                exceptions.append(v["variant_id"])
-            if state["db"] is not None:
-                variants_by_id.finish(v)
-            if idx > 0 and (state["db"] is None or g["linked"] or is_rare or v["suspicious"]):
-                changes.append(f"variant {v['variant_id']} ({vol}x)")
-
-        timing = g["_timing"].summary()
-        groups_out.append({
-            "group_id": g_id,
-            "executable": g["executable"],
-            "template": g["template"],
-            "host": g["host"],
-            "caller": g["caller"],
-            "supplied_identities": sorted(g["supplied_identities"]),
-            "destination": g["destination"],
-            "provenance": sorted(g["provenances"]),
-            "linked": g["linked"],
-            "observed_outcome": g["observed_outcome"],
-            "attempts": g["attempts"],
-            "executions": g["executions"],
-            "records": g["records"],
-            "witnesses": sorted(g["witnesses"]),
-            "precision_pairs": g["precision_pairs"],
-            "process_instances": len(g["_launch_instances"]),
-            "same_event_proofs": len(g["_same_event"]),
-            "distinct_commands": len(g["_fps"]),
-            "dominant_volume": g["_dominant"],
-            "scan_incomplete": incomplete,
-            "suspicious_variants": suspicious,
-            "exception_variants": len(exceptions),
-            "first_t": timing["first_t"],
-            "last_t": timing["last_t"],
-            "span_s": timing["span_s"],
-            "periodicity": timing["periodicity"],
-            "cadence": timing["cadence"],
-            "changes": changes,
-            "exceptions": exceptions,
-            "explicit_ids": sorted(g["explicit_ids"]),
-            "variants": v_list,
-        })
-
-    groups_out.sort(key=lambda x: (-x["suspicious_variants"], -x["exception_variants"],
-                                   -volume(x), x["group_id"]))
-    return groups_out
 
 
 def _attach_explicit_summaries(state, explicit_meta):
