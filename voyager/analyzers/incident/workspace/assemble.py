@@ -27,7 +27,7 @@ def _ent(k, shown):
     return {"typ": k[0], "value": shown}
 
 
-def snapshot(res, model, title=None, ed=None, log=None, ev_out=None, *, auth_projection=None):
+def snapshot(res, model, title=None, ed=None, log=None, ev_out=None, *, auth_projection=None, command_db=None):
     """The workspace's complete structured data of one analysis (not yet masked; save() masks every string)."""
     from voyager import cred_seeds
     from voyager.analyzers import incident as inc
@@ -323,8 +323,9 @@ def snapshot(res, model, title=None, ed=None, log=None, ev_out=None, *, auth_pro
     from voyager.analyzers.incident import _hider, command_evidence as _cmd_ev
     _cmask = _cs.masker(model.get("cred_seeds"), ed)
     _hide = _hider(model.get("steps") or [])
-    from voyager.analyzers.incident.command_spool import proofs
-    with proofs() as proof_db:
+    from contextlib import nullcontext
+    from voyager.analyzers.incident.command_spool import compact, proofs
+    with (proofs() if command_db is None else nullcontext(command_db)) as proof_db:
         command_evidence = _cmd_ev.build_command_evidence(
             ed, kerberos_analysis, out_eps, scrubber=lambda s: _hide(_cmask(s)), proof_db=proof_db,
         )
@@ -374,9 +375,7 @@ def snapshot(res, model, title=None, ed=None, log=None, ev_out=None, *, auth_pro
         _proc_ctx = _c1_lineage.get("process_context") or {}
         _cmd_corr.attach_process_context(command_evidence, _cmd_corrs, _proc_ctx)
         _cmd_as.assess_command_evidence(command_evidence, _cmd_corrs, coverage=cov_map)
-        for group_row in command_evidence["groups"]:
-            for variant in group_row["variants"]:
-                variant.pop("instances", None)
+        compact(command_evidence)
     # Stage D: causal behavioural profiling, independent origins, and explainable competing hypotheses
     from voyager.analyzers.incident import behaviour as _beh
     beh_res = _beh.build_behaviour_and_hypotheses(

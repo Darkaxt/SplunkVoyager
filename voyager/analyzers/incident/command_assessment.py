@@ -92,7 +92,9 @@ def _explain(g, active_reasons, encoded_only, has_rare_outlier, deviations, exp_
 
     if periodicity == "periodic":
         contradicting.append(f"Regular cadence ({g.get('cadence') or 'periodic'}) consistent with scheduled automation")
-    if not active_reasons:
+    if g.get("scan_incomplete"):
+        missing.append("Command scan incomplete: an encoded argument could not be fully interpreted")
+    elif not active_reasons:
         contradicting.append("No active credential-access, download-cradle, bypass, or remote-exec patterns observed")
     if not effects and linked:
         contradicting.append("Explicit-credential attempt (4648) only; no independent logon or remote execution proven")
@@ -203,6 +205,12 @@ def _assess_group(g: dict, corr: dict, explicit_by_id: dict, cohort_dom_vol: int
             "Authorized administrative or security testing script using bypass or download mechanisms.",
             "Misconfigured deployment tool invoking non-standard arguments.",
         ]
+    elif g.get("scan_incomplete"):
+        category = "insufficient_evidence"
+        security_risk = "high" if has_proven_exposure else "medium"
+        malicious_likelihood = operational_abnormality = "unknown"
+        most_plausible = "An unreadable argument prevents a complete assessment of command behaviour."
+        alternatives = ["A malformed or incomplete record.", "An encoded payload with unverified intent."]
     elif fail_n >= 3 and inst_n >= 2 and not active_reasons:
         category = "malfunction"
         # Never lower credential exposure security risk just because attempts failed!
@@ -329,7 +337,8 @@ def assess_command_evidence(
     # Compute true cohort dominant volume for variant-level outlier detection
     cohort_max = defaultdict(int)
     for g in groups:
-        vol = volume(g)
+        # Many different one-off arguments are not a repeated baseline.
+        vol = g.get("dominant_volume", volume(g))
         ck = (g.get("executable"), g.get("host"), g.get("caller"), bool(g.get("linked")))
         cohort_max[ck] = max(cohort_max[ck], vol)
 

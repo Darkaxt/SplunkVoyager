@@ -73,7 +73,7 @@ __all__ = ["actions", "_AFTER_MASK", "_AKID", "_amount", "ANALYZER", "_asset", "
 
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 109                      # command groups and sampled process ancestry
+REPORT_VERSION = 110                      # complete command scans and compact variant summaries
 # What each bump applies to (voyager/report_scope.py): only investigations holding records it reads are written
 # again. EVERY bump adds its own entry here: "families" (the families whose records its change reads, an analyzer
 # built on them included), "network": True when it changes the network-run analysis, "unread": True when a family
@@ -121,6 +121,7 @@ REPORT_SCOPE = {
     107: {"launch_proof": True},
     108: {"launch_proof": True},
     109: {"commands": True, "launch_proof": True},
+    110: {"commands": True, "launch_proof": True},
 }
 
 
@@ -161,13 +162,14 @@ class Incident(Analyzer):
         in_place = Path(out_dir).resolve() == ed.resolve()
         out = published.begin(ed) if in_place else Path(out_dir)
         # its credential rows go there too, and its labels are read from them, never the set it replaces
-        with cred_seeds.found_in(out):
-            result = self._analyze(events, out, options)
+        from .command_spool import proofs
+        with cred_seeds.found_in(out), proofs() as command_db:
+            result = self._analyze(events, out, options, command_db)
         if in_place:
             published.commit(ed, out)
         return result
 
-    def _analyze(self, events, out_dir, options):
+    def _analyze(self, events, out_dir, options, command_db):
         ed = Path(options["entities_dir"])
         plog = _make_plog(options.get("log"))
         plog.emit("Starting incident report generation...", stage="Incident report: starting")
@@ -214,7 +216,7 @@ class Incident(Analyzer):
         # the digest's section of this report is read from it, never by analysing the case again
         from voyager.sources import digest
         report_parts = {}
-        gen, saved = workspace.save(ed, res, model, render, title=title, log=plog,
+        gen, saved = workspace.save(ed, res, model, render, title=title, log=plog, command_db=command_db,
                                     auth_projection=auth_handoff.pop("projection", None),
                                     on_snapshot=lambda snap: report_parts.update(digest.parts_of(ed, res, model, snap) or {}))
         from voyager import lineage_recovery
@@ -230,7 +232,8 @@ class Incident(Analyzer):
         # generation's workbook is refused, never served as this one's)
         tmp = out / "incident_events.xlsx.tmp"
         parts = write_workbook(tmp, res, wins, ed, cmask, log=plog, snap=saved,
-                               logon_revision=auth_handoff.get('logons'))
+                               logon_revision=auth_handoff.get('logons'), command_db=command_db,
+                               command_hide=_hider(model.get('steps') or []))
         os.replace(tmp, out / "incident_events.xlsx")
         if out.resolve().is_relative_to(Path(ed).resolve()):            # this case's own (published) workbook
             workspace.mark_workbook(ed, gen, os.stat(out / "incident_events.xlsx"), parts)

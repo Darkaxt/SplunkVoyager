@@ -93,3 +93,10 @@ def test_stop_and_unmap_prevent_survivor_dispatch(tmp_path, monkeypatch):
     resumed = reports.resume_topup(d, jid)
     cred_seeds.dismiss(ed, ['alice'])
     assert _run_topup(d, resumed) == 2 and not sp.created
+
+
+def test_survivor_planning_sql_error_does_not_break_refresh(tmp_path, monkeypatch):
+    from app.services.workbench import topups
+    d, ed, sp, run = shared(tmp_path, monkeypatch)
+    with mock.patch.object(topup, 'reasons', side_effect=sqlite3.OperationalError('busy')):
+        assert topups._survivors(d) is None

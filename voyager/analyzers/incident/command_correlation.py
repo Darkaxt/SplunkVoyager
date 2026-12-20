@@ -26,7 +26,6 @@ from voyager.analyzers.incident.temporal.vocab import (
 )
 from voyager.analyzers.incident.win_match import _norm_host, _norm_logon_id
 
-_MAX_SCAN_CHARS = 8192
 _INSTANCE_POST_S = 120.0
 
 _GENERIC_ACCTS = {
@@ -68,7 +67,7 @@ def _norm_acct(val: str) -> str:
 
 
 def _extract_from_text(text: str, *, from_decoded: bool, role: str, out: list, seen: set):
-    s = str(text or "")[:_MAX_SCAN_CHARS]
+    s = str(text or "")
     if not s:
         return
 

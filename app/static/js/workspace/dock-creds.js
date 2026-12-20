@@ -365,7 +365,8 @@
           v.variant_id, v.command_fp, v.command_masked, v.decoded_masked, v.provenance,
         ]);
       });
-      if (!matchedVariants.length) continue;
+      if (!matchedVariants.length && ((g.variants || []).length || !g.variant_count || exFilter ||
+          !matchText([g.group_id, g.template, g.executable, g.host, g.caller, g.destination, ...(g.provenance || [])]))) continue;
       filtered.push({ g, variants: matchedVariants });
     }
 
@@ -423,6 +424,11 @@
       const volTxt = volumeText(g);
       const vCell = el("td", { class: "mono", style: { fontSize: "11px", whiteSpace: "pre-wrap" } });
       vCell.appendChild(el("div", { class: "ws-muted", text: g.observed_outcome || "" }));
+      if (!variants.length && g.variant_count) {
+        vCell.appendChild(el("div", { text: g.template || g.executable }));
+        vCell.appendChild(el("div", { class: "ws-muted", text: fmtNum(g.variant_count) +
+          " routine variant(s) in the Command evidence workbook sheet · " + g.group_id }));
+      }
       if (g.precision_pairs) vCell.appendChild(el("div", { class: "ws-muted",
         text: fmtNum(g.precision_pairs) + " probable cross-source duplicate(s); timestamp precision differs." }));
       if ((g.witnesses || []).length) vCell.appendChild(el("div", { text: "Episode references: " + g.witnesses.join(", ") }));
@@ -445,7 +451,7 @@
         }
       }
       const det = el("details", null,
-        el("summary", { text: "Inspect " + variants.length + " masked variant(s) & assessment evidence" +
+        el("summary", { text: (variants.length ? "Inspect " + variants.length + " masked variant(s) & assessment evidence" : "Inspect assessment evidence") +
           (g.suspicious_variants ? " · " + g.suspicious_variants + " suspicious" : "") +
           (g.exception_variants ? " · " + g.exception_variants + " exception" : "") }));
       let vShown = 0;
@@ -503,7 +509,10 @@
           det.appendChild(mb);
         }
       };
-      det.addEventListener("toggle", () => { if (det.open && vShown === 0) mountMoreVariants(); });
+      let mounted = false;
+      det.addEventListener("toggle", () => {
+        if (det.open && !mounted) { mountMoreVariants(); mounted = true; }
+      });
       vCell.appendChild(det);
       if (window.WS_LINEAGE && g.process_lineage) window.WS_LINEAGE.appendLineage(vCell, g);
 

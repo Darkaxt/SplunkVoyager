@@ -111,7 +111,7 @@ def _value(con, key):
     return buf.getvalue()
 
 
-def save(ed, res, model, report_html=None, title=None, log=None, *, auth_projection=None, on_snapshot=None):
+def save(ed, res, model, report_html=None, title=None, log=None, *, auth_projection=None, on_snapshot=None, command_db=None):
     """Keep the snapshot of this analysis in the investigation's store, every narrative/log text through the report's
     masks while keeping mapped key entities as their actual strings (so analysts can see and drop them on the canvas),
     the dedicated Credentials found table, and the report's body (`report_html`: the body, or a function that
@@ -128,7 +128,8 @@ def save(ed, res, model, report_html=None, title=None, log=None, *, auth_project
     cmask = cred_seeds.masker(model.get("cred_seeds"), ed)
     hide = _hider(model.get("steps") or [])
     ev_holder = {}
-    raw_snap = snapshot(res, model, title=title, ed=ed, log=plog, ev_out=ev_holder, auth_projection=auth_projection)
+    raw_snap = snapshot(res, model, title=title, ed=ed, log=plog, ev_out=ev_holder, auth_projection=auth_projection,
+                        command_db=command_db)
     if on_snapshot is not None:
         on_snapshot(raw_snap)
     orig_keys = list(raw_snap["keys"])

@@ -115,14 +115,29 @@ def plan(ed, *, display=None):
                 identity = (idx, st, app, host)
                 parent, ranges = targets.setdefault(identity, (run, []))
                 ranges.append(bounds)
+        # A parent identifies the selected source to use for a new export, not
+        # who owns the coverage. The token binds index, source, app and computer.
+        by_token = {}
+        if targets:
+            for previous, lo, hi in con.execute(
+                    "SELECT run,earliest,latest FROM pull_window WHERE run GLOB '*/origins/*' "
+                    "AND earliest IS NOT NULL AND latest IS NOT NULL"):
+                prefix, _, suffix = previous.rpartition('/origins/')
+                if prefix and re.fullmatch('[a-f0-9]{24}', suffix):
+                    by_token.setdefault(suffix, {}).setdefault(previous, []).append((lo, hi))
         for identity, (parent, ranges) in targets.items():
             run = origin_route(parent, identity)
-            covered = list(con.execute('SELECT earliest,latest FROM pull_window WHERE run=?', (run,)))
+            history = by_token.get(run.rsplit('/', 1)[1], {})
+            covered = [span for spans in history.values() for span in spans]
             windows = []
             for lo, hi in sorted(ranges):
                 windows.extend(_missing(lo, hi, covered + windows))
             if display is not None:
-                display[0][run] = identity[3], covered, windows
+                # Preserve actual receipt owners for start/end counts; history must not add them twice.
+                for previous, spans in history.items():
+                    display[0][previous] = identity[3], spans, []
+                if windows or run in history:
+                    display[0][run] = identity[3], history.get(run, []), windows
             if windows:
                 todo[run] = identity, sorted(windows)
         todo.update(lineage_recovery.plan_recovery(ed, con, case, roots, blocked, targets, todo, display=display))

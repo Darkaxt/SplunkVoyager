@@ -5,6 +5,7 @@ admits its attempt at dispatch (voyager.topup_replay). The page reads topup_stat
 successor may wait for a finished fetch to yield its unpublished report. Only one attempt may read or publish
 at a time. An attempt that was refused, failed, was stopped by the owner, or died
 three times without the store moving latches its module until Resume is admitted, except for one recovery of the old progress rename bug."""
+import sqlite3
 import time
 from pathlib import Path
 

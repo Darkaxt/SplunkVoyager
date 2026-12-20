@@ -8,8 +8,10 @@ or derives executables/destinations from unmasked input. Deterministic IDs (CG-*
 from array import array
 from itertools import groupby
 from voyager.analyzers.anomalies import encoded as codec
-from .command_spool import Instances, KeySet, volume
+from .command_spool import Instances, KeySet, Variants, VariantStore, volume
 import hashlib
+import html
+from urllib.parse import unquote
 import math
 import re
 import statistics
@@ -21,12 +23,10 @@ from voyager.analyzers.incident.win_match import _norm_host, _norm_pid, _short_p
 ATTEMPT_ONLY_OUTCOME = "attempt only (not proof of logon or remote execution)"
 EXECUTION_OBSERVED_OUTCOME = "process launch observed (execution telemetry, no remote outcome proven)"
 
-_MAX_SCAN_CHARS = 8192
-_MAX_DECODE_BYTES = 4096
-_MAX_DECODE_ROUNDS = 2
 
+_ENC_HINT = re.compile(r"(?i)\bfrombase64string\s*\(|(?<!\S)-(?:enc|encodedcommand)\b")
 _PS_ENC_RE = re.compile(r"(?:^|\s)-(?:e|ec|enc|encodedcommand)\s+['\"]?([A-Za-z0-9+/=]{16,})['\"]?", re.I)
-_PCT_RE = re.compile(r"%[0-9a-fA-F]{2}")
+_PCT_RE = re.compile(r"%[A-Za-z_][A-Za-z_0-9]*%|(?:%[0-9a-fA-F]{2})+")
 _B64_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9+/_-])([A-Za-z0-9+/_-]{28,}={0,2})(?![A-Za-z0-9+/_-])")
 _SECRET_ARG_RE = re.compile(
     r"(?i)(?:^|[\s;,&|])(?:/|-|--)?(password|passwd|pwd|pass|secret|token|apikey|api_key|access_token|auth|credential)\b"
@@ -63,68 +63,104 @@ def _scrub(text: str, scrubber=None) -> str:
     return out
 
 
+def _url_view(text):
+    # Windows variable references are not percent escapes. Decode contiguous
+    # byte runs together so a multibyte character never straddles a boundary.
+    def decode(match):
+        return match[0] if match[0].endswith('%') else unquote(match[0])
+
+    normalized = _PCT_RE.sub(decode, text)
+    if normalized != text and '+' in text:
+        # Form encoding can mix + and %20 as separators. Replace before decoding
+        # so a literal plus escaped as %2B stays a plus.
+        normalized = _PCT_RE.sub(decode, text.replace('+', ' '))
+    return normalized
+
+
 def _display(text, scrubber):
-    # Detection has a budget, display protection does not. Never expose a reversible
-    # carrier in either the original or an intermediate decoding layer.
-    if _PCT_RE.search(text) or codec._HTML.search(text):
+    normalized = _url_view(text) if '%' in text else text
+    if codec._HTML.search(text) or (normalized != text and normalized != text.replace('+', ' ').replace('%20', ' ')):
         return "[encoded payload]"
-    text = codec.redact_blobs(text)
+    if normalized != text and _scrub(normalized, scrubber) != normalized:
+        return "[encoded payload]"
+    # Match carriers directly; the general record helper limits its input size.
+    text = codec._BASE64.sub(" [encoded payload]", text)
     text = codec._PS_BLOB.sub(" [encoded payload]", text)
+    if 'frombase64string' in text.lower():
+        text = codec._PS_ASSIGN.sub(' [encoded payload]', text)
     text = _B64_TOKEN_RE.sub(lambda m: m[0] if re.fullmatch(r"[a-fA-F0-9]{32}|[a-fA-F0-9]{40}|[a-fA-F0-9]{64}", m[0])
                              else "[encoded payload]", text)
     return _scrub(text, scrubber)
 
 
-def _decoded_views(text):
-    pending = [text[:_MAX_SCAN_CHARS]]
-    seen = set(pending)
-    left = _MAX_DECODE_BYTES
-    for _ in range(_MAX_DECODE_ROUNDS):
-        following = []
-        for part in pending:
-            def candidates():
-                for normalized in codec._syntax(part):
-                    yield "url_encoded", normalized
-                for pattern in (codec._PS_BLOB, codec._BASE64, _B64_TOKEN_RE):
-                    for match in pattern.finditer(part):
-                        token = match[1] or match[2]
-                        ps = pattern is codec._PS_BLOB and not match[1]
-                        data = codec.base64_bytes(token, left)
-                        yield ("powershell_base64" if ps else "base64"), codec._text_bytes(data, "utf-16le" if ps else "utf-8")
-            for kind, decoded in candidates():
-                if not decoded or decoded in seen or len(decoded) > left:
+def _decode_token(token, preferred):
+    # Each non-final piece ends on a complete base64 quantum. Decode text only
+    # after joining bytes, preserving UTF-8/UTF-16 characters across boundaries.
+    data = bytearray()
+    for pos in range(0, len(token), 16384):
+        piece = token[pos:pos + 16384]
+        block = codec.base64_bytes(piece, len(piece))
+        if block is None:
+            return ''
+        data.extend(block)
+    return codec._text_bytes(data, preferred)
+
+
+def _decoded_views(text, status):
+    pending = [text]
+    seen = {text}
+    while pending:
+        part = pending.pop()
+        if '%' in part or '&' in part:
+            normalized = _url_view(part)
+            if '�' in normalized and normalized != part:
+                status['incomplete'] = True
+            normalized = codec._HTML.sub(lambda m: html.unescape(m[0]), normalized)
+            if normalized not in seen:
+                seen.add(normalized)
+                pending.append(normalized)
+                yield ('spacing' if normalized == part.replace('+', ' ').replace('%20', ' ') else 'url_encoded'), normalized
+        marked = set()
+        for pattern in (codec._PS_BLOB, codec._BASE64, _B64_TOKEN_RE):
+            for match in pattern.finditer(part):
+                ix = 1 if match[1] else 2
+                if match.span(ix) in marked:
                     continue
-                left -= len(decoded)
-                seen.add(decoded)
-                following.append(decoded)
-                yield kind, decoded
-                if not left:
-                    return
-        pending = following
+                marked.add(match.span(ix))
+                ps = pattern is codec._PS_BLOB and ix == 2
+                decoded = _decode_token(match[ix], 'utf-16le' if ps else 'utf-8')
+                if not decoded:
+                    if pattern is not _B64_TOKEN_RE:
+                        status['incomplete'] = True
+                    continue
+                if decoded not in seen:
+                    seen.add(decoded)
+                    pending.append(decoded)
+                    yield ('powershell_base64' if ps else 'base64'), decoded
+        if any(not codec._BASE64.match(part, hint.start()) for hint in codec._BASE64_PREFIX.finditer(part)):
+            status['incomplete'] = True
+        if any(not codec._PS_BLOB.match(part, hint.start()) for hint in _ENC_HINT.finditer(part)):
+            status['incomplete'] = True
 
 
 def decode_and_mask_command(raw_cmd: str, scrubber=None) -> dict:
-    """Keep every display view masked even when detection runs out of budget."""
+    """Scan complete commands and nested carriers, exposing only scrubbed views."""
     s = str(raw_cmd or "").strip()
-    views = list(_decoded_views(s))
-    encoded = bool(views or codec._PS_BLOB.search(s) or codec._BASE64.search(s) or _PCT_RE.search(s))
-    kind = "+".join(dict.fromkeys(k for k, _ in views))
-    decoded_masked = "\n".join(dict.fromkeys(_display(v, scrubber) for _, v in views))
+    status = {'incomplete': False}
+    views, kinds = {}, {}
+    for kind, decoded in _decoded_views(s, status):
+        if kind != 'spacing':
+            kinds[kind] = None
+        views[_display(decoded, scrubber)] = None
+    encoded = bool(kinds or codec._PS_BLOB.search(s) or codec._BASE64.search(s))
     command_masked = _display(s, scrubber)
-
-    reasons = []
-    combined_for_rules = command_masked + ("\n" + decoded_masked if decoded_masked else "")
-    for label, pat in _SUSPICIOUS_PATTERNS:
-        if pat.search(combined_for_rules):
-            reasons.append(label)
-    if encoded and "encoded_command" not in reasons:
-        reasons.append("encoded_command")
+    reasons = [label for label, pat in _SUSPICIOUS_PATTERNS
+               if pat.search(command_masked) or any(pat.search(view) for view in views)]
+    if encoded and 'encoded_command' not in reasons:
+        reasons.append('encoded_command')
     return {
-        "command_masked": command_masked,
-        "encoded": encoded,
-        "encoding_kind": kind,
-        "decoded_masked": decoded_masked,
-        "suspicious_reasons": reasons,
+        'command_masked': command_masked, 'encoded': encoded, 'encoding_kind': '+'.join(kinds),
+        'decoded_masked': '\n'.join(views), 'suspicious_reasons': reasons, 'scan_incomplete': status['incomplete'],
     }
 
 
@@ -150,7 +186,7 @@ def _executable_of(cmd_masked: str, process_masked: str = "") -> str:
 
 
 def _extract_destinations(cmd_masked: str) -> list:
-    s = str(cmd_masked or "")[:_MAX_SCAN_CHARS]
+    s = str(cmd_masked or "")
     out = []
     for m in _URL_RE.finditer(s):
         host = m.group(1).split("/", 1)[0].split("@")[-1].split(":")[0].strip().lower()
@@ -177,7 +213,7 @@ def _structural_template(cmd_masked: str, executable: str) -> str:
     s = _GUID_RE.sub("<guid>", s)
     s = _LONG_HEX_RE.sub("<hex>", s)
     s = _NUM_TOKEN_RE.sub("<num>", s)
-    return s.lower()[:320]
+    return s.lower()
 
 
 class _TimingAcc:
@@ -482,7 +518,10 @@ def _add_proof(state, v, obs, inst_id, is_launch):
     else:
         v["records"] += obs["count"]
     if inst_id not in v["instances"]:
-        v["_timing"].add(obs["t"])
+        if db is None:
+            v["_timing"].add(obs["t"])
+        else:
+            v["instances"].observed = obs["t"]
         inst_rec = {
             "instance_id": inst_id,
             "host": host,
@@ -564,7 +603,7 @@ def _ingest_observation(state, obs, scrubber):
 
     v = state["variants"].get(v_id)
     if v is None:
-        v = state["variants"][v_id] = {
+        v = {
             "variant_id": v_id,
             "group_id": g_id,
             "command_fp": cmd_fp,
@@ -572,6 +611,7 @@ def _ingest_observation(state, obs, scrubber):
             "command_masked": masked_cmd,
             "template": tmpl,
             "encoded": dec["encoded"],
+            "scan_incomplete": dec["scan_incomplete"],
             "encoding_kind": dec["encoding_kind"],
             "decoded_masked": dec["decoded_masked"],
             "suspicious": bool(dec["suspicious_reasons"]),
@@ -598,6 +638,10 @@ def _ingest_observation(state, obs, scrubber):
         }
 
     _add_proof(state, v, obs, inst_id, is_launch)
+    if db is not None:
+        state["variants"].put(v, obs["t"])
+    else:
+        state["variants"][v_id] = v
 
     g = state["groups"].get(g_id)
     if g is None:
@@ -621,7 +665,8 @@ def _ingest_observation(state, obs, scrubber):
             "precision_pairs": 0,
             "_launch_instances": KeySet(db, g_id) if db is not None else set(),
             "_same_event": KeySet(db, "same" + g_id) if db is not None else set(),
-            "_fps": set(),
+            "_fps": KeySet(db, "fp" + g_id) if db is not None else set(),
+            "_dominant": 0,
             "_timing": _TimingAcc(),
         }
     if is_launch or not g["_launch_instances"]:
@@ -643,7 +688,9 @@ def _ingest_observation(state, obs, scrubber):
         g["provenances"].add(origin)
     if obs["explicit_id"]:
         g["explicit_ids"].add(obs["explicit_id"])
-    g["_variant_ids"].add(v_id)
+    g["_dominant"] = max(g["_dominant"], volume(v))
+    if db is None:
+        g["_variant_ids"].add(v_id)
     g["_fps"].add(cmd_fp)
     if is_launch:
         g["_launch_instances"].add(inst_id)
@@ -660,21 +707,33 @@ def _finalize_groups(state):
     cohort_max = defaultdict(int)
 
     for g in state["groups"].values():
-        vol = volume(g)
+        vol = g["_dominant"]
         cohort_key = (g["executable"], g["host"], g["caller"], g["linked"])
         cohort_max[cohort_key] = max(cohort_max[cohort_key], vol)
 
     for g_id, g in state["groups"].items():
-        v_list = [variants_by_id[vid] for vid in g["_variant_ids"]]
-        v_list.sort(key=lambda x: (-volume(x), x["_timing"].first_t is None,
-                                   x["_timing"].first_t or 0.0, x["variant_id"]))
-        max_vol = max((volume(v) for v in v_list), default=0)
+        if state["db"] is not None:
+            v_list = Variants(state["db"], g_id)
+        else:
+            v_list = [variants_by_id[vid] for vid in g["_variant_ids"]]
+            v_list.sort(key=lambda x: (-volume(x), x["_timing"].first_t is None,
+                                       x["_timing"].first_t or 0.0, x["variant_id"]))
         cohort_key = (g["executable"], g["host"], g["caller"], g["linked"])
-        dom_vol = max(max_vol, cohort_max[cohort_key])
+        dom_vol = cohort_max[cohort_key]
+        suspicious = 0
+        incomplete = False
         changes, exceptions = [], []
 
         for idx, v in enumerate(v_list):
-            t_info = v.pop("_timing").summary()
+            if state["db"] is not None:
+                clock = _TimingAcc()
+                for t, in state["db"].execute('SELECT observed FROM proof WHERE variant=?', (v["variant_id"],)):
+                    clock.add(t)
+            else:
+                clock = v.pop("_timing")
+            t_info = clock.summary()
+            suspicious += int(v["suspicious"])
+            incomplete |= v["scan_incomplete"]
             if isinstance(v["instances"], dict):
                 v["instances"] = sorted(v["instances"].values(), key=lambda x: (x["launch_t"] is None, x["launch_t"] or 0, x["instance_id"]))
             for inst in v["instances"]:
@@ -689,7 +748,9 @@ def _finalize_groups(state):
             if is_rare:
                 v["is_exception"] = True
                 exceptions.append(v["variant_id"])
-            if idx > 0:
+            if state["db"] is not None:
+                variants_by_id.finish(v)
+            if idx > 0 and (state["db"] is None or g["linked"] or is_rare or v["suspicious"]):
                 changes.append(f"variant {v['variant_id']} ({vol}x)")
 
         timing = g["_timing"].summary()
@@ -712,8 +773,10 @@ def _finalize_groups(state):
             "process_instances": len(g["_launch_instances"]),
             "same_event_proofs": len(g["_same_event"]),
             "distinct_commands": len(g["_fps"]),
-            "suspicious_variants": sum(1 for v in v_list if v["suspicious"]),
-            "exception_variants": sum(1 for v in v_list if v["is_exception"]),
+            "dominant_volume": g["_dominant"],
+            "scan_incomplete": incomplete,
+            "suspicious_variants": suspicious,
+            "exception_variants": len(exceptions),
             "first_t": timing["first_t"],
             "last_t": timing["last_t"],
             "span_s": timing["span_s"],
@@ -798,7 +861,7 @@ def build_command_evidence(ed, kerberos_analysis, out_eps=None, *, scrubber=None
     linked_refs = keys("refs")
     state = {
         "db": proof_db,
-        "variants": {},
+        "variants": VariantStore(proof_db) if proof_db is not None else {},
         "groups": {},
         "seen_obs": keys("obs"),
         "seen_launches": keys("launch"),
@@ -824,22 +887,23 @@ def build_command_evidence(ed, kerberos_analysis, out_eps=None, *, scrubber=None
 
     groups_out = _finalize_groups(state)
     explicit_links, linked_attempts_total, unresolved_attempts_total = _attach_explicit_summaries(state, explicit_meta)
-    all_variants = state["variants"].values()
+    distinct = (proof_db.execute('SELECT count(DISTINCT fp) FROM variants').fetchone()[0] if proof_db is not None
+                else len({v["command_fp"] for v in state["variants"].values()}))
 
     return {
         "version": 1,
         "stats": {
             "groups": len(groups_out),
             "variants": len(state["variants"]),
-            "distinct_commands": len({v["command_fp"] for v in all_variants}),
+            "distinct_commands": distinct,
             "linked_groups": sum(1 for g in groups_out if g["linked"]),
             "records": sum(g["records"] for g in groups_out),
             "unlinked_executions": sum(g["executions"] for g in groups_out if not g["linked"]),
             "unlinked_launches": sum(g["process_instances"] for g in groups_out if not g["linked"]),
             "linked_attempts": linked_attempts_total,
             "unresolved_attempts": unresolved_attempts_total,
-            "suspicious_variants": sum(1 for v in all_variants if v["suspicious"]),
-            "exception_variants": sum(1 for v in all_variants if v["is_exception"]),
+            "suspicious_variants": sum(g["suspicious_variants"] for g in groups_out),
+            "exception_variants": sum(g["exception_variants"] for g in groups_out),
         },
         "explicit_links": explicit_links,
         "groups": groups_out,
@@ -855,13 +919,18 @@ WORKBOOK_COLS = [
 ]
 
 
-def workbook_rows(command_evidence):
+def workbook_rows(command_evidence, command_db=None, protect=None):
     """Yield compact workbook rows from the canonical command_evidence model (no per-attempt duplication)."""
     from voyager.analyzers.anomalies.report import utc
     for g in (command_evidence or {}).get("groups") or ():
         a = g.get("assessment") or {}
         imp = a.get("observed_impact") or {}
-        for v in g.get("variants") or ():
+        variants = g.get("variants") or ()
+        if not variants and g.get("variant_count") and command_db is not None and protect is not None:
+            # Apply the same deep mask as workspace.save, one omitted routine row at a time.
+            from voyager import cred_seeds
+            variants = (cred_seeds.mask_data(row, protect) for row in Variants(command_db, g["group_id"]))
+        for v in variants:
             yield [
                 g.get("group_id") or "",
                 v.get("variant_id") or "",

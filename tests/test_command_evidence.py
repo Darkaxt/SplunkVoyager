@@ -467,3 +467,75 @@ def test_encoded_episode_copies_and_workbook_are_safe():
     result = ce.build_command_evidence(None, {}, [ep])
     pdf, _ = _sec_kerberos_auth({'command_evidence': result}, str)
     assert payload not in json.dumps([result, list(ce.workbook_rows(result)), pdf, ep])
+
+
+def test_full_template_distinguishes_late_arguments():
+    from voyager.analyzers.incident import command_evidence as ce
+    prefix = 'task ' + 'ordinary option ' * 25
+    events = [[i, 'node.example.com', '', '', {'command': prefix + action}]
+              for i, action in enumerate(('read', 'write'))]
+    result = ce.build_command_evidence(None, {}, [{'events': events}])
+    assert len(result['groups']) == 2
+
+
+def test_command_variables_and_spaces_are_not_payloads():
+    from voyager.analyzers.incident.command_evidence import decode_and_mask_command
+    for text in ('task %DATE% %CD% %DEBUG%', 'task report%20file', 'task %20'):
+        view = decode_and_mask_command(text)
+        assert not view['encoded'] and not view['suspicious_reasons']
+        assert text in view['command_masked']
+    for text in ('task%20--password%20PrivateExample', 'task+--password%20PrivateExample',
+                 'task%20--password+PrivateExample', 'task+--password%3DPrivateExample'):
+        assert 'PrivateExample' not in json.dumps(decode_and_mask_command(text))
+
+
+def test_scan_tail_and_large_decoded_payload_without_negative_claims():
+    from voyager.analyzers.incident import command_evidence as ce, command_correlation as cc, command_assessment as ca
+    text = 'task ' + 'ordinary ' * 8200 + 'https://late.example.com/run'
+    assert ce._extract_destinations(text) == ['late.example.com']
+    assert 'late.example.com' in {o['value'] for o in cc.extract_observables({'command_masked': text})}
+    view = ce.decode_and_mask_command('task -enc ' + _b64_utf16le(text + ' downloadstring'))
+    assert 'download_cradle' in view['suspicious_reasons']
+    assert 'late.example.com' in {o['value'] for o in cc.extract_observables(view)}
+    ev = ce.build_command_evidence(None, {}, [{'events': [[1, 'node.example.com', '', '', {'command': 'task -EncodedCommand A'}]]}])
+    ca.assess_command_evidence(ev)
+    assess = ev['groups'][0]['assessment']
+    assert 'No active credential' not in json.dumps(assess)
+    assert 'incomplete' in str(assess['missing_evidence']).lower()
+    mixed = ce.decode_and_mask_command('tool base64:SGVsbG8= base64:!')
+    assert mixed['scan_incomplete']
+    assert ce.decode_and_mask_command('tool -EncodedCommand QQBhAA== -EncodedCommand !')['scan_incomplete']
+
+
+def test_routine_variants_are_spooled_and_workbook_stays_complete(tmp_path, monkeypatch):
+    from test_explicit_accounts import _ready
+    from voyager import published
+    from voyager.analyzers import incident
+    from voyager.analyzers.incident import workspace, command_evidence as ce
+    from voyager.analyzers.incident.command_spool import proofs
+    d, ed, sp = _ready(tmp_path, monkeypatch)
+    def commands(*args):
+        for i in range(120):
+            yield {'command': 'inventory --job ' + str(10000+i), 'command_fp': '', 'process': 'inventory',
+                   'host': 'node.example.com', 'pid': str(100+i), 't': 100+i, 'event_t': None,
+                   'source': 'corp', 'ref': str(i), 'caller': '', 'supplied_identity': '', 'destination': '',
+                   'linked': False, 'explicit_id': '', 'count': 1, 'how': 'retained process launch'}
+    monkeypatch.setattr(ce, '_reconciled_actions', commands)
+    with proofs() as db:
+        g, = ce.build_command_evidence(None, {}, proof_db=db)['groups']
+        assert not isinstance(g['variants'], list)
+        assert sum(1 for _ in g['variants']) == 120
+    incident.ANALYZER.analyze(iter(()), ed, {'entities_dir': str(ed)})
+    snap = workspace.read(ed)
+    g, = [g for g in snap['command_evidence']['groups'] if g['executable'] == 'inventory']
+    assert g['variant_count'] == 120 and g['variants'] == []
+    assert 'inventory --job 10119' not in json.dumps(g)
+    with zipfile.ZipFile(published.path(ed, 'incident_events.xlsx')) as z:
+        assert sum(z.read(n).count(b'inventory --job ') for n in z.namelist() if n.startswith('xl/worksheets/')) == 120
+
+
+def test_compact_command_pdf_points_to_workbook():
+    from voyager.analyzers.incident.pdf_report.analyses import _sec_kerberos_auth
+    g = {'group_id': 'CG-1', 'template': 'inventory --job <num>', 'variants': [], 'variant_count': 120}
+    html, _ = _sec_kerberos_auth({'command_evidence': {'groups': [g]}}, str)
+    assert 'inventory --job &lt;num&gt;' in html and '120 additional routine variants' in html

@@ -229,6 +229,7 @@ def _select_representatives(g: dict, corr: dict | None = None, idx=None) -> tupl
     exp_t = (corr or {}).get("earliest_exposure_t")
     failed = set((corr or {}).get("failure_instances") or ())
     seen_sus, seen_parents = set(), set()
+    sampled_routine_change = False
     previous = last_failure = previous_parent = max_item = before = after = None
     max_gap, gaps = 0, array('d')
     for i, (v, inst) in enumerate(launches):
@@ -256,17 +257,23 @@ def _select_representatives(g: dict, corr: dict | None = None, idx=None) -> tupl
             if not last_failure:
                 _pick(item, "correlated_failure")
             last_failure = item
+        deviation = item["suspicious_reasons"] or item["is_exception"]
         if previous:
-            if item["variant_id"] != previous["variant_id"] and item["variant_id"] not in seen_sus:
+            # Ordinary variations of a volatile argument do not each warrant a tree.
+            # Retain a before/after example and every distinct material deviation.
+            if (item["variant_id"] != previous["variant_id"] and item["variant_id"] not in seen_sus
+                    and (deviation or not sampled_routine_change)):
+                if not deviation:
+                    sampled_routine_change = True
                 _pick(previous, "before_change")
                 _pick(item, "after_change")
             gap = item["t"] - previous["t"]
             gaps.append(gap)
             if gap > max_gap:
                 max_gap, max_item = gap, item
-        if (item["suspicious_reasons"] or item["is_exception"]) and item["variant_id"] not in seen_sus:
+        if deviation and item["variant_id"] not in seen_sus:
             _pick(item, "suspicious_deviation")
-        seen_sus.add(item["variant_id"])
+            seen_sus.add(item["variant_id"])
         previous = item
     if last_failure:
         _pick(last_failure, "correlated_failure")
@@ -450,7 +457,7 @@ def reconstruct_process_lineage(
         for g in groups:
             g_id = str(g.get("group_id") or "")
             g_lin, pctx = _reconstruct_group(g, idx, link_cov, by_group_corr.get(g_id), seen_c2)
-            for variant in g.get("variants", ()):
+            for variant in g["variants"] if isinstance(g.get("variants"), list) else ():
                 if isinstance(variant.get("instances"), list):
                     for instance in variant["instances"]:
                         instance.pop("_run", None)

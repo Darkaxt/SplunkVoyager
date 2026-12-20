@@ -54,7 +54,8 @@ def _entity_rows(ed, cmask):
 ENTITY_COLS = ["type", "value", "events", "first_utc", "last_utc", "sources"]
 
 
-def write_workbook(path, res, wins, ed, cmask=None, log=None, snap=None, logon_revision=None):
+def write_workbook(path, res, wins, ed, cmask=None, log=None, snap=None, logon_revision=None, *,
+                   command_db=None, command_hide=None):
     """J2: one workbook: every finding, every matched event, every value of every anomalous window, every
     authentication event (streamed from the auth analyzer's store of the entities folder ed); O2: every entity the
     entity mapper pulled (spec R13) and every network run's findings; E(h): with the saved snapshot `snap`, every
@@ -83,13 +84,19 @@ def write_workbook(path, res, wins, ed, cmask=None, log=None, snap=None, logon_r
     cmd_ev = (snap.get("command_evidence") if isinstance(snap, dict) else None) or (res.get("command_evidence") if isinstance(res, dict) else None)
     if cmd_ev and cmd_ev.get("groups"):
         from voyager.analyzers.incident import command_evidence as ce
-        sheets.append(("Command evidence", ce.WORKBOOK_COLS, ce.workbook_rows(cmd_ev)))
+        def protect(text):
+            value = mask(text)
+            if cmask:
+                value = cmask(value)
+            return command_hide(value) if command_hide else value
+
+        sheets.append(("Command evidence", ce.WORKBOOK_COLS, ce.workbook_rows(cmd_ev, command_db, protect)))
     from .workbook_cache import InvalidPart, LogonParts
     parts = LogonParts(ed, logon_revision, auth_report.EVENT_COLS + ['raw'], plog) if logon_revision else None
     try:
         write_xlsx(path, [(name, cols, plog.wrap_rows(name, gen)) for name, cols, gen in sheets], parts=parts)
     except InvalidPart:  # a damaged prior workbook is not evidence; regenerate from the store
-        return write_workbook(path, res, wins, ed, cmask, log, snap)
+        return write_workbook(path, res, wins, ed, cmask, log, snap, command_db=command_db, command_hide=command_hide)
     return parts.result if parts else None
 
 

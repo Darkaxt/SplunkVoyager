@@ -218,8 +218,10 @@ def _sec_command_evidence(snap, scrub):
         for idx, v in enumerate(variants):
             if idx == 0 or v.get("suspicious") or v.get("is_exception"):
                 relevant.append(v)
-        omitted = len(variants) - len(relevant)
+        omitted = g.get("variant_count", len(variants)) - len(relevant)
         v_lines = []
+        if not variants and g.get("template"):
+            v_lines.append(f'<span class="mono">{_e(scrub(g["template"]))}</span>')
         for v in relevant:
             tags = []
             if v.get("suspicious"):

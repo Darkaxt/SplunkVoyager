@@ -301,3 +301,26 @@ def test_origin_stop_before_commit_latches_the_topup(tmp_path, monkeypatch):
     assert any(s['state'] == 'paused' and s['job'] == jid for s in topups.topup_state(d))
     with closing(sqlite3.connect(ed / 'mapper.db')) as con:
         assert not con.execute("SELECT 1 FROM an_obs WHERE run LIKE '%/origins/%'").fetchone()
+
+
+def test_same_origin_coverage_survives_parent_change(tmp_path, monkeypatch):
+    from voyager import origin_process as op
+    d, ed, sp, jid = _queue(tmp_path, monkeypatch)
+    sp.events = []
+    assert _run_topup(d, jid) == 0
+    # The current root still selects the same host/source. The previous pull was
+    # stored under a different, no-longer-requesting account.
+    with closing(sqlite3.connect(ed / 'mapper.db')) as con, con:
+        run, = con.execute("SELECT DISTINCT run FROM pull_window WHERE run LIKE '%/origins/%'").fetchone()
+        other = run.replace('/g1/', '/g2/')
+        assert run != other
+        con.execute('UPDATE pull_window SET run=? WHERE run=?', (other, run))
+    display = {}, set()
+    assert not op.plan(ed, display=display)
+    assert len(display[0][other][1]) == 2 and not display[0].get(run, ('', [], []))[1]
+    case = jobrun.read(ed / 'case.json')
+    opts = case['groups']['g1']['search']
+    before = opts['earliest']
+    opts['earliest'] -= 1800
+    jobrun.write(ed / 'case.json', case)
+    assert op.plan(ed)[run][1] == [(before - 1800, before)]
