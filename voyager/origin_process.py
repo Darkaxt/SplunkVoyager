@@ -116,8 +116,7 @@ def plan(ed, *, display=None):
                 parent, ranges = targets.setdefault(identity, (run, []))
                 ranges.append(bounds)
         for identity, (parent, ranges) in targets.items():
-            token = hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:24]
-            run = f'{parent}/origins/{token}'
+            run = origin_route(parent, identity)
             covered = list(con.execute('SELECT earliest,latest FROM pull_window WHERE run=?', (run,)))
             windows = []
             for lo, hi in sorted(ranges):
@@ -128,6 +127,12 @@ def plan(ed, *, display=None):
                 todo[run] = identity, sorted(windows)
         todo.update(lineage_recovery.plan_recovery(ed, con, case, roots, blocked, targets, todo, display=display))
     return todo
+
+
+def origin_route(parent, identity, link=False):
+    token = hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:24]
+    prefix = 'link-' if link else ''
+    return f'{parent}/origins/{prefix}{token}'
 
 
 def signature(todo):

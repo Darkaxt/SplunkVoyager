@@ -327,18 +327,19 @@ def _suggested_sig(d, bl):
 def command_history(snap):
     """Present saved command results without changing the store. Before v96 only the reason identified a
     history gap. Match the old analyzer labels, never command text; count each destination group once."""
+    from voyager.analyzers.incident import launch_coverage
     old_gap = "command evidence needs a rebuild of this investigation"
     old_link = "the data between the launch and this event needs a rebuild of this investigation"
     count = 0
     for row in (snap.get("kerberos_analysis") or {}).get("explicit_targets") or ():
         for gap in row.get("command_gaps") or ():
             if gap.get("reason") == old_gap:
-                gap["reason"] = "incomplete process launch history"
+                gap["reason"] = launch_coverage.REBUILD
                 row["launch_history_gap"] = True
         for command in row.get("commands") or ():
             how = command.get("how") or ""
             if how.endswith("; not confirmed: " + old_link):
-                command["how"] = how.removesuffix(old_link) + "incomplete launch history between the two events"
+                command["how"] = how.removesuffix(old_link) + launch_coverage.Q_REBUILD
                 row["launch_history_gap"] = True
         if row.get("launch_history_gap") or row.get("command_gaps"):
             count += 1

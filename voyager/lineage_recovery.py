@@ -8,7 +8,6 @@ windows (even empty or partial).
 from __future__ import annotations
 
 import hashlib
-import json
 import math
 
 from voyager import common, process_linkage, published
@@ -90,7 +89,7 @@ def _clip_to_ranges(lo: int, hi: int, ranges: list[tuple[int, int]]) -> list[tup
 
 def _eligible_routes(ed, con, case, roots, blocked, targets, normal_todo, rows):
     from voyager import cred_seeds
-    from voyager.origin_process import _computer, _sources
+    from voyager.origin_process import _computer, _sources, origin_route
 
     # Build exact binding table from already-eligible one-hop 4648 origins & still-selected sources.
     # Only origins whose normal coverage has no pending windows are eligible ("following normal origin coverage").
@@ -99,9 +98,8 @@ def _eligible_routes(ed, con, case, roots, blocked, targets, normal_todo, rows):
     recovery_hashes: set[str] = set()
     for identity, (parent, ranges) in targets.items():
         host = identity[3]
-        token = hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:24]
-        origin_run = f'{parent}/origins/{token}'
-        rec_run = f'{parent}/origins/{ROUTE_PREFIX}{token}'
+        origin_run = origin_route(parent, identity)
+        rec_run = origin_route(parent, identity, link=True)
         recovery_hashes.add(run_hash(rec_run))
         if origin_run in normal_todo:
             continue
@@ -125,9 +123,8 @@ def _eligible_routes(ed, con, case, roots, blocked, targets, normal_todo, rows):
                 all_sources.extend(_sources(ed, case, seed, con))
         for parent, idx, st, app, bounds, _known in all_sources:
             identity = (idx, st, app, origin)
-            token = hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:24]
-            origin_run = f'{parent}/origins/{token}'
-            rec_run = f'{parent}/origins/{ROUTE_PREFIX}{token}'
+            origin_run = origin_route(parent, identity)
+            rec_run = origin_route(parent, identity, link=True)
             recovery_hashes.add(run_hash(rec_run))
             if bound_hash == run_hash(rec_run):
                 continue
