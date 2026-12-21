@@ -23,11 +23,18 @@ All uploaded files derive strictly from the sanitised digest text (processed thr
   Git blob SHA-1 (and raw SHA-1), and skips the `PUT` when the content hash is unchanged (returning `""`).
 - Files larger than `FILE_MAX_BYTES` (700,000 UTF-8 bytes) are split at line boundaries by `split_file_parts()` into
   numbered parts (`<stem>.part1.<ext>`, `<stem>.part2.<ext>`, ...) with no content dropped.
-- The issue body stays concise (provenance/report version, counts, blob URLs to the files, and summary sections).
-- On subsequent runs: at most one comment is posted when at least one file changed (listing updated files, commit
-  SHA, and links); no comment is posted when all files are unchanged. Old comments are never edited or deleted.
+- Change detection is tracked per issue by a stable SHA-256 generation hash of the run's complete sanitised file
+  manifest (`inv_pub:<pseudonym>` in `sources.db` meta) rather than by `PUT` counts. If an issue `PATCH` or comment
+  fails transiently after files are uploaded, the retry still reconciles the issue body and posts its single update
+  note exactly once, with links pinned to the uploaded commit SHA.
+- When individual part links would exceed the issue/comment budget, a `manifest.md` listing every part is uploaded
+  and the issue body and update note link the manifest and folder instead of enumerating every part.
+- On subsequent runs: at most one comment is posted when the generation or delivery mode changed; no comment or
+  `PATCH` is sent when the generation and mode are unchanged. Old comments are never edited or deleted.
 
 ### Fallback
 
 If any file upload fails (`PostError` — permission, size, network, or server error), `publish_investigation()` logs
-the failure category and falls back to publishing the sanitised report directly in the issue body so nothing is lost.
+the failure category and falls back to publishing a concise sanitised summary in the issue body. The run is recorded
+as a `summary` (not complete delivery) and the outbox entry stays `pending` so full files are retried on a later run,
+while duplicate fallback comments for the same generation are suppressed.
