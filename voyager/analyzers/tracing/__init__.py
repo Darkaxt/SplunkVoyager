@@ -586,6 +586,7 @@ class Tracing(Analyzer):
         scratch.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="sv-tracing-join-", dir=scratch) as tmpdir:
             db = sqlite3.connect(str(Path(tmpdir) / "join.db"))
+            db.execute("PRAGMA temp_store = FILE")
             try:
                 db.executescript(
                     "CREATE TABLE hop(k TEXT PRIMARY KEY, t REAL, hop_json TEXT);"
@@ -848,17 +849,8 @@ class Tracing(Analyzer):
             "proof": _proof("ambiguous correlation records", hops),
         }
 
-    def findings(self, entities_dir):
+    def _scan(self, entities_dir, *, want_findings: bool, want_facts: bool):
         out = []
-        for gkind, info in self._collect_groups(entities_dir):
-            if gkind == "ambiguous_id":
-                out.append(self._ambiguous_finding(info))
-            else:
-                out.append(self._chain_finding(info))
-        return sorted(out, key=lambda f: (f["t0"], f["rule"], f["title"], f["detail"]))
-
-    def facts(self, entities_dir):
-        """Emit directed `called` relations ONLY for positive causal parent->child span links across distinct tiers."""
         entities = {}
         rels = {}
 
@@ -880,19 +872,35 @@ class Tracing(Analyzer):
                     cur["last"] = t if cur["last"] is None else max(cur["last"], t)
 
         for gkind, info in self._collect_groups(entities_dir):
-            if gkind != "chain" or info["namespace"] != "trace":
-                continue
-            hops = info["hops"]
-            _, causal_edges, _ = _order_and_link(hops)
-            for p_i, c_i in causal_edges:
-                src, dst = hops[p_i]["tier"], hops[c_i]["tier"]
-                if src and dst and src != dst:
-                    add_rel(src, dst, hops[c_i]["t"], f"trace {info['id']}")
+            if want_findings:
+                if gkind == "ambiguous_id":
+                    out.append(self._ambiguous_finding(info))
+                else:
+                    out.append(self._chain_finding(info))
+            if want_facts and gkind == "chain" and info["namespace"] == "trace":
+                hops = info["hops"]
+                _, causal_edges, _ = _order_and_link(hops)
+                for p_i, c_i in causal_edges:
+                    src, dst = hops[p_i]["tier"], hops[c_i]["tier"]
+                    if src and dst and src != dst:
+                        add_rel(src, dst, hops[c_i]["t"], f"trace {info['id']}")
 
-        return (
-            [entities[k] for k in sorted(entities)],
-            [rels[k] for k in sorted(rels)],
+        findings_out = sorted(out, key=lambda f: (f["t0"], f["rule"], f["title"], f["detail"])) if want_findings else []
+        facts_out = (
+            ([entities[k] for k in sorted(entities)], [rels[k] for k in sorted(rels)])
+            if want_facts else ([], [])
         )
+        return findings_out, facts_out
+
+    def findings_and_facts(self, entities_dir):
+        return self._scan(entities_dir, want_findings=True, want_facts=True)
+
+    def findings(self, entities_dir):
+        return self._scan(entities_dir, want_findings=True, want_facts=False)[0]
+
+    def facts(self, entities_dir):
+        """Emit directed `called` relations ONLY for positive causal parent->child span links across distinct tiers."""
+        return self._scan(entities_dir, want_findings=False, want_facts=True)[1]
 
     def analyze(self, events, out_dir, options):
         return ""

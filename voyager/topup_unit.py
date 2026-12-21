@@ -27,6 +27,7 @@ class TopUpSink(RawSink):
     def __init__(self, cdir, folder, meta, name, case=None):
         self.name, self.open_error = name, None
         super().__init__(cdir, folder, meta, case)
+        self.con.execute("PRAGMA temp_store = FILE")
         self.failed_before = any(a.name == name for a in self.dead)       # its marker stays; never read again
         self.analyzers = [a for a in self.analyzers if a.name == name]
         self.dead = []

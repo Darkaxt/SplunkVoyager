@@ -844,6 +844,7 @@ class Cloud(Analyzer):
         scratch.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="sv-cloud-dedup-", dir=scratch) as tmpdir:
             db = sqlite3.connect(str(Path(tmpdir) / "dedup.db"))
+            db.execute("PRAGMA temp_store = FILE")
             try:
                 db.executescript(
                     "CREATE TABLE grp(k TEXT PRIMARY KEY, kind TEXT, rec TEXT, t REAL, body TEXT);"
@@ -1108,31 +1109,9 @@ class Cloud(Analyzer):
             "proof": _proof("SaaS admin audit records", [o]),
         }
 
-    def findings(self, entities_dir):
+    def _scan(self, entities_dir, *, want_findings: bool, want_facts: bool):
+        """Single-pass disk-backed deduplication for findings and/or confirmed graph facts."""
         out = []
-        console_support = []
-        for o in self._iter_dedup(entities_dir, kind="cloud_console"):
-            out.append(self._console_finding(o))
-            b = o["body"]
-            if b["outcome"] == "success" and b["actor"] and b["session_ref"]:
-                console_support.append(o)
-        console_idx = self._build_console_index(console_support)
-        for o in self._iter_dedup(entities_dir, skip_routine_reads=True):
-            kind = o["kind"]
-            if kind == "cloud_console":
-                continue
-            b = o["body"]
-            if kind == "cloud_api":
-                if _is_delegation(b["operation"]):
-                    out.append(self._delegation_finding(o, console_idx))
-                else:
-                    out.append(self._api_change_finding(o))
-            elif kind == "saas_admin":
-                out.append(self._saas_finding(o))
-        return sorted(out, key=lambda f: (f["t0"], f["rule"], f["title"], f["detail"]))
-
-    def facts(self, entities_dir):
-        """Emit graph entities and relations ONLY for confirmed successes and exact grant actions."""
         entities = {}
         rels = {}
 
@@ -1153,24 +1132,117 @@ class Cloud(Analyzer):
                     cur["first"] = t if cur["first"] is None else min(cur["first"], t)
                     cur["last"] = t if cur["last"] is None else max(cur["last"], t)
 
-        for o in self._iter_dedup(entities_dir, only_confirmed_facts=True):
-            b = o["body"]
-            actor = b["actor"]
-            if o["kind"] == "cloud_console" and b["source_ip"]:
-                add_rel("ip", b["source_ip"], "logged-on-as", "account", actor, b["t"], b["operation"])
-            elif o["kind"] == "cloud_api" and _is_role_assumption(b["operation"]) and _is_role_target(b):
-                target = b["resource_name"] or b["resource_id"]
-                if target:
-                    add_rel("account", actor, "assumed-role", "account", target, b["t"], b["operation"])
-            elif o["kind"] == "saas_admin" and _is_saas_grant(b["operation"]):
-                grantee = (b.get("change") or {}).get("grantee")
-                if grantee and grantee.lower() != actor.lower():
-                    add_rel("account", actor, "granted-access-to", "account", grantee, b["t"], b["operation"])
+        obs = iter(self.observations(entities_dir))
+        first = next(obs, None)
+        if first is None:
+            return [], ([], [])
+        scratch = Path(entities_dir) / ".scratch"
+        scratch.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="sv-cloud-dedup-", dir=scratch) as tmpdir:
+            db = sqlite3.connect(str(Path(tmpdir) / "dedup.db"))
+            db.execute("PRAGMA temp_store = FILE")
+            try:
+                db.executescript(
+                    "CREATE TABLE grp(k TEXT PRIMARY KEY, kind TEXT, rec TEXT, t REAL, body TEXT);"
+                    "CREATE TABLE evt(k TEXT, eid BLOB, n INTEGER NOT NULL, PRIMARY KEY (k, eid));"
+                    "CREATE TABLE prf(k TEXT, eid TEXT, ref TEXT, child INTEGER NOT NULL, PRIMARY KEY (k, eid, ref, child));"
+                    "CREATE INDEX grp_ord ON grp(t, kind, rec);"
+                    "CREATE INDEX grp_kind ON grp(kind, t, rec);"
+                )
+                for o in chain((first,), obs):
+                    okind = o["kind"]
+                    b = o["body"]
+                    if not want_findings and want_facts:
+                        if b["outcome"] != "success" or not b["actor"]:
+                            continue
+                        if okind == "cloud_console" and not b["source_ip"]:
+                            continue
+                        if okind == "cloud_api" and not (_is_role_assumption(b["operation"]) and _is_role_target(b)):
+                            continue
+                        if okind == "saas_admin" and not (_is_saas_grant(b["operation"]) and (b.get("change") or {}).get("grantee")):
+                            continue
+                    elif okind != "cloud_console":
+                        if okind == "cloud_api" and not _is_delegation(b["operation"]):
+                            if b["activity"] in ("Read", "List") and b["outcome"] != "failure":
+                                continue
+                        elif okind == "saas_admin":
+                            if b["activity"] in ("Read", "List") and b["outcome"] != "failure":
+                                continue
+                    k = f"{okind}\x1f{b['rec']}\x1f{b['t']}"
+                    db.execute("INSERT OR IGNORE INTO grp(k, kind, rec, t, body) VALUES (?,?,?,?,?)",
+                               (k, okind, b["rec"], b["t"], json.dumps(b, sort_keys=True)))
+                    db.execute(
+                        "INSERT INTO evt(k, eid, n) VALUES (?,?,1) ON CONFLICT(k, eid) DO UPDATE SET n = n + 1",
+                        (k, o["eid"]),
+                    )
+                    db.execute(
+                        "INSERT OR IGNORE INTO prf(k, eid, ref, child) VALUES (?,?,?,?)",
+                        (k, o["eid"].hex(), o["ref"].hex() if o["ref"] else "", int(b.get("child") or 0)),
+                    )
 
-        return (
-            [entities[k] for k in sorted(entities)],
-            [rels[k] for k in sorted(rels)],
+                def _rows(where_sql):
+                    cur = db.execute(f"SELECT k, kind, body FROM grp WHERE {where_sql} ORDER BY t, kind, rec")
+                    q = db.cursor()
+                    for k, okind, body_s in cur:
+                        max_n = q.execute("SELECT max(n) FROM evt WHERE k = ?", (k,)).fetchone()[0] or 1
+                        refs = tuple(q.execute("SELECT eid, ref, child FROM prf WHERE k = ? ORDER BY eid, ref, child", (k,)))
+                        body = json.loads(body_s)
+                        for occ in range(max_n):
+                            yield {"kind": okind, "body": body, "refs": refs, "occ": occ}
+
+                console_support = []
+                for o in _rows("kind = 'cloud_console'"):
+                    b = o["body"]
+                    if want_findings:
+                        out.append(self._console_finding(o))
+                        if b["outcome"] == "success" and b["actor"] and b["session_ref"]:
+                            console_support.append(o)
+                    if want_facts and b["outcome"] == "success" and b["actor"] and b["source_ip"]:
+                        add_rel("ip", b["source_ip"], "logged-on-as", "account", b["actor"], b["t"], b["operation"])
+
+                console_idx = self._build_console_index(console_support) if want_findings else {}
+                console_support.clear()
+
+                for o in _rows("kind != 'cloud_console'"):
+                    kind = o["kind"]
+                    b = o["body"]
+                    if want_findings:
+                        if kind == "cloud_api":
+                            if _is_delegation(b["operation"]):
+                                out.append(self._delegation_finding(o, console_idx))
+                            else:
+                                out.append(self._api_change_finding(o))
+                        elif kind == "saas_admin":
+                            out.append(self._saas_finding(o))
+                    if want_facts and b["outcome"] == "success" and b["actor"]:
+                        actor = b["actor"]
+                        if kind == "cloud_api" and _is_role_assumption(b["operation"]) and _is_role_target(b):
+                            target = b["resource_name"] or b["resource_id"]
+                            if target:
+                                add_rel("account", actor, "assumed-role", "account", target, b["t"], b["operation"])
+                        elif kind == "saas_admin" and _is_saas_grant(b["operation"]):
+                            grantee = (b.get("change") or {}).get("grantee")
+                            if grantee and grantee.lower() != actor.lower():
+                                add_rel("account", actor, "granted-access-to", "account", grantee, b["t"], b["operation"])
+            finally:
+                db.close()
+
+        findings_out = sorted(out, key=lambda f: (f["t0"], f["rule"], f["title"], f["detail"])) if want_findings else []
+        facts_out = (
+            ([entities[k] for k in sorted(entities)], [rels[k] for k in sorted(rels)])
+            if want_facts else ([], [])
         )
+        return findings_out, facts_out
+
+    def findings_and_facts(self, entities_dir):
+        return self._scan(entities_dir, want_findings=True, want_facts=True)
+
+    def findings(self, entities_dir):
+        return self._scan(entities_dir, want_findings=True, want_facts=False)[0]
+
+    def facts(self, entities_dir):
+        """Emit graph entities and relations ONLY for confirmed successes and exact grant actions."""
+        return self._scan(entities_dir, want_findings=False, want_facts=True)[1]
 
     def analyze(self, events, out_dir, options):
         return ""
