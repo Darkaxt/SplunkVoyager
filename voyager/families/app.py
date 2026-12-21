@@ -68,16 +68,22 @@ _BRACKET_TIME = re.compile(rf"^\[(?P<time>{_TIME})\][ \t]+(?P<component>[\w.-]{{
                            rf"\[(?P<thread>[^\]\r\n]{{1,200}})\][ \t]+\.{{2,4}}[ \t]+(?P<level>{_LEVEL})[ \t]+---[ \t]+")
 _LETTER = re.compile(rf"^[DIWEFAU], \[(?P<time>{_TIME})[ \t]+#(?P<thread>\d{{1,10}})\][ \t]+(?:\[[^\]\r\n]{{0,80}}\][ \t]+)?"
                      rf"(?P<level>{_LEVEL})[ \t]+--[ \t]+(?P<component>[^:\r\n]{{0,80}}):[ \t]*")
+_STATUS_PIPE = re.compile(rf"^(?P<time>\d{{2}}:\d{{2}}:\d{{2}}[.,]\d{{1,9}})[ \t]+\|-(?P<level>{_LEVEL})[ \t]+in[ \t]+"
+                          rf"(?P<component>[\w.$+/-]{{1,160}}(?:\[[^\]\r\n]{{0,80}}\])?)[ \t]+(?:-[ \t]+)?")
+_ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _READERS = (_PYTHON, _BRACKET_ONLY, _LEVEL_FIRST, _LEVEL_COLON_ID, _PYTHON_TIMED, _COMPONENT_FIRST, _PROC_LEVEL,
-            _BRACKET_TIME, _LETTER)
+            _BRACKET_TIME, _LETTER, _STATUS_PIPE)
 _STAMPED = _READERS + (_LOWER_LEVEL, _LOWER_LEVEL_STRUCT, _JUL_FIRST, _PIPES, _ID_CODE_LEVEL, _THREAD_LEVEL)
 _CONTEXT = re.compile(r"^\[(?P<thread>[^\[\]\r\n]{0,200})\](?:[ \t]+|(?=\[))")
 _QUEUE = re.compile(r"^\[\[(?P<thread>[^\]\r\n]{1,300})\]\][ \t]+")
 # An application server's [[STATE] thread name]: the thread is the name after its state.
 _STATE_QUEUE = re.compile(r"^\[\[[A-Z][\w-]{0,30}\][ \t]*(?P<thread>[^\[\]\r\n]{1,300})\][ \t]+")
-# An application server's angle-bracket log: [####]<time> <Level> <subsystem> ... <message>.
-_ANGLE = re.compile(r"^(?:####)?<(?P<time>[A-Z][a-z]{2} \d{1,2}, \d{4} [^<>\r\n]{4,40})> <(?P<level>[A-Z][a-z]{3,9})> "
-                    r"<(?P<component>[^<>\r\n]{1,80})> ")
+# An application server's angle-bracket log: [####]<time> <Level> <subsystem> [<host> <server> <thread> <<user>>] ... <message>.
+_ANGLE = re.compile(
+    r"^(?:####)?<(?P<time>[A-Z][a-z]{2} \d{1,2}, \d{4} [^<>\r\n]{4,40})> <(?P<level>[A-Z][a-z]{3,9})> "
+    r"<(?P<component>[^<>\r\n]{1,80})> "
+    r"(?:<[^<>\r\n]{0,120}> <[^<>\r\n]{0,120}> <(?P<thread>[^<>\r\n]{0,300})> <<(?P<user>[^<>\r\n]{0,120})>> )?"
+)
 _ANGLE_LEVELS = {"Alert": "CRITICAL", "Emergency": "CRITICAL"}
 _BRACES = re.compile(r"^\{(?P<thread>[^}\r\n]{1,200})\}[ \t]+")
 _LOGGER = re.compile(rf"^(?P<component>{_COMPONENT})(?:[ \t]+-[ \t]+|:[ \t]+)")
@@ -281,7 +287,7 @@ class App(Family):
         '(?i)\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z][\\w.-]*\\".*\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:]',
         '(?i)\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:].*\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z]',
     )
-    version = 23                # SaaS Records batches, logon-only cloud/SaaS facts, and conflict-safe outcome resolution
+    version = 24                # ANSI-colored headers, time-only status-pipe headers, angle-bracket <<user>>/<thread>
     explicit_json_paths = True
     fields = ("time", "level", "thread", "component", "message", "user", "client_ip", "url", "session", "error",
               "action", "object", "outcome", "event", "external_session", "audit_phase", "request_id", "auth_method",
@@ -327,8 +333,10 @@ class App(Family):
             if m := _ANGLE.match(raw):
                 level = m["level"]
                 for k, v in (("time", m["time"]), ("level", _ANGLE_LEVELS.get(level, level)),
-                             ("component", m["component"]), ("message", raw[m.end():].partition("\n")[0])):
-                    yield "log header", k, v
+                             ("component", m["component"]), ("thread", m["thread"] or ""), ("user", m["user"] or ""),
+                             ("message", raw[m.end():].partition("\n")[0])):
+                    if v:
+                        yield "log header", k, v
             return
         if fmt in ("text", "syslog", "kv", "csv"):
             if fmt == "kv" and 'ACTION_NAME="' in raw and (trail := _audit_trail(raw)):
@@ -347,6 +355,8 @@ class App(Family):
             if first.count("\t") >= 7 and (trace := _trace(first)):
                 yield from trace
                 return
+            if "\x1b[" in first:
+                first = _ANSI.sub("", first)
             hdr = _header(first)
             if hdr:
                 for k, v in hdr.items():

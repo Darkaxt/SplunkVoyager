@@ -196,7 +196,7 @@ class AppTest(unittest.TestCase):
             dict(action="AssumeRole", user="svc-sync", client_ip=None),
         ])
         app = families.get("app")
-        self.assertEqual(app.version, 23)
+        self.assertEqual(app.version, 24)
         rows = events("app_cloud_api_activity.log")
         self.assertEqual(app.facts(self.parse(rows[0]["_raw"])), [])          # GetObject is a read, not a logon
         self.assertEqual(app.facts(self.parse(rows[1]["_raw"])), [])
@@ -404,6 +404,52 @@ class AppTest(unittest.TestCase):
         self.assertTrue(app.recognised(got_j), got_j)
         self.assertEqual(got_j["user"], "u42")
         self.assertEqual(got_j["client_ip"], "198.51.100.33")
+
+    def test_ansi_colored_status_pipe_and_angle_user(self):
+        app = families.get("app")
+        ansi_line = (
+            "\x1b[32m2026-12-15 10:20:30,123\x1b[0;39m \x1b[34mINFO \x1b[0;39m "
+            "[\x1b[36mworker-1\x1b[0;39m] \x1b[35mcom.example.App\x1b[0;39m: Resource created"
+        )
+        got_ansi = self.parse(ansi_line)
+        self.assertTrue(app.recognised(got_ansi), got_ansi)
+        self.assertEqual(got_ansi["time"], "2026-12-15 10:20:30,123")
+        self.assertEqual(got_ansi["level"], "INFO")
+        self.assertEqual(got_ansi["thread"], "worker-1")
+        self.assertEqual(got_ansi["component"], "com.example.App")
+        self.assertEqual(got_ansi["message"], "Resource created")
+
+        pipe1 = "10:20:30,123 |-INFO in com.example.Context[default] - Configuration loaded"
+        pipe2 = "10:20:30,456 |-WARN in com.example.Loader class was loaded as fallback."
+        for raw, lvl, comp in (
+            (pipe1, "INFO", "com.example.Context[default]"),
+            (pipe2, "WARN", "com.example.Loader"),
+        ):
+            with self.subTest(raw=raw):
+                got_p = self.parse(raw)
+                self.assertTrue(app.recognised(got_p), got_p)
+                self.assertEqual(got_p["level"], lvl)
+                self.assertEqual(got_p["component"], comp)
+
+        angle_line = (
+            "####<Dec 15, 2026 10:20:30,123 AM UTC> <Info> <Security> <app01.example.test> <Server1> "
+            "<[ACTIVE] ExecuteThread: '0' for queue: 'default'> <<alice>> <> <ctx-1> <1765794030123> "
+            "<MSG-0001> <Session opened>"
+        )
+        got_angle = self.parse(angle_line)
+        self.assertTrue(app.recognised(got_angle), got_angle)
+        self.assertEqual(got_angle["level"], "INFO")
+        self.assertEqual(got_angle["component"], "Security")
+        self.assertEqual(got_angle["user"], "alice")
+        self.assertIn("ExecuteThread", got_angle["thread"])
+
+        angle_empty_user = (
+            "####<Dec 15, 2026 10:20:30,123 AM UTC> <Notice> <System> <app01.example.test> <Server1> "
+            "<main> <<>> <> <ctx-2> <1765794030124> <MSG-0002> <Started>"
+        )
+        got_empty = self.parse(angle_empty_user)
+        self.assertTrue(app.recognised(got_empty), got_empty)
+        self.assertNotIn("user", got_empty)
 
     def test_level_must_be_valid_and_in_header(self):
         for raw in ('{"level":2,"message":"Some record"}', 'level=INFO',
