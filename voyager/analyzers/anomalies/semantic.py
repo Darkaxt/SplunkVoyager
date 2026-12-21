@@ -183,7 +183,12 @@ def _read(raw):
         if m:
             st = int(m.group(1))
             out["status"] = st // 100 if 100 <= st < 600 else None
-            out["bytes"] = int(m.group(2)) if m.group(2) != "-" else None
+            raw_b = m.group(2)
+            if raw_b != "-":
+                sb = raw_b.lstrip("0") or "0"
+                out["bytes"] = int(sb) if len(sb) <= 19 and int(sb) <= (1 << 63) - 1 else None
+            else:
+                out["bytes"] = None
             return out
     fam, got = families.read({"_raw": raw})
     got = got or {}
@@ -205,7 +210,12 @@ def _read(raw):
         except ValueError:
             pass
         try:
-            out["bytes"] = int(got.get("bytes_out")) if got.get("bytes_out") not in (None, "", "-") else None
+            raw_b = got.get("bytes_out")
+            if raw_b not in (None, "", "-"):
+                sb = str(raw_b).strip().lstrip("0") or "0"
+                out["bytes"] = int(sb) if sb.isascii() and sb.isdecimal() and len(sb) <= 19 and int(sb) <= (1 << 63) - 1 else None
+            else:
+                out["bytes"] = None
         except ValueError:
             pass
     if name == "app":

@@ -40,6 +40,8 @@ def int_or_none(v, *, nonneg: bool = False, max_val: int | None = None) -> int |
     s = str(v or "").strip()
     if not s:
         return None
+    if max_val is not None and len(s.lstrip("+-0")) > 30 and s.lstrip("+-").isascii() and s.lstrip("+-").isdecimal():
+        return None
     try:
         n = int(s)
     except ValueError:

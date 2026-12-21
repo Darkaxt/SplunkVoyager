@@ -655,6 +655,141 @@ class FirewallModuleTest(unittest.TestCase):
         # Only the 2 alert rows from earlier in this test should call refs_and_n (never the 9 non-qualifying denies!)
         self.assertEqual(spy.call_count, 2, f"refs_and_n called {spy.call_count} times (expected 2 for alerts only)")
 
+    # --- 10. Audit Round 2 regressions: #242-#245 and #247 ---
+
+    def test_issue_242_out_of_order_native_vs_envelope_time_preserves_scan_and_deny_proof(self):
+        # Exact probe: native ts 0..9 while envelope _time is 100..91 (reverse order!)
+        rows = []
+        for i in range(10):
+            rows.append(ev(json.dumps({
+                "ts": T0 + i, "id.orig_h": "10.0.0.25", "id.orig_p": 50000 + i,
+                "id.resp_h": "198.51.100.80", "id.resp_p": 1000 + i,
+                "proto": "tcp", "action": "deny",
+            }), dt=100 - i))
+        # Same-port control with reverse envelope order -> 10-attempt burst (NOT 1!)
+        for i in range(10):
+            rows.append(ev(json.dumps({
+                "ts": T0 + i, "id.orig_h": "10.0.0.26", "id.orig_p": 51000 + i,
+                "id.resp_h": "198.51.100.81", "id.resp_p": 443,
+                "proto": "tcp", "action": "deny",
+            }), dt=100 - i))
+        self.pull(rows)
+        fs = self.mod.findings(self.ed)
+        scans = [f for f in fs if f["rule"] == "firewall.port_scan"]
+        self.assertEqual(len(scans), 1, scans)
+        self.assertEqual((scans[0]["count"], scans[0]["t0"], scans[0]["t1"]), (10, T0, T0 + 9))
+        self.assertIn("scanned 10 ports", scans[0]["title"])
+        self.assertEqual(len(scans[0]["proof"][0]["records"]), 10)
+        bursts = [f for f in fs if f["rule"] == "firewall.deny_burst"]
+        self.assertEqual(len(bursts), 1, bursts)
+        self.assertEqual((bursts[0]["count"], bursts[0]["t0"], bursts[0]["t1"]), (10, T0, T0 + 9))
+        self.assertEqual(len(bursts[0]["proof"][0]["records"]), 10)
+
+    def test_issue_243_sparse_tail_does_not_extend_deny_burst_and_disjoint_bursts_split(self):
+        # Exact probe: 10 denials at 0..9, then 1 every 3500s through 35000 (10 later rows)
+        rows = [
+            ev("src=10.0.0.25 dst=198.51.100.82 dpt=443 proto=tcp action=deny rule=deny-tail", dt=i)
+            for i in range(10)
+        ]
+        for k in range(1, 11):
+            rows.append(ev("src=10.0.0.25 dst=198.51.100.82 dpt=443 proto=tcp action=deny rule=deny-tail", dt=k * 3500))
+        # Plus a second disjoint burst on the same pair at t=45000..45009 -> must split into 2 findings!
+        for i in range(10):
+            rows.append(ev("src=10.0.0.25 dst=198.51.100.82 dpt=443 proto=tcp action=deny rule=deny-tail", dt=45000 + i))
+        self.pull(rows)
+        bursts = [f for f in self.mod.findings(self.ed) if f["rule"] == "firewall.deny_burst"]
+        self.assertEqual(len(bursts), 2, bursts)
+        # First burst covers ONLY [0, 3500] (10 initial + 1 within 3600s = 11, NOT 20 over 10 hours!)
+        self.assertEqual((bursts[0]["count"], bursts[0]["t0"], bursts[0]["t1"]), (11, T0, T0 + 3500))
+        self.assertEqual((bursts[1]["count"], bursts[1]["t0"], bursts[1]["t1"]), (10, T0 + 45000, T0 + 45009))
+
+    def test_issue_244_dense_same_second_scan_scales_linearly_and_handles_ties(self):
+        def _measure(n_ports: int) -> tuple[int, list[dict]]:
+            with tempfile.TemporaryDirectory() as td:
+                ed = Path(td) / "entities"
+                ed.mkdir(parents=True)
+                folder = ed / "seeds" / "01_k" / "raw" / "p1"
+                folder.mkdir(parents=True)
+                sink = mapper_store.RawSink(ed, folder, {"index": "main", "sourcetype": "corp:fw"})
+                w = {"n": 1, "earliest": T0 - 60, "latest": T0 + 86400}
+                rows = [
+                    ev(f"src=10.0.0.25 dst=198.51.100.83 dpt={1000 + p} proto=tcp action=deny", dt=0)
+                    for p in range(n_ports)
+                ]
+                try:
+                    sink.begin(w)
+                    sink.rows(rows)
+                    sink.commit(w, len(rows))
+                finally:
+                    sink.close()
+                from voyager.analyzers.typed_common import GraphSink
+
+                ticks = [0]
+                with tempfile.TemporaryDirectory() as dbd:
+                    db = sqlite3.connect(str(Path(dbd) / "w.db"))
+                    try:
+                        self.mod._build_db(db, ed)
+                        db.set_progress_handler(lambda: (ticks.__setitem__(0, ticks[0] + 1) or 0), 1000)
+                        gs = GraphSink(want_findings=True, want_facts=False)
+                        self.mod._pass_scans(db, gs, horizontal=False)
+                        return ticks[0], gs.findings
+                    finally:
+                        db.close()
+
+        vm500, s500 = _measure(500)
+        vm2000, s2000 = _measure(2000)
+        self.assertEqual((len(s500), s500[0]["count"]), (1, 500))
+        self.assertEqual((len(s2000), s2000[0]["count"]), (1, 2000))
+        # 4x ports must scale roughly linearly in SQLite VM instructions (quadratic was ~15.3x; linear is ~4x)
+        ratio = vm2000 / max(vm500, 1)
+        self.assertLess(ratio, 6.0, f"500->2000 scan VM steps {vm500}k -> {vm2000}k (ratio {ratio:.1f}x, quadratic!)")
+
+    def test_issue_245_4500_digit_port_does_not_abort_and_stays_in_deny_burst(self):
+        huge_port = "9" * 4500
+        rows = [
+            ev(f'src=10.0.0.25 dst=198.51.100.84 dpt="{huge_port}" proto=tcp action=deny rule=deny-bigp', dt=i * 5)
+            for i in range(10)
+        ]
+        self.pull(rows)
+        fs = self.mod.findings(self.ed)
+        self.assertEqual([f for f in fs if f["rule"] == "firewall.port_scan"], [], fs)
+        bursts = [f for f in fs if f["rule"] == "firewall.deny_burst"]
+        self.assertEqual(len(bursts), 1, bursts)
+        self.assertEqual(bursts[0]["count"], 10)
+
+    def test_issue_247_refused_and_unestablished_alerts_separate_from_blocks_with_typed_state(self):
+        rows = [
+            ev(json.dumps({
+                "id.orig_h": "10.0.0.25", "id.orig_p": 52001,
+                "id.resp_h": "198.51.100.85", "id.resp_p": 443,
+                "proto": "tcp", "action": "allow", "rule": "ips-detect", "conn_state": "REJ",
+            }), 0),
+            ev(json.dumps({
+                "id.orig_h": "10.0.0.25", "id.orig_p": 52002,
+                "id.resp_h": "198.51.100.86", "id.resp_p": 443,
+                "proto": "tcp", "action": "allow", "rule": "ips-detect", "conn_state": "S0",
+            }), 5),
+            ev(json.dumps({
+                "id.orig_h": "10.0.0.25", "id.orig_p": 52003,
+                "id.resp_h": "198.51.100.87", "id.resp_p": 443,
+                "proto": "tcp", "action": "deny", "rule": "ips-block", "conn_state": "REJ",
+            }), 10),
+        ]
+        self.pull(rows)
+        al = sorted((f["t0"] - T0, f) for f in self.mod.findings(self.ed) if f["rule"] == "firewall.threat_alert")
+        self.assertEqual(len(al), 3, al)
+        # REJ with action=allow: NOT called "blocked", includes conn_state REJ
+        self.assertNotIn("blocked", al[0][1]["title"].lower())
+        self.assertIn("refused", al[0][1]["title"].lower())
+        self.assertIn("conn_state REJ", al[0][1]["detail"])
+        # S0 with action=allow: NOT called "blocked", includes conn_state S0
+        self.assertNotIn("blocked", al[1][1]["title"].lower())
+        self.assertIn("unestablished", al[1][1]["title"].lower())
+        self.assertIn("conn_state S0", al[1][1]["detail"])
+        # action=deny: IS called "blocked", includes conn_state REJ
+        self.assertIn("blocked", al[2][1]["title"].lower())
+        self.assertIn("conn_state REJ", al[2][1]["detail"])
+
 
 if __name__ == "__main__":
     unittest.main()

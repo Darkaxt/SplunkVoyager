@@ -82,15 +82,16 @@ class Anomalies(Analyzer):
             if v is None:
                 v = p.vol[b] = [0, 0]
             v[0] += 1
-            if nb:
+            if isinstance(nb, int) and 0 < nb <= rules._SQLITE_INT_MAX and v[1] + nb <= rules._SQLITE_INT_MAX:
                 v[1] += nb
             for k in ((str(sem["status"]),) if sem["status"] in (4, 5) else ()) + (("secret",) if sem["secret"] else ()):
                 p.sem[(b, k)] = p.sem.get((b, k), 0) + 1
-            if sem["bytes"] is not None:
-                lb = sem["bytes"].bit_length()
+            sb = sem["bytes"]
+            if isinstance(sb, int) and 0 <= sb <= rules._SQLITE_INT_MAX:
+                lb = sb.bit_length()
                 p.size[lb] = p.size.get(lb, 0) + 1
-                if sem["bytes"] >= MIN_BIG:
-                    p.big[hashlib.sha1(f"{t}|{raw}".encode("utf-8", "replace")).digest()[:12]] = (t, sem["bytes"])
+                if sb >= MIN_BIG:
+                    p.big[hashlib.sha1(f"{t}|{raw}".encode("utf-8", "replace")).digest()[:12]] = (t, sb)
         if not ids and alert is None:
             return False
         if alert is not None:
@@ -102,20 +103,21 @@ class Anomalies(Analyzer):
 
     def commit(self, con, run):
         p = self._p(con, run)
+        lim = rules._SQLITE_INT_MAX
         con.execute("INSERT INTO anom_run VALUES (?,?,?) ON CONFLICT (run) DO UPDATE SET "
                     "idx = CASE WHEN idx = '' THEN excluded.idx ELSE idx END, "
                     "st = CASE WHEN st = '' THEN excluded.st ELSE st END", (run, p.idx or "", p.st or ""))
         con.executemany("INSERT OR IGNORE INTO anom_hit (h, run, t, idx, st, host, rules, raw) VALUES (?,?,?,?,?,?,?,?)",
                         [(h, run, *row) for h, row in p.hits.items()])
         con.executemany("INSERT INTO anom_vol VALUES (?,?,?,?) ON CONFLICT (run, b) DO UPDATE SET "
-                        "n = n + excluded.n, bytes = bytes + excluded.bytes",
-                        [(run, b, n, nb) for b, (n, nb) in p.vol.items()])
+                        "n = n + excluded.n, bytes = CASE WHEN bytes + excluded.bytes <= ? THEN bytes + excluded.bytes ELSE bytes END",
+                        [(run, b, min(n, lim), min(nb, lim), lim) for b, (n, nb) in p.vol.items()])
         con.executemany("INSERT INTO anom_sem VALUES (?,?,?,?) ON CONFLICT (run, b, k) DO UPDATE SET n = n + excluded.n",
-                        [(run, b, k, n) for (b, k), n in p.sem.items()])
+                        [(run, b, k, min(n, lim)) for (b, k), n in p.sem.items()])
         con.executemany("INSERT INTO anom_size VALUES (?,?,?) ON CONFLICT (run, lb) DO UPDATE SET n = n + excluded.n",
-                        [(run, lb, n) for lb, n in p.size.items()])
+                        [(run, lb, min(n, lim)) for lb, n in p.size.items()])
         con.executemany("INSERT OR IGNORE INTO anom_big VALUES (?,?,?,?)",
-                        [(run, h, t, n) for h, (t, n) in p.big.items()])
+                        [(run, h, t, n) for h, (t, n) in p.big.items() if isinstance(n, int) and 0 <= n <= lim])
         p.hits, p.vol, p.sem, p.size, p.big = {}, {}, {}, {}, {}
 
     def close(self, con, run):

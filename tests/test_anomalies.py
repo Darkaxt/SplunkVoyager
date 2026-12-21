@@ -514,6 +514,47 @@ class NoCapTest(unittest.TestCase):
         t = (ROOT / "templates" / "reports" / "anomalies_report_template.html").read_text(encoding="utf-8")
         self.assertIn("D.series", t)                               # E7: the sources' hourly events, findings marked
 
+    def test_issue_246_oversized_and_overflowing_byte_counts_keep_hits_without_overflow_error(self):
+        from voyager import mapper_store
+        from voyager.analyzers.anomalies import ANALYZER as anom
+
+        with tempfile.TemporaryDirectory() as d:
+            ed = Path(d) / "entities"
+            ed.mkdir(parents=True)
+            folder = ed / "seeds" / "01_k" / "raw" / "p1"
+            folder.mkdir(parents=True)
+            sink = mapper_store.RawSink(ed, folder, {"index": "main", "sourcetype": "corp:fw"})
+            w = {"n": 1, "earliest": H0 - 60, "latest": H0 + 3600}
+            big1 = (1 << 63) - 10
+            rows = [
+                # Unsigned 64-bit max sentinel + XSS hit in same pull
+                {"_time": H0, "host": "fw01", "sourcetype": "corp:fw", "index": "main",
+                 "_raw": "src=10.0.0.25 dst=198.51.100.91 dpt=443 proto=tcp action=alert bytes=18446744073709551615"},
+                # Two valid 63-bit counters whose sum overflows signed 64-bit SQLite INTEGER
+                {"_time": H0 + 1, "host": "fw01", "sourcetype": "corp:fw", "index": "main",
+                 "_raw": f'GET /q?<script>1</script> bytes={big1}'},
+                {"_time": H0 + 2, "host": "fw01", "sourcetype": "corp:fw", "index": "main",
+                 "_raw": f'GET /q?<script>2</script> bytes={big1}'},
+                # 4500-digit byte string must not raise ValueError on int()
+                {"_time": H0 + 3, "host": "fw01", "sourcetype": "corp:fw", "index": "main",
+                 "_raw": f'GET /q?<script>3</script> bytes={"9" * 4500}'},
+            ]
+            try:
+                sink.begin(w)
+                sink.rows(rows)
+                sink.commit(w, len(rows))
+            finally:
+                sink.close()
+            from contextlib import closing
+            with closing(sqlite3.connect(ed / "mapper.db")) as con:
+                hits = con.execute("SELECT COUNT(*) FROM anom_hit").fetchone()[0]
+                vols = con.execute("SELECT COUNT(*) FROM anom_vol").fetchone()[0]
+            self.assertGreaterEqual(hits, 3, "XSS hits in the same pull must be preserved")
+            self.assertGreaterEqual(vols, 1, "volume rows must commit cleanly without OverflowError")
+            self.assertIsNone(rules.bytes_of("bytes=18446744073709551615"))
+            self.assertIsNone(rules.bytes_of(f"bytes={'9' * 4500}"))
+            self.assertIsNotNone(anom)
+
 
 if __name__ == "__main__":
     unittest.main()

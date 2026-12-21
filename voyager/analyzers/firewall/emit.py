@@ -58,6 +58,7 @@ def _emit_threat_alert(sink: GraphSink, b: dict, refs: list[tuple[str, str]]) ->
             sev = "medium"
 
     src_ip, dst_ip, dom = b["src_ip"], b["dest_ip"], b["domain"]
+    cs = b["conn_state"].strip()
     if is_martian:
         tparts = [("text", "Martian spoofed source "), ("ip", src_ip)]
         if dst_ip:
@@ -65,12 +66,16 @@ def _emit_threat_alert(sink: GraphSink, b: dict, refs: list[tuple[str, str]]) ->
     elif b["threat_object_type"] and dom:
         tparts = [("text", "Threat alert for "), ("ip", src_ip), ("text", " targeting "), ("domain", dom)]
     else:
-        verb = (
-            " triggered confirmed IPS/threat alert" if outcome == "success"
-            else " triggered blocked IPS/threat alert" if outcome == "failure"
-            else " triggered policy-allowed IPS/threat alert (no reply seen)" if act in _ALLOW_ACTIONS
-            else " triggered IPS/threat alert"
-        )
+        if reach == "reached":
+            verb = " triggered confirmed IPS/threat alert"
+        elif reach == "blocked":
+            verb = " triggered blocked IPS/threat alert"
+        elif reach == "refused":
+            verb = " triggered refused IPS/threat alert" if cs.upper() == "REJ" else " triggered unestablished IPS/threat alert"
+        elif act in _ALLOW_ACTIONS:
+            verb = " triggered policy-allowed IPS/threat alert (no reply seen)"
+        else:
+            verb = " triggered IPS/threat alert"
         tparts = [("ip", src_ip), ("text", verb)]
         if dst_ip:
             tparts += [("text", " to "), ("ip", dst_ip)]
@@ -79,6 +84,7 @@ def _emit_threat_alert(sink: GraphSink, b: dict, refs: list[tuple[str, str]]) ->
     p_st, p_val = _proto_slot(b["protocol"])
     a_st, a_val = _action_slot(b["action"])
     pt_st, pt_val = _port_slot(b["dest_port"])
+    cs_st, cs_val = _state_slot(cs) if cs else ("text", "")
     tt = b["threat_object_type"].strip()
     tt_st = "text" if tt.lower() in _VALID_THREAT_TYPES else "threat_type"
     req_n = int_or_none(b["request_count"], nonneg=True)
@@ -86,6 +92,7 @@ def _emit_threat_alert(sink: GraphSink, b: dict, refs: list[tuple[str, str]]) ->
     detail, dparts = detail_parts([
         ("rule", "rule ", b["rule"]),
         (a_st, "action ", a_val),
+        (cs_st, "conn_state ", cs_val),
         (p_st, "protocol ", p_val),
         (pt_st, "port ", pt_val),
         ("service", "service ", b["service"]),

@@ -80,12 +80,14 @@ def _is_internal_ip(ip_s: str) -> bool:
 
 
 def _canonical_port(v) -> str:
-    """Strict ASCII decimal port in 0..65535 without leading zeros; rejects service names & floats (#233)."""
+    """Strict ASCII decimal port in 0..65535 without leading zeros; bounds digits before int() (#233, #245)."""
     s = str(v or "").strip()
     if not s or not s.isascii() or not s.isdecimal():
         return ""
-    n = int(s)
-    return str(n) if 0 <= n <= 65535 else ""
+    stripped = s.lstrip("0") or "0"
+    if len(stripped) > 5:
+        return ""
+    return stripped if int(stripped) <= 65535 else ""
 
 
 def _safe_counter(v) -> int | None:

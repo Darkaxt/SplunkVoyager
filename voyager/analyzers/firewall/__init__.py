@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections import deque
+from collections import OrderedDict, deque
 from pathlib import Path
 
 from voyager.analyzers import dns as dns_mod
@@ -256,12 +256,12 @@ class FirewallAnalyzer(TypedScanMixin, Analyzer):
             _emit_threat_alert(sink, json.loads(body_s), refs)
 
     def _pass_scans(self, db: sqlite3.Connection, sink: GraphSink, *, horizontal: bool) -> None:
-        """Lazy disk-spooled rolling 3600s vertical/horizontal scan (zero non-qualifying proof buffering: #230, #233, #239)."""
+        """O(N) lazy disk-spooled rolling 3600s vertical/horizontal scan with unified (t, seq) watermark (#242, #244)."""
         if not sink.want_findings:
             return
         grp_col, tgt_col = ("dest_port", "dest_ip") if horizontal else ("dest_ip", "dest_port")
         q = (
-            f"SELECT idx, st, src_ip, {grp_col}, {tgt_col}, t, seq FROM grp "
+            f"SELECT k, idx, st, src_ip, {grp_col}, {tgt_col}, user, rule, conn_state, t, seq FROM grp "
             f"WHERE (is_deny = 1 OR is_scan = 1) AND dest_ip != '' AND dest_port != '' "
             f"ORDER BY idx, st, src_ip, {grp_col}, t, seq"
         )
@@ -269,43 +269,56 @@ class FirewallAnalyzer(TypedScanMixin, Analyzer):
             f"SELECT k, {tgt_col}, user, rule, conn_state, t FROM grp "
             f"WHERE (is_deny = 1 OR is_scan = 1) AND dest_ip != '' AND dest_port != '' "
             f"AND idx = ? AND st = ? AND src_ip = ? AND {grp_col} = ? "
-            f"AND t >= ? AND t <= ? AND seq > ? AND seq <= ? ORDER BY t, seq"
+            f"AND (t, seq) > (?, ?) AND (t, seq) < (?, ?) ORDER BY t, seq"
         )
         prom = db.cursor()
         cur_key = None
-        latest_tgt: dict[str, float] = {}
+        latest_tgt: OrderedDict[str, float] = OrderedDict()
         active: _ScanAgg | None = None
-        promoted_seq = -1
+        wm: tuple[float, int] | None = None
+        prev: tuple[float, int] | None = None
 
         def _flush():
-            nonlocal active, promoted_seq
+            nonlocal active, wm, prev
             if active is not None:
                 active.emit(sink, db)
                 active = None
             latest_tgt.clear()
-            promoted_seq = -1
+            wm = None
+            prev = None
 
-        for idx, st, src_ip, grp_val, tgt_val, t, seq in db.execute(q):
+        for k, idx, st, src_ip, grp_val, tgt_val, user, rule, cs, t, seq in db.execute(q):
             gkey = (idx, st, src_ip, grp_val)
             if gkey != cur_key:
                 _flush()
                 cur_key = gkey
-            if active is not None and (t - active.last_t) > SCAN_GAP:
-                active.emit(sink, db)
-                active = None
             latest_tgt[tgt_val] = t
+            latest_tgt.move_to_end(tgt_val)
+            while latest_tgt:
+                old_k, old_t = next(iter(latest_tgt.items()))
+                if (t - old_t) > SCAN_GAP:
+                    del latest_tgt[old_k]
+                else:
+                    break
             if len(latest_tgt) >= SCAN_MIN:
-                for stale_k in [x for x, lt in latest_tgt.items() if (t - lt) > SCAN_GAP]:
-                    del latest_tgt[stale_k]
-            if len(latest_tgt) >= SCAN_MIN:
+                if active is not None and (t - active.last_t) > SCAN_GAP:
+                    active.emit(sink, db)
+                    active = None
                 if active is None:
                     active = _ScanAgg(idx, st, src_ip, grp_val, horizontal=horizontal)
-                for pk, ptgt, puser, prule, pcs, pt in prom.execute(
-                    prom_q, (idx, st, src_ip, grp_val, t - SCAN_GAP, t, promoted_seq, seq),
-                ):
-                    refs, _ = refs_and_n(db, pk, count_once=True)
-                    active.add(pt, ptgt, puser, prule, pcs, refs)
-                promoted_seq = seq
+                if wm is None or wm != prev:
+                    lo = (t - SCAN_GAP, -1)
+                    if wm is not None and wm > lo:
+                        lo = wm
+                    for pk, ptgt, puser, prule, pcs, pt in prom.execute(
+                        prom_q, (idx, st, src_ip, grp_val, lo[0], lo[1], t, seq),
+                    ):
+                        refs, _ = refs_and_n(db, pk, count_once=True)
+                        active.add(pt, ptgt, puser, prule, pcs, refs)
+                refs, _ = refs_and_n(db, k, count_once=True)
+                active.add(t, tgt_val, user, rule, cs, refs)
+                wm = (t, seq)
+            prev = (t, seq)
         _flush()
 
     @staticmethod
@@ -322,13 +335,13 @@ class FirewallAnalyzer(TypedScanMixin, Analyzer):
         return [(a, b) for a, b in merged]
 
     def _pass_deny_bursts(self, db: sqlite3.Connection, sink: GraphSink) -> None:
-        """Lazy disk-spooled rolling 3600s policy-denial burst excluding only actual vertical-scan windows (#230, #234, #239)."""
+        """O(N) lazy rolling 3600s policy-denial burst with continuous threshold, disjoint splitting & (t, seq) watermark (#234, #242, #243)."""
         if not sink.want_findings:
             return
         prom_q = (
             "SELECT k, dest_port, user, rule, t FROM grp "
             "WHERE is_deny = 1 AND idx = ? AND st = ? AND src_ip = ? AND dest_ip = ? "
-            "AND t >= ? AND t <= ? AND seq > ? AND seq <= ? ORDER BY t, seq"
+            "AND (t, seq) > (?, ?) AND (t, seq) < (?, ?) ORDER BY t, seq"
         )
         prom = db.cursor()
         cur_key = None
@@ -336,19 +349,21 @@ class FirewallAnalyzer(TypedScanMixin, Analyzer):
         vi = 0
         win_ts: deque[float] = deque()
         active: _DenyBurstAgg | None = None
-        promoted_seq = -1
+        wm: tuple[float, int] | None = None
+        prev: tuple[float, int] | None = None
 
         def _flush():
-            nonlocal active, promoted_seq, vi
+            nonlocal active, wm, prev, vi
             if active is not None:
                 active.emit(sink)
                 active = None
             win_ts.clear()
-            promoted_seq = -1
+            wm = None
+            prev = None
             vi = 0
 
-        for idx, st, src_ip, dst_ip, t, seq in db.execute(
-            "SELECT idx, st, src_ip, dest_ip, t, seq FROM grp "
+        for k, idx, st, src_ip, dst_ip, dest_port, user, rule, t, seq in db.execute(
+            "SELECT k, idx, st, src_ip, dest_ip, dest_port, user, rule, t, seq FROM grp "
             "WHERE is_deny = 1 ORDER BY idx, st, src_ip, dest_ip, t, seq"
         ):
             gkey = (idx, st, src_ip, dst_ip)
@@ -363,32 +378,33 @@ class FirewallAnalyzer(TypedScanMixin, Analyzer):
                     active.emit(sink)
                     active = None
                 win_ts.clear()
-                promoted_seq = seq
-                continue
-            if active is not None and (t - active.last_t) > DENY_BURST_GAP:
-                active.emit(sink)
-                active = None
-                win_ts.clear()
-            if active is not None:
-                for pk, pport, puser, prule, pt in prom.execute(
-                    prom_q, (idx, st, src_ip, dst_ip, t, t, promoted_seq, seq),
-                ):
-                    refs, _ = refs_and_n(db, pk, count_once=True)
-                    active.add(pt, pport, puser, prule, refs)
-                promoted_seq = seq
+                wm = (t, seq)
+                prev = (t, seq)
                 continue
             while win_ts and (t - win_ts[0]) > DENY_BURST_GAP:
                 win_ts.popleft()
             win_ts.append(t)
+            if len(win_ts) > DENY_BURST_MIN:
+                win_ts.popleft()
             if len(win_ts) >= DENY_BURST_MIN:
-                active = _DenyBurstAgg(idx, st, src_ip, dst_ip)
-                for pk, pport, puser, prule, pt in prom.execute(
-                    prom_q, (idx, st, src_ip, dst_ip, win_ts[0], t, promoted_seq, seq),
-                ):
-                    refs, _ = refs_and_n(db, pk, count_once=True)
-                    active.add(pt, pport, puser, prule, refs)
-                win_ts.clear()
-                promoted_seq = seq
+                if active is not None and (t - active.last_t) > DENY_BURST_GAP:
+                    active.emit(sink)
+                    active = None
+                if active is None:
+                    active = _DenyBurstAgg(idx, st, src_ip, dst_ip)
+                if wm is None or wm != prev:
+                    lo = (t - DENY_BURST_GAP, -1)
+                    if wm is not None and wm > lo:
+                        lo = wm
+                    for pk, pport, puser, prule, pt in prom.execute(
+                        prom_q, (idx, st, src_ip, dst_ip, lo[0], lo[1], t, seq),
+                    ):
+                        refs, _ = refs_and_n(db, pk, count_once=True)
+                        active.add(pt, pport, puser, prule, refs)
+                refs, _ = refs_and_n(db, k, count_once=True)
+                active.add(t, dest_port, user, rule, refs)
+                wm = (t, seq)
+            prev = (t, seq)
         _flush()
 
     def _pass_direct_ip(self, db: sqlite3.Connection, sink: GraphSink, *, has_dns_obs: bool) -> None:

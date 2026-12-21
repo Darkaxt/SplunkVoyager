@@ -244,17 +244,34 @@ _BYTES = re.compile(r"\b(?:bytes_out|bytes_in|bytes_sent|bytes_received|sentbyte
 _CLF = re.compile(r'"\s(\d{3})\s(\d+)\b')
 
 
+_SQLITE_INT_MAX = (1 << 63) - 1
+
+
+def _safe_byte_int(s: str) -> int | None:
+    stripped = (s or "").lstrip("0") or "0"
+    if len(stripped) > 19 or not stripped.isascii() or not stripped.isdecimal():
+        return None
+    n = int(stripped)
+    return n if n <= _SQLITE_INT_MAX else None
+
+
 def bytes_of(raw):
     """The bytes an event states (the sum of its byte-count keys, else a common log format size), else None."""
     raw = str(raw or "")
     if "yte" in raw or "YTE" in raw:
         ns = _BYTES.findall(raw)
         if ns:
-            return sum(int(n) for n in ns)
+            total = 0
+            for raw_n in ns:
+                n = _safe_byte_int(raw_n)
+                if n is None or total + n > _SQLITE_INT_MAX:
+                    return None
+                total += n
+            return total
     if '" ' in raw:
         m = _CLF.search(raw)
         if m:
-            return int(m.group(2))
+            return _safe_byte_int(m.group(2))
     return None
 
 
