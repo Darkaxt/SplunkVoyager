@@ -116,8 +116,8 @@ class DirectoryModuleTests(_DirectoryCase):
         self.assertIn("198.51.100.12", anon["addresses"])
 
     def test_ldap_and_1644_recon_detects_sensitive_and_broad_sweeps_ignores_routine(self):
-        # 1) Routine narrow lookup -> MUST NOT fire
-        routine_conn = "[2026-12-21T10:00:00Z] conn=50 fd=14 ACCEPT from IP=192.0.2.20:41000 to IP=192.0.2.10:389"
+        # 1) Routine narrow lookup -> MUST NOT fire (LDAPS port 636)
+        routine_conn = "[2026-12-21T10:00:00Z] conn=50 fd=14 ACCEPT from IP=192.0.2.20:41000 to IP=192.0.2.10:636"
         routine_bind = '[2026-12-21T10:00:01Z] conn=50 op=0 BIND dn="uid=app,dc=example,dc=org" method=128'
         routine_bres = "[2026-12-21T10:00:01Z] conn=50 op=0 RESULT err=0 tag=97 nentries=0 etime=0.001"
         routine_srch = '[2026-12-21T10:00:02Z] conn=50 op=1 SRCH base="ou=People,dc=example,dc=org" scope=2 filter="(uid=jdoe)" attrs="uid mail"'
@@ -158,8 +158,8 @@ class DirectoryModuleTests(_DirectoryCase):
         self.assertTrue(any(r["kind"] == "searched" and r["target"] == "object:DC=example,DC=org" for r in rels), rels)
 
     def test_directory_object_changes_ldap_and_monitor_respect_outcomes_and_ignore_snapshots(self):
-        # 1) Confirmed LDAP MOD (err=0) on privileged group
-        c_open = "[2026-12-21T10:00:00Z] conn=60 fd=15 ACCEPT from IP=198.51.100.25:42000 to IP=192.0.2.10:389"
+        # 1) Confirmed LDAP MOD (err=0) on privileged group (LDAPS port 636)
+        c_open = "[2026-12-21T10:00:00Z] conn=60 fd=15 ACCEPT from IP=198.51.100.25:42000 to IP=192.0.2.10:636"
         c_bind = '[2026-12-21T10:00:01Z] conn=60 op=0 BIND dn="uid=alice,dc=example,dc=org" method=128'
         c_bres = "[2026-12-21T10:00:01Z] conn=60 op=0 RESULT err=0 tag=97 nentries=0 etime=0.001"
         c_mod = '[2026-12-21T10:00:05Z] conn=60 op=1 MOD dn="cn=Domain Admins,ou=Groups,dc=example,dc=org"'
@@ -228,6 +228,164 @@ class DirectoryModuleTests(_DirectoryCase):
         md = self.report_md(seed="uid=alice,dc=example,dc=org")
         self.assertIn("- **Coverage: directory**: complete", md)
         self.assertNotIn("probable entry point", md.lower())
+
+    def test_issue_199_connection_lifetimes_invalidate_identity_and_unique_results(self):
+        # 1) Successful bind as A, then failed rebind as B, then confirmed MOD -> MUST NOT attribute MOD to A!
+        rows = [
+            ev("[2026-12-21T10:00:00Z] conn=80 fd=12 ACCEPT from IP=198.51.100.80:40000 to IP=192.0.2.10:636", 0),
+            ev('[2026-12-21T10:00:01Z] conn=80 op=0 BIND dn="uid=alice,dc=example,dc=org" method=128', 1),
+            ev("[2026-12-21T10:00:01Z] conn=80 op=0 RESULT err=0 tag=97 nentries=0 etime=0.001", 1),
+            ev('[2026-12-21T10:00:05Z] conn=80 op=1 BIND dn="uid=bob,dc=example,dc=org" method=128', 5),
+            ev("[2026-12-21T10:00:05Z] conn=80 op=1 RESULT err=49 tag=97 nentries=0 etime=0.001", 5),
+            ev('[2026-12-21T10:00:10Z] conn=80 op=2 MOD dn="cn=Domain Admins,ou=Groups,dc=example,dc=org"', 10),
+            ev("[2026-12-21T10:00:10Z] conn=80 op=2 RESULT err=0 tag=103 nentries=0 etime=0.002", 10),
+            # 2) Same conn=80 closed and reused by a second client IP -> lifetime 2 gets IP2, not IP1 or alice
+            ev("[2026-12-21T10:00:20Z] conn=80 fd=12 closed - B1", 20),
+            ev("[2026-12-21T10:01:00Z] conn=80 fd=18 ACCEPT from IP=198.51.100.81:40001 to IP=192.0.2.10:636", 60),
+            ev('[2026-12-21T10:01:05Z] conn=80 op=2 ADD dn="uid=carol,ou=People,dc=example,dc=org"', 65),
+            # No RESULT for lifetime 2 op=2 -> must stay unknown and NOT borrow lifetime 1's op=2 RESULT!
+        ]
+        self.pull(rows)
+        fs = [f for f in self.mod.findings(self.ed) if f["rule"] == "directory.object_change"]
+        self.assertEqual(len(fs), 2, fs)
+        mod_f = next(f for f in fs if "Domain Admins" in f["title"])
+        add_f = next(f for f in fs if "carol" in f["title"])
+        self.assertEqual(mod_f["outcome"], "success")
+        self.assertNotIn("uid=alice,dc=example,dc=org", mod_f["accounts"])
+        self.assertIn("198.51.100.80", mod_f["addresses"])
+        self.assertEqual(add_f["outcome"], "unknown")
+        self.assertEqual(add_f["addresses"], ["198.51.100.81"])
+        self.assertNotIn("uid=alice,dc=example,dc=org", add_f["accounts"])
+        _, rels = self.mod.facts(self.ed)
+        self.assertEqual([r for r in rels if r["kind"] == "modified"], [], rels)
+
+    def test_issue_200_timed_base_search_without_result_not_recon_or_success(self):
+        # 1) Base-scope single-user lookup requesting userAccountControl with etime and NO RESULT -> ignored!
+        base_srch = (
+            '[2026-12-21T10:00:02Z] conn=81 op=1 SRCH base="uid=jdoe,ou=People,dc=example,dc=org" '
+            'scope=0 filter="(objectClass=*)" attrs="userAccountControl" etime=0.002'
+        )
+        # 2) Subtree sensitive SPN filter with etime and NO RESULT -> unknown outcome, low sev, honest title, NO fact!
+        sub_srch = (
+            '[2026-12-21T10:00:10Z] conn=81 op=2 SRCH base="dc=example,dc=org" '
+            'scope=2 filter="(servicePrincipalName=*)" attrs="servicePrincipalName" etime=0.015'
+        )
+        # 3) Completed AD Event 1644 diagnostic -> confirmed high recon + searched fact
+        ev_1644 = (
+            'EventCode=1644 Computer=dc01.example.org Data[Client]=203.0.113.20:51523 '
+            'Data[StartingNode]="DC=example,DC=org" Data[SearchScope]=2 '
+            'Data[Filter]="(&(objectCategory=person)(servicePrincipalName=*))" '
+            'Data[AttributeSelection]="servicePrincipalName" '
+            'Data[EntriesReturned]=12 Data[SearchTimeInMilliseconds]=9'
+        )
+        self.pull([
+            ev("[2026-12-21T10:00:00Z] conn=81 fd=12 ACCEPT from IP=198.51.100.82:41000 to IP=192.0.2.10:636", 0),
+            ev(base_srch, 2),
+            ev(sub_srch, 10),
+            ev(ev_1644, 20),
+        ])
+        fs = [f for f in self.mod.findings(self.ed) if f["rule"] == "directory.recon"]
+        self.assertEqual(len(fs), 2, fs)
+        unk = next(f for f in fs if f["outcome"] == "unknown")
+        ok = next(f for f in fs if f["outcome"] == "success")
+        self.assertEqual(unk["severity"], "low")
+        self.assertNotIn("ran directory reconnaissance", unk["title"].lower())
+        self.assertEqual(ok["severity"], "high")
+        _, rels = self.mod.facts(self.ed)
+        searched_targets = [r["target"] for r in rels if r["kind"] == "searched"]
+        self.assertEqual(searched_targets, ["object:DC=example,DC=org"])
+
+    def test_issue_205_bind_method_transport_missing_dn_and_sasl_in_progress(self):
+        rows = [
+            # 1) BIND missing dn altogether -> MUST NOT be labelled anonymous!
+            ev("[2026-12-21T10:00:00Z] conn=82 fd=12 ACCEPT from IP=198.51.100.83:41000 to IP=192.0.2.10:389", 0),
+            ev("[2026-12-21T10:00:01Z] conn=82 op=0 BIND method=sasl mech=GSSAPI", 1),
+            # 2) SASL bind-in-progress (err=14) -> NOT a failure!
+            ev("[2026-12-21T10:00:01Z] conn=82 op=0 RESULT err=14 tag=97 nentries=0 etime=0.001", 1),
+            # 3) Named simple bind (method=128) succeeding WITHOUT observed TLS -> reported without claiming cleartext
+            ev("[2026-12-21T10:01:00Z] conn=83 fd=13 ACCEPT from IP=198.51.100.84:41001 to IP=192.0.2.10:389", 60),
+            ev('[2026-12-21T10:01:01Z] conn=83 op=0 BIND dn="uid=alice,dc=example,dc=org" method=128', 61),
+            ev("[2026-12-21T10:01:01Z] conn=83 op=0 RESULT err=0 tag=97 nentries=0 etime=0.001", 61),
+            # 4) Named simple bind WITH TLS on port 636 -> TLS-protected, not flagged
+            ev("[2026-12-21T10:02:00Z] conn=84 fd=14 ACCEPT from IP=198.51.100.85:41002 to IP=192.0.2.10:636", 120),
+            ev('[2026-12-21T10:02:01Z] conn=84 op=0 BIND dn="uid=bob,dc=example,dc=org" method=128', 121),
+            ev("[2026-12-21T10:02:01Z] conn=84 op=0 RESULT err=0 tag=97 nentries=0 etime=0.001", 121),
+        ]
+        self.pull(rows)
+        fs = self.mod.findings(self.ed)
+        self.assertEqual(len(fs), 1, fs)
+        f = fs[0]
+        self.assertEqual(f["rule"], "directory.bind_anomaly")
+        self.assertEqual(f["outcome"], "success")
+        self.assertIn("simple", f["title"].lower())
+        self.assertNotIn("cleartext", (f["title"] + " " + f["detail"]).lower())
+        self.assertNotIn("anonymous", f["title"].lower())
+
+    def test_issue_206_rolling_window_and_strict_client_dn_grouping(self):
+        # 1) 3 failures at offsets 0, 3500, 7000 -> no 3600s window holds 3 -> 0 findings!
+        spread = [
+            ev("[2026-12-21T10:00:00Z] conn=85 fd=12 ACCEPT from IP=198.51.100.86:42000 to IP=192.0.2.10:636", 0),
+            ev('[2026-12-21T10:00:01Z] conn=85 op=0 BIND dn="uid=alice,dc=example,dc=org" method=128', 1),
+            ev("[2026-12-21T10:00:01Z] conn=85 op=0 RESULT err=49 tag=97 nentries=0 etime=0.001", 1),
+            ev('[2026-12-21T10:58:21Z] conn=85 op=1 BIND dn="uid=alice,dc=example,dc=org" method=128', 3501),
+            ev("[2026-12-21T10:58:21Z] conn=85 op=1 RESULT err=49 tag=97 nentries=0 etime=0.001", 3501),
+            ev('[2026-12-21T11:56:41Z] conn=85 op=2 BIND dn="uid=alice,dc=example,dc=org" method=128', 7001),
+            ev("[2026-12-21T11:56:41Z] conn=85 op=2 RESULT err=49 tag=97 nentries=0 etime=0.001", 7001),
+        ]
+        # 2) 3 unmatched RESULT err=49 with no client_ip and no dn -> must NOT merge unknown clients!
+        unknowns = [
+            ev(f"[2026-12-21T10:00:0{i}Z] conn=90{i} op=0 RESULT err=49 tag=97 nentries=0 etime=0.001", i)
+            for i in range(1, 4)
+        ]
+        # 3) Same IP failing 2x for alice and 2x for bob -> distinct (client_ip, dn) groups -> 0 bursts!
+        split_dn = [
+            ev("[2026-12-21T10:05:00Z] conn=86 fd=12 ACCEPT from IP=198.51.100.87:42001 to IP=192.0.2.10:636", 300),
+            ev('[2026-12-21T10:05:01Z] conn=86 op=0 BIND dn="uid=alice,dc=example,dc=org" method=128', 301),
+            ev("[2026-12-21T10:05:01Z] conn=86 op=0 RESULT err=49 tag=97 nentries=0 etime=0.001", 301),
+            ev('[2026-12-21T10:05:02Z] conn=86 op=1 BIND dn="uid=alice,dc=example,dc=org" method=128', 302),
+            ev("[2026-12-21T10:05:02Z] conn=86 op=1 RESULT err=49 tag=97 nentries=0 etime=0.001", 302),
+            ev('[2026-12-21T10:05:03Z] conn=86 op=2 BIND dn="uid=bob,dc=example,dc=org" method=128', 303),
+            ev("[2026-12-21T10:05:03Z] conn=86 op=2 RESULT err=49 tag=97 nentries=0 etime=0.001", 303),
+            ev('[2026-12-21T10:05:04Z] conn=86 op=3 BIND dn="uid=bob,dc=example,dc=org" method=128', 304),
+            ev("[2026-12-21T10:05:04Z] conn=86 op=3 RESULT err=49 tag=97 nentries=0 etime=0.001", 304),
+        ]
+        self.pull(spread + unknowns + split_dn)
+        self.assertEqual(self.mod.findings(self.ed), [])
+
+    def test_issue_207_and_211_single_pass_report_large_negative_and_size_limit(self):
+        import ast
+        from unittest import mock
+        from voyager.analyzers.incident import collect as inc_collect
+
+        # #211: every function/method in directory/__init__.py must be <= 150 lines
+        src = (Path(__file__).resolve().parents[1] / "voyager" / "analyzers" / "directory" / "__init__.py").read_text(
+            encoding="utf-8"
+        )
+        tree = ast.parse(src)
+        too_long = [
+            (n.name, n.end_lineno - n.lineno + 1)
+            for n in ast.walk(tree)
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and (n.end_lineno - n.lineno + 1) > 150
+        ]
+        self.assertEqual(too_long, [], f"functions over 150 lines: {too_long}")
+
+        # #207: 150 isolated failed binds + 1 real 3-failure burst -> single _build_db call in _module_result!
+        rows = []
+        for i in range(150):
+            ip = f"198.51.100.{(i % 200) + 1}"
+            rows.append(ev(f"[2026-12-21T10:00:00Z] conn={1000+i} fd=12 ACCEPT from IP={ip}:40000 to IP=192.0.2.10:636", i))
+            rows.append(ev(f'[2026-12-21T10:00:01Z] conn={1000+i} op=0 BIND dn="uid=u{i},dc=example,dc=org" method=128', i + 1))
+            rows.append(ev(f"[2026-12-21T10:00:01Z] conn={1000+i} op=0 RESULT err=49 tag=97 nentries=0 etime=0.001", i + 1))
+        rows.append(ev("[2026-12-21T10:10:00Z] conn=5000 fd=12 ACCEPT from IP=203.0.113.50:40000 to IP=192.0.2.10:636", 600))
+        for j in range(3):
+            rows.append(ev(f'[2026-12-21T10:10:0{j+1}Z] conn=5000 op={j} BIND dn="uid=target,dc=example,dc=org" method=128', 601 + j))
+            rows.append(ev(f"[2026-12-21T10:10:0{j+1}Z] conn=5000 op={j} RESULT err=49 tag=97 nentries=0 etime=0.001", 601 + j))
+        self.pull(rows)
+        with mock.patch.object(self.mod, "_build_db", wraps=self.mod._build_db) as spy:
+            steps, _, _ = inc_collect._module_result(self.mod, self.ed)
+        self.assertEqual(spy.call_count, 1, f"expected 1 DB build per report, got {spy.call_count}")
+        self.assertEqual(len(steps), 1, steps)
+        self.assertEqual(steps[0]["count"], 3)
 
 
 if __name__ == "__main__":

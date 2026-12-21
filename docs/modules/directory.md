@@ -1,12 +1,12 @@
 # Module 8: Directory & LDAP Activity (`directory`)
 
-Built-in typed analyzer (4i) over `Directory` family records (`voyager/families/directory.py` v2: 389/OpenLDAP access logs, AD Event 1644 search diagnostics, and directory object change records). Eliminates the `directory` (`parsed, no analyzer`) gap so `family:directory` sources automatically move to `analyzer:yes`.
+Built-in typed analyzer (4i) over `Directory` family records (`voyager/families/directory.py` v3: 389/OpenLDAP access logs, AD Event 1644 search diagnostics, and directory object change records). Eliminates the `directory` (`parsed, no analyzer`) gap so `family:directory` sources automatically move to `analyzer:yes`.
 
 ## Observation kinds, rules, and facts
 
 | Kind | Rule | Phase | Meaning |
 | --- | --- | --- | --- |
-| `dir_bind` | `directory.bind_anomaly` | `guessing` | Anonymous binds, failed-bind bursts (`>= 3` failures within `3600s` per source/client/DN), and failed binds targeting privileged directory DNs; correlates `connection` client IPs and `RESULT` error codes by `(source, host, conn, op)`. |
+| `dir_bind` | `directory.bind_anomaly` | `guessing` | Explicitly anonymous binds (`dn=""`), named simple binds with unknown transport protection (never inferring cleartext), rolling 3600s failed-bind bursts (`>= 3` terminal failures per `(source, host, client_ip, dn)`, excluding non-terminal SASL `err=14` and unknown-client merges), and failed binds targeting privileged directory DNs; correlates connection lifetimes and unique in-lifetime `RESULT` codes. |
 | `dir_search` | `directory.recon` | `probing` | LDAP `SRCH` and AD Event 1644 reconnaissance: sensitive credential/Kerberos/LAPS/delegation/admin filter or attribute queries (`servicePrincipalName`, `ms-Mcs-AdmPwd`, `msLAPS-*`, `userAccountControl`, `adminCount`, `sIDHistory`, `ntSecurityDescriptor`, `userPassword`, etc.) and broad subtree sweeps (`entries >= 100` or wildcard directory sweeps). Routine narrow lookups are ignored. |
 | `dir_change` | `directory.object_change` | `account` | LDAP `ADD`/`MOD`/`DEL`/`MODRDN` operations (with correlated `RESULT` outcomes and connection actor/IP) and committed directory object change monitor mutations (`object add`/`modify`/`delete`/`update`, excluding passive `object record`/`object sync` snapshots). |
 

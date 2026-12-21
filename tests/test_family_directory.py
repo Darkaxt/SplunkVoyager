@@ -102,6 +102,23 @@ class DirectoryTest(unittest.TestCase):
                          [("account", "uid=jdoe", "searched", "object", "dc=example,dc=org")])
         self.assertEqual(self.fam.facts({"operation": "SRCH", "base": "dc=example,dc=org"}), [])
 
+    def test_v3_bind_method_transport_state_and_anonymous_distinction(self):
+        # Explicit empty DN sets anonymous="true"; missing DN does not
+        f_anon = self.parse('[2026-12-21T10:00:01Z] conn=10 op=0 BIND dn="" method=128')
+        self.assertEqual((f_anon.get("anonymous"), f_anon.get("method"), f_anon.get("dn")), ("true", "128", None))
+        f_sasl = self.parse("[2026-12-21T10:00:01Z] conn=10 op=0 BIND method=sasl mech=GSSAPI")
+        self.assertIsNone(f_sasl.get("anonymous"))
+        self.assertEqual(f_sasl.get("method"), "sasl")
+        # Connection open/close and TLS transport cues (port 636 and TLS handshake)
+        f_ldaps = self.parse("[2026-12-21T10:00:00Z] conn=10 fd=12 ACCEPT from IP=198.51.100.1:40000 to IP=192.0.2.10:636")
+        self.assertEqual((f_ldaps.get("conn_state"), f_ldaps.get("transport")), ("open", "tls"))
+        f_plain = self.parse("[2026-12-21T10:00:00Z] conn=11 fd=13 ACCEPT from IP=198.51.100.2:40001 to IP=192.0.2.10:389")
+        self.assertEqual((f_plain.get("conn_state"), f_plain.get("transport")), ("open", None))
+        f_tls = self.parse("[2026-12-21T10:00:01Z] conn=11 fd=13 TLS established tls_ssf=256")
+        self.assertEqual(f_tls.get("transport"), "tls")
+        f_closed = self.parse("[2026-12-21T10:00:05Z] conn=11 fd=13 closed - B1")
+        self.assertEqual(f_closed.get("conn_state"), "closed")
+
 
 class DirectoryBeforeWindowsTest(unittest.TestCase):
     """V5 ruling: a 1644 search event that the windows family also reads goes to directory (listed first)."""

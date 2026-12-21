@@ -17,6 +17,8 @@ _ATTRS = re.compile(r"^op=[0-9]+[ \t]+SRCH[ \t]+attr=([^=\r\n]+)$")
 _CONN_PREFIX = re.compile(r"^(?:(?:fd|slot)=[0-9]+[ \t]+){0,2}")
 _ENDPOINTS = re.compile(r"^(?:connection|ACCEPT)[ \t]+from[ \t]+(?:IP=)?([^\s()]+)"
                         r"[ \t]+(?:to[ \t]+(?:IP=)?|\(IP=)([^\s()]+)")
+_EMPTY_DN = re.compile(r'(?i)(?:^|\s)(?:dn|bind_?dn|user_?dn)=(?:""|\'\')')
+_TLS_PORT = re.compile(r"(?::|\]:)636$")
 _V4_PORT = re.compile(r"^([0-9.]+):[0-9]+$")
 _BRACKET_PORT = re.compile(r"^\[([^\]]+)\](?::[0-9]+)?$")
 # A directory change monitor's multi-line object records: one key=value per line, the whole line the value.
@@ -44,9 +46,10 @@ class Directory(Family):
         '(?i)\\b(?:admonEventType|distinguishedName|objectSid)=',
         '[\\"\']userPrincipalName[\\"\']\\s*:',
     )
-    version = 2
+    version = 3
     fields = ("time", "conn", "op", "operation", "dn", "base", "scope", "filter", "attrs", "result", "entries",
-              "elapsed", "client_ip", "server_ip", "account", "sid", "object_class", "server")
+              "elapsed", "client_ip", "server_ip", "account", "sid", "object_class", "server",
+              "method", "transport", "conn_state", "anonymous")
     identity_fields = ("client_ip", "server_ip", "dn", "account", "server")
     identity_field_event_types = {
         "client_ip": frozenset({"BIND", "SRCH", "MOD", "ADD", "DEL", "MODRDN", "CMP", "EXT", "UNBIND", "ABANDON",
@@ -71,6 +74,8 @@ class Directory(Family):
                     "search_time_in_milliseconds"],
         "client_ip": ["client_ip", "clientip", "client", "clientaddress", "client_address"],
         "server_ip": ["server_ip", "serverip", "serveraddress", "server_address"],
+        "method": ["method", "mech", "auth_method", "authmethod", "bind_method", "sasl_mech"],
+        "transport": ["transport", "tls", "ssl", "security"],
         "_event_id": ["eventid", "eventcode", "event_id", "event.code", "winlog.event_id"],
     }
     text_labels = frozenset({"LDAP access", "LDAP connection", "AD search event", "object record"})
@@ -118,6 +123,8 @@ class Directory(Family):
                 verb = "SRCH"
             if verb in _OPS:
                 yield "LDAP access", "operation", verb
+                if verb == "BIND" and _EMPTY_DN.search(tail[op.end():]):
+                    yield "LDAP access", "anonymous", "true"
             return
         prefix = _CONN_PREFIX.match(tail)
         rest = tail[prefix.end():]
@@ -125,8 +132,16 @@ class Directory(Family):
         if endpoints or (prefix.end() and (rest == "closed" or rest.startswith(("closed ", "TLS ", "TLS1.")))):
             yield "LDAP connection", "operation", "connection"
         if endpoints:
+            yield "LDAP connection", "conn_state", "open"
             yield "LDAP connection", "client_ip", _address(endpoints[1])
             yield "LDAP connection", "server_ip", _address(endpoints[2])
+            if _TLS_PORT.search(endpoints[2]):
+                yield "LDAP connection", "transport", "tls"
+        elif prefix.end():
+            if rest == "closed" or rest.startswith("closed "):
+                yield "LDAP connection", "conn_state", "closed"
+            elif rest.startswith(("TLS ", "TLS1.")):
+                yield "LDAP connection", "transport", "tls"
 
     def extra_pairs(self, raw, fmt):
         return _BRACKET_KV.findall(raw) if fmt == "kv" and "Data[" in raw else ()
