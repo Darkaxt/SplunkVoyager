@@ -466,6 +466,13 @@ class StatusBridge:
                         latest = (*candidate, _resources_line(raw))
                     if OUTCOME[status] == "failed" and (failure is None or candidate > failure[0]):
                         failure = (candidate, error, _mem_suffix(raw))
+            df = core._read(case / "entities" / "digest_report_failure.json", {})
+            if isinstance(df, dict) and df.get("error_class") in ERROR_CLASSES:
+                dend = _timestamp(df.get("ended"))
+                if dend is not None:
+                    cand = (dend, "digest", "failed")
+                    if failure is None or cand > failure[0]:
+                        failure = (cand, df["error_class"], _mem_suffix(df))
             if rec is not None:
                 state = ("waiting" if rec.get("waiting") or rec.get("unreadable") else
                          "archiving" if archive_job in BUSY or

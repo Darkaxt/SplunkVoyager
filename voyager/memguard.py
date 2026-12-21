@@ -28,7 +28,7 @@ HARD_GRACE_S = 10.0
 ALLOWED_PHASES = frozenset({
     "init", "export", "unit", "local report",
     "anomalies", "auth", "kerberos", "modules",
-    "model", "windows", "episodes", "render", "workbook", "analyze",
+    "model", "windows", "episodes", "render", "workbook", "analyze", "snapshot",
 })
 _ANALYZER_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 

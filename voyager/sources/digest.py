@@ -10,7 +10,11 @@ import functools
 import hashlib
 import html
 import json
+import os
 import re
+import subprocess
+import sys
+import tempfile
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -465,11 +469,14 @@ def build(ed, pseudonym, inv_ps: str, report=None):
                 out.append("")
         if (res and res.get("findings")) or (parts and parts['base'] == base):
             delivery.fallback('base' if parts and parts['base'] != base else reason)
+            fail_cls = []
             report_lines = _incident(ed, res, masker, src_name, base, con, parts=parts,
-                                     sources=set(stage1) | set(src_runs) | run_srcs)
+                                     sources=set(stage1) | set(src_runs) | run_srcs, failure_out=fail_cls)
             if report_lines is None:
                 # Only a successfully rendered report gets the section consumed by report_markdown().
-                out += ["", "### Report status", "", "(the report could not be written for this investigation)"]
+                msg = (f"(report not produced: {fail_cls[0]})" if fail_cls
+                       else "(the report could not be written for this investigation)")
+                out += ["", "### Report status", "", msg]
             else:
                 out += report_lines
         if samples:
@@ -1103,31 +1110,263 @@ def _common():
     return keywords() | STOPWORDS | _report_words() | _TEMPLATE_WORDS  # a word, not a value (as _known)
 
 
-def _incident(ed, res, masker, src_name, base, con, sources=(), parts=None) -> list[str] | None:
+FAILURE_FILE = "digest_report_failure.json"
+_ERROR_CLASSES = frozenset({
+    "OSError", "PermissionError", "FileNotFoundError", "TimeoutError", "ConnectionError",
+    "MemoryError", "MemoryLimit", "CalledProcessError", "ValueError", "KeyError", "RuntimeError",
+    "TypeError", "AttributeError", "IndexError", "ZeroDivisionError", "UnboundLocalError",
+    "NameError", "ImportError", "AssertionError", "LookupError",
+    "JSONDecodeError", "UnicodeDecodeError", "UnicodeEncodeError",
+    "OperationalError", "DatabaseError", "IntegrityError", "ProgrammingError",
+    "InterfaceError", "DataError", "StoreFailed", "SystemExit",
+})
+
+
+def _parse_ts(value):
+    try:
+        stamp = (datetime.fromtimestamp(value, timezone.utc) if type(value) in (int, float)
+                 else datetime.fromisoformat(value))
+        return stamp.astimezone(timezone.utc)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def _is_report_step(step) -> bool:
+    if not isinstance(step, dict):
+        return False
+    argv = step.get("argv") or []
+    return ("voyager.analyzers.run" in argv and "incident" in argv) or step.get("name") == "Incident report"
+
+
+def _safe_err_class(raw_cls, limit_phase=None, rc=None) -> str:
+    if limit_phase or rc == 137:
+        return "MemoryLimit"
+    if isinstance(raw_cls, str):
+        cls = raw_cls.split(":", 1)[0].strip()
+        if cls in _ERROR_CLASSES:
+            return cls
+    return "error"
+
+
+def _report_failure(ed: Path, base) -> str | None:
+    """Allowlisted failure class if the investigation's last report attempt failed for the same base/revision,
+    reading the same job records as status.py plus any recorded guarded digest-fallback failure."""
+    from voyager import topup
+    ed = Path(ed)
+    case = ed.parent if ed.name == "entities" else ed
+    cur_rev = topup.revision(ed)
+    latest = None  # ((end_dt, id_str), outcome, err_cls)
+
+    def consider(key, outcome, err_cls=None):
+        nonlocal latest
+        if latest is None or key > latest[0]:
+            latest = (key, outcome, err_cls)
+
+    jobs_dir = case / "jobs"
+    if jobs_dir.is_dir():
+        for path in jobs_dir.glob("*/job.json"):
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(raw, dict):
+                continue
+            status = raw.get("status")
+            if status in ("queued", "waiting", "running", "stopped"):
+                continue
+            end = _parse_ts(raw.get("ended"))
+            if end is None:
+                continue
+            jid = path.parent.name
+            key = (end, jid)
+            meta = raw.get("meta") if isinstance(raw.get("meta"), dict) else {}
+            steps = raw.get("steps") if isinstance(raw.get("steps"), list) else []
+            if meta.get("topup"):
+                trec = {}
+                try:
+                    tpath = topup.home(case, jid) / topup.RECORD
+                    if tpath.is_file():
+                        trec = json.loads(tpath.read_text(encoding="utf-8"))
+                except (OSError, ValueError, TypeError):
+                    trec = {}
+                rr = trec.get("report_result") if isinstance(trec, dict) else None
+                if rr == "published":
+                    consider(key, "ok")
+                elif rr == "failed":
+                    err = _safe_err_class(trec.get("report_error") or raw.get("error_class"),
+                                          trec.get("limit_phase") or raw.get("limit_phase"), raw.get("rc"))
+                    consider(key, "failed", err)
+                elif status in ("failed", "interrupted") and isinstance(trec, dict) and trec.get("phase") == "local report":
+                    err = _safe_err_class(raw.get("error_class") or trec.get("reason"),
+                                          raw.get("limit_phase") or trec.get("limit_phase"), raw.get("rc"))
+                    consider(key, "failed", err)
+                elif status == "done" and isinstance(trec, dict) and trec.get("outcome") in ("ok", "partial"):
+                    consider(key, "data")
+                continue
+
+            has_report = bool(meta.get("report")) or any(_is_report_step(st) for st in steps)
+            if has_report:
+                if status == "done":
+                    consider(key, "ok")
+                elif status in ("failed", "interrupted"):
+                    step_idx = raw.get("step")
+                    failed_report = (len(steps) <= 1 or bool(meta.get("report"))
+                                     or (isinstance(step_idx, int) and 0 <= step_idx < len(steps)
+                                         and _is_report_step(steps[step_idx])))
+                    if failed_report:
+                        err = _safe_err_class(raw.get("error_class"), raw.get("limit_phase"), raw.get("rc"))
+                        consider(key, "failed", err)
+            elif status == "done" and raw.get("kind") in ("entities", "network", "rebuild"):
+                consider(key, "data")
+
+    fpath = ed / FAILURE_FILE
+    if fpath.is_file():
+        try:
+            df = json.loads(fpath.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            df = None
+        if isinstance(df, dict) and df.get("base") == base and df.get("rev") == cur_rev:
+            dend = _parse_ts(df.get("ended"))
+            if dend is not None:
+                err = _safe_err_class(df.get("error_class"), df.get("limit_phase"))
+                consider((dend, "digest"), "failed", err)
+
+    if latest is not None and latest[1] == "failed":
+        return latest[2]
+    return None
+
+
+def _record_fallback_failure(ed: Path, base, error_class: str, mg: dict | None = None) -> None:
+    from voyager import memguard, topup
+    ed = Path(ed)
+    mg = mg if isinstance(mg, dict) else {}
+    rec = {
+        "base": base,
+        "rev": topup.revision(ed),
+        "ended": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "error_class": _safe_err_class(error_class, mg.get("limit_phase")),
+    }
+    lp = mg.get("limit_phase")
+    if isinstance(lp, str) and lp in memguard.ALLOWED_PHASES:
+        rec["limit_phase"] = lp
+    la = mg.get("limit_analyzer")
+    if isinstance(la, str) and memguard.safe_analyzer(la):
+        rec["limit_analyzer"] = la
+    if type(mg.get("peak_rss_mb")) is int and mg["peak_rss_mb"] >= 0:
+        rec["peak_rss_mb"] = mg["peak_rss_mb"]
+    if type(mg.get("cpu_s")) in (int, float) and mg["cpu_s"] >= 0:
+        rec["cpu_s"] = mg["cpu_s"]
+    if isinstance(mg.get("phase_rss_mb"), dict):
+        rec["phase_rss_mb"] = mg["phase_rss_mb"]
+    if isinstance(mg.get("phase_cpu_s"), dict):
+        rec["phase_cpu_s"] = mg["phase_cpu_s"]
+    try:
+        p = ed / FAILURE_FILE
+        tmp = p.with_name(FAILURE_FILE + ".tmp")
+        tmp.write_text(json.dumps(rec, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, p)
+    except OSError:
+        pass
+
+
+def _analyze_parts(ed, res, base):
+    from voyager import memguard
+    from voyager.analyzers import incident
+    from voyager.analyzers.incident import workspace as ws_mod
+    with memguard.scope("analyze", "incident"):
+        res, model, _, _ = incident.prepare(ed, res)
+    delivery.stage('snapshot')
+    snap_err = ""
+    try:
+        with memguard.scope("snapshot", "incident"):
+            snap = ws_mod.snapshot(res, model, ed=ed)
+    except memguard.MemoryLimit:
+        raise
+    except Exception as exc:                         # noqa: BLE001 - report class + function only, never message/values
+        snap = None
+        snap_err = f"(summary paragraph unavailable: {type(exc).__name__} in snapshot)"
+    with memguard.scope("snapshot", "incident"):
+        return incident_parts(ed, res, model, snap, base, snap_err)
+
+
+def _run_fallback_child(ed: Path, base) -> tuple[dict | None, str | None]:
+    """Run fallback incident analysis in a memguard-protected child process so a ceiling breach never kills
+    the app server process and is recorded cleanly."""
+    ed = Path(ed)
+    root = Path(__file__).resolve().parents[2]
+    with tempfile.TemporaryDirectory(prefix="sv-digest-") as tmp:
+        td = Path(tmp)
+        out_file = td / "parts.json"
+        stage_file = td / "stage.json"
+        err_file = td / "error.json"
+        argv = [sys.executable, "-B", "-m", "voyager.sources.digest", "--fallback",
+                str(ed), str(out_file), str(stage_file), str(err_file)]
+        if base is not None:
+            argv += ["--base", repr(float(base))]
+        env = dict(os.environ, VOYAGER_STAGE_FILE=str(stage_file), PYTHONIOENCODING="utf-8")
+        kw = {"cwd": str(root), "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
+              "stderr": subprocess.DEVNULL, "env": env}
+        if os.name == "nt":
+            kw["creationflags"] = 0x08000000 | 0x00004000
+        try:
+            proc = subprocess.run(argv, check=False, **kw)
+            rc = proc.returncode
+        except OSError as exc:
+            err_cls = _safe_err_class(type(exc).__name__)
+            _record_fallback_failure(ed, base, err_cls)
+            return None, err_cls
+        mg = {}
+        mg_path = stage_file.with_name("memguard.json")
+        if mg_path.is_file():
+            try:
+                mg = json.loads(mg_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                mg = {}
+        if rc == 0 and out_file.is_file():
+            try:
+                parts = json.loads(out_file.read_text(encoding="utf-8"))
+                if isinstance(parts, dict):
+                    return parts, None
+            except (OSError, ValueError):
+                pass
+        raw_err = None
+        if err_file.is_file():
+            try:
+                raw_err = json.loads(err_file.read_text(encoding="utf-8")).get("error_class")
+            except (OSError, ValueError):
+                raw_err = None
+        err_cls = _safe_err_class(raw_err, mg.get("limit_phase"), rc)
+        _record_fallback_failure(ed, base, err_cls, mg)
+        return None, err_cls
+
+
+def _incident(ed, res, masker, src_name, base, con, sources=(), parts=None, *, failure_out=None) -> list[str] | None:
     """Release 11.3 (owner: feed the generated report back, sanitised, to judge how it reads): the incident report
     as the app writes it, its sources as pseudonyms, the entity map's values, its hosts and anything else that
     looks like a value as the digest's typed placeholders, its times as offsets. Payloads stay as they read; the
     withhold check still runs over every line. None means no report was produced. The published report's own
     section inputs are read when they match; only without them is the case analysed again."""
     if parts is None or parts.get('base') != base:
-        delivery.stage('analysis')
-        from voyager.analyzers import incident
-        try:
-            res, model, _, _ = incident.prepare(ed, res)
-        except Exception:                                # noqa: BLE001 - the digest goes on without the report
-            return None
-        from voyager.analyzers.incident import workspace as ws_mod
-        delivery.stage('snapshot')
-        snap_err = ""
-        try:
-            snap = ws_mod.snapshot(res, model, ed=ed)
-        except Exception as exc:                         # noqa: BLE001 - report class + function only, never message/values
-            snap = None
-            snap_err = f"(summary paragraph unavailable: {type(exc).__name__} in snapshot)"
-        try:
-            parts = incident_parts(ed, res, model, snap, base, snap_err)
-        except Exception:                                # noqa: BLE001 - the digest goes on without the report
-            return None
+        if ed is not None:
+            prior = _report_failure(Path(ed), base)
+            if prior is not None:
+                if failure_out is not None:
+                    failure_out.append(prior)
+                return None
+            delivery.stage('analysis')
+            parts, err_cls = _run_fallback_child(Path(ed), base)
+            if parts is None:
+                if failure_out is not None and err_cls:
+                    failure_out.append(err_cls)
+                return None
+        else:
+            delivery.stage('analysis')
+            try:
+                parts = _analyze_parts(ed, res, base)
+            except Exception as exc:                     # noqa: BLE001 - the digest goes on without the report
+                if failure_out is not None:
+                    failure_out.append(_safe_err_class(type(exc).__name__))
+                return None
     from voyager.sources.shape import STOPWORDS
     delivery.stage('masking')
     common = _common()
@@ -1313,3 +1552,37 @@ class _Banned:
     def __contains__(self, s) -> bool:
         s = str(s).lower()
         return s in self.names or s in self.values
+
+
+def _fallback_main(argv=None) -> int:
+    import argparse
+    from voyager import memguard
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--fallback", nargs=4, metavar=("ED", "OUT", "STAGE", "ERR"), required=True)
+    ap.add_argument("--base", type=float, default=None)
+    args = ap.parse_args(argv)
+    ed_s, out_s, stage_s, err_s = args.fallback
+    guard = memguard.MemoryGuard(on_limit=lambda *_: guard.write_sidecar(stage_s))
+    guard.start()
+    try:
+        parts = _analyze_parts(Path(ed_s), None, args.base)
+        tmp = Path(out_s).with_name(Path(out_s).name + ".tmp")
+        tmp.write_text(json.dumps(parts), encoding="utf-8")
+        os.replace(tmp, out_s)
+        return 0
+    except memguard.MemoryLimit:
+        guard.write_sidecar(stage_s)
+        raise SystemExit(137)
+    except Exception as exc:  # noqa: BLE001 - record exception class only, never message/values
+        try:
+            Path(err_s).write_text(json.dumps({"error_class": type(exc).__name__}), encoding="utf-8")
+        except OSError:
+            pass
+        return 1
+    finally:
+        guard.stop()
+        guard.write_sidecar(stage_s)
+
+
+if __name__ == "__main__":
+    raise SystemExit(_fallback_main())

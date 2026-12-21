@@ -145,3 +145,36 @@ def test_status_page_prints_resources_line_with_cpu_and_top_analyzer():
     assert "secret" not in line
     assert "bad" not in line
 
+
+def test_snapshot_is_allowed_phase():
+    from voyager import memguard
+    assert "snapshot" in memguard.ALLOWED_PHASES
+    assert memguard.safe_phase("snapshot") == "snapshot"
+
+
+def test_status_page_shows_digest_fallback_memory_limit(tmp_path, monkeypatch):
+    import json
+    from app.services.workbench import core, status
+    case = tmp_path / "case1"
+    ed = case / "entities"
+    ed.mkdir(parents=True)
+    (case / "investigation.json").write_text(json.dumps({"name": "case1"}), encoding="utf-8")
+    (ed / "digest_report_failure.json").write_text(json.dumps({
+        "base": 1700000000.0,
+        "rev": None,
+        "ended": "2026-12-21T20:30:00Z",
+        "error_class": "MemoryLimit",
+        "limit_phase": "snapshot",
+        "limit_analyzer": "incident",
+        "peak_rss_mb": 6168,
+    }), encoding="utf-8")
+    monkeypatch.setattr(core, "INV_ROOT", tmp_path)
+    bridge = status.StatusBridge()
+    cases = bridge._cases()
+    _, _, _, failure, _, _ = cases["case1"]
+    assert failure is not None
+    assert failure[1] == "MemoryLimit"
+    assert "phase snapshot" in failure[2]
+    assert "analyzer incident" in failure[2]
+    assert "peak_rss_mb 6168" in failure[2]
+

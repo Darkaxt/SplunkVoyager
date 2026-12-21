@@ -485,8 +485,6 @@ class PostTest(unittest.TestCase):
         from copy import deepcopy
         from unittest.mock import patch
 
-        from voyager.analyzers import incident
-
         src = Path(self.tmp.name) / "fixture"
         ed = Path(self.tmp.name) / "case"
         build_case(src)
@@ -501,9 +499,9 @@ class PostTest(unittest.TestCase):
                 assert github.post_pending(self.st, gh, pause_s=0)["posted"] == 1
                 issue = mock_github.STATE["issues"][self.st.issue_of(ps)]
                 before = issue["body"], deepcopy(mock_github.STATE["files"])
-                with patch.object(incident, "prepare", side_effect=ValueError("corp-private-detail")) as prepare:
+                with patch.object(digest, "_run_fallback_child", return_value=(None, "ValueError")) as fallback:
                     failed = digest.build(ed, fake_pseudonym, ps)
-                prepare.assert_called_once()
+                fallback.assert_called_once()
                 assert "corp-private-detail" not in failed
 
                 mock_github.STATE["fail_contents"] = status
@@ -1372,7 +1370,6 @@ class PublishedReportDigestTest(unittest.TestCase):
         from test_incident_report import build_chain
         from test_workspace import analyze
         from voyager import published
-        from voyager.analyzers import incident
         from voyager.sources import delivery
         with tempfile.TemporaryDirectory() as t, closing(open_sources(t)) as store:
             src = Path(t) / 'src'
@@ -1391,9 +1388,9 @@ class PublishedReportDigestTest(unittest.TestCase):
                     path.unlink()
                 else:
                     path.write_text(text, encoding='utf-8')
-                with delivery.tracking(ps), patch.object(incident, 'prepare', side_effect=ValueError) as prep:
+                with delivery.tracking(ps), patch.object(digest, '_run_fallback_child', return_value=(None, 'ValueError')) as fallback:
                     digest.build(ed, fake_pseudonym, ps)
-                    prep.assert_called_once()
+                    fallback.assert_called_once()
                 line = delivery.line(store, ps)
                 assert 'fallback ' + reason in line and 'private-' not in line
 
@@ -1433,6 +1430,105 @@ class PublishedReportDigestTest(unittest.TestCase):
                 rebuilt = digest.build(ed, fake_pseudonym, 'inv-0123456789')
             changed.assert_called_once_with(ed)
             self.assertEqual(body, rebuilt)
+
+    def test_digest_skips_analysis_when_last_report_job_failed_with_memory_limit(self):
+        import json
+        from unittest.mock import patch
+        from test_incident_report import build_chain
+        from voyager.analyzers import incident
+        with tempfile.TemporaryDirectory() as t:
+            src = Path(t) / "src"
+            build_chain(src)
+            case = Path(t) / "case"
+            case.mkdir()
+            ed = case / "entities"
+            stream_copy(src, ed)
+            jd = case / "jobs" / "entities-20261221-202500"
+            jd.mkdir(parents=True)
+            (jd / "job.json").write_text(json.dumps({
+                "kind": "entities",
+                "status": "failed",
+                "ended": "2026-12-21T20:25:00Z",
+                "error_class": "MemoryLimit",
+                "limit_phase": "analyze",
+                "limit_analyzer": "incident",
+                "peak_rss_mb": 6168,
+                "step": 0,
+                "steps": [{"name": "Incident report",
+                           "argv": ["python", "-m", "voyager.analyzers.run", "incident", str(case)]}],
+            }), encoding="utf-8")
+            with patch.object(incident, "prepare", side_effect=AssertionError("must not re-run")) as prep, \
+                    patch("subprocess.run", side_effect=AssertionError("must not spawn child")) as sub:
+                body = digest.build(ed, fake_pseudonym, "inv-0123456789")
+            prep.assert_not_called()
+            sub.assert_not_called()
+            self.assertNotIn("### Incident report", body)
+            self.assertIn("### Report status", body)
+            self.assertIn("report not produced: MemoryLimit", body)
+
+    def test_digest_skips_analysis_when_topup_local_report_failed(self):
+        import json
+        from unittest.mock import patch
+        from test_incident_report import build_chain
+        from voyager import topup
+        from voyager.analyzers import incident
+        with tempfile.TemporaryDirectory() as t:
+            src = Path(t) / "src"
+            build_chain(src)
+            case = Path(t) / "case"
+            case.mkdir()
+            ed = case / "entities"
+            stream_copy(src, ed)
+            jid = "entities-20261221-202600"
+            jd = case / "jobs" / jid
+            jd.mkdir(parents=True)
+            (jd / "job.json").write_text(json.dumps({
+                "kind": "entities",
+                "status": "done",
+                "ended": "2026-12-21T20:26:00Z",
+                "meta": {"topup": True},
+                "steps": [{"name": "Top-up", "argv": ["python", "-m", "voyager.topup_replay"]}],
+            }), encoding="utf-8")
+            rec = topup.Record(topup.home(case, jid) / topup.RECORD)
+            rec.save(job=jid, outcome="ok", report_result="failed",
+                     report_error="MemoryLimit: phase local report", limit_phase="local report")
+            with patch.object(incident, "prepare", side_effect=AssertionError("must not re-run")) as prep, \
+                    patch("subprocess.run", side_effect=AssertionError("must not spawn child")) as sub:
+                body = digest.build(ed, fake_pseudonym, "inv-0123456789")
+            prep.assert_not_called()
+            sub.assert_not_called()
+            self.assertNotIn("### Incident report", body)
+            self.assertIn("report not produced: MemoryLimit", body)
+
+    def test_digest_fallback_runs_in_guarded_child_and_records_memory_limit_without_loop(self):
+        import json
+        import os
+        from unittest.mock import patch
+        from test_incident_report import build_chain
+        from voyager import memguard
+        with tempfile.TemporaryDirectory() as t:
+            src = Path(t) / "src"
+            build_chain(src)
+            case = Path(t) / "case"
+            case.mkdir()
+            ed = case / "entities"
+            stream_copy(src, ed)
+            with patch.dict(os.environ, {memguard.LIMIT_ENV: "1"}):
+                body = digest.build(ed, fake_pseudonym, "inv-0123456789")
+            self.assertNotIn("### Incident report", body)
+            self.assertIn("report not produced: MemoryLimit", body)
+            rec_path = ed / "digest_report_failure.json"
+            self.assertTrue(rec_path.is_file())
+            rec = json.loads(rec_path.read_text(encoding="utf-8"))
+            self.assertEqual(rec.get("error_class"), "MemoryLimit")
+            self.assertIn(rec.get("limit_phase"), memguard.ALLOWED_PHASES)
+            self.assertGreater(rec.get("peak_rss_mb", 0), 0)
+            # Next digest cycle for the same base must not retry the guarded analysis
+            with patch("subprocess.run", side_effect=AssertionError("must not retry after failure")) as sub:
+                body2 = digest.build(ed, fake_pseudonym, "inv-0123456789")
+            sub.assert_not_called()
+            self.assertNotIn("### Incident report", body2)
+            self.assertIn("report not produced: MemoryLimit", body2)
 
 
 if __name__ == "__main__":
