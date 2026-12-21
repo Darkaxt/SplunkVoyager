@@ -499,7 +499,8 @@ class PostTest(unittest.TestCase):
                 assert github.post_pending(self.st, gh, pause_s=0)["posted"] == 1
                 issue = mock_github.STATE["issues"][self.st.issue_of(ps)]
                 before = issue["body"], deepcopy(mock_github.STATE["files"])
-                with patch.object(digest, "_run_fallback_child", return_value=(None, "ValueError")) as fallback:
+                from voyager.sources import digest_fallback
+                with patch.object(digest_fallback, "run_child", return_value=(None, "ValueError")) as fallback:
                     failed = digest.build(ed, fake_pseudonym, ps)
                 fallback.assert_called_once()
                 assert "corp-private-detail" not in failed
@@ -1388,7 +1389,8 @@ class PublishedReportDigestTest(unittest.TestCase):
                     path.unlink()
                 else:
                     path.write_text(text, encoding='utf-8')
-                with delivery.tracking(ps), patch.object(digest, '_run_fallback_child', return_value=(None, 'ValueError')) as fallback:
+                from voyager.sources import digest_fallback
+                with delivery.tracking(ps), patch.object(digest_fallback, 'run_child', return_value=(None, 'ValueError')) as fallback:
                     digest.build(ed, fake_pseudonym, ps)
                     fallback.assert_called_once()
                 line = delivery.line(store, ps)
