@@ -295,7 +295,9 @@ def merge(export_dir, out, log=None, bucket_rows=MERGE_BUCKET_ROWS, workers=None
                 w = loads.index(min(loads))
                 shares[w].append(f)
                 loads[w] += f.size
-            with ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn")) as ex:
+            with memguard.track_children(), ProcessPoolExecutor(
+                max_workers=workers, mp_context=multiprocessing.get_context("spawn")
+            ) as ex:
                 futs = [ex.submit(_spread_parts, sh, str(bdir), nb, w) for w, sh in enumerate(shares) if sh]
                 while True:
                     done, pending = wait(futs, timeout=30)

@@ -306,7 +306,7 @@ def refresh(run_dir, log=None, final=False, after_phase=None, *, blocking_slot=T
     from contextlib import nullcontext
     from voyager import memguard, workslot
     nd = Path(run_dir).resolve()
-    with workslot.heavy_slot(nd, kind="network", blocking=blocking_slot):
+    with workslot.heavy_slot(workslot.infer_slot_dir(nd), kind="network", blocking=blocking_slot):
         guard_cm = memguard.MemoryGuard() if memguard.current() is None else nullcontext()
         with guard_cm:
             return _refresh_locked(nd, log=log, final=final, after_phase=after_phase)

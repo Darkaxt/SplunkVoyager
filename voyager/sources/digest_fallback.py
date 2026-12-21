@@ -207,7 +207,7 @@ def run_child(ed: Path, base) -> tuple[dict | None, str | None]:
     build = updater.running_build()
     root = Path(__file__).resolve().parents[2]
     inv = ed.parent if ed.name == "entities" else ed
-    with workslot.heavy_slot(inv.parent, kind="digest", priority="background", inv=inv.name, blocking=False):
+    with workslot.heavy_slot(inv.parent, kind="digest", priority="background", inv=inv.name, blocking=False) as slot_tok:
         with tempfile.TemporaryDirectory(prefix="sv-digest-") as tmp:
             td = Path(tmp)
             out_file = td / "parts.json"
@@ -219,8 +219,8 @@ def run_child(ed: Path, base) -> tuple[dict | None, str | None]:
                 argv += ["--base", repr(float(base))]
             env = dict(os.environ, VOYAGER_STAGE_FILE=str(stage_file), PYTHONIOENCODING="utf-8")
             env[workslot.SLOT_DIR_ENV] = str(inv.parent)
-            if os.environ.get(workslot.HELD_ENV):
-                env[workslot.HELD_ENV] = os.environ[workslot.HELD_ENV]
+            if slot_tok:
+                env[workslot.HELD_ENV] = slot_tok
             kw = {"cwd": str(root), "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
                   "stderr": subprocess.DEVNULL, "env": env}
             if os.name == "nt":

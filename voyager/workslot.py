@@ -49,10 +49,11 @@ PROMOTE_AFTER_ENV = "VOYAGER_WORKSLOT_PROMOTE_S"
 MAX_USER_STREAK = 3
 DEFAULT_PROMOTE_AFTER_S = 600.0
 DEFAULT_POLL_S = 0.25
+LOW_MEM_REFRESH_S = 30.0
 
 ALLOWED_KINDS = frozenset({
     "report", "network", "compact", "rebuild", "topup",
-    "digest", "structure", "analyzer", "pdf", "heavy",
+    "digest", "structure", "analyzer", "heavy",
 })
 _KIND_LABELS = {
     "report": "the report",
@@ -63,13 +64,22 @@ _KIND_LABELS = {
     "digest": "the digest analysis",
     "structure": "log structure analysis",
     "analyzer": "the analysis",
-    "pdf": "PDF generation",
     "heavy": "heavy work",
 }
 
 _LOCAL_GUARD = threading.Lock()
+_HELD_OWNER_TID: int | None = None
 _HELD_DEPTH = 0
 _HELD_TOKEN = ""
+
+
+def current_token() -> str:
+    """Return the active heavy-slot token ONLY for the thread that owns it (or inherited via env)."""
+    tid = threading.get_ident()
+    with _LOCAL_GUARD:
+        if _HELD_OWNER_TID == tid and _HELD_DEPTH > 0:
+            return _HELD_TOKEN
+    return os.environ.get(HELD_ENV) or ""
 
 
 class SlotBusy(RuntimeError):
@@ -305,6 +315,33 @@ def _set_job_waiting(job_dir: Path | None, reason: str | None, wait_kind: str | 
         pass
 
 
+def _try_claim_slot(sroot: Path, holder_info: dict) -> int | None:
+    """Atomically claim thread-local ownership and the OS lock; returns fd or None if busy."""
+    global _HELD_OWNER_TID, _HELD_DEPTH, _HELD_TOKEN
+    tid = threading.get_ident()
+    with _LOCAL_GUARD:
+        if _HELD_OWNER_TID is not None:
+            return None
+        fd = _try_lock_file(_lock_path(sroot))
+        if fd is None:
+            return None
+        _HELD_OWNER_TID = tid
+        _HELD_DEPTH = 1
+        _HELD_TOKEN = holder_info["token"]
+    _write_holder(fd, holder_info)
+    return fd
+
+
+def _release_claimed_slot(fd: int) -> None:
+    global _HELD_OWNER_TID, _HELD_DEPTH, _HELD_TOKEN
+    with _LOCAL_GUARD:
+        _HELD_DEPTH = max(0, _HELD_DEPTH - 1)
+        if _HELD_DEPTH == 0:
+            _HELD_OWNER_TID = None
+            _HELD_TOKEN = ""
+    _unlock_file(fd, clear=True)
+
+
 def _acquire_nonblocking(sroot: Path, holder_info: dict, inv: str) -> int:
     min_mb = min_free_ram_mb()
     avail = memguard.available_physical_mb()
@@ -312,10 +349,9 @@ def _acquire_nonblocking(sroot: Path, holder_info: dict, inv: str) -> int:
         raise SlotBusy(f"Waiting for free memory ({avail} MB free, need {min_mb} MB)")
     if _read_queue(sroot)["waiters"]:
         raise SlotBusy("Another heavy job is queued")
-    fd = _try_lock_file(_lock_path(sroot))
+    fd = _try_claim_slot(sroot, holder_info)
     if fd is None:
         raise SlotBusy(_format_wait_reason(_read_holder(sroot), inv))
-    _write_holder(fd, holder_info)
     return fd
 
 
@@ -337,7 +373,9 @@ def _acquire_blocking(
         "inv": inv, "waiting_for": "slot",
     }
     _modify_queue(sroot, lambda st: st["waiters"].append(entry))
-    last_reason = None
+    last_kind: str | None = None
+    last_reason: str | None = None
+    last_mem_refresh = 0.0
     set_waiting = False
     fd = None
     try:
@@ -349,21 +387,25 @@ def _acquire_blocking(
             min_mb = min_free_ram_mb()
             avail = memguard.available_physical_mb()
             if min_mb > 0 and avail > 0 and avail < min_mb:
-                reason = f"Waiting for free memory ({avail} MB free, need {min_mb} MB)"
-                if reason != last_reason:
-                    _modify_queue(sroot, lambda st: [
-                        w.update(waiting_for="memory") for w in st["waiters"] if w.get("id") == wid
-                    ])
+                now_mono = time.monotonic()
+                if last_kind != "low_memory" or (now_mono - last_mem_refresh) >= LOW_MEM_REFRESH_S:
+                    reason = f"Waiting for free memory ({avail} MB free, need {min_mb} MB)"
+                    if last_kind != "low_memory":
+                        _modify_queue(sroot, lambda st: [
+                            w.update(waiting_for="memory") for w in st["waiters"] if w.get("id") == wid
+                        ])
                     _set_job_waiting(jdir, reason, "low_memory")
                     set_waiting = True
                     if on_wait is not None:
                         on_wait(reason, "low_memory")
+                    last_kind = "low_memory"
                     last_reason = reason
+                    last_mem_refresh = now_mono
                 time.sleep(poll_s)
                 continue
 
             if _next_waiter_id(_read_queue(sroot), time.time()) == wid:
-                fd = _try_lock_file(_lock_path(sroot))
+                fd = _try_claim_slot(sroot, holder_info)
                 if fd is not None:
                     def _claim(st):
                         st["waiters"] = [w for w in st["waiters"] if w.get("id") != wid]
@@ -373,25 +415,26 @@ def _acquire_blocking(
                         elif has_bg:
                             st["user_streak"] = st.get("user_streak", 0) + 1
                     _modify_queue(sroot, _claim)
-                    _write_holder(fd, holder_info)
                     if set_waiting:
                         _set_job_waiting(jdir, None, None)
                     return fd
 
             reason = _format_wait_reason(_read_holder(sroot), inv)
-            if reason != last_reason:
-                _modify_queue(sroot, lambda st: [
-                    w.update(waiting_for="slot") for w in st["waiters"] if w.get("id") == wid
-                ])
+            if last_kind != "heavy_slot" or reason != last_reason:
+                if last_kind != "heavy_slot":
+                    _modify_queue(sroot, lambda st: [
+                        w.update(waiting_for="slot") for w in st["waiters"] if w.get("id") == wid
+                    ])
                 _set_job_waiting(jdir, reason, "heavy_slot")
                 set_waiting = True
                 if on_wait is not None:
                     on_wait(reason, "heavy_slot")
+                last_kind = "heavy_slot"
                 last_reason = reason
             time.sleep(poll_s)
     except BaseException:
         if fd is not None:
-            _unlock_file(fd, clear=True)
+            _release_claimed_slot(fd)
         else:
             try:
                 _modify_queue(sroot, lambda st: st.__setitem__(
@@ -417,24 +460,26 @@ def heavy_slot(
     poll_s: float = DEFAULT_POLL_S,
     job_dir: str | Path | None = None,
 ):
-    """Serialize heavy local work across all investigations and processes of this installation."""
-    global _HELD_DEPTH, _HELD_TOKEN
+    """Serialize heavy local work across all investigations and processes of this installation.
+    Yields the holder token (to pass explicitly via HELD_ENV only to the holder's own child)."""
+    global _HELD_DEPTH
     sroot = slot_dir(root)
+    tid = threading.get_ident()
     with _LOCAL_GUARD:
-        if _HELD_DEPTH > 0:
+        if _HELD_OWNER_TID == tid and _HELD_DEPTH > 0:
             _HELD_DEPTH += 1
-            local_reenter = True
+            reenter_tok = _HELD_TOKEN
         else:
-            local_reenter = False
-    if local_reenter:
+            reenter_tok = ""
+    if reenter_tok:
         try:
-            yield
+            yield reenter_tok
         finally:
             with _LOCAL_GUARD:
                 _HELD_DEPTH -= 1
         return
     if _inherited_held(sroot):
-        yield
+        yield os.environ.get(HELD_ENV) or ""
         return
 
     skind = safe_kind(kind)
@@ -453,23 +498,41 @@ def heavy_slot(
                                stop=stop, on_wait=on_wait, poll_s=poll_s)
     else:
         fd = _acquire_nonblocking(sroot, holder_info, inv)
+    try:
+        yield tok
+    finally:
+        _release_claimed_slot(fd)
 
-    prev_env = os.environ.get(HELD_ENV)
-    os.environ[HELD_ENV] = tok
-    with _LOCAL_GUARD:
-        _HELD_DEPTH += 1
-        _HELD_TOKEN = tok
+
+def user_waiting(root: str | Path | None = None) -> bool:
+    """True when at least one live user-priority (priority == 0) waiter is queued for the heavy slot."""
+    sroot = slot_dir(root)
+    if not _queue_path(sroot).is_file():
+        return False
+    my_pid = os.getpid()
+    for w in _read_queue(sroot)["waiters"]:
+        if _prio_num(w.get("priority")) == 0 and w.get("pid") != my_pid:
+            return True
+    return False
+
+
+@contextmanager
+def pdf_slot(root: str | Path | None = None, *, timeout_s: float = 45.0, poll_s: float = 0.1):
+    """Allow one PDF export at a time per installation, completely independent of the heavy slot."""
+    sroot = slot_dir(root)
+    lpath = sroot / ".pdf-slot.lock"
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    fd = None
+    while fd is None:
+        fd = _try_lock_file(lpath)
+        if fd is not None:
+            break
+        if time.monotonic() >= deadline:
+            raise SlotBusy("Another PDF export is currently running")
+        time.sleep(poll_s)
     try:
         yield
     finally:
-        with _LOCAL_GUARD:
-            _HELD_DEPTH -= 1
-            if _HELD_DEPTH == 0:
-                _HELD_TOKEN = ""
-        if prev_env is None:
-            os.environ.pop(HELD_ENV, None)
-        else:
-            os.environ[HELD_ENV] = prev_env
         _unlock_file(fd, clear=True)
 
 
@@ -511,10 +574,20 @@ class SearchSlot:
             _unlock_file(fd, clear=True)
 
 
-def try_acquire_search_slot(root: str | Path | None = None, limit: int = 2) -> SearchSlot | None:
+def search_slot_limit(default: int = 2) -> int:
+    """Installation-wide Splunk concurrent search slot count from Settings `max_jobs`."""
+    try:
+        from voyager import voyager_settings
+        val = int((voyager_settings.load() or {}).get("max_jobs") or default)
+        return max(1, val)
+    except Exception:
+        return max(1, int(default or 1))
+
+
+def try_acquire_search_slot(root: str | Path | None = None, limit: int | None = None) -> SearchSlot | None:
     """Try to acquire one of `limit` installation-wide Splunk search slots without blocking."""
     sroot = slot_dir(root) / ".search-slots"
-    cap = max(1, int(limit or 1))
+    cap = search_slot_limit() if limit is None else max(1, int(limit or 1))
     for i in range(cap):
         fd = _try_lock_file(sroot / f"slot-{i}.lock")
         if fd is not None:

@@ -474,7 +474,7 @@ def view(analysis, out=None, budget=None, compress=True, log=None, workers=None)
             gcount[g] += 1
             unit_gid.append(g)
 
-    with ProcessPoolExecutor(workers) as pool:
+    with memguard.track_children(), ProcessPoolExecutor(workers) as pool:
         pending = None
         for key, el in iter_analysis(src):
             if key == "meta":

@@ -176,8 +176,38 @@ def available_physical_mb() -> int:
         return 0
 
 
+CHILD_POLL_S = 2.0
+_CHILD_GUARD = threading.Lock()
+_CHILD_TRACK_DEPTH = 0
+_CHILD_CACHE_BYTES = 0
+_CHILD_CACHE_AT = 0.0
+
+
+@contextmanager
+def track_children():
+    """Enable cached descendant-process memory accounting while a ProcessPoolExecutor/child is active."""
+    global _CHILD_TRACK_DEPTH, _CHILD_CACHE_BYTES, _CHILD_CACHE_AT
+    with _CHILD_GUARD:
+        _CHILD_TRACK_DEPTH += 1
+    try:
+        yield
+    finally:
+        with _CHILD_GUARD:
+            _CHILD_TRACK_DEPTH = max(0, _CHILD_TRACK_DEPTH - 1)
+            if _CHILD_TRACK_DEPTH == 0:
+                _CHILD_CACHE_BYTES = 0
+                _CHILD_CACHE_AT = 0.0
+
+
 def _children_bytes() -> int:
-    """Sum of RSS/private footprint across all live descendant processes (e.g. ProcessPoolExecutor)."""
+    """Cached sum of RSS/private footprint across live descendants; skipped when no children are tracked."""
+    global _CHILD_CACHE_BYTES, _CHILD_CACHE_AT
+    with _CHILD_GUARD:
+        if _CHILD_TRACK_DEPTH <= 0:
+            return 0
+        now = time.monotonic()
+        if (now - _CHILD_CACHE_AT) < CHILD_POLL_S:
+            return _CHILD_CACHE_BYTES
     try:
         import psutil
         total = 0
@@ -187,9 +217,12 @@ def _children_bytes() -> int:
                 total += int(max(getattr(mi, "rss", 0), getattr(mi, "private", 0)))
             except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
                 continue
-        return total
     except Exception:
-        return 0
+        total = 0
+    with _CHILD_GUARD:
+        _CHILD_CACHE_BYTES = total
+        _CHILD_CACHE_AT = time.monotonic()
+    return total
 
 
 def _terminate_children() -> None:
@@ -233,8 +266,9 @@ def rss_mb() -> int:
     return int(_measure_bytes() // 1048576)
 
 
-def default_limit_mb(total_phys_mb: int | None = None) -> int:
-    """Default per-worker memory ceiling in MiB: RAM_FRACTION of physical RAM, clamped to [FLOOR_MB, CAP_MB]."""
+def default_limit_mb(total_phys_mb: int | None = None, avail_phys_mb: int | None = None) -> int:
+    """Default per-worker memory ceiling in MiB: RAM_FRACTION of physical RAM, clamped to [FLOOR_MB, CAP_MB],
+    and further capped to available RAM minus a safety margin (never below FLOOR_MB)."""
     raw = os.environ.get(LIMIT_ENV)
     if raw is not None and str(raw).strip() != "":
         try:
@@ -243,9 +277,13 @@ def default_limit_mb(total_phys_mb: int | None = None) -> int:
         except ValueError:
             pass
     phys = total_physical_mb() if total_phys_mb is None else int(total_phys_mb)
-    if phys <= 0:
-        return 2048
-    return max(FLOOR_MB, min(CAP_MB, int(phys * RAM_FRACTION)))
+    base = 2048 if phys <= 0 else max(FLOOR_MB, min(CAP_MB, int(phys * RAM_FRACTION)))
+    avail = available_physical_mb() if avail_phys_mb is None else int(avail_phys_mb)
+    if avail > 0:
+        margin = min(1024, max(256, int(phys * 0.10))) if phys > 0 else 512
+        avail_cap = max(FLOOR_MB, avail - margin)
+        return min(base, avail_cap)
+    return base
 
 
 def _inject_exception(tid: int, exc_type: type[BaseException]) -> bool:
@@ -322,6 +360,14 @@ class MemoryGuard:
         self._scope_stack: list[tuple[str, float]] = []
         self.tripped: tuple[str, str, int, int] | None = None
         self._tripped_at: float | None = None
+
+    def refresh_limit(self) -> int:
+        """Re-evaluate the ceiling against currently available RAM (e.g. right after heavy-slot admission)."""
+        lim = default_limit_mb()
+        with self._lock:
+            self.limit_mb = lim
+            self.limit_bytes = lim * 1048576
+        return lim
 
     def _scope_key(self, phase: str, analyzer: str) -> str:
         return f"{phase}:{analyzer}" if analyzer else phase

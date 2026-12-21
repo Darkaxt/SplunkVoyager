@@ -190,13 +190,18 @@ class JobCheck:
         self._next_probe = 0.0
 
     def stop_pending(self, *, force=False):
-        # Poll only the tiny request file, not the case's job history, in hot loops.
+        # Poll only the tiny request/queue files, not the case's job history, in hot loops.
         now = time.monotonic()
         if not self.reason and (force or now >= self._next_probe):
             self._next_probe = now + 0.2
             reason = jobrun.optional(self.jd / "yield.json").get("reason")
             if reason and reason != UPDATE_YIELD_REASON:
                 self.reason = reason
+            else:
+                from voyager import workslot
+                if workslot.user_waiting(workslot.infer_slot_dir(self.jd)):
+                    self.competing = True
+                    self.reason = "a user job is waiting for the heavy slot"
         return bool(self.reason)
 
     def check_stop(self, *, force=False):
@@ -222,6 +227,11 @@ class JobCheck:
                     self.competing = True
                     self.reason = f"another job is waiting or working on this investigation ({job.get('title') or other.name})"
                     break
+        if not self.reason:
+            from voyager import workslot
+            if workslot.user_waiting(workslot.infer_slot_dir(self.jd)):
+                self.competing = True
+                self.reason = "a user job is waiting for the heavy slot"
         if self.reason:
             progress.stage("stopping at a safe point")
         return not self.reason

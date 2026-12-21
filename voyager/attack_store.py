@@ -509,7 +509,7 @@ def build(analysis, out=None, requests=None, log=None, workers=None, batch=20000
         db.executemany("INSERT INTO grp VALUES (" + ",".join("?" * 15) + ")", grow)
         db.executemany("INSERT INTO detail VALUES (?,?)", drow)
 
-    with ProcessPoolExecutor(workers) as pool:
+    with memguard.track_children(), ProcessPoolExecutor(workers) as pool:
         pending = None              # the batch whose phases are being computed while the next one is read
         for key, u in nf.iter_analysis(src):
             if key == "meta":
@@ -1077,13 +1077,13 @@ def main():
     if a.cmd == "build":
         from contextlib import nullcontext
         from voyager import memguard, workslot
-        with workslot.heavy_slot(Path(a.analysis).resolve().parent, kind="network"):
+        with workslot.heavy_slot(workslot.infer_slot_dir(Path(a.analysis).resolve().parent), kind="network"):
             with (memguard.MemoryGuard() if memguard.current() is None else nullcontext()):
                 build(a.analysis, a.output, a.requests)
     elif a.cmd == "update":
         from contextlib import nullcontext
         from voyager import memguard, workslot
-        with workslot.heavy_slot(Path(a.store).resolve().parent, kind="network"):
+        with workslot.heavy_slot(workslot.infer_slot_dir(Path(a.store).resolve().parent), kind="network"):
             with (memguard.MemoryGuard() if memguard.current() is None else nullcontext()):
                 update(a.store)
     else:

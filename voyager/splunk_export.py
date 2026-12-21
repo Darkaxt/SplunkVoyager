@@ -1004,10 +1004,11 @@ def _run(args, sp, sink=None):
     next_submit, refused_logged = 0, False
     # search-disk margin: Splunk rate-limits the account for hours once its jobs pass the disk quota, so with
     # --quota-mb new jobs wait while this run's jobs already use that much (read from the last poll)
-    from voyager import workslot
+    from voyager import progress, workslot
     quota_mb = getattr(args, "quota_mb", 0) or 0
-    disk, told_quota = {}, False
+    disk, told_quota, told_search_slot = {}, False, False
     held_slots = {}
+    sroot = workslot.infer_slot_dir(man.dir)
 
     def _release_slot(wn):
         ss = held_slots.pop(wn, None)
@@ -1024,13 +1025,22 @@ def _run(args, sp, sink=None):
                 active_ns = {w["n"] for w in active}
                 for wn in [k for k in held_slots if k not in active_ns]:
                     _release_slot(wn)
+                # Claim global slots for resumed running windows when free; never cancel them.
+                global_limit = workslot.search_slot_limit(default=args.max_jobs or 2)
+                for w in active:
+                    if w["n"] not in held_slots:
+                        ss = workslot.try_acquire_search_slot(sroot, limit=global_limit)
+                        if ss is None:
+                            break
+                        held_slots[w["n"]] = ss
+                unslotted_active = sum(1 for w in active if w["n"] not in held_slots)
                 pending = [w for w in man.windows if w["state"] == "pending"]
                 if not active and not pending and not any(w["state"] == "submitting" for w in man.windows):
                     break
                 # 0) a window left `submitting` (crash or network error during create) may own a job we never saw
                 recover_submitting(man, sp)
 
-                # 1) submit new jobs up to the installation-wide concurrency limit
+                # 1) submit new jobs up to per-process args.max_jobs and installation-wide global_limit
                 slots = max(0, args.max_jobs - len(active))
                 if quota_mb:            # one job at a time, and only while under the margin: its size is unknown
                     used = sum(disk.get(w["sid"], 0) for w in active) / 1e6
@@ -1040,10 +1050,23 @@ def _run(args, sp, sink=None):
                         told_quota = True
                     elif slots:
                         told_quota = False
-                for w in (pending[:slots] if time.time() >= next_submit else []):
-                    ss = workslot.try_acquire_search_slot(workslot.infer_slot_dir(man.dir), limit=args.max_jobs)
+                if unslotted_active and pending and slots > 0 and time.time() >= next_submit:
+                    if not told_search_slot:
+                        log("Waiting for a Splunk search slot")
+                        progress.stage("Waiting for a Splunk search slot")
+                        told_search_slot = True
+                    to_submit = []
+                else:
+                    to_submit = pending[:slots] if time.time() >= next_submit else []
+                for w in to_submit:
+                    ss = workslot.try_acquire_search_slot(sroot, limit=global_limit)
                     if ss is None:
+                        if not told_search_slot:
+                            log("Waiting for a Splunk search slot")
+                            progress.stage("Waiting for a Splunk search slot")
+                            told_search_slot = True
                         break
+                    told_search_slot = False
                     # recorded before create, so a job created just before a crash can be found and cancelled
                     w["attempts"] += 1
                     w["state"], w["marker"] = "submitting", uuid.uuid4().hex

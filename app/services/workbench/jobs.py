@@ -89,8 +89,10 @@ def _spawn(jd):
     d = jd.parent.parent
     with rebuild.admission(d), _SPAWN_LOCK:
         rebuild.require_available(d, jd.name)
-        kw = {"cwd": str(ROOT), "stdin": subprocess.DEVNULL, "close_fds": True,
-              "env": dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")}
+        from voyager import workslot
+        spawn_env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
+        spawn_env.pop(workslot.HELD_ENV, None)
+        kw = {"cwd": str(ROOT), "stdin": subprocess.DEVNULL, "close_fds": True, "env": spawn_env}
         if os.name == "nt":
             # own process group and a hidden console; below normal priority yields CPU to the desktop
             kw["creationflags"] = 0x00000200 | 0x08000000 | 0x00004000

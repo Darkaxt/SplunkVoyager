@@ -444,10 +444,10 @@ class Job:
                     )
                     if heavy_kind else nullcontext()
                 )
-                with slot_cm:
+                with slot_cm as slot_tok:
                     step_env = dict(env)
-                    if heavy_kind and os.environ.get(workslot.HELD_ENV):
-                        step_env[workslot.HELD_ENV] = os.environ[workslot.HELD_ENV]
+                    if heavy_kind and slot_tok:
+                        step_env[workslot.HELD_ENV] = slot_tok
                     else:
                         step_env.pop(workslot.HELD_ENV, None)
                     self.update(step=i, step_started=time.time(), status="running",

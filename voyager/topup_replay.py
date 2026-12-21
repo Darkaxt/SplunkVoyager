@@ -338,6 +338,8 @@ def pull(args, top, q, out, earliest=None, latest=None, masks=None, meta=None):
                 stop=top.halt, on_wait=lambda why, _k: rec.save(waiting=why),
             ):
                 rec.save(waiting=None)
+                if cur := memguard.current():
+                    cur.refresh_limit()
                 for name in names:
                     top.ready()
                     wins = [({"n": n, "earliest": e, "latest": lt}, batches(files.file(n)))
@@ -590,6 +592,8 @@ def _local_report(d, jd, rec, guard=None):
             job=jd.name, stop=_stop_wait, on_wait=lambda why, _k: rec.save(waiting=why),
         ):
             rec.save(waiting=None)
+            if guard is not None:
+                guard.refresh_limit()
             with memguard.scope('local report'):
                 _report(d)
     except workslot.SlotBusy:

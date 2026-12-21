@@ -96,7 +96,7 @@ def main():
     from voyager import memguard, workslot
 
     def _run_heavy(path_hint, fn):
-        with workslot.heavy_slot(path_hint, kind="network"):
+        with workslot.heavy_slot(workslot.infer_slot_dir(path_hint), kind="network"):
             guard_cm = memguard.MemoryGuard() if memguard.current() is None else nullcontext()
             with guard_cm:
                 return fn()

@@ -456,3 +456,234 @@ def test_memguard_pool_workers_and_available_ram():
     with mock.patch.dict(os.environ, {"VOYAGER_MEMORY_LIMIT_MB": "1024"}):
         assert memguard.pool_workers(4, per_worker_mb=512) == 2
         assert memguard.pool_workers(4, per_worker_mb=1024) == 1
+
+
+def test_two_threads_in_one_process_do_not_overlap_heavy_slot(tmp_path):
+    """Per-thread ownership: a second thread in the same process never re-enters or overlaps the heavy slot."""
+    import threading
+    from voyager import workslot
+
+    root = tmp_path / "investigations"
+    _make_inv(root, "case-a", "Case Alpha")
+    events = []
+    entered = threading.Event()
+
+    def t1():
+        with workslot.heavy_slot(root, kind="digest", inv="case-a", poll_s=0.02):
+            events.append(("t1", "enter"))
+            entered.set()
+            time.sleep(0.25)
+            events.append(("t1", "exit"))
+
+    def t2():
+        entered.wait(timeout=5)
+        with pytest.raises(workslot.SlotBusy):
+            with workslot.heavy_slot(root, kind="report", inv="case-a", blocking=False):
+                pass
+        with workslot.heavy_slot(root, kind="report", inv="case-a", poll_s=0.02):
+            events.append(("t2", "enter"))
+            time.sleep(0.05)
+            events.append(("t2", "exit"))
+
+    with mock.patch.dict(os.environ, {"VOYAGER_MIN_FREE_RAM_MB": "0"}):
+        a = threading.Thread(target=t1)
+        b = threading.Thread(target=t2)
+        a.start()
+        b.start()
+        a.join(timeout=10)
+        b.join(timeout=10)
+    assert events == [("t1", "enter"), ("t1", "exit"), ("t2", "enter"), ("t2", "exit")]
+
+
+def test_spawned_job_does_not_inherit_server_heavy_slot_token(tmp_path):
+    """Holding heavy_slot in the server never leaks HELD_ENV via os.environ to spawned jobs."""
+    from voyager import workslot
+
+    root = tmp_path / "investigations"
+    _make_inv(root, "case-a", "Case Alpha")
+    _make_inv(root, "case-b", "Case Beta")
+    child_status = tmp_path / "child.txt"
+
+    code = f"""
+from pathlib import Path
+from voyager import workslot
+try:
+    with workslot.heavy_slot(Path({str(root)!r}), kind="report", inv="case-b", blocking=False):
+        Path({str(child_status)!r}).write_text("bypassed", encoding="utf-8")
+except workslot.SlotBusy:
+    Path({str(child_status)!r}).write_text("blocked", encoding="utf-8")
+"""
+    with mock.patch.dict(os.environ, {"VOYAGER_MIN_FREE_RAM_MB": "0"}):
+        with workslot.heavy_slot(root, kind="digest", inv="case-a"):
+            assert workslot.HELD_ENV not in os.environ
+            # Spawn directly with current os.environ (no stripping) — child must still be blocked
+            p = subprocess.Popen([sys.executable, "-B", "-c", code], cwd=str(ROOT),
+                                 env=dict(os.environ, PYTHONPATH=str(ROOT)),
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            _, err = p.communicate(timeout=10)
+            assert p.returncode == 0, err
+    assert child_status.read_text(encoding="utf-8") == "blocked"
+
+
+def test_low_memory_wait_throttles_rewrites_to_30s(tmp_path):
+    """Fluctuating free RAM below threshold must NOT rewrite queue/job.json or log on every poll."""
+    from voyager import memguard, workslot
+
+    root = tmp_path / "investigations"
+    _make_inv(root, "case-a", "Case Alpha")
+    # 6 fluctuating low-RAM readings in < 0.3s, then enough RAM
+    samples = iter([100, 105, 110, 115, 120, 125, 2048])
+    waits = []
+
+    def fake_avail():
+        try:
+            return next(samples)
+        except StopIteration:
+            return 2048
+
+    with mock.patch.dict(os.environ, {"VOYAGER_MIN_FREE_RAM_MB": "512"}), \
+            mock.patch.object(memguard, "available_physical_mb", side_effect=fake_avail):
+        with workslot.heavy_slot(root, kind="report", inv="case-a",
+                                 on_wait=lambda r, k: waits.append((r, k)), poll_s=0.02):
+            pass
+
+    assert len(waits) == 1, f"expected 1 throttled wait callback, got {len(waits)}: {waits}"
+
+
+def test_memguard_caps_limit_to_available_ram_minus_margin():
+    """Admitted job's memguard ceiling is capped by available RAM minus margin, never below FLOOR_MB."""
+    from voyager import memguard
+
+    with mock.patch.dict(os.environ, {}, clear=False):
+        os.environ.pop(memguard.LIMIT_ENV, None)
+        # 32 GB total -> base 6144 MB; only 1800 MB free -> margin 1024 -> capped to max(1024, 776) = 1024
+        assert memguard.default_limit_mb(total_phys_mb=32768, avail_phys_mb=1800) == memguard.FLOOR_MB
+        # 32 GB total, 3000 MB free -> margin 1024 -> capped to 1976 MB
+        assert memguard.default_limit_mb(total_phys_mb=32768, avail_phys_mb=3000) == 1976
+        # 32 GB total, 20000 MB free -> base 6144 MB wins
+        assert memguard.default_limit_mb(total_phys_mb=32768, avail_phys_mb=20000) == memguard.CAP_MB
+
+
+def test_compaction_yields_to_waiting_user_job_of_another_investigation(tmp_path):
+    """At its safe point, compaction's JobCheck yields when a user-priority job waits in the heavy queue."""
+    from voyager import storage_compact as sc, workslot
+
+    root = tmp_path / "investigations"
+    inv_a = _make_inv(root, "case-a", "Case Alpha")
+    _make_inv(root, "case-b", "Case Beta")
+    jd = inv_a / "jobs" / "compact-1"
+    jd.mkdir(parents=True)
+    (jd / "job.json").write_text(json.dumps({"id": "compact-1", "kind": "compact", "status": "running"}),
+                                 encoding="utf-8")
+    waiter_ready = tmp_path / "user_waiter.ready"
+    waiter_code = f"""
+from pathlib import Path
+from voyager import workslot
+with workslot.heavy_slot(Path({str(root)!r}), kind="report", priority="user", inv="case-b",
+                         on_wait=lambda r, k: Path({str(waiter_ready)!r}).write_text(r), poll_s=0.05):
+    pass
+"""
+    check = sc.JobCheck(jd)
+    with mock.patch.dict(os.environ, {"VOYAGER_MIN_FREE_RAM_MB": "0"}):
+        with workslot.heavy_slot(root, kind="compact", priority="background", inv="case-a"):
+            assert check() is True  # no user waiter yet
+            p = _spawn_helper(waiter_code, {"VOYAGER_MIN_FREE_RAM_MB": "0"})
+            try:
+                deadline = time.monotonic() + 10
+                while not waiter_ready.is_file() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                assert waiter_ready.is_file()
+                assert check() is False
+                assert "user" in check.reason.lower()
+            finally:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+
+
+def test_pdf_slot_works_while_heavy_slot_busy(tmp_path):
+    """PDF export has its own 1-at-a-time lock and is never blocked by the heavy slot."""
+    from voyager import workslot
+
+    root = tmp_path / "investigations"
+    _make_inv(root, "case-a", "Case Alpha")
+    with mock.patch.dict(os.environ, {"VOYAGER_MIN_FREE_RAM_MB": "0"}):
+        with workslot.heavy_slot(root, kind="report", inv="case-a"):
+            with workslot.pdf_slot(root):
+                assert workslot.status_snapshot(root)["busy"] is True
+
+
+def test_search_slot_profiler_and_resumed_export_and_wait_log(tmp_path):
+    """Profiler (max_jobs=1) gets slot-1 while slot-0 is held; resumed running window claims slot & logs wait."""
+    import argparse
+    from voyager import splunk_export as se, voyager_settings, workslot
+
+    root = tmp_path / "investigations"
+    inv = _make_inv(root, "case-a", "Case Alpha")
+    out_dir = inv / "pull"
+    out_dir.mkdir(parents=True)
+    # Installation max_jobs = 2
+    with mock.patch.object(voyager_settings, "load", return_value={"max_jobs": 2}):
+        # Hold slot-0 (e.g. another investigation)
+        s0 = workslot.try_acquire_search_slot(root, limit=2)
+        assert s0 is not None and s0.index == 0
+        try:
+            # Profiler with per-process max_jobs=1 still gets slot-1 (installation limit is 2)
+            s1 = workslot.try_acquire_search_slot(root)
+            assert s1 is not None and s1.index == 1
+            s1.release()
+
+            # Resumed export with 1 running window + 1 pending window while slot-0 is held:
+            # resumed window claims slot-1, pending window cannot submit -> logs wait once, never cancels resumed!
+            man = se.Manifest(out_dir)
+            man.data = {
+                "version": 1, "query": "index=main", "query_sha256": se.query_hash("index=main"),
+                "earliest": 100, "latest": 300, "chunk": "100s", "format": "jsonl", "app": "search",
+                "search_level": "fast",
+                "windows": [
+                    {"n": 1, "earliest": 100, "latest": 200, "state": "running", "sid": "sid-resumed",
+                     "attempts": 1, "notes": []},
+                    {"n": 2, "earliest": 200, "latest": 300, "state": "pending", "sid": None,
+                     "attempts": 0, "notes": []},
+                ],
+            }
+            man.save()
+            logs = []
+            polls = [0]
+
+            class FakeSp:
+                def __init__(self):
+                    self.created = []
+                    self.cancelled = []
+
+                def create(self, *a, **kw):
+                    self.created.append(a)
+                    return f"sid-new-{len(self.created)}"
+
+                def job(self, sid):
+                    polls[0] += 1
+                    # Keep resumed window running for 2 polls, then finish both
+                    done = polls[0] >= 3 or sid.startswith("sid-new-")
+                    return {"isDone": done, "resultCount": 0, "diskUsage": 0}
+
+                def control(self, sid, action, **kw):
+                    if action == "cancel":
+                        self.cancelled.append(sid)
+
+            sp = FakeSp()
+            args = argparse.Namespace(
+                query="index=main", out_dir=str(out_dir), earliest="100", latest="300", chunk="100s",
+                format="jsonl", app="search", max_jobs=2, poll=0.01, job_ttl=600, max_attempts=2,
+                accept_incomplete=False, keep_jobs=False, page_size=100, merge=False, no_pack=True,
+                retry_failed=False, search_level="fast", quota_mb=0,
+            )
+            with mock.patch.object(se, "log", side_effect=logs.append), \
+                    mock.patch.object(se, "download_job", return_value=0), \
+                    mock.patch.object(se, "summarize"):
+                se.run(args, sp)
+            # Pending window waited while slot-0 + resumed slot-1 filled global_limit=2, logged once, then ran
+            wait_msgs = [m for m in logs if "Waiting for a Splunk search slot" in m]
+            assert len(wait_msgs) == 1, logs
+            assert len(sp.created) == 1
+        finally:
+            s0.release()
