@@ -162,6 +162,7 @@ from voyager.storage_compact.inspection import (  # noqa: E402
     clear_inspection_cache,
     identity,
     inspect_investigation,
+    invalidate_investigation_cache,
 )
 from voyager.storage_compact.compact import (  # noqa: E402
     _compact_investigation,
@@ -301,6 +302,7 @@ __all__ = [
     'clear_inspection_cache',
     'identity',
     'inspect_investigation',
+    'invalidate_investigation_cache',
     '_compact_investigation',
     '_compaction_status',
     '_outcome_reason',

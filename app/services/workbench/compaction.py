@@ -42,7 +42,9 @@ def storage_info(slug, *, summary=False):
     from voyager import storage_compact
     d = _core.inv_dir(slug)
     reason = _jobs._busy_reason(d)
-    info = storage_compact.inspect_investigation(d, verify=False, allow_stale=bool(reason) and not summary, summary=summary)
+    info = storage_compact.inspect_investigation(
+        d, verify=False, allow_stale=bool(reason), summary=summary, background_refresh=True,
+    )
     info["auto_compact_skip"] = _AUTO_SKIP.get(d, "")
     info["busy"] = bool(reason)
     info["busy_reason"] = reason
@@ -187,6 +189,7 @@ def run_discard(d, jid, meta):
         result = storage_compact.discard_convert_stage(nd, stamp=meta["stamp"])
         if not result["ok"]:
             raise RuntimeError(result["reason"])
+        storage_compact.invalidate_investigation_cache(d)
         return result["freed_bytes"]
 
 
@@ -226,6 +229,7 @@ def discard_convert_stage(slug, run, *, stamp=None):
         res = storage_compact.discard_convert_stage(nd, stamp=stamp)
     if not res["ok"]:
         raise RuntimeError(f"Not discarded: {res['reason']}")
+    storage_compact.invalidate_investigation_cache(d)
     return res
 
 

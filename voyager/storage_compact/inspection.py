@@ -181,6 +181,7 @@ _INSPECT_CACHE_LOCK = threading.Lock()
 
 
 _INSPECT_KEY_LOCKS: dict[str, threading.Lock] = {}
+_REFRESHING: set[str] = set()
 
 
 def _key_lock(key: str) -> threading.Lock:
@@ -191,6 +192,13 @@ def _key_lock(key: str) -> threading.Lock:
 def clear_inspection_cache() -> None:
     with _INSPECT_CACHE_LOCK:
         _INSPECT_CACHE.clear()
+
+
+def invalidate_investigation_cache(inv_dir) -> None:
+    prefix = f"{Path(inv_dir).resolve()}|"
+    with _INSPECT_CACHE_LOCK:
+        for k in [k for k in _INSPECT_CACHE if k.startswith(prefix)]:
+            _INSPECT_CACHE.pop(k, None)
 
 
 def _stat_entries(d: Path, root: Path, h, skip=None) -> list:
@@ -283,28 +291,76 @@ def _walk_facts(inv: Path) -> dict:
     return {"total": total, "network": net, "legacy_folders": len(legacy), "legacy_bytes": sum(legacy.values())}
 
 
-def inspect_investigation(inv_dir, *, verify: bool = True, allow_stale: bool = False, summary=False) -> dict:
+def _cached_response(hit: tuple[str, float, str], ed: Path, *, stale: bool, refreshing: bool = False) -> dict:
+    data = _apply_disk_room(json.loads(hit[2]), ed)
+    data["cached_age_s"] = round(max(0.0, time.monotonic() - hit[1]), 1)
+    if stale:
+        data["stale"] = True
+    if refreshing:
+        data["refreshing"] = True
+    return data
+
+
+def _schedule_refresh(key: str, inv: Path, verify: bool, summary: bool) -> None:
+    with _INSPECT_CACHE_LOCK:
+        if key in _REFRESHING:
+            return
+        _REFRESHING.add(key)
+
+    def _run() -> None:
+        try:
+            with _key_lock(key):
+                gen = _generation(inv)
+                with _INSPECT_CACHE_LOCK:
+                    hit = _INSPECT_CACHE.get(key)
+                if hit and hit[0] == gen:
+                    return
+                info = _inspect_investigation_now(inv, verify and not summary, summary=summary)
+                with _INSPECT_CACHE_LOCK:
+                    _INSPECT_CACHE[key] = (gen, time.monotonic(), json.dumps(info))
+        except Exception:
+            pass
+        finally:
+            with _INSPECT_CACHE_LOCK:
+                _REFRESHING.discard(key)
+
+    threading.Thread(target=_run, name=f"storage-inspect-{inv.name}", daemon=True).start()
+
+
+def inspect_investigation(
+    inv_dir,
+    *,
+    verify: bool = True,
+    allow_stale: bool = False,
+    summary: bool = False,
+    background_refresh: bool = False,
+) -> dict:
     """Read-only storage inspection for one investigation folder, computed again only when its files changed.
     verify=False never proves a network run's coverage: a run without a kept verdict is offered unchecked (Compact
-    proves it before deleting anything). allow_stale returns the last answer even if files changed (a job writes them)."""
+    proves it before deleting anything). allow_stale returns the last answer even if files changed (a job writes them).
+    background_refresh returns a warm cached answer immediately when stale and refreshes it on a background thread."""
     inv = Path(inv_dir)
     # The page must not queue behind a cold mapper scan by another request or the idle compactor.
-    key = f"{inv.resolve()}|{int(verify)}" + ("|summary" if summary else "")
+    base_key = f"{inv.resolve()}|{int(verify)}"
+    key = base_key + ("|summary" if summary else "")
     if allow_stale:
         with _INSPECT_CACHE_LOCK:
-            hit = _INSPECT_CACHE.get(key)
+            hit = _INSPECT_CACHE.get(key) or (_INSPECT_CACHE.get(base_key) if summary else None)
         if hit:
-            return {**_apply_disk_room(json.loads(hit[2]), inv / "entities"), "stale": True}
+            return _cached_response(hit, inv / "entities", stale=True)
     gen = _generation(inv)
     with _INSPECT_CACHE_LOCK:
         hit = _INSPECT_CACHE.get(key)
     if hit and hit[0] == gen:
-        return _apply_disk_room(json.loads(hit[2]), inv / "entities")
+        return _cached_response(hit, inv / "entities", stale=False)
+    if hit and background_refresh:
+        _schedule_refresh(key, inv, verify, summary)
+        return _cached_response(hit, inv / "entities", stale=True, refreshing=True)
     with _key_lock(key):                 # a second request for the same investigation waits for this measurement
         with _INSPECT_CACHE_LOCK:
             hit = _INSPECT_CACHE.get(key)
         if hit and hit[0] == gen:
-            return _apply_disk_room(json.loads(hit[2]), inv / "entities")
+            return _cached_response(hit, inv / "entities", stale=False)
         info = _inspect_investigation_now(inv, verify and not summary, summary=summary)
         with _INSPECT_CACHE_LOCK:
             _INSPECT_CACHE[key] = (gen, time.monotonic(), json.dumps(info))
