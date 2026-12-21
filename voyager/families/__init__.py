@@ -9,15 +9,16 @@ from voyager.common import spl_quote
 
 from voyager.families.base import Family, Metrics, alternate_records, lazy_template, norm, parse_record  # noqa: F401
 from voyager.families.app import App
+from voyager.families.definitions import load_definitions
 from voyager.families.directory import Directory
-from voyager.families.http import Http
 from voyager.families.mail import Mail
 from voyager.families.network import Network
 from voyager.families.unix import Unix
 from voyager.families.windows import Windows
 from voyager.sources.shape import detect_format, fields
 
-FAMILIES: tuple[Family, ...] = (Http(), Directory(), Windows(), Mail(), Network(), Unix(), App())   # V6: app is last; V5: directory before windows (1644)
+_DEFS = load_definitions()
+FAMILIES: tuple[Family, ...] = (_DEFS["http"], Directory(), Windows(), Mail(), Network(), Unix(), App())   # V6: app is last; V5: directory before windows (1644)
 THRESHOLD = 0.5
 MAX_EVENTS = 10_000                      # events per profile the parsers read (C: cost at scale), stated in reports
 _ORDER = {f.name: i for i, f in enumerate(FAMILIES)}   # a tie goes to the family listed first

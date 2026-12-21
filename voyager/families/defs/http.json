@@ -1,0 +1,111 @@
+{
+  "id": "http-baseline",
+  "version": 5,
+  "family": "http",
+  "layer": "baseline",
+  "priority": 0,
+  "signatures": [
+    {"pattern": "\\b(?:GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|CONNECT|PROPFIND|TRACE) \\S+ HTTP/\\d"},
+    {"pattern": "^\\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d \\S+ (?:GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|CONNECT|PROPFIND|TRACE) /"},
+    {"pattern": "\\|(?:GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|CONNECT|PROPFIND|TRACE)\\|/"},
+    {"pattern": "\\t(?:GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|CONNECT|PROPFIND|TRACE)\\t/"},
+    {"pattern": "\\s[A-Z][A-Z_]+/[1-5]\\d\\d\\s+\\d+\\s+(?:GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|CONNECT|PROPFIND|TRACE)\\s"},
+    {"pattern": "(?i)[\\\"']?\\b(?:cs[_-])?(?:http_|request_|request)?method[\\\"']?\\s*[=:]\\s*[\\\"']?(?:GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|CONNECT|PROPFIND|TRACE)\\b"}
+  ],
+  "ignore_keys": ["log.file.path", "file.path"],
+  "fields": [
+    "time", "client_ip", "user", "method", "host", "uri", "query",
+    "status", "bytes_in", "bytes_out", "user_agent", "referrer", "action"
+  ],
+  "identity_fields": ["client_ip", "user", "host"],
+  "text_labels": [
+    "IIS fields", "request line", "combined log", "squid native", "tabular access", "pipe access"
+  ],
+  "aliases": {
+    "time": ["time", "timestamp", "@timestamp", "datetime", "date_time", "time_local", "time_dt", "rt"],
+    "client_ip": ["c_ip", "clientip", "client_ip", "remote_addr", "remote_ip", "source_ip", "source.ip", "client.ip", "cip", "remoteAddress", "src_ip"],
+    "user": ["user", "cs_username", "username", "remote_user", "user_name", "user.name"],
+    "method": ["method", "http_method", "cs_method", "request_method", "http.request.method", "requestMethod"],
+    "host": ["r_host", "cs_host", "http_host", "server_name", "host", "url.domain", "dest_host", "hostname", "hh"],
+    "uri": ["uri", "url", "cs_uri_stem", "uri_path", "request_uri", "url.original", "url.path", "requestUri", "r_path", "path"],
+    "query": ["uri_query", "cs_uri_query", "query", "query_string", "url.query"],
+    "status": ["status", "sc_status", "http_status", "status_code", "response_code", "response_status", "responseStatus", "http.response.status_code"],
+    "bytes_in": ["cs_bytes", "bytes_in", "cs_b", "request_size", "http.request.bytes"],
+    "bytes_out": ["sc_bytes", "bytes_out", "bytes_sent", "body_bytes_sent", "sc_b", "response_size", "http.response.bytes", "bytes"],
+    "user_agent": ["ua", "user_agent", "useragent", "http_user_agent", "cs_user_agent", "user_agent.original"],
+    "referrer": ["referrer", "referer", "http_referer", "http_referrer", "cs_referer"],
+    "action": ["action", "s_action", "disposition"]
+  },
+  "text_readers": [
+    {
+      "label": "pipe access",
+      "formats": ["csv"],
+      "helper": "http_pipe_access"
+    },
+    {
+      "label": "IIS fields",
+      "formats": ["text", "syslog", "kv"],
+      "pattern": "^(?P<time>\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}) \\S+ (?P<method>GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|CONNECT|PROPFIND|TRACE|PROPPATCH|MKCOL|COPY|MOVE|LOCK|UNLOCK) (?P<uri>\\S+) (?P<query>\\S+) \\d+ (?P<user>\\S+) (?P<client_ip>\\S+) (?P<user_agent>\\S+) (?P<referrer>\\S+) (?P<status>\\d{3}) \\d+ \\d+ \\d+(?: (?P<bytes_out>\\d+) (?P<bytes_in>\\d+))?(?: |$)"
+    },
+    {
+      "label": "tabular access",
+      "formats": ["text", "syslog", "kv"],
+      "guard_substring": "\t",
+      "helper": "http_tabular_access"
+    },
+    {
+      "label": "squid native",
+      "formats": ["text", "syslog", "kv"],
+      "pattern": "^(?P<time>\\d{9,}(?:\\.\\d+)?)\\s+\\d+\\s+(?P<client_ip>\\S+)\\s+(?P<action>[A-Z][A-Z_0-9]*)/(?P<status>[1-5]\\d\\d)\\s+(?P<bytes_out>\\d+)\\s+(?P<method>GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|CONNECT|PROPFIND|TRACE|PROPPATCH|MKCOL|COPY|MOVE|LOCK|UNLOCK)\\s+(?P<uri>\\S+)(?:\\s+(?P<user>\\S+))?",
+      "require_ip": ["client_ip"],
+      "split_query": "uri"
+    },
+    {
+      "label": "pipe access",
+      "formats": ["text", "syslog", "kv"],
+      "helper": "http_pipe_access"
+    },
+    {
+      "label": "combined log",
+      "formats": ["text", "syslog", "kv"],
+      "guard_substring": "HTTP/",
+      "helper": "http_combined"
+    },
+    {
+      "label": "request line",
+      "formats": ["text", "syslog", "kv"],
+      "guard_substring": "HTTP/",
+      "pattern": "\\b(?P<method>GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|CONNECT|PROPFIND|TRACE|PROPPATCH|MKCOL|COPY|MOVE|LOCK|UNLOCK) (?P<uri>\\S+) HTTP/\\d(?:\\.\\d+)?",
+      "match_mode": "search",
+      "split_query": "uri"
+    }
+  ],
+  "post_parse_helpers": [
+    "http_response_status",
+    "http_json_request_params"
+  ],
+  "recognised": {
+    "all_of": ["uri"],
+    "any_of_matches": {
+      "method": "^(?:GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|CONNECT|PROPFIND|TRACE|PROPPATCH|MKCOL|COPY|MOVE|LOCK|UNLOCK)$",
+      "status": "^[1-5][0-9]{2}$"
+    }
+  },
+  "facts": [
+    {
+      "subject_kind": "ip",
+      "subject_field": "client_ip",
+      "relation": "requested",
+      "object_kind": "domain",
+      "object_field": "host",
+      "object_lower": true
+    },
+    {
+      "subject_kind": "account",
+      "subject_field": "user",
+      "relation": "used-from",
+      "object_kind": "ip",
+      "object_field": "client_ip"
+    }
+  ]
+}
