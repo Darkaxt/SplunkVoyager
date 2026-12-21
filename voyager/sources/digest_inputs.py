@@ -1,4 +1,5 @@
 """Local inputs for the digest's detection section. Never copy raw events into a report cache."""
+import copy
 import functools
 import json
 import re
@@ -140,7 +141,19 @@ def _render_pub_parts(parts, ph_of):
 
 def _publish_view(res, model):
     """Non-mutating copy of (res, model) with module step titles/details pseudonymised at their typed slots
-    prior to incident.markdown rendering (#196). Local res/model stay intact."""
+    prior to incident.markdown rendering (#196). Preserves internal episode/step object identity (`is`)."""
+    has_slots = any(
+        isinstance(f, dict) and (f.get("title_parts") or f.get("detail_parts"))
+        for f in (res.get("findings") or ())
+    ) or any(
+        isinstance(s, dict) and isinstance(s.get("f"), dict)
+        and (s["f"].get("title_parts") or s["f"].get("detail_parts"))
+        for s in (model.get("steps") or ())
+    )
+    if not has_slots:
+        return res, model, {}
+
+    pub_res, pub_model = copy.deepcopy((res, model))
     counters = Counter()
     seen = {}
 
@@ -151,87 +164,38 @@ def _publish_view(res, model):
             seen[k] = "{" + f"{typ.upper()}_{counters[typ]}" + "}"
         return seen[k]
 
-    f_map = {}
+    done_f = set()
     title_map = {}
 
-    def clone_f(f):
-        if not isinstance(f, dict):
-            return f
-        fid = id(f)
-        if fid in f_map:
-            return f_map[fid]
-        if not (f.get("title_parts") or f.get("detail_parts")):
-            f_map[fid] = f
-            return f
-        cf = dict(f)
+    def rewrite_f(f):
+        if not isinstance(f, dict) or id(f) in done_f:
+            return
+        done_f.add(id(f))
         if f.get("title_parts"):
+            old_t = f.get("title")
             new_t = _render_pub_parts(f["title_parts"], ph_of)
-            if f.get("title") and new_t != f["title"]:
-                title_map[f["title"]] = new_t
-            cf["title"] = new_t
+            if old_t and new_t != old_t:
+                title_map[old_t] = new_t
+            f["title"] = new_t
         if f.get("detail_parts"):
-            cf["detail"] = _render_pub_parts(f["detail_parts"], ph_of)
-        f_map[fid] = cf
-        return cf
+            f["detail"] = _render_pub_parts(f["detail_parts"], ph_of)
 
-    s_map = {}
-
-    def clone_s(s):
-        if not isinstance(s, dict):
-            return s
-        sid = id(s)
-        if sid in s_map:
-            return s_map[sid]
-        nf = clone_f(s.get("f"))
-        if nf is s.get("f"):
-            s_map[sid] = s
-            return s
-        cs = {**s, "f": nf}
-        s_map[sid] = cs
-        return cs
-
-    pub_findings = [clone_f(f) for f in (res.get("findings") or ())]
-    pub_steps = [clone_s(s) for s in (model.get("steps") or ())]
-    pub_res = {**res, "findings": pub_findings}
-
-    def clone_ep(e):
-        if not isinstance(e, dict):
-            return e
-        ne = dict(e)
-        if isinstance(e.get("obj"), dict) and "f" in e["obj"]:
-            ne["obj"] = clone_s(e["obj"])
-        if e.get("inside"):
-            ne["inside"] = [clone_s(x) for x in e["inside"]]
-        if e.get("same"):
-            ne["same"] = [clone_s(x) for x in e["same"]]
-        if e.get("what") in title_map:
-            ne["what"] = title_map[e["what"]]
-        return ne
-
-    eps = model.get("episodes")
+    for f in pub_res.get("findings") or ():
+        rewrite_f(f)
+    for s in pub_model.get("steps") or ():
+        if isinstance(s, dict):
+            rewrite_f(s.get("f"))
+    eps = pub_model.get("episodes")
     if isinstance(eps, dict):
-        ep_map = {}
-
-        def _ep(e):
-            if not isinstance(e, dict):
-                return e
-            eid = id(e)
-            if eid not in ep_map:
-                ep_map[eid] = clone_ep(e)
-            return ep_map[eid]
-
-        pub_eps = dict(eps)
-        for k in ("all", "scenario", "unlinked", "baseline"):
-            if isinstance(eps.get(k), list):
-                pub_eps[k] = [_ep(e) for e in eps[k]]
-        if isinstance(eps.get("groups"), list):
-            pub_eps["groups"] = [[_ep(e) for e in g] if isinstance(g, list) else g for g in eps["groups"]]
-        if isinstance(eps.get("start"), dict):
-            pub_eps["start"] = _ep(eps["start"])
-    else:
-        pub_eps = eps
-
-    pub_model = {**model, "steps": pub_steps, "episodes": pub_eps}
+        for e in eps.get("all") or ():
+            if isinstance(e, dict):
+                if isinstance(e.get("obj"), dict):
+                    rewrite_f(e["obj"].get("f"))
+                for x in (e.get("inside") or ()) + (e.get("same") or ()):
+                    if isinstance(x, dict):
+                        rewrite_f(x.get("f"))
+                if e.get("what") in title_map:
+                    e["what"] = title_map[e["what"]]
     return pub_res, pub_model, title_map
 
 
