@@ -72,3 +72,36 @@ def test_mask_data_in_place_matches_mask_data():
     assert result is src
     assert result["episodes"] is ep_list
 
+
+def test_lazy_hit_and_step_events_do_not_hold_raw_in_dict(tmp_path):
+    from voyager.analyzers.anomalies.detect import _LazyHit, _RawHitReader
+    from voyager.analyzers.incident.model import StepEvents
+    db = tmp_path / "mapper.db"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE anom_hit (id INTEGER PRIMARY KEY, raw TEXT)")
+    con.executemany("INSERT INTO anom_hit (id, raw) VALUES (?, ?)", [(1, "GET /a?x=1"), (2, "GET /b?y=2")])
+    con.commit()
+    con.close()
+
+    reader = _RawHitReader(db, batch_size=2)
+    h1 = _LazyHit(reader, 1, t=100.0, host="web-01")
+    h2 = _LazyHit(reader, 2, t=200.0, host="web-02")
+    # 'raw' is not materialized in dict storage, yet resolves transparently
+    assert not dict.__contains__(h1, "raw")
+    assert "raw" in h1
+    assert h1["raw"] == "GET /a?x=1"
+    assert h2.get("raw") == "GET /b?y=2"
+    assert not dict.__contains__(h1, "raw")
+
+    ev = StepEvents([h1, h2], [(100.0, True, 0), (150.0, False, ("dc-01", "logon raw")), (200.0, True, 1)])
+    assert len(ev) == 3
+    assert bool(ev)
+    assert list(ev) == [
+        (100.0, "web-01", "GET /a?x=1"),
+        (150.0, "dc-01", "logon raw"),
+        (200.0, "web-02", "GET /b?y=2"),
+    ]
+    assert ev[-1] == (200.0, "web-02", "GET /b?y=2")
+    assert ev[:2] == [(100.0, "web-01", "GET /a?x=1"), (150.0, "dc-01", "logon raw")]
+
+

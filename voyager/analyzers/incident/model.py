@@ -5,6 +5,39 @@ from voyager.analyzers.incident.fmt import _span
 from voyager.analyzers.incident.phases import PHASES, phase_of
 
 
+class StepEvents:
+    """Lazy sequence of (t, host, _event_text(raw)) for a step's hits + raw_events.
+    Keeps hit indices rather than duplicating every hit's raw event text in memory."""
+
+    __slots__ = ("_hits", "_refs")
+
+    def __init__(self, hits, refs):
+        self._hits = hits
+        self._refs = refs
+
+    def __len__(self):
+        return len(self._refs)
+
+    def __bool__(self):
+        return bool(self._refs)
+
+    def _resolve(self, ref):
+        t, is_hit, payload = ref
+        if is_hit:
+            h = self._hits[payload]
+            return (t, h["host"], _event_text(str(h["raw"] or "")))
+        return (t, payload[0], payload[1])
+
+    def __iter__(self):
+        for ref in self._refs:
+            yield self._resolve(ref)
+
+    def __getitem__(self, item):
+        if isinstance(item, slice):
+            return [self._resolve(r) for r in self._refs[item]]
+        return self._resolve(self._refs[item])
+
+
 def _seed_values(ed):
     from voyager.analyzers.anomalies import detect
     case = detect._case(ed)
@@ -58,7 +91,7 @@ def build(res, seeds):
         return r
 
     for f in res["findings"]:
-        payloads, events, ents, hosts, sigs = {}, [], {}, set(), {}
+        payloads, event_refs, ents, hosts, sigs = {}, [], {}, set(), {}
         from_text = set()                       # the entities cut from event text: key matching reads that text itself
         mine, mine_ids, saw_cred = [], set(), False  # a set beside the list: thousands of values in one step (review)
         for c in f.get("creds") or []:           # a network run's credentials, with their values (L4)
@@ -72,7 +105,7 @@ def build(res, seeds):
             h = hits[i]
             raw = str(h["raw"] or "")
             text = _event_text(raw)
-            events.append((h["t"], h["host"], text))
+            event_refs.append((h["t"], True, i))
             if h["host"]:
                 hosts.add(h["host"])
             if f["rule"] == "ids.alert":
@@ -117,7 +150,7 @@ def build(res, seeds):
                     ents.setdefault((typ, val), []).append(h["t"])
                     from_text.add((typ, val))
         for t, h, raw in f.get("raw_events") or []:     # a logon step's own logons (spec R4)
-            events.append((t, h, _event_text(raw)))
+            event_refs.append((t, False, (h, _event_text(raw))))
             if h:
                 hosts.add(h)
         for a in f.get("addresses") or []:
@@ -137,12 +170,13 @@ def build(res, seeds):
         if f["rule"] == "web.cmd" and payloads and all(w == "run as a process" for _, w in payloads):
             # process records show a command that ran, not one injected through a request (field digest v13)
             f = dict(f, title="Shell command")
+        event_refs.sort(key=lambda e: (e[0] is None, e[0] or 0))
         pats = f.get("patterns")                   # a network step's patterns, read from its attack store (K3)
         s = {"f": f, "phase": phase_of(f), "hits": set(f.get("hits") or []), "hosts": sorted(hosts), "ents": ents,
              "text_ents": from_text, "sigs": sigs,
              "payloads": f.get("payloads", 0) if pats is not None else len(payloads),
              "patterns": pats if pats is not None else patterns(payloads),
-             "events": sorted(events, key=lambda e: (e[0] is None, e[0] or 0)), "creds": mine}
+             "events": StepEvents(hits, event_refs), "creds": mine}
         # L3: a credential step whose values are none in clear (a hash, a mask, a reference, a key ID, or dropped noise)
         # is not an attack step; verifiable non-clear values stay in "Credentials found" with their verdicts
         if f["rule"] in ("leak.secret", "leak.token", "net.creds") and (

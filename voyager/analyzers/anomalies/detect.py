@@ -482,6 +482,68 @@ def _tables(con):
     return {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
 
 
+class _RawHitReader:
+    """On-demand reader for anom_hit.raw by rowid from mapper.db with a small bounded batch cache.
+    Closes its SQLite connection immediately after each batch read so Windows temp cleanup never locks."""
+
+    __slots__ = ("_db_path", "_batch_size", "_cache")
+
+    def __init__(self, db_path: Path, batch_size: int = 128):
+        self._db_path = Path(db_path)
+        self._batch_size = max(1, int(batch_size))
+        self._cache: dict[int, str] = {}
+
+    def get(self, rowid: int) -> str:
+        val = self._cache.get(rowid)
+        if val is not None:
+            return val
+        con = sqlite3.connect(f"file:{self._db_path.as_posix()}?mode=ro", uri=True)
+        try:
+            rows = con.execute(
+                "SELECT id, raw FROM anom_hit WHERE id >= ? ORDER BY id LIMIT ?",
+                (rowid, self._batch_size),
+            ).fetchall()
+            if not rows or rows[0][0] != rowid:
+                one = con.execute("SELECT raw FROM anom_hit WHERE id = ?", (rowid,)).fetchone()
+                val = one[0] if one and one[0] is not None else ""
+                if len(self._cache) >= self._batch_size:
+                    self._cache.clear()
+                self._cache[rowid] = val
+                return val
+            self._cache = {r[0]: (r[1] if r[1] is not None else "") for r in rows}
+            return self._cache.get(rowid, "")
+        finally:
+            con.close()
+
+
+class _LazyHit(dict):
+    """Hit dict whose 'raw' text is fetched on demand from mapper.db rather than retained in RAM."""
+
+    __slots__ = ("_reader", "_rowid")
+
+    def __init__(self, reader: _RawHitReader, rowid: int, **meta):
+        super().__init__(meta)
+        self._reader = reader
+        self._rowid = rowid
+
+    def __getitem__(self, key):
+        if key == "raw" and not super().__contains__("raw"):
+            return self._reader.get(self._rowid)
+        return super().__getitem__(key)
+
+    def get(self, key, default=None):
+        if key == "raw" and not super().__contains__("raw"):
+            return self._reader.get(self._rowid)
+        return super().get(key, default)
+
+    def __contains__(self, key):
+        return key == "raw" or super().__contains__(key)
+
+    def __deepcopy__(self, memo):
+        import copy
+        return _LazyHit(self._reader, self._rowid, **{k: copy.deepcopy(v, memo) for k, v in super().items()})
+
+
 def count(n, word):
     """n and its word, singular for one: "1 active hour", "1,200 events"."""
     return f"{n:,} {word}{'' if n == 1 else 's'}"
@@ -692,9 +754,13 @@ def analyse(ed):
                                      "detail": f"{count(len(ep), 'response')}, the largest {max(nbs):,} bytes; the "
                                                f"source's median response about {med:,} bytes"})
 
+        groups, alerts, ids_sevs, hit_held = {}, {}, {}, []
+        val_forms = [(1 << bit, {v.lower(), quote(v, safe="").lower()} - {""}) for bit, v in enumerate(values)]
+        raw_reader = _RawHitReader(db) if db.is_file() else None
         if "anom_hit" in have:
-            for h, t, idx, st, host, rl, raw, run_list in con.execute(
-                    "SELECT h, min(t), idx, st, host, rules, raw, group_concat(DISTINCT run) FROM anom_hit GROUP BY h ORDER BY 2, h"):
+            for rowid, h, t, idx, st, host, rl, raw, run_list in con.execute(
+                    "SELECT id, h, min(t), idx, st, host, rules, raw, group_concat(DISTINCT run) "
+                    "FROM anom_hit GROUP BY h ORDER BY 3, h"):
                 runs_h = [r for r in (run_list or "").split(",") if r]
                 run = runs_h[0] if runs_h else ""
                 ids, alert, _ = rules.scan(raw)        # the current rules judge what an earlier pull kept
@@ -704,26 +770,34 @@ def analyse(ed):
                     continue
                 if not (idx or st):
                     idx, st = source(run)
-                hits.append({"t": t, "idx": idx, "st": st, "host": host, "run": run, "runs": runs_h,
-                             "rules": ids, "raw": raw, "ref": h.hex() if isinstance(h, bytes) else ""})
+                hit_idx = len(hits)
+                meta = {"t": t, "idx": idx, "st": st, "host": host, "run": run, "runs": runs_h,
+                        "rules": ids, "ref": h.hex() if isinstance(h, bytes) else ""}
+                hits.append(_LazyHit(raw_reader, rowid, **meta) if raw_reader is not None else dict(meta, raw=raw))
+                for rid in ids:
+                    if rid == rules.IDS_RULE.id:
+                        a = alert or {"signature": "(unreadable)", "sid": "", "category": "",
+                                      "sev": "low", "src": "", "dst": ""}
+                        key = ("ids", a["signature"], a["src"], a["dst"], idx, st)
+                        alerts.setdefault(key, a)
+                        ids_sevs[hit_idx] = a.get("sev", "low")
+                    else:
+                        key = (rid, idx, st)
+                    g = groups.get(key)
+                    if g is None:
+                        g = groups[key] = []
+                    g.append(hit_idx)
+                mask_bits = 0
+                if val_forms and raw:
+                    low_raw = raw.lower()
+                    for bit_flag, forms in val_forms:
+                        if any(fm in low_raw for fm in forms):
+                            mask_bits |= bit_flag
+                hit_held.append(mask_bits)
     finally:
         if con is not None:
             con.close()
 
-    groups, alerts = {}, {}
-    for i, hit in enumerate(hits):
-        for rid in hit["rules"]:
-            if rid == rules.IDS_RULE.id:
-                a = rules.ids_alert(hit["raw"]) or {"signature": "(unreadable)", "sid": "", "category": "",
-                                                    "sev": "low", "src": "", "dst": ""}
-                key = ("ids", a["signature"], a["src"], a["dst"], hit["idx"], hit["st"])
-                alerts.setdefault(key, a)
-            else:
-                key = (rid, hit["idx"], hit["st"])
-            g = groups.get(key)
-            if g is None:
-                g = groups[key] = []
-            g.append(i)
     split = []                                      # (key, episode hits, the whole rule's [first, last] hit)
     for k, g in groups.items():
         allt = [hits[i]["t"] for i in g if hits[i]["t"] is not None]
@@ -734,8 +808,7 @@ def analyse(ed):
         if key[0] == "ids":
             a = alerts[key]
             _, sig, src, dst, idx, st = key
-            sevs = [(rules.ids_alert(hits[i]["raw"]) or {}).get("sev", "low") for i in idxs]
-            sev = min(sevs, key=lambda s: SEV_ORDER.get(s, 2))
+            sev = min((ids_sevs.get(i, "low") for i in idxs), key=lambda s: SEV_ORDER.get(s, 2))
             r = rules.IDS_RULE
             f = {"cat": "ids", "sev": sev, "rule": r.id, "title": r.title, "criterion": r.criterion,
                  "detail": f"{sig}{' (' + a['category'] + ')' if a['category'] else ''}: {src or '?'} -> {dst or '?'}",
@@ -746,7 +819,10 @@ def analyse(ed):
             f = {"cat": r.cat, "sev": r.sev, "rule": r.id, "title": r.title, "criterion": r.criterion,
                  "detail": "hosts: " + ", ".join(sorted({hits[i]["host"] for i in idxs if hits[i]["host"]}))}
         runs = sorted({r for i in idxs for r in (hits[i].get("runs") or [hits[i]["run"]]) if r})
-        held = _held([hits[i]["raw"] for i in idxs], values)
+        combined = 0
+        for i in idxs:
+            combined |= hit_held[i]
+        held = [v for bit, v in enumerate(values) if combined & (1 << bit)]
         value = " | ".join(held) if held else " | ".join(sorted({_value_of(x, case) for x in runs} - {""}))
         f.update({"idx": idx, "st": st, "value": value,
                   "t0": min(ts) if ts else None, "t1": max(ts) if ts else None, "count": len(idxs), "hits": idxs,

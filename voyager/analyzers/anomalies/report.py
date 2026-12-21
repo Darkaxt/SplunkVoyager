@@ -64,7 +64,8 @@ def _report(fh, res, title):
     head, tail = TEMPLATE.read_text(encoding="utf-8").split("__DATA__", 1)
     t = html.escape(title)
     data = {"title": title, "generated": utc(time.time()), "cats": rules.CATS, "findings": res["findings"],
-            "hits": res["hits"], "notes": res["notes"], "period": res["period"], "series": res.get("series", {})}
+            "hits": [{**h, "raw": h["raw"]} for h in res["hits"]], "notes": res["notes"],
+            "period": res["period"], "series": res.get("series", {})}
     fh.write(head.replace("__TITLE__", t))
     write_json_for_script(fh, data, default=str)
     fh.write(tail.replace("__TITLE__", t))
