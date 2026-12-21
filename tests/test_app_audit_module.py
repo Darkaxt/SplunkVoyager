@@ -1,0 +1,322 @@
+"""Module 7, Application Audit & Errors (docs/modules/app_audit.md): built-in typed analyzer (4i)
+over non-IdP/non-vault/non-cloud App records covering configuration/record/table/file changes,
+authorization denials, and sustained error bursts.
+
+Drives the real public pipeline (mapper_store.RawSink -> Incident.analyze) with invented fixtures
+only (RFC 5737 / RFC 3849 addresses, example.net / example.org domains, corp labels).
+"""
+import base64
+import json
+import shutil
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from urllib.parse import quote
+
+from voyager import analyzers, common, mapper_store, report_scope
+from voyager.analyzers import incident
+from voyager.families import ledger
+
+T0 = common.to_epoch("2026-12-21T09:00:00Z")
+FORMS = ("plain", "base64", "url")
+
+
+def _as_raw(val):
+    return val if isinstance(val, str) else json.dumps(val, separators=(",", ":"))
+
+
+def wire(raw, form):
+    raw = _as_raw(raw)
+    if form == "base64":
+        return "base64:" + base64.b64encode(raw.encode("utf-8")).decode("ascii")
+    return quote(raw, safe="") if form == "url" else raw
+
+
+def ev(raw, dt=0, *, form="plain", st="corp:app", host="app01.example.net", idx="main"):
+    return {"_time": T0 + dt, "host": host, "sourcetype": st, "index": idx, "_raw": wire(raw, form)}
+
+
+class _AppAuditCase(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.ed = Path(tmp) / "entities"
+        self.ed.mkdir(parents=True)
+        self.mod = analyzers.installed().get("app_audit")
+
+    def pull(self, events, folder="a", st="corp:app"):
+        d = self.ed / "seeds" / "01_k" / "raw" / folder
+        d.mkdir(parents=True, exist_ok=True)
+        sink = mapper_store.RawSink(self.ed, d, {"index": "main", "sourcetype": st})
+        w = {
+            "n": 1,
+            "earliest": int(min(e["_time"] for e in events) - 60),
+            "latest": int(max(e["_time"] for e in events) + 60),
+        }
+        try:
+            sink.begin(w)
+            sink.rows(events)
+            sink.commit(w, len(events))
+        finally:
+            sink.close()
+
+    def report_md(self, seed="alice@example.net"):
+        (self.ed / "case.json").write_text(
+            json.dumps({"seeds": [{"value": seed, "slug": "k"}]}),
+            encoding="utf-8",
+        )
+        out = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, out, True)
+        an = analyzers.discover(None)["incident"]
+        an.analyze(an.events(self.ed), out, {"entities_dir": str(self.ed)})
+        return (out / "incident_report.md").read_text(encoding="utf-8")
+
+
+class AppAuditModuleTests(_AppAuditCase):
+    def test_discovery_ledger_and_report_scope_contract(self):
+        self.assertIsNotNone(self.mod, "app_audit module not discovered")
+        self.assertFalse(self.mod.broken)
+        self.assertTrue(self.mod.module)
+        self.assertEqual(self.mod.name, "app_audit")
+        self.assertEqual(self.mod.consumes, {"app": None})
+        self.assertEqual(self.mod.keeps, ("app_change", "app_authz_deny", "app_error_burst"))
+        self.assertEqual(self.mod.selection_version, 1)
+        self.assertEqual(ledger.validate_ledger(), [])
+        self.assertIn("app_audit", ledger.analyzers_for("app"))
+        self.assertGreaterEqual(incident.REPORT_VERSION, 115)
+        self.assertIn(incident.REPORT_VERSION, incident.REPORT_SCOPE)
+        scope = incident.REPORT_SCOPE[incident.REPORT_VERSION]
+        self.assertTrue(report_scope.valid(scope), scope)
+        self.assertEqual(scope.get("families"), {"app"})
+
+    def test_excludes_records_owned_by_identity_secrets_and_cloud(self):
+        idp = {
+            "eventType": "user.authentication.auth_via_mfa",
+            "outcome": {"result": "FAILURE"},
+            "actor": {"alternateId": "alice@example.net"},
+            "client": {"ipAddress": "198.51.100.10"},
+            "authenticationContext": {"externalSessionId": "ext-sess-1"},
+            "published": "2026-12-21T09:00:00Z",
+        }
+        vault = {
+            "time": "2026-12-21T09:00:05Z",
+            "type": "response",
+            "auth": {"display_name": "alice", "accessor": "acc-123"},
+            "request": {"id": "req-v1", "operation": "update", "path": "secret/data/db",
+                        "remote_address": "198.51.100.10"},
+            "error": "permission denied",
+        }
+        ocsf_cloud = {
+            "class_uid": 6003,
+            "time_dt": "2026-12-21T09:00:10Z",
+            "actor": {"user": {"name": "alice@example.net"}},
+            "api": {"operation": "DeleteBucket", "service": {"name": "storage.example.net"},
+                    "response": {"error": "AccessDenied"}},
+            "src_endpoint": {"ip": "198.51.100.10"},
+            "status_id": 2,
+        }
+        saas_cloud = {
+            "CreationTime": "2026-12-21T09:00:15Z",
+            "Operation": "SetMailboxRule",
+            "UserId": "alice@example.net",
+            "SourceAddress": "198.51.100.10",
+            "Workload": "mail",
+            "ObjectId": "mbx-1",
+            "OrganizationId": "tenant-1",
+            "ResultStatus": "Succeeded",
+        }
+        self.pull([ev(idp, 0), ev(vault, 5), ev(ocsf_cloud, 10), ev(saas_cloud, 15)])
+        self.assertEqual(list(self.mod.observations(self.ed)), [])
+        self.assertEqual(self.mod.findings(self.ed), [])
+
+    def test_app_change_dedup_all_forms_routine_reads_excluded_and_facts(self):
+        cfg = {
+            "@timestamp": "2026-12-21T09:00:00Z",
+            "event": {"kind": "event", "category": ["configuration"], "action": "config.update", "outcome": "success"},
+            "user": {"name": "alice@example.net"},
+            "source": {"ip": "198.51.100.20"},
+            "service": {"name": "corp.billing"},
+            "resource": {"name": "rate-limits"},
+        }
+        routine_read = {
+            "@timestamp": "2026-12-21T09:00:10Z",
+            "event": {"kind": "event", "category": ["configuration"], "action": "config.read", "outcome": "success"},
+            "user": {"name": "alice@example.net"},
+            "source": {"ip": "198.51.100.20"},
+            "service": {"name": "corp.billing"},
+            "resource": {"name": "rate-limits"},
+        }
+        bulk_export = {
+            "@timestamp": "2026-12-21T09:01:00Z",
+            "event": {"kind": "event", "category": ["database"], "action": "bulk.export", "outcome": "success"},
+            "user": {"name": "alice@example.net"},
+            "source": {"ip": "198.51.100.20"},
+            "service": {"name": "corp.reports"},
+            "resource": {"name": "customer-ledger"},
+        }
+        grant_ok = {
+            "@timestamp": "2026-12-21T09:02:00Z",
+            "event": {"kind": "event", "category": ["iam"], "action": "role.assign", "outcome": "success"},
+            "user": {"name": "alice@example.net"},
+            "target": {"user": {"name": "bob@example.net"}},
+            "role": {"name": "billing-admin"},
+            "source": {"ip": "198.51.100.20"},
+            "service": {"name": "corp.admin"},
+        }
+        revoke_ok = {
+            "@timestamp": "2026-12-21T09:03:00Z",
+            "event": {"kind": "event", "category": ["iam"], "action": "role.revoke", "outcome": "success"},
+            "user": {"name": "alice@example.net"},
+            "target": {"user": {"name": "carol@example.net"}},
+            "role": {"name": "billing-admin"},
+            "source": {"ip": "198.51.100.20"},
+            "service": {"name": "corp.admin"},
+        }
+        rec_change = 'tablename="policy",fieldname="mfa_required",user="alice@example.net",oldvalue="true",newvalue="false"'
+        # Plain, Base64, and URL copies of cfg must merge into ONE finding with 3 proof refs
+        rows = [ev(cfg, 0, form=f) for f in FORMS] + [
+            ev(routine_read, 10),
+            ev(bulk_export, 60),
+            ev(grant_ok, 120),
+            ev(revoke_ok, 180),
+            ev(rec_change, 240),
+        ]
+        self.pull(rows)
+        fs = self.mod.findings(self.ed)
+        self.assertEqual(len(fs), 5, [f["title"] for f in fs])
+        self.assertTrue(all(f["rule"] == "app_audit.change" for f in fs))
+        cfg_f = next(f for f in fs if "config.update" in f["title"])
+        self.assertEqual(cfg_f["outcome"], "success")
+        self.assertEqual(cfg_f["severity"], "high")
+        self.assertEqual(len(cfg_f["proof"][0]["records"]), 3)
+        exp_f = next(f for f in fs if "bulk.export" in f["title"])
+        self.assertEqual(exp_f["severity"], "high")
+        rec_f = next(f for f in fs if "changed policy.mfa_required" in f["title"])
+        self.assertEqual(rec_f["outcome"], "success")
+        # Facts: modified for confirmed changes, granted-access-to ONLY for bob (not carol's revoke!)
+        ents, rels = self.mod.facts(self.ed)
+        grant_rels = [r for r in rels if r["kind"] == "granted-access-to"]
+        self.assertEqual([(r["source"], r["target"]) for r in grant_rels],
+                         [("account:alice@example.net", "account:bob@example.net")])
+        mod_rels = [r for r in rels if r["kind"] == "modified"]
+        self.assertTrue(any(r["target"] == "resource:rate-limits" for r in mod_rels), mod_rels)
+
+    def test_unconfirmed_outcomes_never_claimed_confirmed_or_emitted_as_facts(self):
+        partial_ev = {
+            "@timestamp": "2026-12-21T09:00:00Z",
+            "event": {"kind": "event", "category": ["configuration"], "action": "policy.update", "outcome": "partial"},
+            "user": {"name": "alice@example.net"},
+            "service": {"name": "corp.admin"},
+            "resource": {"name": "sso-policy"},
+        }
+        unknown_ev = {
+            "@timestamp": "2026-12-21T09:01:00Z",
+            "event": {"kind": "event", "category": ["configuration"], "action": "setting.modify"},
+            "user": {"name": "alice@example.net"},
+            "service": {"name": "corp.admin"},
+            "resource": {"name": "audit-retention"},
+        }
+        self.pull([ev(partial_ev, 0), ev(unknown_ev, 60)])
+        fs = self.mod.findings(self.ed)
+        self.assertEqual(len(fs), 2)
+        by_out = {f["outcome"]: f for f in fs}
+        self.assertIn("partial", by_out)
+        self.assertIn("unknown", by_out)
+        for out, f in by_out.items():
+            self.assertIn("attempted", f["title"])
+            self.assertIn(f"outcome {out}", f["title"])
+            self.assertEqual(f["severity"], "low")
+            self.assertTrue(incident._is_unconfirmed_attempt({"f": f}))
+        _, rels = self.mod.facts(self.ed)
+        self.assertEqual(rels, [])
+
+    def test_authz_denials_grouped_by_episode_and_never_duplicated_as_change(self):
+        ecs_deny = {
+            "@timestamp": "2026-12-21T09:00:00Z",
+            "event": {"kind": "event", "category": ["iam"], "action": "role.assign", "outcome": "failure",
+                      "reason": "forbidden"},
+            "user": {"name": "bob@example.net"},
+            "source": {"ip": "198.51.100.30"},
+            "service": {"name": "corp.admin"},
+            "error": {"message": "permission denied"},
+        }
+        # 3 views of the same ECS denial + 2 more denials 60s and 120s later -> 1 episode with count=3 (high)
+        log_deny_2 = "2026-12-21 09:01:00,000 ERROR [http-1] corp.admin: Access denied for user=bob@example.net IP=198.51.100.30"
+        log_deny_3 = "2026-12-21 09:02:00,000 WARN [http-2] corp.admin: Forbidden action by user=bob@example.net IP=198.51.100.30"
+        # A 4th denial > 1 hour later splits into a second episode
+        log_deny_late = "2026-12-21 10:30:00,000 ERROR [http-3] corp.admin: Unauthorized request by user=bob@example.net IP=198.51.100.30"
+        rows = [ev(ecs_deny, 0, form=f) for f in FORMS] + [
+            ev(log_deny_2, 60),
+            ev(log_deny_3, 120),
+            ev(log_deny_late, 5400),
+        ]
+        self.pull(rows)
+        fs = self.mod.findings(self.ed)
+        self.assertEqual(len(fs), 2, fs)
+        self.assertTrue(all(f["rule"] == "app_audit.authz_deny" for f in fs))
+        self.assertEqual(fs[0]["count"], 3)
+        self.assertEqual(fs[0]["severity"], "high")
+        self.assertEqual(fs[0]["outcome"], "failure")
+        self.assertEqual(fs[1]["count"], 1)
+        self.assertEqual(fs[1]["outcome"], "failure")
+        _, rels = self.mod.facts(self.ed)
+        self.assertEqual(rels, [])
+
+    def test_error_burst_threshold_dedup_and_fatal_escalation(self):
+        # 4 errors (below threshold 5) in corp.quiet -> NO error burst
+        quiet = [
+            ev(f"2026-12-21 09:00:0{i},000 ERROR [w-{i}] corp.quiet: Transient TimeoutError #{i}", i * 10)
+            for i in range(4)
+        ]
+        # 5 distinct errors in corp.worker (first one duplicated across all 3 forms -> must still count as 5, not 7!)
+        first_err = "2026-12-21 09:00:00,000 ERROR [w-0] corp.worker: Database ConnectionError #0"
+        burst = [ev(first_err, 0, form=f) for f in FORMS] + [
+            ev(f"2026-12-21 09:00:{i*10:02d},000 {'FATAL' if i == 4 else 'ERROR'} [w-{i}] corp.worker: "
+               f"Database ConnectionError #{i} password=SuperSecretVal99", i * 10)
+            for i in range(1, 5)
+        ]
+        self.pull(quiet + burst)
+        fs = self.mod.findings(self.ed)
+        self.assertEqual(len(fs), 1, fs)
+        f = fs[0]
+        self.assertEqual(f["rule"], "app_audit.error_burst")
+        self.assertEqual(f["count"], 5)
+        self.assertEqual(f["severity"], "high")  # FATAL present
+        self.assertEqual(f["outcome"], "failure")
+        self.assertIn("ConnectionError", f["detail"])
+        # Secret masking in stored observations and findings
+        con = sqlite3.connect(str(self.ed / "mapper.db"))
+        try:
+            stored = " ".join(r[0] for r in con.execute("SELECT body FROM an_obs WHERE analyzer='app_audit'"))
+        finally:
+            con.close()
+        self.assertNotIn("SuperSecretVal99", stored + json.dumps(fs))
+
+    def test_incident_report_integration_non_command_and_never_probable_entry(self):
+        deny = {
+            "@timestamp": "2026-12-21T09:00:00Z",
+            "event": {"kind": "event", "category": ["iam"], "action": "policy.update", "outcome": "failure"},
+            "user": {"name": "alice@example.net"},
+            "source": {"ip": "198.51.100.40"},
+            "service": {"name": "corp.admin"},
+            "error": {"message": "permission denied"},
+        }
+        change = {
+            "@timestamp": "2026-12-21T09:05:00Z",
+            "event": {"kind": "event", "category": ["configuration"], "action": "config.update", "outcome": "success"},
+            "user": {"name": "alice@example.net"},
+            "source": {"ip": "198.51.100.40"},
+            "service": {"name": "corp.admin"},
+            "resource": {"name": "retention-policy"},
+        }
+        self.pull([ev(deny, 0), ev(change, 300)])
+        md = self.report_md(seed="alice@example.net")
+        self.assertIn("- **Coverage: app_audit**: complete", md)
+        self.assertIn("config.update", md)
+        self.assertNotIn("probable entry point", md.lower())
+        self.assertNotIn("commands ran", md.lower().split("not established")[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

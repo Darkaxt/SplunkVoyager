@@ -1,0 +1,559 @@
+"""Module 7, Application Audit & Errors (docs/modules/app_audit.md): built-in typed analyzer (4i) over
+application-level audit and operational error records read by the App family (App v25).
+
+Answers: what configuration, policy, permission, record, table, file, or bulk-export changes occurred
+(`app_audit.change`), where application authorization was denied (`app_audit.authz_deny`), and where
+sustained component error bursts occurred (`app_audit.error_burst`). Explicitly excludes records owned
+by identity (M1), secrets (M3), and cloud (M5).
+
+Pinned public reuse:
+- ocsf/ocsf-schema 8f2d17b: events/application/api_activity.json, events/iam/{account_change,entity_management}.json
+- elastic/integrations 3b8ed43: generic application & ECS event.category / event.action / event.outcome / error.message
+- SigmaHQ/sigma & splunk/security_content 7cb440e: config tampering, bulk export, repeated authorization-denied patterns
+"""
+from __future__ import annotations
+
+import ipaddress
+import json
+import re
+import sqlite3
+import tempfile
+from pathlib import Path
+
+from voyager.analyzers.base import Analyzer
+from voyager.analyzers.base import record_key as _record
+from voyager.analyzers.incident import evidence as ev_mask
+
+# Strict inline prefilter (case-insensitive superset over plain + shared decoded views)
+SHAPE = (
+    r'"event"\s*:\s*\{[^}]*"action"\s*:'
+    r'|"object_id"\s*:.*"change"\s*:'
+    r'|\btablename\s*=\s*"|\bOPERATION_TYPE\s*=\s*"'
+    r'|\baction\s+"[^"]+"|;[^;\r\n]+;'
+    r'|\\\\'
+    r'|permission\s+denied|access\s+denied|\bforbidden\b|\bunauthorized\b|not\s+authorized'
+    r'|insufficient\s+(?:privilege|permission)'
+    r'|\b(?:ERROR|CRITICAL|FATAL|SEVERE|ERR|FTL|CRIT|EMERG|EMERGENCY|ALERT|PANIC)\b'
+    r'|"(?:level|severityNumber|severity_number)"\s*:\s*(?:50|60|1[7-9]|2[0-4])\b'
+)
+
+# Narrow unread_hint: explicit application audit record envelopes only (never bare "error" prose)
+OWN = (
+    r'"event"\s*:\s*\{[^}]*"action"\s*:\s*"'
+    r'|\btablename="[^"]+".*\bfieldname="|\bfieldname="[^"]+".*\btablename="'
+    r'|\bOPERATION_TYPE="'
+    r'|"object_id"\s*:.*"change"\s*:'
+)
+
+# Fields exclusively owned by earlier App-family modules (identity M1, secrets M3, cloud M5)
+_CLOUD_OWNED_FIELDS = frozenset({
+    "actor_kind", "invoking_service", "mfa", "region", "account", "tenant",
+    "resource_type", "grantee", "old_role", "new_role", "granted_permission",
+})
+_SECRETS_OWNED_FIELDS = frozenset({"audit_phase", "store_path", "lease_id", "accessor"})
+_CLOUD_RAW_RE = re.compile(
+    r'"class_uid"\s*:\s*(?:6003|3001|3004|3005|3006)\b'
+    r'|(?s:"eventName"\s*:.*"eventSource"\s*:|"eventSource"\s*:.*"eventName"\s*:)'
+    r'|(?s:"CreationTime"\s*:.*"Operation"\s*:|"Operation"\s*:.*"CreationTime"\s*:)'
+    r'|"Records"\s*:\s*\[',
+)
+
+_ERROR_LEVELS = frozenset({"ERROR", "CRITICAL", "FATAL", "SEVERE"})
+_FATAL_LEVELS = frozenset({"CRITICAL", "FATAL"})
+_DENY_LOG_LEVELS = frozenset({"WARN", "WARNING", "ERROR", "CRITICAL", "FATAL", "SEVERE"})
+
+_AUTHZ_DENY_RE = re.compile(
+    r"(?i)\b(?:permission\s+denied|access\s+denied|forbidden|unauthorized|not\s+authorized|"
+    r"insufficient\s+(?:privilege|permission)s?|authz[_\s-]?denied)\b"
+)
+
+_OUTCOME_MAP = {
+    "success": "success", "succeeded": "success", "ok": "success", "allow": "success", "allowed": "success",
+    "failure": "failure", "failed": "failure", "fail": "failure", "denied": "failure", "deny": "failure",
+    "error": "failure",
+    "partial": "partial", "partiallysucceeded": "partial",
+    "unknown": "unknown", "other": "unknown",
+}
+
+# Declarative action classification sets
+_EXPORT_TOKENS = frozenset({"export", "dump", "backup", "extract"})
+_READ_ONLY_TOKENS = frozenset({
+    "read", "get", "list", "view", "select", "describe", "search", "query", "lookup",
+    "fetch", "check", "status", "health", "ping", "heartbeat", "connect", "logon", "logoff",
+    "login", "logout", "signin", "signout", "authenticate", "authentication",
+})
+_HIGH_RISK_CHANGE_TOKENS = frozenset({
+    "config", "configuration", "policy", "setting", "settings", "role", "permission",
+    "privilege", "grant", "assign", "revoke", "admin", "account", "user", "group",
+    "member", "export", "dump", "backup", "delete", "drop", "alter", "disable", "rotate",
+    "key", "secret", "token", "rule", "webhook", "sso", "mfa",
+})
+_MUTATION_TOKENS = frozenset({
+    "create", "add", "insert", "update", "modify", "change", "changed", "edit", "set",
+    "put", "patch", "write", "delete", "remove", "drop", "alter", "rename", "grant",
+    "assign", "revoke", "enable", "disable", "reset", "rotate", "export", "dump", "backup",
+})
+_POSITIVE_GRANT_ACTIONS = frozenset({
+    "role.assign", "role.grant", "permission.grant", "permission.assign",
+    "group.add", "member.add", "access.grant", "grant", "assign_role", "add_member",
+    "grant_role", "grant_permission",
+})
+_DENY_OR_REVOKE_TOKENS = frozenset({"revoke", "remove", "delete", "unassign", "deny", "drop", "disable"})
+
+# Episode grouping windows (time windows, never numeric caps)
+AUTHZ_EPISODE_GAP = 3600.0
+ERROR_BURST_GAP = 300.0
+ERROR_BURST_MIN = 5
+
+
+def _mask(v) -> str:
+    s = str(v or "").strip()
+    return ev_mask.mask(s) if s else ""
+
+
+def _ip(v) -> str:
+    try:
+        return ipaddress.ip_address(str(v or "").strip()).compressed
+    except ValueError:
+        return ""
+
+
+def _tokens(action: str) -> set[str]:
+    return {t for t in re.split(r"[^a-z0-9]+", (action or "").lower()) if t}
+
+
+def _is_export(action: str) -> bool:
+    return bool(_tokens(action) & _EXPORT_TOKENS)
+
+
+def _is_routine_read(action: str) -> bool:
+    toks = _tokens(action)
+    if not toks or (toks & _EXPORT_TOKENS) or (toks & _MUTATION_TOKENS):
+        return False
+    return bool(toks & _READ_ONLY_TOKENS)
+
+
+def _is_high_risk_change(action: str, obj: str) -> bool:
+    return bool((_tokens(action) | _tokens(obj)) & _HIGH_RISK_CHANGE_TOKENS)
+
+
+def _is_positive_grant(action: str) -> bool:
+    norm = re.sub(r"[^a-z0-9._-]+", "", (action or "").strip().lower()).replace("-", "_")
+    if _tokens(action) & _DENY_OR_REVOKE_TOKENS:
+        return False
+    return norm in _POSITIVE_GRANT_ACTIONS or norm.replace(".", "_") in _POSITIVE_GRANT_ACTIONS
+
+
+def _proof(what: str, items: list[dict]) -> list[dict]:
+    by_src: dict[str, list[dict]] = {}
+    for item in items:
+        b = item["body"]
+        src = f"{b['idx']} · {b['st']}" if b["idx"] and b["st"] else (b["st"] or "app_audit")
+        by_src.setdefault(src, []).append(item)
+    out = []
+    for src, group in sorted(by_src.items()):
+        ts = [g["body"]["t"] for g in group if g["body"]["t"] is not None]
+        recs = []
+        seen = set()
+        for g in group:
+            for eid_hex, ref_hex in g["refs"]:
+                key = (eid_hex, ref_hex)
+                if key not in seen:
+                    seen.add(key)
+                    recs.append({"eid": eid_hex, "ref": ref_hex})
+        out.append({
+            "what": what,
+            "source": src,
+            "count": len(group),
+            "t0": min(ts) if ts else None,
+            "t1": max(ts) if ts else None,
+            "records": recs,
+        })
+    return out
+
+
+class AppAudit(Analyzer):
+    name = "app_audit"
+    title = "Application Audit & Errors"
+    description = "application configuration/record changes, authorization denials, and sustained error bursts"
+    listed = False
+    consumes = {"app": None}
+    keeps = ("app_change", "app_authz_deny", "app_error_burst")
+    reads_fields = {
+        "app": (
+            "action", "component", "user", "target_account", "role", "object", "outcome",
+            "error", "client_ip", "url", "session", "request_id", "level", "message", "time",
+        ),
+    }
+    selection_version = 1
+    prefilter = SHAPE
+    unread_hint = OWN
+    lacking = "without a timestamp or identifiable actor/component for application audit"
+
+    @staticmethod
+    def _owned_elsewhere(f: dict, raw: str) -> bool:
+        if f.get("event"):
+            return True
+        if any(f.get(k) is not None for k in _SECRETS_OWNED_FIELDS):
+            return True
+        if any(f.get(k) is not None for k in _CLOUD_OWNED_FIELDS):
+            return True
+        if raw and _CLOUD_RAW_RE.search(raw):
+            return True
+        return False
+
+    @staticmethod
+    def _classify(f: dict) -> tuple[str | None, str]:
+        """Return (observation_kind, resolved_outcome) or (None, '') when not kept by app_audit."""
+        action = str(f.get("action") or "").strip()
+        level = str(f.get("level") or "").strip().upper()
+        err = str(f.get("error") or "").strip()
+        msg = str(f.get("message") or "").strip()
+        deny_text = f"{err} {action} {msg}"
+        has_deny = bool(_AUTHZ_DENY_RE.search(deny_text))
+
+        if action:
+            raw_out = str(f.get("outcome") or "").strip().lower()
+            if raw_out in _OUTCOME_MAP:
+                outcome = _OUTCOME_MAP[raw_out]
+            elif err:
+                outcome = "failure"
+            elif (action.startswith("changed ") or action == "record change"
+                  or bool(_tokens(action) & _MUTATION_TOKENS)):
+                outcome = "success"
+            else:
+                outcome = "unknown"
+
+            if outcome == "failure" and has_deny:
+                return "app_authz_deny", "failure"
+            if _is_routine_read(action):
+                return None, ""
+            return "app_change", outcome
+
+        if level in _DENY_LOG_LEVELS and has_deny and (f.get("user") or f.get("client_ip")):
+            return "app_authz_deny", "failure"
+        if level in _ERROR_LEVELS:
+            return "app_error_burst", "failure"
+        return None, ""
+
+    def wants(self, r):
+        if not super().wants(r):
+            return False
+        f = r["fields"]
+        if self._owned_elsewhere(f, r.get("raw") or ""):
+            return False
+        kind, _ = self._classify(f)
+        return kind is not None
+
+    def observe(self, con, run, r):
+        f = r["fields"]
+        if self._owned_elsewhere(f, r.get("raw") or ""):
+            return False
+        kind, outcome = self._classify(f)
+        if kind is None:
+            return False
+        if r["t"] is None:
+            return "lacking"
+
+        action = _mask(f.get("action"))
+        comp = _mask(f.get("component"))
+        user = _mask(f.get("user"))
+        target = _mask(f.get("target_account"))
+        role = _mask(f.get("role"))
+        obj = _mask(f.get("object"))
+        if not obj and action.startswith("changed "):
+            obj = action[len("changed "):].strip()
+        ip = _ip(f.get("client_ip"))
+        err = _mask(f.get("error"))
+        url = _mask(f.get("url"))
+        level = str(f.get("level") or "").strip().upper()
+        sess = str(f.get("session") or "").strip()
+        req = str(f.get("request_id") or "").strip()
+
+        if kind == "app_change" and not (user or ip):
+            return "lacking"
+        if kind == "app_authz_deny" and not (user or ip):
+            return "lacking"
+
+        keys = {
+            "principal": user.lower() if user else (ip or None),
+            "session": self.scoped(con, "session", sess) if sess else None,
+            "request": self.scoped(con, "request", req) if req else None,
+            "object": self.scoped(con, "object", obj) if obj else None,
+        }
+        body = {
+            "t": r["t"],
+            "idx": r["idx"],
+            "st": r["st"],
+            "host": _mask(r.get("host")),
+            "rec": _record(r),
+            "action": action,
+            "component": comp,
+            "user": user,
+            "target_account": target,
+            "role": role,
+            "object": obj,
+            "client_ip": ip,
+            "error": err,
+            "url": url,
+            "level": level,
+            "outcome": outcome,
+        }
+        self.keep(con, run, r, kind, body, keys)
+        return True
+
+    def _iter_dedup(self, entities_dir, *, kind=None, by_actor: bool = False):
+        """Disk-backed bounded deduplication stream: merges plain/Base64/URL views of the same record
+        while keeping repeated real occurrences and preserving all proof refs."""
+        with tempfile.TemporaryDirectory(prefix="sv-app-audit-") as tmpdir:
+            db = sqlite3.connect(str(Path(tmpdir) / "dedup.db"))
+            try:
+                db.executescript(
+                    "CREATE TABLE grp(k TEXT PRIMARY KEY, kind TEXT, idx TEXT, st TEXT, comp TEXT, "
+                    "actor TEXT, t REAL, rec TEXT, body TEXT);"
+                    "CREATE TABLE evt(k TEXT, eid BLOB, n INTEGER NOT NULL, PRIMARY KEY (k, eid));"
+                    "CREATE TABLE prf(k TEXT, eid TEXT, ref TEXT, PRIMARY KEY (k, eid, ref));"
+                    "CREATE INDEX grp_ord_actor ON grp(kind, idx, st, comp, actor, t, rec);"
+                    "CREATE INDEX grp_ord_comp ON grp(kind, idx, st, comp, t, rec);"
+                )
+                for o in self.observations(entities_dir, kind=kind):
+                    okind = o["kind"]
+                    b = o["body"]
+                    k = f"{okind}\x1f{b['idx']}\x1f{b['st']}\x1f{b['rec']}\x1f{b['t']}"
+                    actor = (b.get("user") or b.get("client_ip") or "").lower()
+                    comp = (b.get("component") or "").lower()
+                    db.execute(
+                        "INSERT OR IGNORE INTO grp(k, kind, idx, st, comp, actor, t, rec, body) "
+                        "VALUES (?,?,?,?,?,?,?,?,?)",
+                        (k, okind, b["idx"], b["st"], comp, actor, b["t"], b["rec"], json.dumps(b, sort_keys=True)),
+                    )
+                    db.execute(
+                        "INSERT INTO evt(k, eid, n) VALUES (?,?,1) ON CONFLICT(k, eid) DO UPDATE SET n = n + 1",
+                        (k, o["eid"]),
+                    )
+                    db.execute(
+                        "INSERT OR IGNORE INTO prf(k, eid, ref) VALUES (?,?,?)",
+                        (k, o["eid"].hex(), o["ref"].hex() if o["ref"] else ""),
+                    )
+                order_cols = "kind, idx, st, comp, actor, t, rec" if by_actor else "kind, idx, st, comp, t, rec"
+                cur = db.execute(f"SELECT k, kind, body FROM grp ORDER BY {order_cols}")
+                for k, okind, body_s in cur:
+                    max_n = db.execute("SELECT max(n) FROM evt WHERE k = ?", (k,)).fetchone()[0] or 1
+                    refs = tuple(db.execute(
+                        "SELECT eid, ref FROM prf WHERE k = ? ORDER BY eid, ref", (k,)
+                    ).fetchall())
+                    body = json.loads(body_s)
+                    for _ in range(max_n):
+                        yield {"kind": okind, "body": body, "refs": refs}
+            finally:
+                db.close()
+
+    @staticmethod
+    def _change_finding(o: dict) -> dict:
+        b = o["body"]
+        who = b["user"] or b["client_ip"] or "an unknown actor"
+        action = b["action"] or "change"
+        obj = b["object"]
+        out = b["outcome"]
+        if out == "success":
+            if action.startswith("changed "):
+                title = f"{who} {action}"
+            else:
+                title = f"{who} ran {action}" + (f" on {obj}" if obj else "")
+        elif out == "failure":
+            title = f"{who} failed {action}" + (f" on {obj}" if obj else "")
+        else:
+            title = f"{who} attempted {action}" + (f" on {obj}" if obj else "") + f" (outcome {out})"
+
+        if out == "success":
+            sev = "high" if _is_high_risk_change(action, obj) else "medium"
+        else:
+            sev = "low"
+
+        parts = [x for x in (
+            f"component {b['component']}" if b["component"] else "",
+            f"target {b['target_account']}" if b["target_account"] else "",
+            f"role {b['role']}" if b["role"] else "",
+            f"object {obj}" if obj else "",
+            f"from {b['client_ip']}" if b["client_ip"] else "",
+            f"url {b['url']}" if b["url"] else "",
+            f"error {b['error']}" if b["error"] else "",
+        ) if x]
+        accounts = [a for a in dict.fromkeys((b["user"], b["target_account"])) if a]
+        return {
+            "rule": "app_audit.change",
+            "severity": sev,
+            "outcome": out,
+            "title": title,
+            "t0": b["t"],
+            "t1": b["t"],
+            "count": 1,
+            "accounts": accounts,
+            "addresses": [b["client_ip"]] if b["client_ip"] else [],
+            "hosts": [b["host"]] if b["host"] else [],
+            "idx": b["idx"],
+            "st": b["st"],
+            "criterion": "an application configuration, policy, permission, record, or bulk-export audit event",
+            "detail": "; ".join(parts),
+            "proof": _proof("application change audit records", [o]),
+        }
+
+    @staticmethod
+    def _authz_episode_finding(ep: list[dict]) -> dict:
+        first, last = ep[0]["body"], ep[-1]["body"]
+        who = first["user"] or first["client_ip"] or "an unknown actor"
+        comp = first["component"] or first["st"] or "application"
+        n = len(ep)
+        actions = list(dict.fromkeys(x["body"]["action"] for x in ep if x["body"]["action"]))
+        if n == 1 and actions:
+            title = f"{who} denied authorization for {actions[0]} in {comp}"
+        elif n == 1:
+            title = f"{who} denied authorization in {comp}"
+        else:
+            title = f"{who} denied authorization in {comp} ({n}x)"
+
+        privileged = any(_is_high_risk_change(x["body"]["action"], x["body"]["object"]) for x in ep)
+        sev = "high" if (n >= 3 or privileged) else "medium"
+        ips = sorted({x["body"]["client_ip"] for x in ep if x["body"]["client_ip"]})
+        hosts = sorted({x["body"]["host"] for x in ep if x["body"]["host"]})
+        accounts = sorted({x["body"]["user"] for x in ep if x["body"]["user"]})
+        errors = list(dict.fromkeys(x["body"]["error"] for x in ep if x["body"]["error"]))
+        parts = [x for x in (
+            f"component {comp}",
+            f"actions {', '.join(actions)}" if actions else "",
+            f"from {', '.join(ips)}" if ips else "",
+            f"errors {', '.join(errors)}" if errors else "",
+        ) if x]
+        return {
+            "rule": "app_audit.authz_deny",
+            "severity": sev,
+            "outcome": "failure",
+            "title": title,
+            "t0": first["t"],
+            "t1": last["t"],
+            "count": n,
+            "accounts": accounts,
+            "addresses": ips,
+            "hosts": hosts,
+            "idx": first["idx"],
+            "st": first["st"],
+            "criterion": "explicit application authorization or permission denial records",
+            "detail": "; ".join(parts),
+            "proof": _proof("application authorization denial records", ep),
+        }
+
+    @staticmethod
+    def _error_burst_finding(ep: list[dict]) -> dict:
+        first, last = ep[0]["body"], ep[-1]["body"]
+        comp = first["component"] or first["st"] or "application"
+        n = len(ep)
+        has_fatal = any(x["body"]["level"] in _FATAL_LEVELS for x in ep)
+        sev = "high" if has_fatal else "medium"
+        title = f"Error burst in {comp} ({n} error events)"
+        errors = list(dict.fromkeys(x["body"]["error"] for x in ep if x["body"]["error"]))
+        accounts = sorted({x["body"]["user"] for x in ep if x["body"]["user"]})
+        ips = sorted({x["body"]["client_ip"] for x in ep if x["body"]["client_ip"]})
+        hosts = sorted({x["body"]["host"] for x in ep if x["body"]["host"]})
+        levels = sorted({x["body"]["level"] for x in ep if x["body"]["level"]})
+        parts = [x for x in (
+            f"component {comp}",
+            f"levels {', '.join(levels)}" if levels else "",
+            f"exceptions {', '.join(errors)}" if errors else "",
+            f"from {', '.join(ips)}" if ips else "",
+        ) if x]
+        return {
+            "rule": "app_audit.error_burst",
+            "severity": sev,
+            "outcome": "failure",
+            "title": title,
+            "t0": first["t"],
+            "t1": last["t"],
+            "count": n,
+            "accounts": accounts,
+            "addresses": ips,
+            "hosts": hosts,
+            "idx": first["idx"],
+            "st": first["st"],
+            "criterion": f"at least {ERROR_BURST_MIN} application error events within {int(ERROR_BURST_GAP)} s",
+            "detail": "; ".join(parts),
+            "proof": _proof("application error burst records", ep),
+        }
+
+    def findings(self, entities_dir):
+        out = []
+        # 1) Application changes
+        for o in self._iter_dedup(entities_dir, kind="app_change"):
+            out.append(self._change_finding(o))
+
+        # 2) Authorization denials grouped per (idx, st, component, actor_or_ip) within AUTHZ_EPISODE_GAP
+        cur_key = None
+        cur_ep: list[dict] = []
+        for o in self._iter_dedup(entities_dir, kind="app_authz_deny", by_actor=True):
+            b = o["body"]
+            key = (b["idx"], b["st"], b["component"].lower(), (b["user"] or b["client_ip"]).lower())
+            if cur_ep and (key != cur_key or (b["t"] - cur_ep[-1]["body"]["t"]) > AUTHZ_EPISODE_GAP):
+                out.append(self._authz_episode_finding(cur_ep))
+                cur_ep = []
+            cur_key = key
+            cur_ep.append(o)
+        if cur_ep:
+            out.append(self._authz_episode_finding(cur_ep))
+
+        # 3) Error bursts grouped per (idx, st, component) within ERROR_BURST_GAP (emitting >= ERROR_BURST_MIN)
+        cur_key = None
+        cur_ep = []
+        for o in self._iter_dedup(entities_dir, kind="app_error_burst"):
+            b = o["body"]
+            key = (b["idx"], b["st"], b["component"].lower())
+            if cur_ep and (key != cur_key or (b["t"] - cur_ep[-1]["body"]["t"]) > ERROR_BURST_GAP):
+                if len(cur_ep) >= ERROR_BURST_MIN:
+                    out.append(self._error_burst_finding(cur_ep))
+                cur_ep = []
+            cur_key = key
+            cur_ep.append(o)
+        if len(cur_ep) >= ERROR_BURST_MIN:
+            out.append(self._error_burst_finding(cur_ep))
+
+        out.sort(key=lambda f: (f["t0"] is None, f["t0"] or 0.0, f["rule"], f["title"]))
+        return out
+
+    def facts(self, entities_dir):
+        """Emit confirmed graph facts only on positive (outcome == 'success') application changes."""
+        ents: dict[str, dict] = {}
+        rels: dict[tuple[str, str, str], dict] = {}
+
+        def _ent(kind: str, val: str):
+            eid = f"{kind}:{val}"
+            if eid not in ents:
+                ents[eid] = {"kind": kind, "id": eid, "attributes": {"name": val}}
+            return eid
+
+        def _rel(src: str, tgt: str, kind: str, t: float | None, evidence: str):
+            k = (src, tgt, kind)
+            r = rels.get(k)
+            if r is None:
+                rels[k] = {"source": src, "target": tgt, "kind": kind, "first": t, "last": t,
+                           "count": 1, "evidence": evidence}
+            else:
+                r["count"] += 1
+                if t is not None:
+                    r["first"] = t if r["first"] is None or t < r["first"] else r["first"]
+                    r["last"] = t if r["last"] is None or t > r["last"] else r["last"]
+
+        for o in self._iter_dedup(entities_dir, kind="app_change"):
+            b = o["body"]
+            if b["outcome"] != "success" or not b["user"]:
+                continue
+            actor_id = _ent("account", b["user"])
+            if b["object"]:
+                res_id = _ent("resource", b["object"])
+                _rel(actor_id, res_id, "modified", b["t"], b["action"] or "app_change")
+            if (b["target_account"] and b["target_account"].lower() != b["user"].lower()
+                    and _is_positive_grant(b["action"])):
+                tgt_id = _ent("account", b["target_account"])
+                _rel(actor_id, tgt_id, "granted-access-to", b["t"], b["action"])
+
+        return list(ents.values()), list(rels.values())
+
+
+ANALYZER = AppAudit()

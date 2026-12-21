@@ -26,6 +26,7 @@ _NON_COMMAND_RULES = frozenset({
     "linux.persistence", "linux.privilege", "unix.sudo",
     "cloud.console_signin", "cloud.delegation", "cloud.api_change", "cloud.saas_change",
     "tracing.chain", "tracing.failure", "tracing.ambiguous_id",
+    "app_audit.change", "app_audit.authz_deny", "app_audit.error_burst",
 })
 
 
