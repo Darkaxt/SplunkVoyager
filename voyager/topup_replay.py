@@ -7,6 +7,7 @@ pull's export the pull's own app is checked too (pull). Each attempt exports int
 the folder goes, so the owner's Stop can still cancel them (topup.Record.drop). Nothing of another attempt is
 adopted or swept. A unit that committed reaches the report through the store's top-up revision: the runner writes
 the report itself when the revision moved, and a later refresh does when it died first (ADD-1)."""
+import gc
 import json
 import os
 import sys
@@ -495,6 +496,7 @@ def _locked(args, d, ed, jd, rec, halt, locks):
         outcome, reason, rc = ("stopped" if topup.stopped(jd) else "archived"), str(e), 0
     except Exception as e:                              # StoreFailed and any other: failed, never a success
         outcome, reason, rc = "failed", f"{type(e).__name__}: {e}", 1
+        gc.collect()
     if stop_reason := halt():
         outcome, reason, rc = ("stopped" if stop_reason == "stopped by the owner" else "archived"), stop_reason, 0
     rec.save(outcome=outcome, reason=reason)
@@ -534,8 +536,9 @@ def _local_report(d, jd, rec):
         rec.save(deferred=True, report_result='deferred')
         print('Report deferred to the next top-up.')
     except (Exception, SystemExit) as exc:
-        rec.save(report_result='failed', report_error=type(exc).__name__)
-        print(f'Local report failed ({type(exc).__name__}); the next refresh checks its revision.', file=sys.stderr)
+        err = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+        rec.save(report_result='failed', report_error=err)
+        print(f'Local report failed ({err}); the next refresh checks its revision.', file=sys.stderr)
         return False
     else:
         rec.save(report_result='published')

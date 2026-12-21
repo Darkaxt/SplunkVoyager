@@ -49,7 +49,7 @@ from voyager import voyager_settings as _vs  # noqa: E402  (shared with the Voya
 SETTINGS = _vs.load()
 DEFAULT_BASE = SETTINGS["splunk_base"]
 DEFAULT_LOCALE = SETTINGS["splunk_locale"]
-PAGE_SIZE = 50000  # Splunk's default [restapi] maxresultrows; larger pages get truncated server-side
+PAGE_SIZE = 2000   # bounded per-page JSON size for low/mid-end laptops (Splunk server max is 50000)
 
 
 def log(msg=""):
@@ -432,7 +432,8 @@ def count_records(path, fmt):
 def write_page(resp, fh, fmt, first):
     """Write one page (already fully received) to the open text file as JSONL; return record count."""
     rows = resp.json().get("results", [])
-    fh.write("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows))
+    for r in rows:
+        fh.write(json.dumps(r, ensure_ascii=False) + "\n")
     return len(rows)
 
 
@@ -492,11 +493,14 @@ def download_job(sp, sid, app, content, out, fmt, page_size, start_offset=0, qui
             r = sp.results_page(sid, app, offset, n, api_fmt, endpoint)
             if sink:
                 rows = [] if r is None else page_rows(r)
+                r = None
                 if rows:
                     sink(rows)
                 got = len(rows)
+                rows = None
             else:
                 got = 0 if r is None else write_page(r, fh, fmt, first=(offset == 0))
+                r = None
                 fh.flush()
             if got == 0:
                 break

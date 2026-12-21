@@ -377,7 +377,7 @@ class Analyzer:
         db = Path(entities_dir) / "mapper.db"
         if not db.is_file():
             return
-        con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
+        con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=300)
         try:
             try:
                 cur = con.execute("SELECT t, st, host, raw, min(run), max(n), min(r) FROM ("
@@ -402,7 +402,7 @@ class Analyzer:
         db = Path(entities_dir) / "mapper.db"
         if not db.is_file():
             return
-        con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
+        con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=300)
         try:
             try:
                 cur = con.execute(_OBSERVATIONS, (analyzer or self.name, kind, kind))
@@ -423,7 +423,7 @@ class Analyzer:
         db = Path(entities_dir) / "mapper.db"
         if not db.is_file():
             return None
-        con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
+        con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=300)
         try:
             return con.execute("SELECT t, st, host, raw FROM an_evidence WHERE eid = ?", (eid,)).fetchone()
         except sqlite3.OperationalError as e:
@@ -453,7 +453,7 @@ class Analyzer:
         rows, windows, measured, stale, pulled, gaps = [], set(), set(), set(), set(), {}
         cur_ver = int(getattr(self, "selection_version", 1))
         if db.is_file():
-            con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
+            con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=300)
             try:
                 # each table on its own: a store from before window_parsers (or an_win) has run_parsers only
                 for q, out in (("SELECT run, n FROM window_parsers", windows), ("SELECT run FROM run_parsers", pulled)):
