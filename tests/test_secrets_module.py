@@ -500,6 +500,43 @@ class AuditRound3Test(_Case):
                     self.assertEqual(sum(sizes), 2 * n)       # each read once, the tie's sign-ins once
                     self.assertEqual(sum(g["count"] for g in got[0]["proof"]), 2 * n)
 
+    def test_streaming_spool_bounds_peak_memory(self):
+        """Spooling observations to temp SQLite and streaming by group keeps peak Python memory bounded."""
+        import sqlite3
+        import tracemalloc
+        from voyager.analyzers import secrets
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            con = sqlite3.connect(str(p / "mapper.db"))
+            try:
+                secrets.ANALYZER.open(con)
+                rows = []
+                for i in range(3000):
+                    eid = (i + 1).to_bytes(12, "big")
+                    ref = (i + 100001).to_bytes(12, "big")
+                    rows.append((
+                        "secrets", "store_op", "r1", T0 + i, eid, ref, "plain", f"u{i % 10}", f"s{i % 10}",
+                        f"rq{i}", f"obj{i}", 0,
+                        json.dumps({"step": "login", "phase": "response", "op": "update", "outcome": "success",
+                                    "denied": False, "method": "ldap", "mount": "auth/", "client": "192.0.2.11",
+                                    "actor": f"u{i % 10}", "t": T0 + i, "lease": None, "idx": "app",
+                                    "st": "corp:vault", "rec": f"lg{i}"}, sort_keys=True),
+                    ))
+                con.executemany(
+                    "INSERT INTO an_obs (analyzer, kind, run, t, eid, ref, view, principal, session, request, object, cites, body) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", rows,
+                )
+                con.commit()
+            finally:
+                con.close()
+            tracemalloc.start()
+            out = secrets.ANALYZER.findings(p)
+            _, peak = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
+            self.assertEqual(out, [])
+            self.assertLess(peak, 4 * 1024 * 1024, f"peak {peak} bytes")
+
 
 if __name__ == "__main__":
     unittest.main()
