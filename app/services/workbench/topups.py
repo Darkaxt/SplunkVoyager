@@ -55,7 +55,8 @@ def _latch(attempts, name, rev, reporting=None):
         out = rec.get("outcome")
         if topup.stopped(home) or out == "stopped":
             why, owner = "stopped by the owner", home.name
-        elif out in ("refused", "failed"):
+        elif out == "refused" or (out == "failed" and not (
+                rec.get("admitted") and rec.get("rev0") is not None and rev is not None and rec.get("rev0") != rev)):
             why, owner = rec.get("reason") or out, home.name
         elif any((p.get('recovery') or {}).get(name) for p in (rec.get('pulls') or {}).values()):
             # An interrupted retry must not replay the same skip, even if other pulls made progress.
@@ -63,9 +64,9 @@ def _latch(attempts, name, rev, reporting=None):
             if any(run in pending and (p.get('recovery') or {}).get(name) == pending[run]
                    for run, p in rec['pulls'].items()):
                 why, owner = 'the recovery was interrupted', home.name
-            elif out in ('ok', 'partial'):
+            elif out in ('ok', 'partial', 'failed'):
                 deaths = 0
-        elif out in ('ok', 'partial'):
+        elif out in ('ok', 'partial', 'failed'):
             deaths = 0
         elif out is None and not (home / "cancel").exists() and rec.get("rev0", rev) == rev:
             deaths += 1

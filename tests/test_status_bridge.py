@@ -599,3 +599,29 @@ def test_standalone_report_job_shows_stage_and_time_not_zero_of_one(tmp_path, mo
     assert "; report step workbook; sheet logons" in detail
     assert "; rows 50000; stage time 1970-01-01T00:03:40Z" in step
     assert "0/1" not in step
+
+
+def test_topup_failed_reason_and_report_error_name_exception_class(offline, monkeypatch):
+    from voyager import topup
+    bridge, gh, _, _, root = offline
+    monkeypatch.setattr(topup, "revision", lambda _: 133)
+    monkeypatch.setattr(topup, "published_rev", lambda _: 51)
+    case = root / "example"
+    rec = topup.Record(case / "entities/topup/attempt/topup.json")
+    rec.save(names=["actions"], queued=10, outcome="failed",
+             reason="OperationalError: database is locked on C:/corp/example.com",
+             report_result="failed", report_error="OperationalError",
+             modules={"run-1": ["actions"], "run-2": ["actions"]},
+             plan={"run-1": 1, "run-2": 1},
+             pulls={"run-1": {"missing_node": False, "legacy": False, "exported": True, "units": {"actions": "committed"}}})
+    (case / "investigation.json").write_text("{}")
+    gh = Issues()
+    bridge.tick(gh=gh, now=1797501600)
+    assert ("Top-up actions: failed; planned 2; fetched 1; gapped 0; reason OperationalError; topup_rev 133"
+            "; missing-node unknown; legacy unknown; attempt local report failed (OperationalError); report_rev 51") in gh.body
+    assert "corp" not in gh.body and "example.com" not in gh.body
+    rec.save(reason="StoreFailed: the store could not record a gap (disk full)", report_error="TypeError")
+    bridge.tick(gh=gh, now=1797505200)
+    assert "reason StoreFailed;" in gh.body
+    assert "attempt local report failed (TypeError)" in gh.body
+    assert "disk full" not in gh.body

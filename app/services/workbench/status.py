@@ -18,8 +18,15 @@ TITLE = "Splunktego status"
 BUSY = {"queued", "waiting", "running"}
 OUTCOME = {"done": "ok", "failed": "failed", "stopped": "stopped", "interrupted": "failed"}
 KINDS = {"entities", "network", "reanalysis", "compact", "discard", "rebuild", "structure"}
-ERROR_CLASSES = {"OSError", "PermissionError", "FileNotFoundError", "TimeoutError", "ConnectionError",
-                 "MemoryError", "CalledProcessError", "ValueError", "KeyError", "RuntimeError"}
+ERROR_CLASSES = {
+    "OSError", "PermissionError", "FileNotFoundError", "TimeoutError", "ConnectionError",
+    "MemoryError", "CalledProcessError", "ValueError", "KeyError", "RuntimeError",
+    "TypeError", "AttributeError", "IndexError", "ZeroDivisionError", "UnboundLocalError",
+    "NameError", "ImportError", "AssertionError", "LookupError",
+    "JSONDecodeError", "UnicodeDecodeError", "UnicodeEncodeError",
+    "OperationalError", "DatabaseError", "IntegrityError", "ProgrammingError",
+    "InterfaceError", "DataError", "StoreFailed", "SystemExit",
+}
 
 
 def _timestamp(value):
@@ -99,6 +106,9 @@ def _reason(text):
         return 'import'
     if reason in WORDS:
         return WORDS[reason]
+    m = re.match(r'^([A-Za-z_][A-Za-z0-9_]*)(?:: |$)', reason)
+    if m and m[1] in ERROR_CLASSES:
+        return m[1]
     for match, word in (("fewer records", "short"), ("not found again", "missing"), ("unread inputs", "unread"),
                         ("not known", "count"), ("windows", "windows"), ("manifest", "manifest"),
                         ("search changed", "changed"), ("did not reach", "unreached"), ("unfinished", "unfinished"),

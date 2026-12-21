@@ -614,6 +614,22 @@ def test_d2_a_spawn_error_is_a_failure_that_latches(root, monkeypatch):
     assert reports.queue_topup(d) is None
 
 
+def test_d2_failed_attempt_with_store_progress_resumes_automatically_then_latches_without_progress(root):
+    d, (_, store) = case(root), root
+    store["rev"] = 51
+    jid = reports.queue_topup(d)
+    _ended(d, jid, "failed", reason="OperationalError: database is locked", rev0=51, admitted=True)
+    store["rev"] = 133                                       # durable progress (e.g. 40/50 pulls committed)
+    assert states(d) == [("eligible", None)]
+    nxt = reports.queue_topup(d)
+    assert nxt is not None and nxt != jid
+    _ended(d, nxt, "failed", reason="OperationalError: database is locked", rev0=133, admitted=True)
+    # Same failure again with NO store progress: now it latches so it does not loop forever.
+    (st,) = reports.topup_state(d)
+    assert st["state"] == "paused" and "OperationalError" in st["reason"]
+    assert reports.queue_topup(d) is None
+
+
 def test_d2_three_deaths_without_store_progress_latch_one_does_not(root):
     d, (_, store) = case(root), root
     jids = []
