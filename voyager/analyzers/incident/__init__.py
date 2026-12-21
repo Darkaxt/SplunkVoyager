@@ -73,7 +73,7 @@ __all__ = ["actions", "_AFTER_MASK", "_AKID", "_amount", "ANALYZER", "_asset", "
 
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 115                      # Module 7: Application Audit & Errors analyzer (app_audit)
+REPORT_VERSION = 116                      # Module 8: Directory & LDAP Activity analyzer (directory family)
 # What each bump applies to (voyager/report_scope.py): only investigations holding records it reads are written
 # again. EVERY bump adds its own entry here: "families" (the families whose records its change reads, an analyzer
 # built on them included), "network": True when it changes the network-run analysis, "unread": True when a family
@@ -131,6 +131,8 @@ REPORT_SCOPE = {
     114: {"commands": True, "launch_proof": True},
     # Module 7: Application Audit & Errors analyzer reads app records
     115: {"families": {"app"}},
+    # Module 8: Directory & LDAP Activity analyzer reads directory family records
+    116: {"families": {"directory"}},
 }
 
 

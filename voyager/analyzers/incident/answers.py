@@ -27,6 +27,7 @@ _NON_COMMAND_RULES = frozenset({
     "cloud.console_signin", "cloud.delegation", "cloud.api_change", "cloud.saas_change",
     "tracing.chain", "tracing.failure", "tracing.ambiguous_id",
     "app_audit.change", "app_audit.authz_deny", "app_audit.error_burst",
+    "directory.bind_anomaly", "directory.recon", "directory.object_change",
 })
 
 

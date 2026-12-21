@@ -45,8 +45,6 @@ class Directory(Family):
         '[\\"\']userPrincipalName[\\"\']\\s*:',
     )
     version = 2
-    analyzer_status = "not_yet"
-    analyzer_note = "planned directory activity module (binds, searches, object changes)"
     fields = ("time", "conn", "op", "operation", "dn", "base", "scope", "filter", "attrs", "result", "entries",
               "elapsed", "client_ip", "server_ip", "account", "sid", "object_class", "server")
     identity_fields = ("client_ip", "server_ip", "dn", "account", "server")

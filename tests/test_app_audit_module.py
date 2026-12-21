@@ -85,8 +85,8 @@ class AppAuditModuleTests(_AppAuditCase):
         self.assertEqual(ledger.validate_ledger(), [])
         self.assertIn("app_audit", ledger.analyzers_for("app"))
         self.assertGreaterEqual(incident.REPORT_VERSION, 115)
-        self.assertIn(incident.REPORT_VERSION, incident.REPORT_SCOPE)
-        scope = incident.REPORT_SCOPE[incident.REPORT_VERSION]
+        self.assertIn(115, incident.REPORT_SCOPE)
+        scope = incident.REPORT_SCOPE[115]
         self.assertTrue(report_scope.valid(scope), scope)
         self.assertEqual(scope.get("families"), {"app"})
 

@@ -104,6 +104,9 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
               "tracing.chain": "follow", "tracing.failure": "follow", "tracing.ambiguous_id": "follow",
               # module 7, app_audit: application config/record changes, authorization denials, and error bursts
               "app_audit.change": "account", "app_audit.authz_deny": "probing", "app_audit.error_burst": "follow",
+              # module 8, directory: LDAP bind anomalies, directory reconnaissance and object changes
+              "directory.bind_anomaly": "guessing", "directory.recon": "probing",
+              "directory.object_change": "account",
               # K3: a network analysis run's payloads by category and stage, and its credentials in URLs
               "net.probing": "probing", "net.access": "access", "net.execution": "execution",
               "net.creds": "credentials"}
