@@ -58,6 +58,20 @@ def _nil(v: str):
 
 
 _STREAM = re.compile(r'"stream"\s*:\s*"std(?:out|err)"')
+_CONTAINER_CUES = ('"container_name"', '"container_image"', '"kubernetes"', '"pod_name"', '"container"')
+_OUTER_STRUCT_KEYS = frozenset({
+    "level", "level_name", "levelname", "lvl", "log_level", "loglevel", "severity", "severitytext",
+    "severity_text", "severitynumber", "severity_number", "error_severity", "@l", "action",
+    "eventname", "operation", "class_uid",
+})
+_INNER_LOG_HEAD = re.compile(
+    r"^(?:\{|<\d{1,3}>|\d{4}[-/.]\d{2}[-/.]\d{2}[T _-]\d{2}:\d{2}:\d{2}|"
+    r"\d{2}[-/.]\d{2}[-/.]\d{4}[T _-]\d{2}:\d{2}:\d{2}|"
+    r"[A-Z][a-z]{2} +\d{1,2} \d{2}:\d{2}:\d{2}|"
+    r"\[[ \t]*(?:TRACE|DEBUG|INFO|INFORMATION|NOTICE|WARN|WARNING|ERROR|SEVERE|FATAL|CRITICAL|VERBOSE|VRB|DBG|INF|WRN|ERR|FTL)[ \t]*\]|"
+    r"(?:TRACE|DEBUG|INFO|NOTICE|WARN|WARNING|ERROR|FATAL|CRITICAL):[\w.$+/-]{1,80}:|"
+    r"(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9a-fA-F:]{3,39}) \S+ \S+ \[\d{2}/[A-Z][a-z]{2}/\d{4}:)"
+)
 
 
 def _text(v):
@@ -65,29 +79,56 @@ def _text(v):
 
 
 def _container(s: str):
-    """A container runtime's JSON record (`log`, `stream` or orchestrator container metadata such as `kubernetes` /
-    `container_name` / `container_image`): its `log` string is the event."""
-    if '"log"' not in s:
+    """A container runtime's JSON record (`log` or collector-wrapped `message` with explicit container metadata such
+    as `stream`, `kubernetes`, `container`, `container_name`, `container_image`, `pod_name`). Unwraps `message`
+    only when the outer object is not itself a structured log/audit record and `message` starts like a raw log."""
+    has_log = '"log"' in s
+    has_msg = '"message"' in s
+    if not (has_log or has_msg):
         return None
-    if not (_STREAM.search(s) or '"container_name"' in s or '"container_image"' in s or '"kubernetes"' in s):
+    if not (_STREAM.search(s) or any(cue in s for cue in _CONTAINER_CUES)):
         return None
     try:
         ev = json.loads(s)
     except ValueError:
         return None
-    log = ev.get("log") if isinstance(ev, dict) else None
-    if not isinstance(log, str) or not log.strip():
+    if not isinstance(ev, dict):
         return None
     meta = ev.get("kubernetes") if isinstance(ev.get("kubernetes"), dict) else {}
+    if not meta and isinstance(ev.get("container"), dict):
+        meta = ev["container"]
     if not meta:
         for v in ev.values():
-            if isinstance(v, dict) and any(k in v for k in ("container_name", "container_image", "host")):
+            if isinstance(v, dict) and any(k in v for k in ("container_name", "container_image", "pod_name", "host")):
                 meta = v
                 break
-    return log.rstrip("\r\n"), {"time": _text(ev.get("time")),
-                                 "host": _text(meta.get("host")) or _text(ev.get("host")),
-                                 "program": _text(meta.get("container_name")) or _text(ev.get("container_name")),
-                                 "pid": None}
+    has_container_meta = bool(meta or ev.get("container_name") or ev.get("container_image") or ev.get("pod_name")
+                              or (isinstance(ev.get("stream"), str) and ev["stream"] in ("stdout", "stderr")))
+    if not has_container_meta:
+        return None
+    payload = None
+    if isinstance(ev.get("log"), str) and ev["log"].strip():
+        payload = ev["log"]
+    elif isinstance(ev.get("message"), str) and ev["message"].strip():
+        lower_keys = {k.lower() for k in ev}
+        if lower_keys & _OUTER_STRUCT_KEYS:
+            return None
+        if isinstance(ev.get("log"), dict) and any(k in ev["log"] for k in ("level", "severity", "logger")):
+            return None
+        if isinstance(ev.get("event"), dict) and any(k in ev["event"] for k in ("action", "outcome", "category")):
+            return None
+        cand = ev["message"].lstrip()
+        if not _INNER_LOG_HEAD.match(cand):
+            return None
+        payload = ev["message"]
+    if payload is None:
+        return None
+    prog = (_text(meta.get("container_name")) or _text(meta.get("name"))
+            or _text(ev.get("container_name")))
+    return payload.rstrip("\r\n"), {"time": _text(ev.get("time")) or _text(ev.get("@timestamp")),
+                                     "host": _text(meta.get("host")) or _text(ev.get("host")),
+                                     "program": prog,
+                                     "pid": None}
 
 
 def _once(s: str):

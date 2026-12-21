@@ -26,6 +26,23 @@ _STRUCT_LEVELS = {"ALERT": "CRITICAL", "EMERGENCY": "FATAL", "EMERG": "FATAL", "
 # PostgreSQL jsonlog error_severity values outside standard log levels
 _PG_LEVELS = {"LOG": "INFO", "PANIC": "FATAL", "DEBUG1": "DEBUG", "DEBUG2": "DEBUG",
               "DEBUG3": "DEBUG", "DEBUG4": "DEBUG", "DEBUG5": "DEBUG"}
+# Pino / Bunyan numeric levels (10..60), gated by explicit message + logger metadata cues
+_PINO_LEVELS = {"10": "TRACE", "20": "DEBUG", "30": "INFO", "40": "WARNING", "50": "ERROR", "60": "FATAL"}
+_PINO_META_KEYS = frozenset({"pid", "hostname", "name", "v", "time"})
+# OpenTelemetry LogRecord severityNumber (1..24) and sub-level text (e.g. ERROR2), gated by OTel structural cues
+_OTEL_SEVERITY = {
+    **{str(i): "TRACE" for i in range(1, 5)},
+    **{str(i): "DEBUG" for i in range(5, 9)},
+    **{str(i): "INFO" for i in range(9, 13)},
+    **{str(i): "WARNING" for i in range(13, 17)},
+    **{str(i): "ERROR" for i in range(17, 21)},
+    **{str(i): "FATAL" for i in range(21, 25)},
+}
+_OTEL_META_KEYS = frozenset({
+    "traceid", "trace_id", "spanid", "span_id", "resource", "instrumentationscope",
+    "instrumentation_scope", "severitytext", "severity_text", "timeunixnano", "observedtimeunixnano",
+})
+_OTEL_SUBLEVEL = re.compile(r"^(TRACE|DEBUG|INFO|WARN|ERROR|FATAL)[1-4]$")
 _BRACKET_LEVEL = rf"\[[ \t]*(?P<level>{_LEVEL}|VRB|DBG|INF|WRN|ERR|FTL)[ \t]*\]"
 _DATE = r"(?:\d{4}[-/.]\d{2}[-/.]\d{2}|\d{2}[-/.]\d{2}[-/.]\d{4}|\d{2}-[A-Za-z]{3}-\d{4}|\d{4}-[A-Za-z]{3}-\d{2})"
 _CLOCK = r"\d{2}:\d{2}:\d{2}(?:[.,:]\d{1,9})?(?:Z|[A-Z]{2,5}(?:[+-]\d{2}(?::?\d{2})?)?| ?[+-]\d{2}(?::?\d{2})?)?(?:,\d{1,9})?"
@@ -269,11 +286,12 @@ class App(Family):
     signature = (
         '(?i)(?:\\[\\s*(?:TRACE|DEBUG|INFO|INFORMATION|NOTICE|WARN|WARNING|ERROR|SEVERE|FATAL|CRITICAL|VERBOSE)\\s*\\]|\\|\\s*(?:TRACE|DEBUG|INFO|INFORMATION|NOTICE|WARN|WARNING|ERROR|SEVERE|FATAL|CRITICAL|VERBOSE)\\s*\\||<(?:TRACE|DEBUG|INFO|INFORMATION|NOTICE|WARN|WARNING|ERROR|SEVERE|FATAL|CRITICAL|VERBOSE)>)',
         '(?i)(?:(?:^|\\n)\\s*|\\d{2}:\\d{2}:\\d{2}[^\\r\\n"\']{0,60}[\\s|\\[<,:])(?:TRACE|DEBUG|INFO|INFORMATION|NOTICE|WARN|WARNING|ERROR|SEVERE|FATAL|CRITICAL|VERBOSE)(?:[\\s|\\]>:,]|$)',
-        '(?i)\\b(?:level(?:_?name)?|severity|log\\.level)\\s*[=:]\\s*["\']?(?:TRACE|DEBUG|INFO|INFORMATION|NOTICE|WARN|WARNING|ERROR|SEVERE|FATAL|CRITICAL|VERBOSE)\\b',
+        '(?i)\\b(?:lvl|level(?:_?name)?|log_?level|severity(?:_?text)?|log\\.(?:level|severity))\\s*[=:]\\s*["\']?(?:TRACE|DEBUG|INFO|INFORMATION|NOTICE|WARN|WARNING|ERROR|SEVERE|FATAL|CRITICAL|VERBOSE)(?:[1-4])?\\b',
         '\\[(?:VRB|DBG|INF|WRN|ERR|FTL)\\]',
         '\\b(?:FINE|FINER|FINEST|CONFIG)\\b\\s+\\[',
         '\\b(?:Db|In|No|Wa|Er|Cr|Al|Em)\\(\\d+\\)',
-        '(?i)[\\"\'](?:level(?:_?name)?|@l|severity|error_severity|log\\.level)[\\"\']\\s*:',
+        '(?i)[\\"\'](?:lvl|level(?:_?name)?|log_?level|@l|severity(?:_?text|_?number)?|error_severity|log\\.(?:level|severity))[\\"\']\\s*:',
+        '\\"event\\"\\s*:\\s*\\{[^}]*\\"action\\"\\s*:\\s*\\"[A-Za-z][\\w.-]*\\"',
         '[\\"\']class_uid[\\"\']\\s*:\\s*\\d.*[\\"\']operation[\\"\']\\s*:|[\\"\']operation[\\"\']\\s*:.*[\\"\']class_uid[\\"\']\\s*:\\s*\\d',
         '[\\"\']eventName[\\"\']\\s*:.*[\\"\']eventSource[\\"\']\\s*:|[\\"\']eventSource[\\"\']\\s*:.*[\\"\']eventName[\\"\']\\s*:',
         '[\\"\']CreationTime[\\"\']\\s*:.*[\\"\']Operation[\\"\']\\s*:|[\\"\']Operation[\\"\']\\s*:.*[\\"\']CreationTime[\\"\']\\s*:',
@@ -287,7 +305,7 @@ class App(Family):
         '(?i)\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z][\\w.-]*\\".*\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:]',
         '(?i)\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:].*\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z]',
     )
-    version = 24                # ANSI-colored headers, time-only status-pipe headers, angle-bracket <<user>>/<thread>
+    version = 25                # Explicit ECS/OTel/logfmt aliases, Pino/OTel numeric levels, container message envelopes, ECS app audit JSON
     explicit_json_paths = True
     fields = ("time", "level", "thread", "component", "message", "user", "client_ip", "url", "session", "error",
               "action", "object", "outcome", "event", "external_session", "audit_phase", "request_id", "auth_method",
@@ -297,26 +315,31 @@ class App(Family):
     identity_fields = ("user", "client_ip")
     aliases = {
         "time": ("time", "timestamp", "@timestamp", "@t", "msg@time", "event@timestamp", "ts", "timestamp_iso",
-                 "datetime"),
-        "level": ("level", "level_name", "levelname", "severity", "error_severity", "log.level", "@l", "msg@level",
-                  "event@level"),
+                 "datetime", "timeUnixNano", "observedTimeUnixNano"),
+        "level": ("level", "level_name", "levelname", "lvl", "log_level", "logLevel", "severity", "severityText",
+                  "severity_text", "severityNumber", "severity_number", "error_severity", "log.level",
+                  "log.severity", "@l", "msg@level", "event@level"),
         "thread": ("thread", "thread_id", "threadid", "thread_name", "threadname", "msg@pid", "event@thread", "pid"),
         "component": ("logger", "logger_name", "loggername", "component", "sourcecontext", "log.logger",
-                      "event@logger", "caller_id", "meta.caller_id", "content.ruleName", "ruleName", "engine",
-                      "dbname", "application_name", "channel"),
-        "message": ("message", "msg", "@m", "renderedmessage", "formattedmessage", "msg.txt",
-                    "operation_name", "query_string", "content.output", "description"),
-        "user": ("user", "username", "user_name", "user.name", "user_id", "userid", "useridentifier",
-                 "mdc.useridentifier", "content.fields.user.name", "content.fields.ka.user.name",
+                      "event@logger", "service.name", "resource.service.name", "service", "app", "app_name",
+                      "application", "caller", "module", "subsystem", "caller_id", "meta.caller_id",
+                      "content.ruleName", "ruleName", "engine", "dbname", "application_name", "channel", "name"),
+        "message": ("message", "msg", "@m", "renderedmessage", "formattedmessage", "msg.txt", "log.message",
+                    "body", "text", "summary", "operation_name", "query_string", "content.output", "description",
+                    "event"),
+        "user": ("user", "username", "user_name", "user.name", "user.email", "actor.user.name", "actor.name",
+                 "principal", "user_id", "userid", "useridentifier", "mdc.useridentifier",
+                 "content.fields.user.name", "content.fields.ka.user.name",
                  "content.fields.user.loginname", "context.user", "meta.user"),
         "client_ip": ("ip", "client_ip", "clientip", "client.ip", "remote_addr", "remoteaddr", "remote_address",
+                      "client.address", "source.ip", "source_ip", "src_ip", "peer.ip",
                       "remote_ip", "remote_host", "RemoteIpAddress", "env.RemoteAddr", "meta.remote_ip"),
         "url": ("url", "url.original", "request_uri", "context.request_uri"),
         "session": ("session", "session_id", "sessionid", "session.id"),
         # the identity provider's own session reference (the same pipeline's authenticationContext.externalSessionId):
         # its own field, so a generic session key beside it never stands for it, whatever the key order
         "external_session": ("authenticationContext.externalSessionId",),
-        "error": ("exception", "exception.type", "error", "error.type", "@x"),
+        "error": ("exception", "exception.type", "error", "error.type", "error.message", "err", "err.message", "@x"),
         "object": ("content.fields.proc.cmdline", "content.fields.fd.name", "content.fields.ka.target.name"),
         # the record's own result word (elastic/integrations 3b8ed43, identity-provider system pipeline: outcome.result)
         "outcome": ("outcome.result",),
@@ -368,10 +391,13 @@ class App(Family):
             if 'action "' in first and (act := _action_audit(first)):
                 yield from act
 
-    def _norm_level(self, raw_val: str, key: str, src: dict, has_envelope: bool) -> str:
+    def _norm_level(self, raw_val: str, key: str, src: dict, has_envelope: bool, raw_keys: frozenset = frozenset()) -> str:
         val = raw_val.upper()
+        k_low = key.lower()
         if val in _LEVELS:
             return _SHORT.get(val, val)
+        if k_low in ("severitytext", "severity_text") and (m := _OTEL_SUBLEVEL.fullmatch(val)):
+            return "WARNING" if m[1] == "WARN" else m[1]
         if not key.startswith("text: ") and val in _STRUCT_LEVELS:
             return _STRUCT_LEVELS[val]
         if val in _PG_LEVELS and key == "error_severity":
@@ -381,6 +407,12 @@ class App(Family):
             if has_envelope or component in {"logger", "log.logger", "logger_name", "loggername", "component",
                                              "engine", "content.rulename"}:
                 return _SYSLOG_SEVERITY[val]
+        if (k_low == "level" and val in _PINO_LEVELS and "message" in src
+                and bool(raw_keys & _PINO_META_KEYS) and not ({"level_name", "levelname"} & raw_keys)):
+            return _PINO_LEVELS[val]
+        if (k_low in ("severitynumber", "severity_number") and val in _OTEL_SEVERITY
+                and "message" in src and bool(raw_keys & _OTEL_META_KEYS)):
+            return _OTEL_SEVERITY[val]
         return ""
 
     def parse(self, raw, fmt, pairs, *, decode=True):
@@ -433,7 +465,8 @@ class App(Family):
             return f, src, unmapped
         lsrc = src.get("level", "")
         has_envelope = bool(envelope_head and envelope_head.get("program"))
-        level = self._norm_level(f["level"], lsrc, src, has_envelope)
+        raw_keys = frozenset(k.lower().split(".", 1)[0] for k, _ in ppairs) if ppairs else frozenset()
+        level = self._norm_level(f["level"], lsrc, src, has_envelope, raw_keys)
         if not level or ("." in lsrc and not lsrc.startswith("text: ")):
             if ppairs:
                 best = None
@@ -443,7 +476,7 @@ class App(Family):
                     v = clean(ppairs[i][1])
                     if v.lower() in SKIP:
                         continue
-                    cand = self._norm_level(v, k, src, has_envelope)
+                    cand = self._norm_level(v, k, src, has_envelope, raw_keys)
                     if not cand:
                         continue
                     if "." not in k:
@@ -699,9 +732,83 @@ def _json_audit(raw):
         return tuple(("audit record", k, v) for k, v in cloud.items())
     if "\\\\" in raw and (got := _file_audit(raw)):         # a JSON-escaped backslash: maybe a Windows path
         return got
+    if '"event"' in raw and '"action"' in raw and (got := _ecs_app_audit(raw)):
+        return got
     if _ADDR_HINT.search(raw):
         return _sign_in(raw)
     return ()
+
+
+_ECS_AUDIT_CATEGORIES = frozenset({
+    "authentication", "configuration", "database", "file", "host", "iam",
+    "package", "process", "registry", "session", "web", "api",
+})
+_ECS_AUDIT_PATHS = (
+    ("time", ("@timestamp", "timestamp", "time", "event.created", "event.start")),
+    ("component", ("service.name", "service.type", "observer.name", "observer.product", "event.module")),
+    ("user", ("user.name", "actor.user.name", "actor.name", "user.email", "user.id", "client.user.name")),
+    ("target_account", ("user.target.name", "target.user.name", "target.name")),
+    ("role", ("role.name", "group.name")),
+    ("object", ("resource.name", "resource.id", "file.path", "url.path", "object.name", "object.id")),
+    ("url", ("url.original", "url.full", "url.path")),
+    ("request_id", ("http.request.id", "event.id", "transaction.id")),
+    ("session", ("session.id", "user.session.id")),
+    ("error", ("error.message", "error.type", "error.code")),
+    ("message", ("message", "event.reason")),
+)
+_ECS_AUDIT_IP_PATHS = ("source.ip", "client.ip", "client.address", "source_ip", "client_ip")
+
+
+def _nested_get(ev: dict, path: str):
+    cur = ev
+    for part in path.split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            return None
+        cur = cur[part]
+    return cur
+
+
+@lru_cache(maxsize=8)
+def _ecs_app_audit(raw: str):
+    """Declarative ECS / structured application audit JSON reader (requires explicit event.action, timestamp,
+    actor or source IP, and an explicit audit cue via event.outcome or security event.category; excludes ticket
+    snapshots, bare metrics, and event.original wrappers)."""
+    try:
+        ev = json.loads(raw)
+    except (ValueError, RecursionError):
+        return ()
+    if not isinstance(ev, dict):
+        return ()
+    ev_obj = ev.get("event")
+    if not isinstance(ev_obj, dict) or "original" in ev_obj:
+        return ()
+    action = _str_val(ev_obj.get("action"))
+    if not action or not _EVENT_WORD.fullmatch(action):
+        return ()
+    raw_cats = ev_obj.get("category")
+    cats = (
+        {c.strip().lower() for c in raw_cats if isinstance(c, str) and c.strip()}
+        if isinstance(raw_cats, list)
+        else ({raw_cats.strip().lower()} if isinstance(raw_cats, str) and raw_cats.strip() else set())
+    )
+    has_outcome = _norm_outcome(ev_obj.get("outcome")) is not None
+    if not (has_outcome or (cats & _ECS_AUDIT_CATEGORIES)):
+        return ()
+    got = {"action": action}
+    for canon, paths in _ECS_AUDIT_PATHS:
+        for path in paths:
+            v = _str_val(_nested_get(ev, path))
+            if v is not None:
+                got[canon] = v
+                break
+    for ip_path in _ECS_AUDIT_IP_PATHS:
+        if ip := _valid_ip(_nested_get(ev, ip_path)):
+            got["client_ip"] = ip
+            break
+    if not (got.get("time") and (got.get("user") or got.get("client_ip"))):
+        return ()
+    got["outcome"] = _resolve_outcome(got.get("error"), ev_obj.get("outcome"))
+    return tuple(("audit record", k, v) for k, v in got.items() if v)
 
 
 _WIN_PATH = re.compile(r"(?:[A-Za-z]:\\|\\\\[^\\\s]+\\)")

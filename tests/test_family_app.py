@@ -196,7 +196,7 @@ class AppTest(unittest.TestCase):
             dict(action="AssumeRole", user="svc-sync", client_ip=None),
         ])
         app = families.get("app")
-        self.assertEqual(app.version, 24)
+        self.assertEqual(app.version, 25)
         rows = events("app_cloud_api_activity.log")
         self.assertEqual(app.facts(self.parse(rows[0]["_raw"])), [])          # GetObject is a read, not a logon
         self.assertEqual(app.facts(self.parse(rows[1]["_raw"])), [])
@@ -466,3 +466,235 @@ class AppTest(unittest.TestCase):
                         self.assertFalse(families.get("app").recognised(self.parse(row["_raw"])))
                     result, _ = profile(path.name)
                     self.assertEqual(result["family"]["name"], expected)
+
+    def test_phase1a_gap_a_explicit_json_aliases_and_encoding_parity(self):
+        import base64
+        import json
+        import re
+        from urllib.parse import quote
+
+        app = families.get("app")
+        rec = json.dumps({
+            "@timestamp": "2026-12-21T10:00:00Z",
+            "logLevel": "warn",
+            "service": {"name": "corp.billing"},
+            "log": {"message": "Quota threshold reached"},
+            "actor": {"user": {"name": "alice@example.net"}},
+            "source": {"ip": "198.51.100.41"},
+            "error": {"message": "TimeoutError: backend stalled"},
+        })
+        for form, raw in (
+            ("plain", rec),
+            ("base64", "base64:" + base64.b64encode(rec.encode("utf-8")).decode("ascii")),
+            ("url", quote(rec, safe="")),
+        ):
+            with self.subTest(form=form):
+                fam, got, _, _, status = families.read_view({"_raw": raw})
+                self.assertEqual((fam.name if fam else None, status), ("app", "read"))
+                self.assertEqual(got["level"], "WARN")
+                self.assertEqual(got["component"], "corp.billing")
+                self.assertEqual(got["message"], "Quota threshold reached")
+                self.assertEqual(got["user"], "alice@example.net")
+                self.assertEqual(got["client_ip"], "198.51.100.41")
+                self.assertEqual(got["error"], "TimeoutError")
+        self.assertTrue(any(re.search(rx, rec) for rx in app.signature))
+
+        # Arbitrary nested level/user paths not explicitly listed stay unread (explicit_json_paths invariant)
+        nested = json.dumps({"wrapper": {"nested": {"logLevel": "ERROR", "message": "x"}}})
+        self.assertFalse(app.recognised(self.parse(nested)))
+
+    def test_phase1a_gap_b_numeric_structured_levels_with_guards(self):
+        import base64
+        import json
+        import re
+        from urllib.parse import quote
+
+        app = families.get("app")
+        pino = json.dumps({
+            "level": 50,
+            "time": 1766311200000,
+            "pid": 412,
+            "hostname": "app01.example.net",
+            "name": "corp-worker",
+            "msg": "Job failed with ConnectionError",
+        })
+        otel = json.dumps({
+            "timeUnixNano": "1766311200000000000",
+            "severityNumber": 17,
+            "severityText": "ERROR2",
+            "body": "Upstream RPC timeout",
+            "traceId": "0123456789abcdef0123456789abcdef",
+            "resource": {"service": {"name": "corp.gateway"}},
+        })
+        otel_num_only = json.dumps({
+            "timeUnixNano": "1766311200000000000",
+            "severityNumber": 13,
+            "body": "High latency on worker pool",
+            "traceId": "0123456789abcdef0123456789abcdef",
+            "service": {"name": "corp.gateway"},
+        })
+        for name, rec, want_level in (
+            ("pino", pino, "ERROR"),
+            ("otel-text", otel, "ERROR"),
+            ("otel-num", otel_num_only, "WARNING"),
+        ):
+            self.assertTrue(any(re.search(rx, rec) for rx in app.signature), name)
+            for form, raw in (
+                ("plain", rec),
+                ("base64", "base64:" + base64.b64encode(rec.encode("utf-8")).decode("ascii")),
+                ("url", quote(rec, safe="")),
+            ):
+                with self.subTest(kind=name, form=form):
+                    fam, got, _, _, status = families.read_view({"_raw": raw})
+                    self.assertEqual((fam.name if fam else None, status), ("app", "read"))
+                    self.assertEqual(got["level"], want_level)
+
+        # Negative controls: bare numeric level/severityNumber without structural cues must stay unread
+        for raw in (
+            json.dumps({"level": 30, "status": "ok"}),
+            json.dumps({"level": 30, "msg": "no meta"}),
+            json.dumps({"level": 99, "msg": "out of range", "pid": 1}),
+            json.dumps({"severityNumber": 9, "count": 5}),
+            json.dumps({"severityNumber": 9, "body": "no otel cue"}),
+        ):
+            with self.subTest(negative=raw):
+                self.assertFalse(app.recognised(self.parse(raw)))
+
+    def test_phase1a_gap_c_logfmt_kv_variants(self):
+        import base64
+        import re
+        from urllib.parse import quote
+
+        app = families.get("app")
+        line1 = 'time=2026-12-21T10:00:00Z lvl=info caller=pkg/svc.go:42 msg="request served" src_ip=192.0.2.15'
+        line2 = 'ts=2026-12-21T10:00:01Z level=INFO event="policy updated" user=alice@example.net'
+        line3 = 'ts=2026-12-21T10:00:02Z log_level=error service=corp.billing err="RuntimeError: bad token"'
+        for raw, want in (
+            (line1, {"level": "INFO", "component": "pkg/svc.go:42", "message": "request served", "client_ip": "192.0.2.15"}),
+            (line2, {"level": "INFO", "message": "policy updated", "user": "alice@example.net"}),
+            (line3, {"level": "ERROR", "component": "corp.billing", "error": "RuntimeError"}),
+        ):
+            self.assertTrue(any(re.search(rx, raw) for rx in app.signature), raw)
+            for form, wire in (
+                ("plain", raw),
+                ("base64", "base64:" + base64.b64encode(raw.encode("utf-8")).decode("ascii")),
+                ("url", quote(raw, safe="")),
+            ):
+                with self.subTest(raw=raw[:30], form=form):
+                    fam, got, _, _, status = families.read_view({"_raw": wire})
+                    self.assertEqual((fam.name if fam else None, status), ("app", "read"))
+                    for k, v in want.items():
+                        self.assertEqual(got.get(k), v)
+
+    def test_phase1a_gap_d_container_message_envelope_without_double_unwrap(self):
+        import json
+
+        # 1) Container metadata + inner HTTP access log in "message" -> unwrapped & read as http
+        http_wrapped = json.dumps({
+            "@timestamp": "2026-12-21T10:00:00Z",
+            "kubernetes": {"pod_name": "web-1", "container_name": "frontend", "host": "node01.example.net"},
+            "message": '192.0.2.10 - alice [21/Dec/2026:10:00:00 +0000] "GET /admin HTTP/1.1" 200 512',
+        })
+        fam, got, _, _, status = families.read_view({"_raw": http_wrapped})
+        self.assertEqual((fam.name if fam else None, status), ("http", "read"))
+        self.assertEqual(got["client_ip"], "192.0.2.10")
+        self.assertEqual(got["uri"], "/admin")
+
+        # 2) Container metadata + inner timestamped app header in "message" -> unwrapped & read as app
+        app_wrapped = json.dumps({
+            "time": "2026-12-21T10:00:01Z",
+            "container": {"name": "worker", "image": "corp/worker:1"},
+            "message": "2026-12-21 10:00:01,123 ERROR [worker-1] com.example.Job: Failed for user=bob",
+        })
+        fam2, got2, _, _, status2 = families.read_view({"_raw": app_wrapped})
+        self.assertEqual((fam2.name if fam2 else None, status2), ("app", "read"))
+        self.assertEqual(got2["level"], "ERROR")
+        self.assertEqual(got2["component"], "com.example.Job")
+        self.assertEqual(got2["user"], "bob")
+
+        # 3) Ordinary structured JSON app log carrying kubernetes metadata + level MUST NOT unwrap "message"
+        structured_app = json.dumps({
+            "@timestamp": "2026-12-21T10:00:02Z",
+            "level": "ERROR",
+            "service": {"name": "corp.orders"},
+            "kubernetes": {"pod_name": "orders-1"},
+            "message": "Order 42 failed for alice",
+        })
+        fam3, got3, _, _, status3 = families.read_view({"_raw": structured_app})
+        self.assertEqual((fam3.name if fam3 else None, status3), ("app", "read"))
+        self.assertEqual(got3["level"], "ERROR")
+        self.assertEqual(got3["component"], "corp.orders")
+        self.assertEqual(got3["message"], "Order 42 failed for alice")
+
+        # 4) Plain prose inside container metadata with no level and no inner header stays unread
+        prose = json.dumps({
+            "kubernetes": {"pod_name": "web-1"},
+            "message": "just a plain status line with no header",
+        })
+        fam4, _, _, _, status4 = families.read_view({"_raw": prose})
+        self.assertIsNone(fam4)
+        self.assertEqual(status4, "not_read")
+
+    def test_phase1a_gap_e_ecs_app_audit_json_and_negative_controls(self):
+        import base64
+        import json
+        import re
+        from urllib.parse import quote
+
+        app = families.get("app")
+        # 1) IP-less internal config change audit record (ECS shape)
+        cfg_change = json.dumps({
+            "@timestamp": "2026-12-21T10:00:00Z",
+            "event": {"kind": "event", "category": ["configuration"], "action": "config.update", "outcome": "success"},
+            "user": {"name": "alice@example.net"},
+            "service": {"name": "corp.billing"},
+            "resource": {"name": "rate-limits"},
+        })
+        # 2) Authz denial with source IP + error
+        authz_deny = json.dumps({
+            "@timestamp": "2026-12-21T10:01:00Z",
+            "event": {"kind": "event", "category": ["iam"], "action": "role.assign", "outcome": "failure",
+                      "reason": "forbidden"},
+            "user": {"name": "bob@example.net"},
+            "target": {"user": {"name": "carol@example.net"}},
+            "source": {"ip": "198.51.100.20"},
+            "service": {"name": "corp.admin"},
+            "error": {"message": "permission denied"},
+        })
+        for name, rec, want in (
+            ("cfg-change", cfg_change, {
+                "action": "config.update", "outcome": "success", "user": "alice@example.net",
+                "component": "corp.billing", "object": "rate-limits",
+            }),
+            ("authz-deny", authz_deny, {
+                "action": "role.assign", "outcome": "failure", "user": "bob@example.net",
+                "target_account": "carol@example.net", "client_ip": "198.51.100.20",
+                "component": "corp.admin", "error": "permission denied",
+            }),
+        ):
+            self.assertTrue(any(re.search(rx, rec) for rx in app.signature), name)
+            for form, raw in (
+                ("plain", rec),
+                ("base64", "base64:" + base64.b64encode(rec.encode("utf-8")).decode("ascii")),
+                ("url", quote(rec, safe="")),
+            ):
+                with self.subTest(kind=name, form=form):
+                    fam, got, _, _, status = families.read_view({"_raw": raw})
+                    self.assertEqual((fam.name if fam else None, status), ("app", "read"))
+                    self.assertIsNone(got.get("level"))
+                    for k, v in want.items():
+                        self.assertEqual(got.get(k), v)
+            # Non-logon audit changes and failures must NOT emit logged-on-as facts
+            self.assertEqual(app.facts(self.parse(rec)), [])
+
+        # Negative controls: ticket/CMDB snapshots and bare heartbeats/metrics MUST stay unread
+        for neg in (
+            json.dumps({"@timestamp": "2026-12-21T10:00:00Z", "ticket_id": "INC-100",
+                        "event": {"action": "assigned"}, "user": {"name": "alice@example.net"}}),
+            json.dumps({"@timestamp": "2026-12-21T10:00:00Z",
+                        "event": {"category": ["metric"], "action": "heartbeat"}, "user": {"name": "svc"}}),
+            json.dumps({"@timestamp": "2026-12-21T10:00:00Z",
+                        "event": {"category": ["configuration"], "action": "config.update", "outcome": "success"}}),
+        ):
+            with self.subTest(negative=neg):
+                self.assertFalse(app.recognised(self.parse(neg)))
