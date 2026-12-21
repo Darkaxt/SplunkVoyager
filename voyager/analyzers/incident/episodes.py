@@ -498,6 +498,112 @@ def _keyed(e, km, hits):
     return out
 
 
+def _link_timed(timed, spread):
+    """Link timed episodes in O(sum |linkable|) for link/also and cross-feed-only scan for corr."""
+    n = len(timed)
+    srcs = [e["source"] for e in timed]
+    feeds = [_feed(e) for e in timed]
+    pats = [(e["kind"], e["source"], e["obj"]["f"]["rule"]) for e in timed]
+    is_hi = [
+        e["kind"] == "change" and bool(e.get("inside")) and any(s["f"].get("sev") == "high" for s in e["inside"])
+        for e in timed
+    ]
+
+    def _pick(k, j, top2, hi_map, want_max):
+        key = srcs[j] if k[0] == "host" else pats[j]
+        cand = None
+        pair = top2.get(k)
+        if pair:
+            if pair[0][1] != key:
+                cand = pair[0][0]
+            elif len(pair) > 1:
+                cand = pair[1][0]
+        if k[0] != "host" and is_hi[j]:
+            hpos = hi_map.get((k, key))
+            if hpos is not None and (cand is None or (hpos > cand if want_max else hpos < cand)):
+                cand = hpos
+        return cand
+
+    def _push(k, j, top2, hi_map):
+        key = srcs[j] if k[0] == "host" else pats[j]
+        pair = top2.get(k)
+        if pair is None:
+            top2[k] = [(j, key)]
+        elif pair[0][1] == key:
+            pair[0] = (j, key)
+        else:
+            top2[k] = [(j, key), pair[0]]
+        if k[0] != "host" and is_hi[j]:
+            hi_map[(k, key)] = j
+
+    # 1. Backward link: latest earlier compatible episode via the least-spread shared entity
+    top2, hi_map = {}, {}
+    for j, e in enumerate(timed):
+        best, level = None, None
+        for k in sorted(e["linkable"], key=lambda k: (spread[k], k)):
+            if level is not None and spread[k] > level:
+                break
+            cand = _pick(k, j, top2, hi_map, want_max=True)
+            if cand is not None:
+                if best is None or cand > best:
+                    best = cand
+                level = spread[k]
+        if best is not None:
+            o = timed[best]
+            e["link"] = {"to": o, "via": _shared(e, o, spread)}
+            o["led"].append(e)
+        for k in e["linkable"]:
+            _push(k, j, top2, hi_map)
+
+    # 2. Forward link for episodes still alone: earliest later compatible episode (sweep backwards, apply in order)
+    top2, hi_map, also_pairs = {}, {}, []
+    for j in range(n - 1, -1, -1):
+        o = timed[j]
+        if not o["link"] and not o["led"]:
+            nxt = None
+            for k in o["linkable"]:
+                cand = _pick(k, j, top2, hi_map, want_max=False)
+                if cand is not None and (nxt is None or cand < nxt):
+                    nxt = cand
+            if nxt is not None:
+                also_pairs.append((j, nxt))
+        for k in o["linkable"]:
+            _push(k, j, top2, hi_map)
+    for j, nxt in reversed(also_pairs):
+        o, e = timed[j], timed[nxt]
+        e["also"].append({"to": o, "via": _shared(e, o, spread)})
+        o["led"].append(e)
+
+    # 3. R5: cross-feed entity sharing within CORR_GAP (bucketed by feed so same-feed entities are O(1) skipped)
+    by_feed = {}
+    for j, e in enumerate(timed):
+        fd = feeds[j]
+        for k in e["linkable"]:
+            by_feed.setdefault(k, {}).setdefault(fd, []).append(j)
+    for j, a in enumerate(timed):
+        fa, lim, near = feeds[j], a["t1"] + CORR_GAP, set()
+        for k in a["linkable"]:
+            fmap = by_feed[k]
+            if len(fmap) <= 1:
+                continue
+            for fb, hs in fmap.items():
+                if fb == fa:
+                    continue
+                for idx in range(bisect.bisect_right(hs, j), len(hs)):
+                    pos = hs[idx]
+                    if timed[pos]["t"] > lim:
+                        break
+                    near.add(pos)
+        for i in sorted(near):
+            b = timed[i]
+            if a["t"] > b["t1"] + CORR_GAP:
+                continue
+            shared = _shared(a, b, spread)
+            if shared:
+                a["corr"].append((b, shared[0]))
+                b["corr"].append((a, shared[0]))
+
+
 def build(res, model, keys=None):
     """{"all", "chain", "unlinked", "baseline", "start", "threads", "first", "groups", "unrelated", "keys"}. Each episode:
     {"n", "t", "t1",
@@ -643,71 +749,7 @@ def build(res, model, keys=None):
         for k in e["linkable"]:
             spread[k] = spread.get(k, 0) + 1
     timed = [e for e in eps if e["t"] is not None and id(e) not in recurring_ids]
-    # #18: who holds each entity (positions in `timed`, rising), so an episode is compared only with the episodes
-    # it shares an entity with
-    holders = {}
-    for j, e in enumerate(timed):
-        for k in e["linkable"]:
-            holders.setdefault(k, []).append(j)
-
-    def usable(k, a, b):                            # what _shared keeps: a host only across sources
-        return k[0] != "host" or a["source"] != b["source"]
-    for j, e in enumerate(timed):
-        # the earlier episode whose most specific shared entity is held by the fewest episodes, the latest of
-        # those first: within the least spread entities that reach any earlier episode, the latest such episode
-        best, level = None, None
-        for k in sorted(e["linkable"], key=lambda k: (spread[k], k)):
-            if level is not None and spread[k] > level:
-                break
-            hs = holders[k]
-            for i in range(bisect.bisect_left(hs, j) - 1, -1, -1):
-                o = timed[hs[i]]
-                if usable(k, e, o) and not _same_pattern(e, o):
-                    if best is None or hs[i] > best:
-                        best = hs[i]
-                    level = spread[k]
-                    break
-        if best is not None:
-            o = timed[best]
-            e["link"] = {"to": o, "via": _shared(e, o, spread)}
-            o["led"].append(e)
-    # an episode still alone that shares an entity with a later one is linked to the first such (the later one
-    # followed another episode through a more specific entity): sharing an entity is what links
-    for j, o in enumerate(timed):
-        if o["link"] or o["led"]:
-            continue
-        nxt = None
-        for k in o["linkable"]:
-            hs = holders[k]
-            for i in range(bisect.bisect_right(hs, j), len(hs)):
-                if nxt is not None and hs[i] >= nxt:
-                    break
-                e = timed[hs[i]]
-                if usable(k, e, o) and not _same_pattern(e, o):
-                    nxt = hs[i]
-                    break
-        if nxt is not None:
-            e = timed[nxt]
-            e["also"].append({"to": o, "via": _shared(e, o, spread)})
-            o["led"].append(e)
-    # R5: another source's episode holding one of its entities, in time (`timed` is in time order, so the later
-    # episodes of an entity are read only up to an hour past this one's end)
-    for j, a in enumerate(timed):
-        near = set()
-        for k in a["linkable"]:
-            hs = holders[k]
-            for i in range(bisect.bisect_right(hs, j), len(hs)):
-                if timed[hs[i]]["t"] > a["t1"] + CORR_GAP:
-                    break
-                near.add(hs[i])
-        for i in sorted(near):
-            b = timed[i]
-            if _feed(a) == _feed(b) or a["t"] > b["t1"] + CORR_GAP:
-                continue
-            shared = _shared(a, b, spread)
-            if shared:
-                a["corr"].append((b, shared[0]))
-                b["corr"].append((a, shared[0]))
+    _link_timed(timed, spread)
 
     # the chains: episodes joined by links
     root = {id(e): e for e in eps}

@@ -728,6 +728,31 @@ class ScenarioCalibrationTest(unittest.TestCase):
         self.assertEqual(verdict.lead_and_unrelated([bob, alice], None, ["alice"]), (alice, [bob]))
         self.assertEqual(verdict.lead_and_unrelated([bob], set(), ["alice"]), (None, [bob]))
 
+    def test_same_source_entity_linking_scales_linearly(self):
+        """Many same-source, same-rule findings sharing an entity must not degrade into O(N^2) scanning."""
+        import time
+        from voyager.analyzers.incident import episodes
+
+        t0 = P0 + H
+        steps = [
+            {
+                "f": {"id": f"f{i}", "rule": "linux.exec", "title": f"alice ran id #{i}",
+                      "t0": t0 + i, "t1": t0 + i, "source": "os · corp:audit", "st": "corp:audit",
+                      "sev": "low", "accounts": ["alice"], "hosts": ["srv1.corp"], "addresses": ["192.0.2.10"]},
+                "hits": set(), "ents": {("account", "alice"): "alice", ("host", "srv1.corp"): "srv1.corp"},
+                "hosts": ["srv1.corp"], "phase": "execution",
+            }
+            for i in range(1500)
+        ]
+        model = {"context": [], "steps": steps, "wide": [], "keys": ["target"]}
+        res = {"windows": {}, "kinds": {}, "hits": (), "period": [t0, t0 + 2000]}
+        start = time.perf_counter()
+        out = episodes.build(res, model)
+        elapsed = time.perf_counter() - start
+        self.assertEqual(len(out["all"]), 1500)
+        self.assertEqual(out["chain"], [])
+        self.assertLess(elapsed, 0.5, f"episodes.build took {elapsed:.3f}s")
+
 
 if __name__ == "__main__":
     unittest.main()
