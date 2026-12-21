@@ -111,19 +111,17 @@ class ProofAgg:
         src = f"{idx} · {st}" if idx and st else (st or default_src)
         bucket = self._by_src.get(src)
         if bucket is None:
-            bucket = {"count": 0, "t0": None, "t1": None, "recs": [], "_seen": set()}
+            bucket = {"count": 0, "t0": None, "t1": None, "_recs": {}}
             self._by_src[src] = bucket
         bucket["count"] += 1
         if t is not None:
             bucket["t0"] = t if bucket["t0"] is None or t < bucket["t0"] else bucket["t0"]
             bucket["t1"] = t if bucket["t1"] is None or t > bucket["t1"] else bucket["t1"]
-        seen = bucket["_seen"]
-        recs = bucket["recs"]
+        recs = bucket["_recs"]
         for pair in tuple(refs) + tuple(extra_refs or ()):
             key = (pair[0], pair[1])
-            if key not in seen:
-                seen.add(key)
-                recs.append({"eid": key[0], "ref": key[1]})
+            if key not in recs:
+                recs[key] = None
 
     def merge(self, other: ProofAgg) -> None:
         self.count += other.count
@@ -136,7 +134,7 @@ class ProofAgg:
             if bucket is None:
                 self._by_src[src] = {
                     "count": ob["count"], "t0": ob["t0"], "t1": ob["t1"],
-                    "recs": list(ob["recs"]), "_seen": set(ob["_seen"]),
+                    "_recs": dict(ob["_recs"]),
                 }
                 continue
             bucket["count"] += ob["count"]
@@ -144,17 +142,12 @@ class ProofAgg:
                 bucket["t0"] = ob["t0"] if bucket["t0"] is None or ob["t0"] < bucket["t0"] else bucket["t0"]
             if ob["t1"] is not None:
                 bucket["t1"] = ob["t1"] if bucket["t1"] is None or ob["t1"] > bucket["t1"] else bucket["t1"]
-            seen = bucket["_seen"]
-            recs = bucket["recs"]
-            for r in ob["recs"]:
-                key = (r["eid"], r["ref"])
-                if key not in seen:
-                    seen.add(key)
-                    recs.append(r)
+            bucket["_recs"].update(ob["_recs"])
 
     def to_proof(self, what: str) -> list[dict]:
         return [
-            {"what": what, "source": src, "count": b["count"], "t0": b["t0"], "t1": b["t1"], "records": b["recs"]}
+            {"what": what, "source": src, "count": b["count"], "t0": b["t0"], "t1": b["t1"],
+             "records": [{"eid": e, "ref": r} for e, r in b["_recs"]]}
             for src, b in sorted(self._by_src.items())
         ]
 

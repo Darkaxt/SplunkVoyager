@@ -24,6 +24,7 @@ from voyager.analyzers.base import record_key as _record
 from voyager.analyzers.typed_common import (
     DEDUP_TABLES_SQL,
     GraphSink as _GraphSink,
+    ProofAgg,
     TypedScanMixin,
     detail_parts as _detail_parts,
     float_or_none as _float_or_none,
@@ -133,10 +134,18 @@ class _ConnState:
         self.server_ip = ""
         self.tls = False
         self.conn_refs: list[tuple[str, str]] = []
+        self._conn_refs_seen: set[tuple[str, str]] = set()
         self.bound_dn = ""
         self.bind_refs: list[tuple[str, str]] = []
         self.bind_gen = 0
         self.last_t: float | None = None
+
+    def add_conn_refs(self, refs) -> None:
+        for r in refs:
+            t = tuple(r)
+            if t not in self._conn_refs_seen:
+                self._conn_refs_seen.add(t)
+                self.conn_refs.append(t)
 
     def invalidate_auth(self):
         self.bound_dn = ""
@@ -537,6 +546,91 @@ def _flush_all_pending(db: sqlite3.Connection, sink: _GraphSink, state: _ConnSta
         db.execute("DELETE FROM pending_op")
 
 
+class _BindBurstAgg:
+    """Running aggregate for an open failed-LDAP-bind burst (zero resident body dicts)."""
+
+    __slots__ = (
+        "idx", "st", "count", "last_t", "ips", "dns", "hosts",
+        "codes", "_codes_seen", "proof_agg",
+    )
+
+    def __init__(self, idx: str, st: str):
+        self.idx = idx
+        self.st = st
+        self.count = 0
+        self.last_t = 0.0
+        self.ips: set[str] = set()
+        self.dns: set[str] = set()
+        self.hosts: set[str] = set()
+        self.codes: list[str] = []
+        self._codes_seen: set[str] = set()
+        self.proof_agg = ProofAgg()
+
+    def add(self, item: dict) -> None:
+        b = item["body"]
+        self.count += 1
+        self.last_t = b["t"]
+        if item["client_ip"]:
+            self.ips.add(item["client_ip"])
+        if b["dn"]:
+            self.dns.add(b["dn"])
+        if b["host"]:
+            self.hosts.add(b["host"])
+        rc = item["result"]
+        if rc and rc not in self._codes_seen:
+            self._codes_seen.add(rc)
+            self.codes.append(rc)
+        self.proof_agg.add(b["idx"], b["st"], b["t"], item["refs"], item["extra_refs"], default_src="directory")
+
+    def to_finding(self) -> dict:
+        n = self.count
+        ips = sorted(self.ips)
+        dns = sorted(self.dns)
+        hosts = sorted(self.hosts)
+        who_typ = "object" if len(dns) == 1 else ("ip" if ips else "text")
+        who = dns[0] if len(dns) == 1 else (ips[0] if ips else "an unknown client")
+        tparts = [("text", "Failed LDAP binds for "), (who_typ, who), ("text", f" ({n}x)")]
+        criterion = f"at least {BIND_BURST_MIN} failed LDAP binds within a {int(BIND_BURST_GAP)} s rolling window"
+        title = "".join(t for _, t in tparts)
+        privileged = any(_PRIVILEGED_BIND_RE.search(d) for d in dns)
+        sev = "high" if (n >= 5 or privileged) else "medium"
+        dparts: list[tuple[str, str]] = []
+        if dns:
+            dparts.append(("text", "bind DNs "))
+            for i, d in enumerate(dns):
+                if i:
+                    dparts.append(("text", ", "))
+                dparts.append(("object", d))
+        if ips:
+            if dparts:
+                dparts.append(("text", "; "))
+            dparts.append(("text", "from "))
+            for i, ip_s in enumerate(ips):
+                if i:
+                    dparts.append(("text", ", "))
+                dparts.append(("ip", ip_s))
+        if self.codes:
+            if dparts:
+                dparts.append(("text", "; "))
+            dparts.append(("text", "result codes "))
+            for i, code_s in enumerate(self.codes):
+                if i:
+                    dparts.append(("text", ", "))
+                dparts.append(("text" if _is_decimal_code(code_s) else "result", code_s))
+        detail = "".join(t for _, t in dparts)
+        return {
+            "rule": "directory.bind_anomaly",
+            "severity": sev, "outcome": "failure",
+            "title": title, "title_parts": tparts,
+            "t0": self.proof_agg.t0, "t1": self.proof_agg.t1, "count": n,
+            "accounts": dns, "addresses": ips, "hosts": hosts,
+            "idx": self.idx, "st": self.st,
+            "criterion": criterion, "detail": detail, "detail_parts": dparts,
+            "values": {"object": dns} if dns else {},
+            "proof": self.proof_agg.to_proof("failed LDAP bind records"),
+        }
+
+
 def _bind_burst_finding(ep: list[dict], *, privileged_single: bool = False) -> dict:
     first, last = ep[0]["body"], ep[-1]["body"]
     n = len(ep)
@@ -767,7 +861,7 @@ class DirectoryAnalyzer(TypedScanMixin, Analyzer):
                 state.reset()
                 state.client_ip, state.server_ip = b["client_ip"], b["server_ip"]
                 state.tls = _is_tls(b["transport"])
-                state.conn_refs = list(refs)
+                state.add_conn_refs(refs)
                 state.last_t = b["t"]
             elif cstate == "closed":
                 _flush_all_pending(db, sink, state)
@@ -777,7 +871,7 @@ class DirectoryAnalyzer(TypedScanMixin, Analyzer):
                     state.client_ip = b["client_ip"]
                 if _is_tls(b["transport"]):
                     state.tls = True
-                state.conn_refs.extend(refs)
+                state.add_conn_refs(refs)
             return
 
         if sub == "unbind":
@@ -851,22 +945,22 @@ class DirectoryAnalyzer(TypedScanMixin, Analyzer):
         if not sink.want_findings:
             return
         cur_key = None
+        cur_priv = False
         win: deque[float] = deque()
         unpromoted: deque[dict] = deque()
-        active: list[dict] = []
-        priv_unpromoted: list[dict] = []
+        active: _BindBurstAgg | None = None
 
         def _flush_group():
-            nonlocal active, priv_unpromoted
-            if active:
-                sink.add_finding(_bind_burst_finding(active))
-                active = []
-            for item in priv_unpromoted:
-                if not item["promoted"]:
+            nonlocal active, cur_priv
+            if active is not None:
+                sink.add_finding(active.to_finding())
+                active = None
+            if cur_priv:
+                for item in unpromoted:
                     sink.add_finding(_bind_burst_finding([item], privileged_single=True))
             win.clear()
             unpromoted.clear()
-            priv_unpromoted = []
+            cur_priv = False
 
         for _, idx, st, host, grp_ip, grp_dn, t, rec, rc, body_s, refs_s, extra_s in db.execute(
             "SELECT id, idx, st, host, grp_ip, grp_dn, t, rec, result, body, refs, extra_refs "
@@ -876,27 +970,28 @@ class DirectoryAnalyzer(TypedScanMixin, Analyzer):
             if gkey != cur_key:
                 _flush_group()
                 cur_key = gkey
+                cur_priv = bool(grp_dn and _PRIVILEGED_BIND_RE.search(grp_dn))
             item = {
-                "body": json.loads(body_s), "client_ip": grp_ip, "result": rc, "promoted": False,
+                "body": json.loads(body_s), "client_ip": grp_ip, "result": rc,
                 "refs": [tuple(x) for x in json.loads(refs_s)],
                 "extra_refs": [tuple(x) for x in json.loads(extra_s)],
             }
-            if grp_dn and _PRIVILEGED_BIND_RE.search(grp_dn):
-                priv_unpromoted.append(item)
-            if active and (t - active[-1]["body"]["t"]) > BIND_BURST_GAP:
-                sink.add_finding(_bind_burst_finding(active))
-                active = []
+            if active is not None and (t - active.last_t) > BIND_BURST_GAP:
+                sink.add_finding(active.to_finding())
+                active = None
             while win and (t - win[0]) > BIND_BURST_GAP:
                 win.popleft()
             while unpromoted and (t - unpromoted[0]["body"]["t"]) > BIND_BURST_GAP:
-                unpromoted.popleft()
+                expired = unpromoted.popleft()
+                if cur_priv:
+                    sink.add_finding(_bind_burst_finding([expired], privileged_single=True))
             win.append(t)
             unpromoted.append(item)
             if len(win) >= BIND_BURST_MIN:
+                if active is None:
+                    active = _BindBurstAgg(idx, st)
                 while unpromoted:
-                    u = unpromoted.popleft()
-                    u["promoted"] = True
-                    active.append(u)
+                    active.add(unpromoted.popleft())
         _flush_group()
 
     def _scan(self, entities_dir, *, want_findings: bool, want_facts: bool):
