@@ -302,20 +302,36 @@ def report_blocks(title, res, model, secret=None, examples=True, html_out=False)
     B.append(("ul", [[("b", k), f": {v}"] for k, v in actions(model)] or ["None: nothing was detected."]))
     B += [("h", 2, "Scope and limits", None), ("ul", [[("b", k), f": {v}"] for k, v in scope(res, model)])]
     if html_out and any(s["events"] for s in model["steps"]):
-        # every matched event, whole and masked, for whoever checks the evidence; left out when printed
-        H = ['<section class="events"><h2>Events behind each episode</h2>']
-        for s in model["steps"]:
-            if s["events"]:
-                H.append(f'<details id="events-{doc._e(s["f"]["id"])}"><summary>{doc._e(s["n"])}: '
-                         f'{doc._e(s["f"]["title"])} ({len(s["events"]):,} event{"s" if len(s["events"]) != 1 else ""})'
-                         f'</summary>')
-                H += [f"<pre>{doc._e(when(t))} {doc._e(h)}\n{doc._e(raw)}</pre>" for t, h, raw in s["events"]]
-                H.append("</details>")
-        H.append("</section>")
-        B.append(("raw", "\n".join(H), None))
+        # every matched event, whole and masked, streamed lazily so large reports never join all events in memory
+        B.append(("raw_iter", _EventsHtmlLines(model["steps"]), None))
     return B
+
+
+class _EventsHtmlLines:
+    """Re-iterable lazy line generator for the HTML <section class="events"> block."""
+
+    def __init__(self, steps):
+        self._steps = steps
+
+    def __iter__(self):
+        from voyager.analyzers.incident import doc
+        yield '<section class="events"><h2>Events behind each episode</h2>'
+        for s in self._steps:
+            if s["events"]:
+                yield (f'<details id="events-{doc._e(s["f"]["id"])}"><summary>{doc._e(s["n"])}: '
+                       f'{doc._e(s["f"]["title"])} ({len(s["events"]):,} event{"s" if len(s["events"]) != 1 else ""})'
+                       f'</summary>')
+                for t, h, raw in s["events"]:
+                    yield f"<pre>{doc._e(when(t))} {doc._e(h)}\n{doc._e(raw)}</pre>"
+                yield "</details>"
+        yield "</section>"
 
 
 def markdown(title, res, model, secret=None, examples=True):
     from voyager.analyzers.incident import doc
     return doc.to_markdown(report_blocks(title, res, model, secret, examples))
+
+
+def iter_markdown(title, res, model, secret=None, examples=True):
+    from voyager.analyzers.incident import doc
+    return doc.iter_markdown(report_blocks(title, res, model, secret, examples))

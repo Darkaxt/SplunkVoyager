@@ -70,82 +70,114 @@ def _item(it):
     return it[0], it[1], it[2] if len(it) > 2 else {}
 
 
+def iter_markdown(blocks):
+    """Stream Markdown chunks matching to_markdown(blocks) byte-for-byte without joining the whole document."""
+    pending_blanks = 0
+    emitted = False
+    for line in _md_iter(blocks, ""):
+        if line == "":
+            if emitted:
+                pending_blanks += 1
+            continue
+        if emitted:
+            yield "\n" * (pending_blanks + 1)
+            pending_blanks = 0
+        yield line
+        emitted = True
+    yield "\n"
+
+
 def to_markdown(blocks):
-    L = []
-    _md(blocks, L, "")
-    return "\n".join(L).rstrip("\n") + "\n"
+    return "".join(iter_markdown(blocks))
 
 
-def _md(blocks, L, ind):
+def _md_iter(blocks, ind):
     for b in blocks:
         k = b[0]
         if k == "h":
-            L += [f"{ind}{'#' * b[1]} {b[2]}", ""]
+            yield f"{ind}{'#' * b[1]} {b[2]}"
+            yield ""
         elif k == "p":
-            L += [ind + inline_md(b[1]), ""]
+            yield ind + inline_md(b[1])
+            yield ""
         elif k in ("ul", "ol"):
             for n, it in enumerate(b[1], 1):
                 inl, sub, _ = _item(it)
-                L.append(f"{ind}{f'{n}.' if k == 'ol' else '-'} {inline_md(inl)}")
+                yield f"{ind}{f'{n}.' if k == 'ol' else '-'} {inline_md(inl)}"
                 if sub:
-                    sl = []
-                    _md(sub, sl, ind + "   ")
-                    L += [x for x in sl if x.strip()]
-            L.append("")
+                    for x in _md_iter(sub, ind + "   "):
+                        if x.strip():
+                            yield x
+            yield ""
         elif k == "table":
             head, rows = b[1], b[2]
-            L.append(ind + "| " + " | ".join(head) + " |")
-            L.append(ind + "|" + " --- |" * len(head))
-            L += [ind + "| " + " | ".join(inline_md(c, cell=True) for c in r) + " |" for r in rows]
-            L.append("")
+            yield ind + "| " + " | ".join(head) + " |"
+            yield ind + "|" + " --- |" * len(head)
+            for r in rows:
+                yield ind + "| " + " | ".join(inline_md(c, cell=True) for c in r) + " |"
+            yield ""
         elif k == "details":
-            L += [f"{ind}<details><summary>{b[1]}</summary>", ""]
-            _md(b[2], L, ind)
-            L += [f"{ind}</details>", ""]
+            yield f"{ind}<details><summary>{b[1]}</summary>"
+            yield ""
+            yield from _md_iter(b[2], ind)
+            yield f"{ind}</details>"
+            yield ""
         elif k == "card":
-            _md(b[3], L, ind)
-        elif k == "raw" and b[2]:
-            L += [ind + b[2], ""]
+            yield from _md_iter(b[3], ind)
+        elif k in ("raw", "raw_iter") and b[2]:
+            yield ind + b[2]
+            yield ""
+
+
+def iter_html(blocks):
+    """Stream HTML chunks matching to_html(blocks) byte-for-byte without joining the whole document."""
+    first = True
+    for line in _html_iter(blocks):
+        if first:
+            first = False
+            yield line
+        else:
+            yield "\n" + line
 
 
 def to_html(blocks):
-    H = []
-    _html(blocks, H)
-    return "\n".join(H)
+    return "".join(iter_html(blocks))
 
 
-def _html(blocks, H):
+def _html_iter(blocks):
     for b in blocks:
         k = b[0]
         if k == "h":
-            H.append(f'<h{b[1]}{f" id={chr(34)}{_e(b[3])}{chr(34)}" if b[3] else ""}>{_e(b[2])}</h{b[1]}>')
+            yield f'<h{b[1]}{f" id={chr(34)}{_e(b[3])}{chr(34)}" if b[3] else ""}>{_e(b[2])}</h{b[1]}>'
         elif k == "p":
-            H.append(f"<p>{inline_html(b[1])}</p>")
+            yield f"<p>{inline_html(b[1])}</p>"
         elif k in ("ul", "ol"):
-            H.append(f"<{k}>")
+            yield f"<{k}>"
             for it in b[1]:
                 inl, sub, at = _item(it)
-                H.append(f"<li{''.join(f' {k2}={chr(34)}{_e(v)}{chr(34)}' for k2, v in at.items())}>"
-                         f"{inline_html(inl)}")
+                yield (f"<li{''.join(f' {k2}={chr(34)}{_e(v)}{chr(34)}' for k2, v in at.items())}>"
+                       f"{inline_html(inl)}")
                 if sub:
-                    _html(sub, H)
-                H.append("</li>")
-            H.append(f"</{k}>")
+                    yield from _html_iter(sub)
+                yield "</li>"
+            yield f"</{k}>"
         elif k == "table":
             head, rows, attrs = b[1], b[2], b[3] if len(b) > 3 else None
-            H.append("<table><tr>" + "".join(f"<th>{_e(c)}</th>" for c in head) + "</tr>")
+            yield "<table><tr>" + "".join(f"<th>{_e(c)}</th>" for c in head) + "</tr>"
             for i, r in enumerate(rows):
                 a = (attrs or [None] * len(rows))[i] or {}
                 at = "".join(f' {k2}="{_e(v)}"' for k2, v in a.items())
-                H.append(f"<tr{at}>" + "".join(f"<td>{inline_html(c)}</td>" for c in r) + "</tr>")
-            H.append("</table>")
+                yield f"<tr{at}>" + "".join(f"<td>{inline_html(c)}</td>" for c in r) + "</tr>"
+            yield "</table>"
         elif k == "details":
-            H.append(f"<details{' open' if len(b) > 3 and b[3] else ''}><summary>{_e(b[1])}</summary>")
-            _html(b[2], H)
-            H.append("</details>")
+            yield f"<details{' open' if len(b) > 3 and b[3] else ''}><summary>{_e(b[1])}</summary>"
+            yield from _html_iter(b[2])
+            yield "</details>"
         elif k == "card":
-            H.append(f'<div class="{_e(" ".join(["card"] + list(b[2])))}" id="{_e(b[1])}" data-ep="{_e(b[1])}">')
-            _html(b[3], H)
-            H.append("</div>")
+            yield f'<div class="{_e(" ".join(["card"] + list(b[2])))}" id="{_e(b[1])}" data-ep="{_e(b[1])}">'
+            yield from _html_iter(b[3])
+            yield "</div>"
         elif k == "raw":
-            H.append(b[1])
+            yield b[1]
+        elif k == "raw_iter":
+            yield from b[1]

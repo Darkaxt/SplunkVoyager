@@ -12,6 +12,19 @@ def _write(path, text):
     tmp.replace(path)
 
 
+def _write_iter(path, chunks):
+    """Stream text chunks to `path` atomically (same encoding/newline as _write); returns total UTF-8 bytes written."""
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    total = 0
+    with tmp.open("w", encoding="utf-8", newline="\n") as fh:
+        for chunk in chunks:
+            if chunk:
+                fh.write(chunk)
+                total += len(chunk.encode("utf-8"))
+    tmp.replace(path)
+    return total
+
+
 WINDOW_COLS = ["Ref", "What", "Source", "Window from (UTC)", "Window to (UTC)", "Type", "Value", "Events in window",
                "Events outside", "Active hours outside", "First seen (UTC)", "First seen in window", "Driver"]
 

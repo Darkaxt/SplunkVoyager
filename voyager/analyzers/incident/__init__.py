@@ -36,19 +36,21 @@ from .entry import (_FAILED_AUTH_RULES, _NEGATIVE_OUTCOMES, _is_positive_follow_
 from .evidence import (_AFTER_MASK, _AKID, _AUTHZ, _ESCAPED_BREAK, _ESCAPES, _KEY,
     _KRB5_HASH, _REQUEST, _SCHEME, _SECRET, _USER_SECRET, CONTEXT, _bare, _channel, _event_text, _hider,
     _step_channel, excerpt, isolate, mask, pattern, patterns)
-from .exports import (ENTITY_COLS, WINDOW_COLS, _entity_rows, _window_rows, _write,
+from .exports import (ENTITY_COLS, WINDOW_COLS, _entity_rows, _window_rows, _write, _write_iter,
     write_facts, write_workbook)
 from .fmt import (_amount, _clip, _ep_amount, _hosts_of, _natural, _nums, _plural, _range,
     _sev_word, _span, _where, gap, when)
 from .lines import (_KIND_PLURAL, _confirms, _cred_refs_inline, _ent_text, _ep_short,
     _id_links, _kind_counts_text, _line, _linking_ents, _named, _ref, _refs, _via)
 from .model import _seed_values, build, episodes_of
-from .pages import (CSS, MARKED_CSS, MARKED_JS, PRINT_CSS, PRINT_JS, _asset, _outside,
-    body_of, export_page, page_of, print_report_page, render_html)
+from .pages import (CSS, MARKED_CSS, MARKED_JS, PRINT_CSS, PRINT_JS, _asset, _outside, _outside_iter,
+    body_of, export_page, iter_html_body_from_file, iter_render_html, page_of, print_report_page, render_html)
+from . import pages as _pages_mod
 from .phases import (ENTRY, PHASE, PHASES, RULE_PHASE, SEV_ORDER, _UNVERIFIED_BURST_RULES,
     _phase, phase_of)
 from .report import (CRED_HEAD, CRED_NOTE, FILTERS, LOGON_COLS, NO_EPISODE, STATE_WORD,
-    _DISCLOSED_CELL, _forest, _key_figures, _rows_text, _table, cred_rows, cred_value, markdown, report_blocks)
+    _DISCLOSED_CELL, _forest, _key_figures, _rows_text, _table, cred_rows, cred_value, iter_markdown, markdown,
+    report_blocks)
 
 __all__ = ["actions", "_AFTER_MASK", "_AKID", "_amount", "ANALYZER", "_asset", "_AUTHZ", "_bare", "body_of", "build",
     "_card", "_channel", "_clip", "_confirms", "CONTEXT", "_context_detail", "_CRED_DISCLOSURE_RULES", "CRED_HEAD",
@@ -221,14 +223,22 @@ class Incident(Analyzer):
                                                     "cred_type": cr.cred_type(r["value"], r.get("fields") or (), r["verdict"])}
                                                    for r in model.get("creds") or []]))
         cmask = cred_seeds.masker(model["cred_seeds"], ed)
-        pages = {}
+        html_path = out / "incident_report.html"
+        html_bytes = [0]
 
         def render():
             """The report as the analysis ends: the workspace save calls it once the snapshot has added the alerts,
             behaviour and coverage to res (again if storing the proof fails), so the body stored with the generation
-            is the final one (audit A1)."""
-            pages["html"] = _outside(render_html(title, res, model), "<h2>Credentials found</h2>", "<h2", cmask)
-            return body_of(pages["html"])
+            is the final one (audit A1). Streams HTML directly to disk and streams the body back into mapper.db."""
+            if render_html is not _pages_mod.render_html:
+                page = _outside(render_html(title, res, model), "<h2>Credentials found</h2>", "<h2", cmask)
+                _write(html_path, page)
+                html_bytes[0] = len(page.encode("utf-8"))
+                return body_of(page)
+            chunks = _outside_iter(iter_render_html(title, res, model), "<h2>Credentials found</h2>", "<h2", cmask)
+            html_bytes[0] = _write_iter(html_path, chunks)
+            from voyager.analyzers.incident.workspace.store import StreamText
+            return StreamText(lambda: iter_html_body_from_file(html_path))
 
         from voyager.analyzers.incident import workspace
         plog.emit("Stage 6/7: running workspace deep analyzers & saving workspace...",
@@ -242,10 +252,9 @@ class Incident(Analyzer):
                                     on_snapshot=lambda snap: report_parts.update(digest.parts_of(ed, res, model, snap) or {}))
         from voyager import lineage_recovery
         _write(out / lineage_recovery.FOUND, json.dumps(lineage_recovery.extract_requests(saved)))
-        _write(out / "incident_report.md", _outside(markdown(title, res, model), "\n## Credentials found", "\n## ",
-                                                    cmask))
-        _write(out / "incident_report.html", pages["html"])
-        plog.emit(f"Stages 5-6/7 done in {plog.elapsed(t_ren)} (HTML {len(pages['html']):,} bytes)")
+        _write_iter(out / "incident_report.md",
+                    _outside_iter(iter_markdown(title, res, model), "\n## Credentials found", "\n## ", cmask))
+        plog.emit(f"Stages 5-6/7 done in {plog.elapsed(t_ren)} (HTML {html_bytes[0]:,} bytes)")
         t_wb = time.perf_counter()
         plog.emit("Stage 7/7: writing Excel workbook (incident_events.xlsx)...",
                   stage="Incident report: writing workbook")

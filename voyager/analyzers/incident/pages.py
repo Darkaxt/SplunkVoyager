@@ -31,13 +31,19 @@ summary{cursor:pointer;font-weight:600;color:#334155}
 tr,div.card{display:revert!important}div.card{break-inside:avoid;box-shadow:none}}"""
 
 
-def render_html(title, res, model):
+def iter_render_html(title, res, model):
+    """Stream the self-contained HTML report in small chunks (byte-for-byte identical to render_html)."""
     from voyager.analyzers.incident import doc
     from .command_proof import header
     targets = (res.get("kerberos_analysis") or {}).get("explicit_targets") or ()
-    return page_of(title, doc.to_html(report_blocks(title, res, model, html_out=True)),
-                   command_proof=header(res.get("kerberos_analysis")),
-                   launch_gap=any(r.get("launch_history_gap") for r in targets), evidence_rev=res.get("evidence_rev"))
+    return iter_page_of(title, doc.iter_html(report_blocks(title, res, model, html_out=True)),
+                        command_proof=header(res.get("kerberos_analysis")),
+                        launch_gap=any(r.get("launch_history_gap") for r in targets),
+                        evidence_rev=res.get("evidence_rev"))
+
+
+def render_html(title, res, model):
+    return "".join(iter_render_html(title, res, model))
 
 
 def _report_version():
@@ -45,16 +51,23 @@ def _report_version():
     return incident.REPORT_VERSION
 
 
+def iter_page_of(title, body_chunks, css="", tail="", *, launch_gap=False, evidence_rev=None, command_proof=""):
+    """Stream the report file around its body chunks: identical output to page_of()."""
+    yield "\n".join(["<!DOCTYPE html>", '<html lang="en"><head><meta charset="utf-8">',
+                     f'<meta name="voyager-report" content="{_report_version()}">',
+                     '<meta name="voyager-command-history" content="incomplete">' if launch_gap else '',
+                     f'<meta name="voyager-evidence" content="{int(evidence_rev)}">' if evidence_rev else '',
+                     command_proof,
+                     f"<title>{_e(title)}</title>",
+                     f"<style>{CSS}{css}</style></head><body>"]) + "\n"
+    yield from body_chunks
+    yield "\n" + "\n".join([f"<script>{timechart.SCRIPT}</script>", tail, "</body></html>"]) + "\n"
+
+
 def page_of(title, body, css="", tail="", *, launch_gap=False, evidence_rev=None, command_proof=""):
     """The report file around its body: style and script inside, nothing fetched (it opens offline)."""
-    return "\n".join(["<!DOCTYPE html>", '<html lang="en"><head><meta charset="utf-8">',
-                      f'<meta name="voyager-report" content="{_report_version()}">',
-                      '<meta name="voyager-command-history" content="incomplete">' if launch_gap else '',
-                      f'<meta name="voyager-evidence" content="{int(evidence_rev)}">' if evidence_rev else '',
-                      command_proof,
-                      f"<title>{_e(title)}</title>",
-                      f"<style>{CSS}{css}</style></head><body>", body, f"<script>{timechart.SCRIPT}</script>",
-                      tail, "</body></html>"]) + "\n"
+    return "".join(iter_page_of(title, (body,), css, tail, launch_gap=launch_gap,
+                                evidence_rev=evidence_rev, command_proof=command_proof))
 
 
 MARKED_CSS = ("\n[data-ep].ws-marked{opacity:.45}\ndiv.card.ws-marked::before{content:\"Marked as baseline/expected in "
@@ -274,3 +287,144 @@ def _outside(text, start, end, mask):
     b = text.find(end, a + len(start))
     b = len(text) if b < 0 else b
     return mask(text[:a]) + text[a:b] + mask(text[b:])
+
+
+def _outside_iter(chunks, start, end, mask, *, buf_limit=65536):
+    """Stream `chunks` through `mask`, leaving the first [start, end) section untouched.
+    Equivalent to _outside("".join(chunks), start, end, mask) in O(buf_limit) memory."""
+    state = 0  # 0: before start, 1: inside [start, end), 2: after end
+    parts, total = [], 0
+    guard = max(len(start), len(end))
+
+    def _safe_cut(s, reserve):
+        """Cut s at a newline at or before len(s) - reserve so mask() never splits a line."""
+        lim = len(s) - reserve
+        if lim <= 0:
+            return 0
+        nl = s.rfind("\n", 0, lim)
+        return nl + 1 if nl >= 0 else 0
+
+    for chunk in chunks:
+        if not chunk:
+            continue
+        parts.append(chunk)
+        total += len(chunk)
+        if total < buf_limit:
+            continue
+        s = "".join(parts)
+        parts, total = [], 0
+        if state == 0:
+            a = s.find(start)
+            if a >= 0:
+                if a:
+                    yield mask(s[:a])
+                yield start
+                s = s[a + len(start):]
+                state = 1
+            else:
+                cut = _safe_cut(s, guard)
+                if cut:
+                    yield mask(s[:cut])
+                    s = s[cut:]
+        if state == 1:
+            b = s.find(end)
+            if b >= 0:
+                if b:
+                    yield s[:b]
+                s = s[b:]
+                state = 2
+            else:
+                cut = len(s) - len(end)
+                if cut > 0:
+                    yield s[:cut]
+                    s = s[cut:]
+        if state == 2:
+            cut = _safe_cut(s, 0)
+            if cut:
+                yield mask(s[:cut])
+                s = s[cut:]
+        if s:
+            parts, total = [s], len(s)
+
+    if parts:
+        s = "".join(parts)
+        if state == 0:
+            yield _outside(s, start, end, mask)
+        elif state == 1:
+            b = s.find(end)
+            if b >= 0:
+                yield s[:b]
+                yield mask(s[b:])
+            else:
+                yield s
+        else:
+            yield mask(s)
+
+
+def iter_html_body_from_file(path, *, chunk_size=65536):
+    """Stream the HTML report's body (between <body> and <script>, stripped) from a written file in O(1) RAM."""
+    path = Path(path)
+    start_tag, end_tag = b"<body>", b"<script>"
+    with path.open("rb") as fh:
+        # Find <body> near the start
+        head = fh.read(16384)
+        a = head.find(start_tag)
+        if a < 0:
+            raise ValueError("<body> not found in HTML report")
+        body_start = a + len(start_tag)
+        # Find <script> near the end (timechart.SCRIPT + </body></html> is at the tail, ~15 KB)
+        fh.seek(0, 2)
+        size = fh.tell()
+        tail_off = max(body_start, size - 65536)
+        fh.seek(tail_off)
+        tail = fh.read()
+        b = tail.rfind(end_tag)
+        if b < 0:
+            # Fallback: scan forward from body_start in chunks if tail was larger than 64 KB
+            fh.seek(body_start)
+            pos = body_start
+            prev = b""
+            body_end = -1
+            while True:
+                blk = fh.read(chunk_size)
+                if not blk:
+                    break
+                joined = prev + blk
+                idx = joined.find(end_tag)
+                if idx >= 0:
+                    body_end = pos - len(prev) + idx
+                    break
+                pos += len(blk)
+                prev = joined[-len(end_tag):]
+            if body_end < 0:
+                raise ValueError("<script> not found in HTML report")
+        else:
+            body_end = tail_off + b
+        # Trim leading/trailing ASCII whitespace matching str.strip()
+        fh.seek(body_start)
+        while body_start < body_end:
+            ch = fh.read(1)
+            if ch in (b" ", b"\t", b"\r", b"\n"):
+                body_start += 1
+            else:
+                break
+        while body_end > body_start:
+            fh.seek(body_end - 1)
+            ch = fh.read(1)
+            if ch in (b" ", b"\t", b"\r", b"\n"):
+                body_end -= 1
+            else:
+                break
+        # Stream UTF-8 text between body_start and body_end using incremental decoder
+        import codecs
+        dec = codecs.getincrementaldecoder("utf-8")()
+        fh.seek(body_start)
+        rem = body_end - body_start
+        while rem > 0:
+            blk = fh.read(min(chunk_size, rem))
+            if not blk:
+                break
+            rem -= len(blk)
+            txt = dec.decode(blk, final=(rem == 0))
+            if txt:
+                yield txt

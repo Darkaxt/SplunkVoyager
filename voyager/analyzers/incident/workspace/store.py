@@ -46,11 +46,38 @@ def _connect_ro(ed, timeout=5.0):
     return sqlite3.connect(f"file:{p.resolve().as_posix()}?mode=ro", uri=True, timeout=timeout)
 
 
+class StreamText:
+    """Re-iterable text stream for _put_value so large HTML bodies never sit whole in RAM."""
+
+    def __init__(self, factory):
+        self._factory = factory
+
+    def __iter__(self):
+        return iter(self._factory())
+
+
 def _parts(value, size):
     """Bound the serialization buffer even for one long string. JSON is ASCII; HTML is already rendered."""
     if isinstance(value, str):
         for start in range(0, len(value), size):
             yield value[start:start + size]
+        return
+    if isinstance(value, StreamText):
+        buf, n = [], 0
+        for chunk in value:
+            if not chunk:
+                continue
+            if n + len(chunk) > size and buf:
+                yield "".join(buf)
+                buf, n = [], 0
+            if len(chunk) > size:
+                for start in range(0, len(chunk), size):
+                    yield chunk[start:start + size]
+                continue
+            buf.append(chunk)
+            n += len(chunk)
+        if buf:
+            yield "".join(buf)
         return
     buf, n = [], 0
     for token in json.JSONEncoder(separators=(",", ":")).iterencode(value):
