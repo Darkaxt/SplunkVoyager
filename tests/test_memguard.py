@@ -1,10 +1,7 @@
 """Tests for process memory safety net (voyager/memguard.py), top-up/report MemoryLimit handling,
 and status page reporting of phase, analyzer, and peak RSS."""
-import json
 import sqlite3
-import sys
 import time
-from pathlib import Path
 from unittest import mock
 
 import pytest
