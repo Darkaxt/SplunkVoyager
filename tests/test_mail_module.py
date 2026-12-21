@@ -209,7 +209,11 @@ class MailModuleTest(unittest.TestCase):
             (T0 + 10, "failure", "low"),
             (T0 + 20, "partial", "low"),
         ])
-        self.assertEqual(rels, [])
+        # #220: facts emitted ONLY for positively delivered recipient c@ext (never failed a@ext, b@ext, d@ext)
+        self.assertEqual(
+            sorted(r["target"] for r in rels if r["kind"] == "sent-mail-to"),
+            ["email:c@ext.example.net"],
+        )
 
     def test_exfil_excludes_internal_small_and_incoming_mail(self):
         rows = [
@@ -440,7 +444,7 @@ class MailModuleTest(unittest.TestCase):
                 network_message_id="66666666-aaaa-4bbb-8ccc-000000000001",
                 total_bytes="6291456", recipient=ext_rcpt,
                 sender=seed, return_path=seed, subject=f"{subj_word} {subj_tok}",
-                connector=conn_2, tenant=tenant_2, recipient_status=status_tok,
+                connector=conn_2, tenant=tenant_2, recipient_status=f"250 2.0.0 OK {status_tok}",
                 direction="Originating",
             ), dt=0, st="corp:mail1"),
         ], name="p_src1", st="corp:mail1")
@@ -541,6 +545,212 @@ class MailModuleTest(unittest.TestCase):
         self.assertFalse(self.mod.compatible_in_store(con))
         con.execute("INSERT INTO kind_fam VALUES ('r1','t','s3','mail','','SEND','{}')")
         self.assertTrue(self.mod.compatible_in_store(con))
+
+    # --- 7. Audit Round 2 regressions: #220-#226 and A8-A10 ---
+
+    def test_a1_issue_220_per_recipient_outcome_neutral_routing_defer_superseded_and_mta_stat(self):
+        # 1) RECEIVE + EXPAND only (6 MB) -> NOT success, NOT exfil phase, ZERO facts
+        nid_exp = "77777777-aaaa-4bbb-8ccc-000000000001"
+        # 2) RECEIVE + TRANSFER only (6 MB) -> NOT success, NOT exfil phase, ZERO facts
+        nid_tr = "77777777-aaaa-4bbb-8ccc-000000000002"
+        # 3) RECEIVE (internal + external) + DELIVER to internal ONLY -> external NOT delivered -> NOT success/exfil, NO ext fact
+        nid_int = "77777777-aaaa-4bbb-8ccc-000000000003"
+        # 4) RECEIVE + DEFER + later SEND 250 -> delivery supersedes deferral -> success, exfil, fact!
+        nid_def = "77777777-aaaa-4bbb-8ccc-000000000004"
+        # 5) MTA JSON to-line with stat "Deferred: Connection timed out" and no dsn -> NOT DELIVER, NOT success, NO fact
+        rows = [
+            ev(csv_row(event="RECEIVE", message_id="<exp1@corp.example>", network_message_id=nid_exp,
+                       total_bytes="6291456", recipient="z1@ext.example.net;z2@ext.example.net",
+                       direction="Originating"), 0),
+            ev(csv_row(event="EXPAND", message_id="<exp1@corp.example>", network_message_id=nid_exp,
+                       total_bytes="6291456", recipient="z1@ext.example.net;z2@ext.example.net",
+                       recipient_status="", direction="Originating"), 1),
+            ev(csv_row(event="RECEIVE", message_id="<tr1@corp.example>", network_message_id=nid_tr,
+                       total_bytes="6291456", recipient="z3@ext.example.net", direction="Originating"), 10),
+            ev(csv_row(event="TRANSFER", message_id="<tr1@corp.example>", network_message_id=nid_tr,
+                       total_bytes="6291456", recipient="z3@ext.example.net",
+                       recipient_status="", direction="Originating"), 11),
+            ev(csv_row(event="RECEIVE", message_id="<int1@corp.example>", network_message_id=nid_int,
+                       total_bytes="6291456", recipient="bob@corp.example;z4@ext.example.net",
+                       direction="Originating"), 20),
+            ev(csv_row(event="DELIVER", message_id="<int1@corp.example>", network_message_id=nid_int,
+                       total_bytes="6291456", recipient="bob@corp.example",
+                       recipient_status="250 2.0.0 OK", direction="Originating"), 21),
+            ev(csv_row(event="RECEIVE", message_id="<def1@corp.example>", network_message_id=nid_def,
+                       total_bytes="6291456", recipient="z5@ext.example.net", direction="Originating"), 30),
+            ev(csv_row(event="DEFER", message_id="<def1@corp.example>", network_message_id=nid_def,
+                       total_bytes="6291456", recipient="z5@ext.example.net",
+                       recipient_status="451 4.4.1 Try again", direction="Originating"), 31),
+            ev(csv_row(event="SEND", message_id="<def1@corp.example>", network_message_id=nid_def,
+                       total_bytes="6291456", recipient="z5@ext.example.net",
+                       recipient_status="250 2.0.0 OK", direction="Originating"), 40),
+            ev(json.dumps({"sm": {
+                "qid": "4bDef1", "msgid": "<mta_def@corp.example>",
+                "from": "alice@corp.example", "sizeBytes": 6291456, "nrcpts": 1,
+            }}), 50),
+            ev(json.dumps({"sm": {
+                "qid": "4bDef1", "to": ["z6@ext.example.net"],
+                "stat": "Deferred: Connection timed out", "mailer": "esmtp",
+            }}), 52),
+        ]
+        self.pull(rows)
+        fs, (_, rels) = self.mod.findings_and_facts(self.ed)
+        by_t0 = {f["t0"] - T0: f for f in fs if f["rule"] == "mail.exfil"}
+        self.assertEqual(by_t0[0.0]["outcome"], "unknown")
+        self.assertEqual(phases.phase_of(by_t0[0.0]), "follow")
+        self.assertEqual(by_t0[10.0]["outcome"], "unknown")
+        self.assertEqual(phases.phase_of(by_t0[10.0]), "follow")
+        self.assertEqual(by_t0[20.0]["outcome"], "unknown")
+        self.assertEqual(phases.phase_of(by_t0[20.0]), "follow")
+        self.assertEqual(by_t0[30.0]["outcome"], "success")
+        self.assertEqual(phases.phase_of(by_t0[30.0]), "exfil")
+        self.assertEqual(by_t0[50.0]["outcome"], "failure")
+        self.assertEqual(phases.phase_of(by_t0[50.0]), "follow")
+        ext_targets = sorted(r["target"] for r in rels if r["kind"] == "sent-mail-to")
+        self.assertEqual(ext_targets, ["email:z5@ext.example.net"])
+
+    def test_a2_issue_221_outbound_direction_evidence_and_cctld_sld_rule(self):
+        # 1) Inbound MTA sm.* JSON (partner@external -> alice@corp.example on mail01.corp.example) -> NOT exfil!
+        # 2) DELIVER with direction=Undefined and NO org domain evidence -> direction unknown, NO exfil phase!
+        # 3) .co.za (outside old 14-suffix list): 9 MB Originating org1.co.za -> org2.co.za + spoofing mismatch!
+        rows = [
+            ev(json.dumps({"sm": {
+                "qid": "4bIn1", "msgid": "<in1@external.example.net>",
+                "from": "partner@external.example.net", "sizeBytes": 6300000, "nrcpts": 1,
+            }}), 0, host="mail01.corp.example"),
+            ev(json.dumps({"sm": {
+                "qid": "4bIn1", "to": ["alice@corp.example"], "dsn": "2.0.0",
+                "stat": "Sent", "mailer": "esmtp",
+            }}), 1, host="mail01.corp.example"),
+            ev(csv_row(event="DELIVER", message_id="<undef1@alpha.example.org>",
+                       network_message_id="88888888-aaaa-4bbb-8ccc-000000000001",
+                       total_bytes="6500000", sender="a@alpha.example.org", return_path="a@alpha.example.org",
+                       recipient="b@beta.example.net", direction="Undefined",
+                       server_host="relay01", client_host="client01"), 10, host="relay01"),
+            ev(csv_row(event="SEND", message_id="<za1@org1.co.za>",
+                       network_message_id="88888888-aaaa-4bbb-8ccc-000000000002",
+                       total_bytes="9000000", sender="u@org1.co.za", return_path="u@org2.co.za",
+                       recipient="r@org2.co.za", direction="Originating"), 20, host="mail01.corp.example"),
+        ]
+        self.pull(rows)
+        fs = self.mod.findings(self.ed)
+        ex = [f for f in fs if f["rule"] == "mail.exfil"]
+        # Inbound MTA message (t=0) must NOT produce mail.exfil
+        self.assertFalse(any(f["t0"] == T0 for f in ex), ex)
+        # Undefined-direction cross-domain mail (t=10) must NEVER enter exfil phase
+        for f in ex:
+            if f["t0"] == T0 + 10:
+                self.assertEqual(phases.phase_of(f), "follow")
+                self.assertEqual(f["severity"], "low")
+        # .co.za org1 -> org2 (t=20) MUST produce confirmed exfil AND spoofing!
+        za_ex = [f for f in ex if f["t0"] == T0 + 20]
+        self.assertEqual(len(za_ex), 1, ex)
+        self.assertEqual(phases.phase_of(za_ex[0]), "exfil")
+        za_sp = [f for f in fs if f["rule"] == "mail.spoofing" and f["t0"] == T0 + 20]
+        self.assertEqual(len(za_sp), 1, fs)
+
+    def test_a3_issue_222_bulk_mail_spoofing_aggregated_low_and_impersonation_high(self):
+        rows = [
+            # 1) Direct impersonation: sender base (corp.example) == recipient base (corp.example), return-path foreign -> HIGH
+            ev(csv_row(event="DELIVER", message_id="<imp1@corp.example>",
+                       network_message_id="99999999-aaaa-4bbb-8ccc-000000000001",
+                       sender="ceo@corp.example", return_path="bounce@evil.example.net",
+                       recipient="finance@corp.example", direction="Incoming"), 0),
+        ]
+        # 2) 40 ordinary bulk-mail messages: sender vendor.example.org != recipient corp.example, return-path esp.example.net
+        for i in range(40):
+            rows.append(ev(csv_row(
+                event="DELIVER", message_id=f"<bulk{i}@vendor.example.org>",
+                network_message_id=f"99999999-aaaa-4bbb-8ccc-000000001{i:03d}",
+                sender="news@vendor.example.org", return_path="bounces@esp.example.net",
+                recipient="alice@corp.example", direction="Incoming",
+            ), dt=10 + i))
+        self.pull(rows)
+        sp = [f for f in self.mod.findings(self.ed) if f["rule"] == "mail.spoofing"]
+        high = [f for f in sp if f["severity"] == "high"]
+        low = [f for f in sp if f["severity"] == "low"]
+        self.assertEqual(len(high), 1, sp)
+        self.assertEqual(len(low), 1, sp)
+        self.assertEqual(low[0]["count"], 40)
+
+    def test_a4_issue_223_duplicate_send_and_failure_counted_once(self):
+        # 1) One 4 MB message whose identical SEND line appears 3 times -> counts ONCE (no 12 MB burst, fact count 1)
+        dup_send = csv_row(
+            event="SEND", message_id="<dup4mb@corp.example>",
+            network_message_id="aaaaaaaa-aaaa-4bbb-8ccc-000000000001",
+            total_bytes="4000000", recipient="ext@example.net",
+            sender="alice@corp.example", return_path="alice@corp.example",
+            direction="Originating",
+        )
+        # 2) Same failure line repeated 6 times for the same (message_id, recipient) -> counts ONCE (no 5x relay_failure!)
+        dup_fail = csv_row(
+            event="FAIL", message_id="<dupfail@corp.example>",
+            network_message_id="aaaaaaaa-aaaa-4bbb-8ccc-000000000002",
+            sender="bob@corp.example", return_path="bob@corp.example",
+            client_ip="198.51.100.71", original_client_ip="198.51.100.71",
+            recipient="bad@example.net", recipient_status="550 5.7.1 Rejected",
+        )
+        self.pull([ev(dup_send, 0), ev(dup_send, 0), ev(dup_send, 0)] + [ev(dup_fail, 10 + i) for i in range(6)])
+        fs, (_, rels) = self.mod.findings_and_facts(self.ed)
+        self.assertEqual([f for f in fs if f["rule"] == "mail.exfil"], [], fs)
+        self.assertEqual([f for f in fs if f["rule"] == "mail.relay_failure"], [], fs)
+        self.assertEqual(rels, [])
+
+    def test_a5_a6_a8_a9_a10_streaming_hosts_status_burst_and_prefilter(self):
+        from voyager.analyzers import mail as mail_mod
+
+        # A6 (#225): transport/logging server hosts must NEVER appear in finding["hosts"]; only client_host may
+        # A8: "250 2.0.0 OK accepted by 10.4.1.2000" must NOT trigger relay_failure
+        # A9: 6 MB + 2.5 MB + 2.5 MB = 11 MB in 10 min -> BOTH single 6 MB finding AND 11 MB rolling burst!
+        rows = [
+            ev(csv_row(event="SEND", message_id="<a9_1@corp.example>",
+                       network_message_id="bbbbbbbb-aaaa-4bbb-8ccc-000000000001",
+                       total_bytes="6000000", recipient="e1@ext.example.net",
+                       client_host="ws01.corp.example", server_host="hub01.corp.example",
+                       recipient_status="250 2.0.0 OK accepted by 10.4.1.2000",
+                       direction="Originating"), 0, host="logmail01.corp.example"),
+            ev(csv_row(event="SEND", message_id="<a9_2@corp.example>",
+                       network_message_id="bbbbbbbb-aaaa-4bbb-8ccc-000000000002",
+                       total_bytes="2500000", recipient="e2@ext.example.net",
+                       client_host="ws01.corp.example", server_host="hub01.corp.example",
+                       recipient_status="250 2.0.0 OK accepted by 10.4.1.2000",
+                       direction="Originating"), 120, host="logmail01.corp.example"),
+            ev(csv_row(event="SEND", message_id="<a9_3@corp.example>",
+                       network_message_id="bbbbbbbb-aaaa-4bbb-8ccc-000000000003",
+                       total_bytes="2500000", recipient="e3@ext.example.net",
+                       client_host="ws01.corp.example", server_host="hub01.corp.example",
+                       recipient_status="250 2.0.0 OK accepted by 10.4.1.2000",
+                       direction="Originating"), 240, host="logmail01.corp.example"),
+        ]
+        # 6 more 250 OK with dotted IP 10.4.1.2000 -> must NOT trigger relay_failure (A8)
+        for i in range(6):
+            rows.append(ev(csv_row(
+                event="SEND", message_id=f"<a8_{i}@corp.example>",
+                network_message_id=f"bbbbbbbb-aaaa-4bbb-8ccc-0000000001{i:02d}",
+                total_bytes="1024", recipient=f"n{i}@ext.example.net",
+                recipient_status="250 2.0.0 OK accepted by 10.4.1.2000",
+                direction="Originating",
+            ), 300 + i, host="logmail01.corp.example"))
+        self.pull(rows)
+        fs = self.mod.findings(self.ed)
+        self.assertEqual([f for f in fs if f["rule"] == "mail.relay_failure"], [], fs)
+        ex = [f for f in fs if f["rule"] == "mail.exfil"]
+        self.assertEqual(len(ex), 2, ex)  # 1 single (6 MB) + 1 rolling burst (3 msgs, 11 MB)
+        for f in ex:
+            self.assertNotIn("logmail01.corp.example", f["hosts"])
+            self.assertNotIn("hub01.corp.example", f["hosts"])
+            self.assertIn("ws01.corp.example", f["hosts"])
+
+        # A10: unquoted sm.qid= and dotted sender.address= must pass prefilter
+        self.assertTrue(self.mod.may_keep("sm.qid=4b99 sm.from=alice@corp.example"))
+        self.assertTrue(self.mod.may_keep("sender.address=alice@corp.example event.id=SEND"))
+
+        # A5 (#224): open episodes in burst passes must use ProofAgg, not store raw row dicts in active/unpromoted
+        src = inspect.getsource(mail_mod.MailAnalyzer._pass_exfil_bursts) + "\n" + inspect.getsource(
+            mail_mod.MailAnalyzer._pass_relay_failures
+        )
+        self.assertIn("ProofAgg", src)
+        self.assertNotIn('"body": json.loads', src)
 
 
 if __name__ == "__main__":

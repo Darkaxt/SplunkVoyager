@@ -1,12 +1,12 @@
 """Module 9, Mail Transport & Messaging (docs/modules/mail.md): built-in typed analyzer (4i) over
-Mail family records (voyager/families/mail.py v2: 30-column CSV message tracking rows, split-subject
+Mail family records (voyager/families/mail.py v3: 30-column CSV message tracking rows, split-subject
 CSV tails, KV/JSON mail records, and Sendmail/MTA sm.* JSON).
 
 Answers: where outbound external mail exfiltration occurred (`mail.exfil`), where envelope/header
 sender spoofing occurred (`mail.spoofing`), where high-recipient phishing fan-out occurred
 (`mail.fanout`), and where SMTP relay/rejection bursts occurred (`mail.relay_failure`). Correlates
-multi-event mail lifecycles (`RECEIVE` -> `SEND`/`DELIVER`/`FAIL`/`DEFER`) in a single disk-backed
-streaming pass (zero `fetchall()`).
+multi-event mail lifecycles (`RECEIVE` -> `SEND`/`DELIVER`/`FAIL`/`DEFER`) per recipient in a
+single disk-backed streaming pass using shared typed-module scaffolding (zero `fetchall()`).
 
 Pinned public reuse:
 - ocsf/ocsf-schema 8f2d17b: events/application/{email_activity,email_file_activity}.json
@@ -15,59 +15,76 @@ Pinned public reuse:
 """
 from __future__ import annotations
 
-import ipaddress
 import json
 import re
 import sqlite3
-import tempfile
 from collections import deque
-from pathlib import Path
 
 from voyager.analyzers.base import Analyzer
 from voyager.analyzers.base import record_key as _record
-from voyager.analyzers.incident import evidence as ev_mask
+from voyager.analyzers.typed_common import (
+    DEDUP_TABLES_SQL,
+    GraphSink,
+    ProofAgg,
+    TypedScanMixin,
+    detail_parts,
+    int_or_none,
+    ip,
+    mask,
+    record_obs_refs,
+    refs_and_n,
+    scan_temp_db,
+)
 
-_DELIVERY_EVENTS = frozenset({
-    "SEND", "DELIVER", "TRANSFER", "REDIRECT", "EXPAND",
-    "DUPLICATEDELIVER", "DUPLICATEEXPAND", "DUPLICATEREDIRECT",
-})
-_RECEIVE_EVENTS = frozenset({
+# Delivery set (#220): ONLY SEND and DELIVER with an accepting status confirm delivery.
+_DELIVERY_EVENTS = frozenset({"SEND", "DELIVER"})
+_NEUTRAL_EVENTS = frozenset({
     "RECEIVE", "SUBMIT", "HARECEIVE", "RESOLVE", "RECIPIENTSUBMIT",
     "SAFETYNETRESUBMIT", "MODERATORAPPROVE", "NOTIFYMAPI", "HADISCARD", "HAREDIRECT",
+    "EXPAND", "REDIRECT", "TRANSFER", "DUPLICATEDELIVER", "DUPLICATEEXPAND", "DUPLICATEREDIRECT",
 })
-_FAILURE_EVENTS = frozenset({
-    "FAIL", "DSN", "DEFER", "SUBMITDEFER", "SUBMITDROP", "POISONMESSAGE",
-    "BADMAIL", "DROP", "HAREDIRECTFAIL", "MODERATORREJECT", "THROTTLE",
+_DEFER_EVENTS = frozenset({"DEFER", "SUBMITDEFER", "THROTTLE"})
+_PERM_FAIL_EVENTS = frozenset({
+    "FAIL", "DSN", "SUBMITDROP", "POISONMESSAGE", "BADMAIL", "DROP", "HAREDIRECTFAIL", "MODERATORREJECT",
 })
-_COMPATIBLE_EVENTS = _DELIVERY_EVENTS | _RECEIVE_EVENTS | _FAILURE_EVENTS
+_FAILURE_EVENTS = _DEFER_EVENTS | _PERM_FAIL_EVENTS
+_COMPATIBLE_EVENTS = _DELIVERY_EVENTS | _NEUTRAL_EVENTS | _FAILURE_EVENTS
 _VALID_DIRECTIONS = frozenset({"Incoming", "Originating", "Outgoing", "Undefined"})
 _LOCAL_MAILERS = frozenset({"local", "local2", "cyrus", "cyrusv2", "dovecot", "procmail", "maildrop"})
-_TWO_LEVEL_TLDS = frozenset({
-    "co.uk", "org.uk", "gov.uk", "ac.uk", "com.au", "net.au", "org.au",
-    "co.jp", "ne.jp", "or.jp", "com.br", "com.cn", "co.nz", "co.in",
+_GENERIC_SLD = frozenset({
+    "ac", "co", "com", "ed", "edu", "go", "gob", "gouv", "gov", "gr", "lg",
+    "ltd", "me", "mil", "ne", "net", "nom", "or", "org", "plc", "sch",
 })
 
-# Order-independent, multiline-safe prefilter over plain + decoded views
+# Order-independent, multiline-safe prefilter (A10: any non-alnum key separator + unquoted/quoted sm.*)
 SHAPE = (
     r",(?:" + "|".join(sorted(_COMPATIBLE_EVENTS)) + r"),"
-    r'|["\']?\b(?:event[-_]id|sender[-_]address|recipient[-_]address|message[-_]id|network[-_]message[-_]id|'
-    r'return[-_]path|message[-_]subject|recipient[-_]status|total[-_]bytes|recipient[-_]count|directionality)["\']?\s*[=:]'
+    r'|["\']?\b(?:event[^a-z0-9]?id|sender[^a-z0-9]?address|recipient[^a-z0-9]?address|'
+    r'message[^a-z0-9]?id|network[^a-z0-9]?message[^a-z0-9]?id|return[^a-z0-9]?path|'
+    r'message[^a-z0-9]?subject|recipient[^a-z0-9]?status|total[^a-z0-9]?bytes|'
+    r'recipient[^a-z0-9]?count|directionality)["\']?\s*[=:]'
     r"|,(?:Incoming|Originating|Outgoing|Undefined),"
     r'|["\']sm["\']\s*:'
-    r'|["\']sm\.(?:qid|msgid|mailer|dsn|from|to|stat|sizeBytes|nrcpts)["\']\s*[=:]'
+    r'|["\']?\bsm\.(?:qid|msgid|mailer|dsn|from|to|stat|sizeBytes|nrcpts)["\']?\s*[=:]'
     r"|,[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12},\d+(?:\.\d+){3}\s*$"
 )
 
 # Narrow unread_hint: explicit mail transport envelopes only
 OWN = (
     r",(?:" + "|".join(sorted(_DELIVERY_EVENTS | _FAILURE_EVENTS | {"RECEIVE", "SUBMIT"})) + r"),"
-    r'|["\']?\b(?:sender[-_]address|recipient[-_]address|network[-_]message[-_]id)["\']?\s*[=:]'
+    r'|["\']?\b(?:sender[^a-z0-9]?address|recipient[^a-z0-9]?address|network[^a-z0-9]?message[^a-z0-9]?id)["\']?\s*[=:]'
     r'|["\']sm["\']\s*:\s*\{'
+    r'|["\']?\bsm\.(?:qid|msgid|dsn)["\']?\s*[=:]'
 )
 
 _EMAIL_RE = re.compile(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
-_SMTP_FAIL_RE = re.compile(r"(?:^|;\s*)(?:[45]\d\d\b|[45]\.\d\.\d\b)|(?<!\d)[45]\.\d\.\d(?!\d)")
-_SMTP_5XX_RE = re.compile(r"(?:^|;\s*)(?:5\d\d\b|5\.\d\.\d\b)|(?<!\d)5\.\d\.\d(?!\d)")
+# A8: enhanced status codes anchored at start, after `;`, after `LED=`, or right after 3-digit reply code
+_SMTP_5XX_RE = re.compile(r"(?:^|;\s*|\[?\bLED=)(?:5\d\d(?:\s+5\.\d\.\d)?|5\.\d\.\d)(?=\s|;|\]|$)")
+_SMTP_4XX_RE = re.compile(r"(?:^|;\s*|\[?\bLED=)(?:4\d\d(?:\s+4\.\d\.\d)?|4\.\d\.\d)(?=\s|;|\]|$)")
+_SMTP_FAIL_RE = re.compile(r"(?:^|;\s*|\[?\bLED=)(?:[45]\d\d(?:\s+[45]\.\d\.\d)?|[45]\.\d\.\d)(?=\s|;|\]|$)")
+_SMTP_OK_RE = re.compile(r"(?i)(?:^|;\s*|\[?\bLED=)(?:2\d\d(?:\s+2\.\d\.\d)?|2\.\d\.\d|sent\b|ok\b|delivered\b|accepted\b)")
+_DEFER_STAT_RE = re.compile(r"(?i)\b(?:deferred|queued|try\s+again|timed\s+out)\b")
+_FAIL_STAT_RE = re.compile(r"(?i)\b(?:rejected|failed|denied|bounced|blocked|user\s+unknown|host\s+unknown|unavailable)\b")
 
 LIFECYCLE_GAP = 3600.0
 EXFIL_MSG_BYTES = 5_000_000
@@ -80,31 +97,6 @@ FANOUT_HIGH = 50
 FAIL_BURST_MIN = 5
 FAIL_BURST_HIGH = 20
 FAIL_BURST_GAP = 3600.0
-
-
-def _mask(v) -> str:
-    s = str(v or "").strip()
-    return ev_mask.mask(s) if s else ""
-
-
-def _ip(v) -> str:
-    try:
-        return ipaddress.ip_address(str(v or "").strip()).compressed
-    except ValueError:
-        return ""
-
-
-def _int_or_none(v) -> int | None:
-    s = str(v or "").strip()
-    if not s:
-        return None
-    try:
-        return int(s)
-    except ValueError:
-        try:
-            return int(float(s))
-        except ValueError:
-            return None
 
 
 def _clean_email(v: str) -> str:
@@ -131,10 +123,11 @@ def _email_domain(addr: str) -> str:
 
 
 def _base_domain(dom: str) -> str:
+    """Registrable base domain using country-code (2-letter) + generic second-level label rule (#221)."""
     labels = [x for x in (dom or "").lower().rstrip(".").split(".") if x]
     if len(labels) <= 2:
         return ".".join(labels)
-    if ".".join(labels[-2:]) in _TWO_LEVEL_TLDS and len(labels) >= 3:
+    if len(labels[-1]) == 2 and labels[-1].isalpha() and labels[-2] in _GENERIC_SLD:
         return ".".join(labels[-3:])
     return ".".join(labels[-2:])
 
@@ -156,93 +149,47 @@ def _norm_id(v: str) -> str:
     return str(v or "").strip().lower()
 
 
-def _detail_parts(slots: list[tuple[str, str, str]]) -> tuple[str, list[tuple[str, str]]]:
-    parts: list[tuple[str, str]] = []
-    for styp, prefix, val in slots:
-        if val:
-            if parts:
-                parts.append(("text", "; "))
-            if prefix:
-                parts.append(("text", prefix))
-            parts.append((styp, val))
-    return "".join(t for _, t in parts), parts
-
-
-def _proof(what: str, items: list[dict]) -> list[dict]:
-    by_src: dict[str, list[dict]] = {}
-    for item in items:
-        b = item["body"]
-        src = f"{b['idx']} · {b['st']}" if b["idx"] and b["st"] else (b["st"] or "mail")
-        by_src.setdefault(src, []).append(item)
-    out = []
-    for src, group in sorted(by_src.items()):
-        ts = [g["body"]["t"] for g in group if g["body"]["t"] is not None]
-        recs, seen = [], set()
-        for g in group:
-            for pair in tuple(g["refs"]) + tuple(g.get("extra_refs") or ()):
-                key = (pair[0], pair[1])
-                if key not in seen:
-                    seen.add(key)
-                    recs.append({"eid": key[0], "ref": key[1]})
-        out.append({
-            "what": what, "source": src, "count": len(group),
-            "t0": min(ts) if ts else None, "t1": max(ts) if ts else None, "records": recs,
-        })
-    return out
-
-
-class _GraphSink:
-    """Collects findings and confirmed graph facts for one streaming correlation pass."""
-
-    def __init__(self, *, want_findings: bool, want_facts: bool):
-        self.want_findings = want_findings
-        self.want_facts = want_facts
-        self.findings: list[dict] = []
-        self.ents: dict[str, dict] = {}
-        self.rels: dict[tuple[str, str, str], dict] = {}
-
-    def add_finding(self, f: dict) -> None:
-        if self.want_findings:
-            self.findings.append(f)
-
-    def add_rel(self, src_kind: str, src_val: str, tgt_kind: str, tgt_val: str, kind: str,
-                t: float | None, evidence: str) -> None:
-        if not self.want_facts or not src_val or not tgt_val:
-            return
-        sid, tid = f"{src_kind}:{src_val}", f"{tgt_kind}:{tgt_val}"
-        self.ents.setdefault(sid, {"kind": src_kind, "id": sid, "attributes": {"name": src_val}})
-        self.ents.setdefault(tid, {"kind": tgt_kind, "id": tid, "attributes": {"name": tgt_val}})
-        k = (sid, tid, kind)
-        r = self.rels.get(k)
-        if r is None:
-            self.rels[k] = {"source": sid, "target": tid, "kind": kind, "first": t, "last": t,
-                            "count": 1, "evidence": evidence}
-        else:
-            r["count"] += 1
-            if t is not None:
-                r["first"] = t if r["first"] is None or t < r["first"] else r["first"]
-                r["last"] = t if r["last"] is None or t > r["last"] else r["last"]
+def _status_disposition(status: str, *, is_mta: bool) -> str:
+    """Classify recipient_status into 'deliver', 'perm_fail', 'defer', or 'neutral' (#220, A8)."""
+    s = (status or "").strip()
+    if _SMTP_5XX_RE.search(s):
+        return "perm_fail"
+    if _SMTP_4XX_RE.search(s):
+        return "defer"
+    if _SMTP_OK_RE.search(s):
+        return "deliver"
+    if _FAIL_STAT_RE.search(s):
+        return "perm_fail"
+    if _DEFER_STAT_RE.search(s):
+        return "defer"
+    if not s:
+        return "neutral" if is_mta else "deliver"
+    return "neutral"
 
 
 class _MsgState:
-    """Bounded per-message lifecycle accumulator streamed across one correlated message."""
+    """Bounded per-message lifecycle accumulator with per-recipient outcomes and ProofAgg (#220, #224, #225)."""
 
     def __init__(self):
         self.idx = ""
         self.st = ""
+        self.corr_key = ""
         self.t0: float | None = None
         self.t1: float | None = None
         self.sender = ""
         self.return_path = ""
         self.recipients: list[str] = []
         self._rcpt_seen: set[str] = set()
+        self.rcpt_state: dict[str, dict] = {}
+        self.any_deliver_t: float | None = None
+        self.any_perm_fail_t: float | None = None
+        self.any_defer_t: float | None = None
         self.reported_rcpt_count = 0
         self.total_bytes = 0
         self.direction = ""
         self.client_ip = ""
-        self.server_ip = ""
-        self.hosts: list[str] = []
-        self._host_seen: set[str] = set()
+        self.client_hosts: list[str] = []
+        self._chost_seen: set[str] = set()
         self.message_id = ""
         self.network_message_id = ""
         self.internal_id = ""
@@ -251,19 +198,23 @@ class _MsgState:
         self.tenant = ""
         self.statuses: list[str] = []
         self._status_seen: set[str] = set()
-        self.has_deliver = False
-        self.has_fail = False
-        self.max_n = 1
-        self.items: list[dict] = []
+        self.proof_agg = ProofAgg()
 
-    def add(self, b: dict, refs: list[tuple[str, str]], max_n: int) -> None:
+    def _rstate(self, r: str) -> dict:
+        low = r.lower()
+        st = self.rcpt_state.get(low)
+        if st is None:
+            st = {"email": r, "deliver_t": None, "perm_fail_t": None, "defer_t": None}
+            self.rcpt_state[low] = st
+        return st
+
+    def add(self, b: dict, refs: list[tuple[str, str]], corr_key: str) -> None:
         if not self.idx:
-            self.idx, self.st = b["idx"], b["st"]
+            self.idx, self.st, self.corr_key = b["idx"], b["st"], corr_key
         t = b["t"]
         self.t0 = t if self.t0 is None or t < self.t0 else self.t0
         self.t1 = t if self.t1 is None or t > self.t1 else self.t1
-        self.max_n = max(self.max_n, max_n)
-        self.items.append({"body": b, "refs": refs})
+        self.proof_agg.add(b["idx"], b["st"], t, refs, default_src="mail")
 
         if not self.sender and b["sender"]:
             self.sender = b["sender"]
@@ -274,6 +225,7 @@ class _MsgState:
             if low not in self._rcpt_seen:
                 self._rcpt_seen.add(low)
                 self.recipients.append(r)
+            self._rstate(r)
         rc = b["recipient_count"]
         if rc is not None and rc > self.reported_rcpt_count:
             self.reported_rcpt_count = rc
@@ -286,13 +238,12 @@ class _MsgState:
         cip = b["original_client_ip"] or b["client_ip"]
         if cip and not self.client_ip:
             self.client_ip = cip
-        sip = b["original_server_ip"] or b["server_ip"]
-        if sip and not self.server_ip:
-            self.server_ip = sip
-        for h in (b["host"], b["server_host"], b["client_host"]):
-            if h and not _ip(h) and h.lower() not in self._host_seen:
-                self._host_seen.add(h.lower())
-                self.hosts.append(h)
+        # A6 (#225): ONLY keep submitting client_host, NEVER transport/logging server hosts!
+        ch = b["client_host"]
+        transport_hosts = {b["host"].lower(), b["server_host"].lower()} - {""}
+        if ch and not ip(ch) and ch.lower() not in transport_hosts and ch.lower() not in self._chost_seen:
+            self._chost_seen.add(ch.lower())
+            self.client_hosts.append(ch)
         if not self.network_message_id and b["network_message_id"]:
             self.network_message_id = b["network_message_id"]
         if b["message_id"] and (not self.message_id or (self.message_id == self.internal_id and b["message_id"] != b["internal_id"])):
@@ -310,21 +261,70 @@ class _MsgState:
             self._status_seen.add(st_s)
             self.statuses.append(st_s)
 
-        ev = b["event"]
-        has_5xx = bool(_SMTP_5XX_RE.search(st_s))
-        if ev in _FAILURE_EVENTS or has_5xx:
-            self.has_fail = True
-        elif ev in _DELIVERY_EVENTS:
-            self.has_deliver = True
+        self._record_disposition(b, t)
 
-    def outcome(self) -> str:
-        if self.has_deliver and self.has_fail:
-            return "partial"
-        if self.has_deliver:
-            return "success"
-        if self.has_fail:
-            return "failure"
+    def _record_disposition(self, b: dict, t: float) -> None:
+        ev = b["event"]
+        st_s = b["recipient_status"]
+        is_mta = bool(b.get("is_mta"))
+        if ev in _DELIVERY_EVENTS:
+            disp = _status_disposition(st_s, is_mta=is_mta)
+        elif ev in _PERM_FAIL_EVENTS:
+            disp = "perm_fail"
+        elif ev in _DEFER_EVENTS:
+            disp = "defer"
+        else:
+            return
+
+        targets = [self._rstate(r) for r in b["recipients"]]
+        if disp == "deliver":
+            self.any_deliver_t = t if self.any_deliver_t is None or t > self.any_deliver_t else self.any_deliver_t
+            for st in targets:
+                st["deliver_t"] = t if st["deliver_t"] is None or t > st["deliver_t"] else st["deliver_t"]
+        elif disp == "perm_fail":
+            self.any_perm_fail_t = t if self.any_perm_fail_t is None or t > self.any_perm_fail_t else self.any_perm_fail_t
+            for st in targets:
+                st["perm_fail_t"] = t if st["perm_fail_t"] is None or t > st["perm_fail_t"] else st["perm_fail_t"]
+        elif disp == "defer":
+            self.any_defer_t = t if self.any_defer_t is None or t > self.any_defer_t else self.any_defer_t
+            for st in targets:
+                st["defer_t"] = t if st["defer_t"] is None or t > st["defer_t"] else st["defer_t"]
+
+    def _rcpt_status(self, r_low: str) -> str:
+        st = self.rcpt_state.get(r_low)
+        if not st:
+            return "unknown"
+        dt, ft, df = st["deliver_t"], st["perm_fail_t"], st["defer_t"]
+        # Later delivery supersedes an earlier deferral (#220)
+        if dt is not None and (ft is None or dt >= ft) and (df is None or dt >= df):
+            return "delivered"
+        if ft is not None or df is not None:
+            return "failed"
         return "unknown"
+
+    def outcome_for(self, subset: list[str]) -> tuple[str, list[str]]:
+        """Per-recipient outcome over `subset` -> (outcome, delivered_recipients) (#220)."""
+        if not subset:
+            dt, ft, df = self.any_deliver_t, self.any_perm_fail_t, self.any_defer_t
+            if dt is not None and (ft is None or dt >= ft) and (df is None or dt >= df):
+                return "success", []
+            if ft is not None or df is not None:
+                return "failure", []
+            return "unknown", []
+        delivered, failed = [], []
+        for r in subset:
+            s = self._rcpt_status(r.lower())
+            if s == "delivered":
+                delivered.append(r)
+            elif s == "failed":
+                failed.append(r)
+        if delivered and not failed:
+            return "success", delivered
+        if delivered and failed:
+            return "partial", delivered
+        if failed and not delivered:
+            return "failure", []
+        return "unknown", []
 
     def external_recipients(self) -> list[str]:
         sdom = _base_domain(_email_domain(self.sender))
@@ -332,14 +332,22 @@ class _MsgState:
             return []
         return [r for r in self.recipients if _base_domain(_email_domain(r)) not in ("", sdom)]
 
-    def is_outbound(self) -> bool:
+    def classify_direction(self, org_domains: set[str]) -> str:
+        """Return 'outbound', 'inbound', or 'unknown' using explicit direction or positive org-domain evidence (#221)."""
         if self.direction == "Incoming":
-            return False
+            return "inbound"
         if self.direction in ("Originating", "Outgoing"):
-            return True
+            return "outbound"
         if self.connector.strip().lower() in _LOCAL_MAILERS:
-            return False
-        return bool(self.sender and self.external_recipients())
+            return "inbound"
+        s_base = _base_domain(_email_domain(self.sender))
+        r_bases = {_base_domain(_email_domain(r)) for r in self.recipients if _email_domain(r)}
+        if org_domains and s_base and r_bases:
+            if s_base in org_domains and any(rb not in org_domains for rb in r_bases):
+                return "outbound"
+            if s_base not in org_domains and any(rb in org_domains for rb in r_bases):
+                return "inbound"
+        return "unknown"
 
 
 def _msg_common_slots(m: _MsgState) -> list[tuple[str, str, str]]:
@@ -357,64 +365,67 @@ def _msg_common_slots(m: _MsgState) -> list[tuple[str, str, str]]:
     return slots
 
 
-def _add_delivery_facts(sink: _GraphSink, m: _MsgState, rcpts: list[str], evidence: str) -> None:
-    if not m.sender:
+def _add_delivery_facts(sink: GraphSink, m: _MsgState, delivered: list[str], evidence: str) -> None:
+    """Emit graph facts ONLY for positively delivered recipients (#220)."""
+    if not m.sender or not delivered:
         return
-    for r in rcpts:
+    for r in delivered:
         sink.add_rel("email", m.sender, "email", r, "sent-mail-to", m.t0, evidence)
     if m.client_ip:
         sink.add_rel("ip", m.client_ip, "email", m.sender, "sent-mail-as", m.t0, evidence)
 
 
-def _emit_exfil_msg(sink: _GraphSink, m: _MsgState, ext_rcpts: list[str], outcome: str) -> None:
-    sev = ("high" if m.total_bytes >= EXFIL_HIGH_BYTES else "medium") if outcome == "success" else "low"
+def _emit_exfil_msg(sink: GraphSink, m: _MsgState, ext_rcpts: list[str], outcome: str,
+                    delivered_ext: list[str], *, dir_unknown: bool = False) -> None:
+    eff_outcome = "unknown" if dir_unknown else outcome
+    sev = ("high" if m.total_bytes >= EXFIL_HIGH_BYTES else "medium") if eff_outcome == "success" else "low"
     who_typ, who = ("account", m.sender) if m.sender else (("ip", m.client_ip) if m.client_ip else ("text", "an unknown sender"))
-    verb = (
-        f" sent large external email ({_fmt_bytes(m.total_bytes)})" if outcome == "success"
-        else f" failed large external email ({_fmt_bytes(m.total_bytes)})" if outcome == "failure"
-        else f" attempted large external email ({_fmt_bytes(m.total_bytes)}, delivery unconfirmed)"
-    )
+    if dir_unknown:
+        verb = f" transferred large cross-domain email ({_fmt_bytes(m.total_bytes)}, direction unknown)"
+    elif eff_outcome == "success":
+        verb = f" sent large external email ({_fmt_bytes(m.total_bytes)})"
+    elif eff_outcome == "failure":
+        verb = f" failed large external email ({_fmt_bytes(m.total_bytes)})"
+    else:
+        verb = f" attempted large external email ({_fmt_bytes(m.total_bytes)}, delivery unconfirmed)"
+    shown_rcpts = delivered_ext if delivered_ext else ext_rcpts
     tparts = [(who_typ, who), ("text", verb)]
-    if len(ext_rcpts) == 1:
-        tparts += [("text", " to "), ("email", ext_rcpts[0])]
-    elif ext_rcpts:
-        tparts += [("text", f" to {len(ext_rcpts)} external recipients")]
+    if len(shown_rcpts) == 1:
+        tparts += [("text", " to "), ("email", shown_rcpts[0])]
+    elif shown_rcpts:
+        tparts += [("text", f" to {len(shown_rcpts)} external recipients")]
     title = "".join(t for _, t in tparts)
 
     slots: list[tuple[str, str, str]] = [
         ("text", "size ", _fmt_bytes(m.total_bytes)),
-        ("email", "external recipient ", ext_rcpts[0] if len(ext_rcpts) == 1 else ""),
+        ("email", "external recipient ", shown_rcpts[0] if len(shown_rcpts) == 1 else ""),
     ]
-    if len(ext_rcpts) > 1:
-        slots.append(("text", "external recipients ", str(len(ext_rcpts))))
-        slots.append(("email", "first recipient ", ext_rcpts[0]))
+    if len(shown_rcpts) > 1:
+        slots.append(("text", "external recipients ", str(len(shown_rcpts))))
+        slots.append(("email", "first recipient ", shown_rcpts[0]))
     slots.extend(_msg_common_slots(m))
-    detail, dparts = _detail_parts(slots)
+    detail, dparts = detail_parts(slots)
 
-    values = {"email": list(ext_rcpts)}
+    values = {"email": list(shown_rcpts)}
     if m.message_id:
         values["message_id"] = [m.message_id]
-    for _ in range(m.max_n):
-        sink.add_finding({
-            "rule": "mail.exfil", "severity": sev, "outcome": outcome,
-            "title": title, "title_parts": tparts,
-            "t0": m.t0, "t1": m.t1, "count": 1,
-            "accounts": [m.sender] if m.sender else [],
-            "addresses": [m.client_ip] if m.client_ip else [],
-            "hosts": list(m.hosts), "idx": m.idx, "st": m.st,
-            "criterion": f"an outbound external email of at least {_fmt_bytes(EXFIL_MSG_BYTES)}",
-            "detail": detail, "detail_parts": dparts, "values": values,
-            "proof": _proof("outbound external mail transfer records", m.items),
-        })
-    if outcome == "success":
-        _add_delivery_facts(sink, m, ext_rcpts, "mail.exfil")
+    sink.add_finding({
+        "rule": "mail.exfil", "severity": sev, "outcome": eff_outcome,
+        "title": title, "title_parts": tparts,
+        "t0": m.t0, "t1": m.t1, "count": 1,
+        "accounts": [m.sender] if m.sender else [],
+        "addresses": [m.client_ip] if m.client_ip else [],
+        "hosts": list(m.client_hosts), "idx": m.idx, "st": m.st,
+        "criterion": f"an outbound external email of at least {_fmt_bytes(EXFIL_MSG_BYTES)}",
+        "detail": detail, "detail_parts": dparts, "values": values,
+        "proof": m.proof_agg.to_proof("outbound external mail transfer records"),
+    })
+    if not dir_unknown and delivered_ext:
+        _add_delivery_facts(sink, m, delivered_ext, "mail.exfil")
 
 
-def _emit_spoofing(sink: _GraphSink, m: _MsgState, outcome: str) -> None:
-    if outcome == "success":
-        sev = "high" if m.direction == "Incoming" else "medium"
-    else:
-        sev = "low"
+def _emit_spoofing(sink: GraphSink, m: _MsgState, outcome: str, delivered: list[str], *, impersonation: bool) -> None:
+    sev = ("high" if (impersonation and outcome == "success") else "low")
     sdom = _email_domain(m.sender)
     rdom = _email_domain(m.return_path)
     tparts = [
@@ -437,28 +448,27 @@ def _emit_spoofing(sink: _GraphSink, m: _MsgState, outcome: str) -> None:
         ("email", "recipient ", m.recipients[0] if m.recipients else ""),
     ]
     slots.extend(_msg_common_slots(m))
-    detail, dparts = _detail_parts(slots)
+    detail, dparts = detail_parts(slots)
 
     values = {"email": [m.return_path]}
     if m.message_id:
         values["message_id"] = [m.message_id]
-    for _ in range(m.max_n):
-        sink.add_finding({
-            "rule": "mail.spoofing", "severity": sev, "outcome": outcome,
-            "title": title, "title_parts": tparts,
-            "t0": m.t0, "t1": m.t1, "count": 1,
-            "accounts": [m.sender],
-            "addresses": [m.client_ip] if m.client_ip else [],
-            "hosts": list(m.hosts), "idx": m.idx, "st": m.st,
-            "criterion": "sender and return-path domains disagree (excluding empty bounces, subdomains, and SRS)",
-            "detail": detail, "detail_parts": dparts, "values": values,
-            "proof": _proof("sender spoofing mail records", m.items),
-        })
-    if outcome == "success":
-        _add_delivery_facts(sink, m, m.recipients, "mail.spoofing")
+    sink.add_finding({
+        "rule": "mail.spoofing", "severity": sev, "outcome": outcome,
+        "title": title, "title_parts": tparts,
+        "t0": m.t0, "t1": m.t1, "count": 1,
+        "accounts": [m.sender],
+        "addresses": [m.client_ip] if m.client_ip else [],
+        "hosts": list(m.client_hosts), "idx": m.idx, "st": m.st,
+        "criterion": "sender domain impersonates a recipient's domain while return-path is foreign",
+        "detail": detail, "detail_parts": dparts, "values": values,
+        "proof": m.proof_agg.to_proof("sender spoofing mail records"),
+    })
+    if delivered:
+        _add_delivery_facts(sink, m, delivered, "mail.spoofing")
 
 
-def _emit_fanout(sink: _GraphSink, m: _MsgState, rcpt_total: int, outcome: str) -> None:
+def _emit_fanout(sink: GraphSink, m: _MsgState, rcpt_total: int, outcome: str, delivered: list[str]) -> None:
     sev = ("high" if rcpt_total >= FANOUT_HIGH else "medium") if outcome == "success" else "low"
     who_typ, who = ("account", m.sender) if m.sender else (("ip", m.client_ip) if m.client_ip else ("text", "an unknown sender"))
     verb = (
@@ -474,139 +484,202 @@ def _emit_fanout(sink: _GraphSink, m: _MsgState, rcpt_total: int, outcome: str) 
         ("email", "sample recipient ", m.recipients[0] if m.recipients else ""),
     ]
     slots.extend(_msg_common_slots(m))
-    detail, dparts = _detail_parts(slots)
+    detail, dparts = detail_parts(slots)
 
     values = {}
     if m.message_id:
         values["message_id"] = [m.message_id]
-    for _ in range(m.max_n):
-        sink.add_finding({
-            "rule": "mail.fanout", "severity": sev, "outcome": outcome,
-            "title": title, "title_parts": tparts,
-            "t0": m.t0, "t1": m.t1, "count": 1,
-            "accounts": [m.sender] if m.sender else [],
-            "addresses": [m.client_ip] if m.client_ip else [],
-            "hosts": list(m.hosts), "idx": m.idx, "st": m.st,
-            "criterion": f"a single message targeting at least {FANOUT_MIN} recipients",
-            "detail": detail, "detail_parts": dparts, "values": values,
-            "proof": _proof("high-recipient mail fan-out records", m.items),
-        })
-    if outcome == "success":
-        _add_delivery_facts(sink, m, m.recipients, "mail.fanout")
+    sink.add_finding({
+        "rule": "mail.fanout", "severity": sev, "outcome": outcome,
+        "title": title, "title_parts": tparts,
+        "t0": m.t0, "t1": m.t1, "count": 1,
+        "accounts": [m.sender] if m.sender else [],
+        "addresses": [m.client_ip] if m.client_ip else [],
+        "hosts": list(m.client_hosts), "idx": m.idx, "st": m.st,
+        "criterion": f"a single message targeting at least {FANOUT_MIN} recipients",
+        "detail": detail, "detail_parts": dparts, "values": values,
+        "proof": m.proof_agg.to_proof("high-recipient mail fan-out records"),
+    })
+    if delivered:
+        _add_delivery_facts(sink, m, delivered, "mail.fanout")
 
 
-def _evaluate_message(db: sqlite3.Connection, sink: _GraphSink, m: _MsgState) -> None:
-    """Evaluate one complete correlated message lifecycle against all message-level rules."""
-    if not m.items:
+def _evaluate_message(db: sqlite3.Connection, sink: GraphSink, m: _MsgState, org_domains: set[str]) -> None:
+    """Evaluate one correlated message lifecycle (counted once per message: #220, #221, #222, #223, A9)."""
+    if m.proof_agg.count == 0:
         return
-    outcome = m.outcome()
     ext_rcpts = m.external_recipients()
+    dir_kind = m.classify_direction(org_domains)
 
-    # 1. Single-message outbound external exfiltration
-    if m.is_outbound() and ext_rcpts:
-        if m.total_bytes >= EXFIL_MSG_BYTES:
-            _emit_exfil_msg(sink, m, ext_rcpts, outcome)
-        elif outcome == "success" and m.total_bytes > 0 and m.sender:
-            # Spool for rolling multi-message outbound volume burst check
-            row = (
-                m.idx, m.st, m.sender.lower(), m.t0, m.total_bytes, m.client_ip,
-                json.dumps(m.hosts), json.dumps(ext_rcpts),
-                json.dumps([{"body": it["body"], "refs": [list(r) for r in it["refs"]]} for it in m.items]),
+    # 1. Outbound external exfiltration (per-recipient outcome over external recipients!)
+    if dir_kind == "outbound" and ext_rcpts:
+        ext_out, deliv_ext = m.outcome_for(ext_rcpts)
+        is_single = m.total_bytes >= EXFIL_MSG_BYTES
+        if is_single:
+            _emit_exfil_msg(sink, m, ext_rcpts, ext_out, deliv_ext)
+        # A9: spool EVERY confirmed outbound external message into the rolling burst!
+        if deliv_ext and m.total_bytes > 0 and m.sender:
+            recs = [
+                [r["eid"], r["ref"]]
+                for blk in m.proof_agg.to_proof("msg") for r in blk["records"]
+            ]
+            db.execute(
+                "INSERT INTO egress_msg(idx, st, sender, t, bytes, client_ip, client_hosts, ext_rcpts, was_single, refs) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (m.idx, m.st, m.sender.lower(), m.t0, m.total_bytes, m.client_ip,
+                 json.dumps(m.client_hosts), json.dumps(deliv_ext), 1 if is_single else 0, json.dumps(recs)),
             )
-            for _ in range(m.max_n):
-                db.execute(
-                    "INSERT INTO egress_msg(idx, st, sender, t, bytes, client_ip, hosts, ext_rcpts, items) "
-                    "VALUES (?,?,?,?,?,?,?,?,?)",
-                    row,
-                )
+    elif dir_kind == "unknown" and ext_rcpts and m.total_bytes >= EXFIL_MSG_BYTES:
+        _emit_exfil_msg(sink, m, ext_rcpts, "unknown", [], dir_unknown=True)
 
-    # 2. Envelope / header sender spoofing
+    # 2. Sender / return-path spoofing (#222: high only on recipient-domain impersonation; bulk folded on disk)
     if m.sender and m.return_path and not _is_srs(m.return_path):
         s_base = _base_domain(_email_domain(m.sender))
         r_base = _base_domain(_email_domain(m.return_path))
         if s_base and r_base and s_base != r_base:
-            _emit_spoofing(sink, m, outcome)
+            all_out, deliv_all = m.outcome_for(m.recipients)
+            rcpt_bases = {_base_domain(_email_domain(r)) for r in m.recipients if _email_domain(r)}
+            if s_base in rcpt_bases or not m.recipients:
+                _emit_spoofing(sink, m, all_out, deliv_all, impersonation=bool(s_base in rcpt_bases))
+            else:
+                recs = [[r["eid"], r["ref"]] for blk in m.proof_agg.to_proof("sp") for r in blk["records"]]
+                db.execute(
+                    "INSERT INTO bulk_spoof(idx, st, s_base, r_base, t, sender, return_path, client_ip, client_hosts, refs) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (m.idx, m.st, s_base, r_base, m.t0, m.sender, m.return_path,
+                     m.client_ip, json.dumps(m.client_hosts), json.dumps(recs)),
+                )
 
     # 3. High-recipient phishing fan-out
     rcpt_total = max(len(m.recipients), m.reported_rcpt_count)
     if rcpt_total >= FANOUT_MIN:
-        _emit_fanout(sink, m, rcpt_total, outcome)
+        all_out, deliv_all = m.outcome_for(m.recipients)
+        _emit_fanout(sink, m, rcpt_total, all_out, deliv_all)
 
 
-def _emit_exfil_burst(sink: _GraphSink, ep: list[dict]) -> None:
-    total = sum(x["bytes"] for x in ep)
-    n = len(ep)
-    sender = ep[0]["sender"]
-    all_rcpts = list(dict.fromkeys(r for x in ep for r in x["ext_rcpts"]))
-    ips = sorted({x["client_ip"] for x in ep if x["client_ip"]})
-    hosts = list(dict.fromkeys(h for x in ep for h in x["hosts"]))
-    all_items = [it for x in ep for it in x["items"]]
-    t0, t1 = min(x["t"] for x in ep), max(x["t"] for x in ep)
+class _ExfilBurstAgg:
+    """Running aggregate for an open rolling outbound-egress burst (zero resident bodies: #224)."""
 
-    tparts = [
-        ("account", sender),
-        ("text", f" sent {n} outbound external emails totalling {_fmt_bytes(total)}"),
-    ]
-    title = "".join(t for _, t in tparts)
-    slots: list[tuple[str, str, str]] = [
-        ("text", "messages ", str(n)),
-        ("text", "total size ", _fmt_bytes(total)),
-        ("text", "external recipients ", str(len(all_rcpts))),
-        ("email", "first recipient ", all_rcpts[0] if all_rcpts else ""),
-        ("ip", "from ", ips[0] if ips else ""),
-    ]
-    detail, dparts = _detail_parts(slots)
-    sink.add_finding({
-        "rule": "mail.exfil", "severity": "high", "outcome": "success",
-        "title": title, "title_parts": tparts,
-        "t0": t0, "t1": t1, "count": n,
-        "accounts": [sender], "addresses": ips, "hosts": hosts,
-        "idx": ep[0]["idx"], "st": ep[0]["st"],
-        "criterion": (f"at least {EXFIL_BURST_MIN} outbound external emails totalling "
-                      f"at least {_fmt_bytes(EXFIL_BURST_BYTES)} within {int(EXFIL_BURST_GAP)} s"),
-        "detail": detail, "detail_parts": dparts,
-        "values": {"email": all_rcpts},
-        "proof": _proof("outbound external mail volume burst records", all_items),
-    })
-    for x in ep:
-        for r in x["ext_rcpts"]:
-            sink.add_rel("email", sender, "email", r, "sent-mail-to", x["t"], "mail.exfil")
-        if x["client_ip"]:
-            sink.add_rel("ip", x["client_ip"], "email", sender, "sent-mail-as", x["t"], "mail.exfil")
+    __slots__ = ("idx", "st", "sender", "count", "total_bytes", "last_t", "has_non_single",
+                 "ips", "hosts", "rcpts", "proof_agg")
 
+    def __init__(self, idx: str, st: str, sender: str):
+        self.idx, self.st, self.sender = idx, st, sender
+        self.count = 0
+        self.total_bytes = 0
+        self.last_t = 0.0
+        self.has_non_single = False
+        self.ips: set[str] = set()
+        self.hosts: list[str] = []
+        self.rcpts: list[str] = []
+        self.proof_agg = ProofAgg()
 
-def _emit_fail_burst(sink: _GraphSink, ep: list[dict]) -> None:
-    first, last = ep[0]["body"], ep[-1]["body"]
-    n = len(ep)
-    ips = sorted({x["client_ip"] for x in ep if x["client_ip"]})
-    senders = sorted({x["sender"] for x in ep if x["sender"]})
-    hosts = sorted({x["body"]["host"] for x in ep if x["body"]["host"]})
-    statuses = list(dict.fromkeys(x["body"]["recipient_status"] for x in ep if x["body"]["recipient_status"]))
+    def add(self, item: tuple, sink: GraphSink) -> None:
+        t, nbytes, cip, chosts, rcpts, was_single, refs = item
+        self.count += 1
+        self.total_bytes += nbytes
+        self.last_t = t
+        if not was_single:
+            self.has_non_single = True
+        if cip:
+            self.ips.add(cip)
+        for h in chosts:
+            if h not in self.hosts:
+                self.hosts.append(h)
+        for r in rcpts:
+            if r not in self.rcpts:
+                self.rcpts.append(r)
+        self.proof_agg.add(self.idx, self.st, t, refs, default_src="mail")
+        if not was_single:
+            for r in rcpts:
+                sink.add_rel("email", self.sender, "email", r, "sent-mail-to", t, "mail.exfil")
+            if cip:
+                sink.add_rel("ip", cip, "email", self.sender, "sent-mail-as", t, "mail.exfil")
 
-    who_typ = "account" if len(senders) == 1 else ("ip" if ips else "text")
-    who = senders[0] if len(senders) == 1 else (ips[0] if ips else "an unknown sender")
-    tparts = [("text", "SMTP relay failures for "), (who_typ, who), ("text", f" ({n}x)")]
-    title = "".join(t for _, t in tparts)
-    sev = "high" if n >= FAIL_BURST_HIGH else "medium"
-    slots: list[tuple[str, str, str]] = [
-        ("account", "sender ", senders[0] if senders else ""),
-        ("ip", "from ", ips[0] if ips else ""),
-        ("status", "status ", statuses[0] if statuses else ""),
-    ]
-    detail, dparts = _detail_parts(slots)
-    sink.add_finding({
-        "rule": "mail.relay_failure", "severity": sev, "outcome": "failure",
-        "title": title, "title_parts": tparts,
-        "t0": first["t"], "t1": last["t"], "count": n,
-        "accounts": senders, "addresses": ips, "hosts": hosts,
-        "idx": first["idx"], "st": first["st"],
-        "criterion": f"at least {FAIL_BURST_MIN} mail relay failures within a {int(FAIL_BURST_GAP)} s rolling window",
-        "detail": detail, "detail_parts": dparts,
-        "proof": _proof("SMTP relay failure records", ep),
-    })
+    def emit(self, sink: GraphSink) -> None:
+        if not self.count:
+            return
+        ips_s = sorted(self.ips)
+        tparts = [
+            ("account", self.sender),
+            ("text", f" sent {self.count} outbound external emails totalling {_fmt_bytes(self.total_bytes)}"),
+        ]
+        slots: list[tuple[str, str, str]] = [
+            ("text", "messages ", str(self.count)),
+            ("text", "total size ", _fmt_bytes(self.total_bytes)),
+            ("text", "external recipients ", str(len(self.rcpts))),
+            ("email", "first recipient ", self.rcpts[0] if self.rcpts else ""),
+            ("ip", "from ", ips_s[0] if ips_s else ""),
+        ]
+        detail, dparts = detail_parts(slots)
+        sink.add_finding({
+            "rule": "mail.exfil", "severity": "high", "outcome": "success",
+            "title": "".join(t for _, t in tparts), "title_parts": tparts,
+            "t0": self.proof_agg.t0, "t1": self.proof_agg.t1, "count": self.count,
+            "accounts": [self.sender], "addresses": ips_s, "hosts": list(self.hosts),
+            "idx": self.idx, "st": self.st,
+            "criterion": (f"at least {EXFIL_BURST_MIN} outbound external emails totalling "
+                          f"at least {_fmt_bytes(EXFIL_BURST_BYTES)} within {int(EXFIL_BURST_GAP)} s"),
+            "detail": detail, "detail_parts": dparts, "values": {"email": list(self.rcpts)},
+            "proof": self.proof_agg.to_proof("outbound external mail volume burst records"),
+        })
 
 
-class MailAnalyzer(Analyzer):
+class _FailBurstAgg:
+    """Running aggregate for an open rolling SMTP failure burst (zero resident bodies: #224)."""
+
+    __slots__ = ("idx", "st", "count", "last_t", "ips", "senders", "hosts", "first_status", "proof_agg")
+
+    def __init__(self, idx: str, st: str):
+        self.idx, self.st = idx, st
+        self.count = 0
+        self.last_t = 0.0
+        self.ips: set[str] = set()
+        self.senders: set[str] = set()
+        self.hosts: list[str] = []
+        self.first_status = ""
+        self.proof_agg = ProofAgg()
+
+    def add(self, item: tuple) -> None:
+        t, cip, snd, chost, status, refs = item
+        self.count += 1
+        self.last_t = t
+        if cip:
+            self.ips.add(cip)
+        if snd:
+            self.senders.add(snd)
+        if chost and chost not in self.hosts:
+            self.hosts.append(chost)
+        if not self.first_status and status:
+            self.first_status = status
+        self.proof_agg.add(self.idx, self.st, t, refs, default_src="mail")
+
+    def emit(self, sink: GraphSink) -> None:
+        if not self.count:
+            return
+        ips_s, snd_s = sorted(self.ips), sorted(self.senders)
+        who_typ = "account" if len(snd_s) == 1 else ("ip" if ips_s else "text")
+        who = snd_s[0] if len(snd_s) == 1 else (ips_s[0] if ips_s else "an unknown sender")
+        tparts = [("text", "SMTP relay failures for "), (who_typ, who), ("text", f" ({self.count}x)")]
+        sev = "high" if self.count >= FAIL_BURST_HIGH else "medium"
+        detail, dparts = detail_parts([
+            ("account", "sender ", snd_s[0] if snd_s else ""),
+            ("ip", "from ", ips_s[0] if ips_s else ""),
+            ("status", "status ", self.first_status),
+        ])
+        sink.add_finding({
+            "rule": "mail.relay_failure", "severity": sev, "outcome": "failure",
+            "title": "".join(t for _, t in tparts), "title_parts": tparts,
+            "t0": self.proof_agg.t0, "t1": self.proof_agg.t1, "count": self.count,
+            "accounts": snd_s, "addresses": ips_s, "hosts": list(self.hosts),
+            "idx": self.idx, "st": self.st,
+            "criterion": f"at least {FAIL_BURST_MIN} mail relay failures within a {int(FAIL_BURST_GAP)} s rolling window",
+            "detail": detail, "detail_parts": dparts,
+            "proof": self.proof_agg.to_proof("SMTP relay failure records"),
+        })
+
+
+class MailAnalyzer(TypedScanMixin, Analyzer):
     name = "mail"
     title = "Mail Transport & Messaging"
     description = "Mail delivery correlation, outbound exfiltration, sender spoofing, phishing fan-out, and SMTP relay failures"
@@ -630,12 +703,12 @@ class MailAnalyzer(Analyzer):
     def _route(f: dict) -> tuple[str | None, str]:
         ev = str(f.get("event") or "").strip().upper()
         st = str(f.get("recipient_status") or "").strip()
-        if ev in _FAILURE_EVENTS or (ev in _DELIVERY_EVENTS and _SMTP_FAIL_RE.search(st)):
+        if ev in _FAILURE_EVENTS or (ev in _DELIVERY_EVENTS and _status_disposition(st, is_mta=False) in ("perm_fail", "defer")):
             return "mail_anomaly", "fail"
         if ev in _DELIVERY_EVENTS:
             return "mail_delivery", "deliver"
-        if ev in _RECEIVE_EVENTS:
-            return "mail_delivery", "receive"
+        if ev in _NEUTRAL_EVENTS:
+            return "mail_delivery", "neutral"
         if not ev:
             s = _clean_email(str(f.get("sender") or ""))
             rp = _clean_email(str(f.get("return_path") or ""))
@@ -670,13 +743,15 @@ class MailAnalyzer(Analyzer):
             return "lacking"
 
         ev = str(f.get("event") or "").strip().upper()
+        src = r.get("src") or {}
+        is_mta = any(str(v).startswith("sm.") for v in src.values())
         sender = _clean_email(str(f.get("sender") or ""))
         return_path = _clean_email(str(f.get("return_path") or ""))
         rcpts = _split_emails(str(f.get("recipient") or "") + ";" + str(f.get("related_recipient") or ""))
-        cip = _ip(f.get("original_client_ip")) or _ip(f.get("client_ip"))
-        mid = _mask(f.get("message_id"))
-        nid = _mask(f.get("network_message_id"))
-        iid = _mask(f.get("internal_id"))
+        cip = ip(f.get("original_client_ip")) or ip(f.get("client_ip"))
+        mid = mask(f.get("message_id"))
+        nid = mask(f.get("network_message_id"))
+        iid = mask(f.get("internal_id"))
 
         keys = {
             "principal": (sender or cip).lower() or None,
@@ -684,52 +759,57 @@ class MailAnalyzer(Analyzer):
             "object": self.scoped(con, "email", rcpts[0]) if rcpts else None,
         }
         body = {
-            "t": r["t"], "idx": r["idx"], "st": r["st"], "host": _mask(r.get("host")),
-            "rec": _record(r), "sub": sub, "event": ev,
-            "sender": _mask(sender) if sender else "",
-            "return_path": _mask(return_path) if return_path else "",
-            "recipients": [_mask(x) for x in rcpts],
-            "recipient_count": _int_or_none(f.get("recipient_count")),
-            "bytes": _int_or_none(f.get("bytes")),
+            "t": r["t"], "idx": r["idx"], "st": r["st"], "host": mask(r.get("host")),
+            "rec": _record(r), "sub": sub, "event": ev, "is_mta": is_mta,
+            "sender": mask(sender) if sender else "",
+            "return_path": mask(return_path) if return_path else "",
+            "recipients": [mask(x) for x in rcpts],
+            "recipient_count": int_or_none(f.get("recipient_count"), nonneg=True),
+            "bytes": int_or_none(f.get("bytes"), nonneg=True),
             "direction": str(f.get("direction") or "").strip(),
-            "client_ip": _ip(f.get("client_ip")),
-            "original_client_ip": _ip(f.get("original_client_ip")),
-            "server_ip": _ip(f.get("server_ip")),
-            "original_server_ip": _ip(f.get("original_server_ip")),
-            "client_host": _mask(f.get("client_host")),
-            "server_host": _mask(f.get("server_host")),
+            "client_ip": ip(f.get("client_ip")),
+            "original_client_ip": ip(f.get("original_client_ip")),
+            "server_ip": ip(f.get("server_ip")),
+            "original_server_ip": ip(f.get("original_server_ip")),
+            "client_host": mask(f.get("client_host")),
+            "server_host": mask(f.get("server_host")),
             "message_id": mid, "network_message_id": nid, "internal_id": iid,
-            "subject": _mask(f.get("subject")),
-            "connector": _mask(f.get("connector")),
-            "tenant": _mask(f.get("tenant")),
-            "recipient_status": _mask(f.get("recipient_status")),
-            "source": _mask(f.get("source")),
-            "traffic_type": _mask(f.get("traffic_type")),
+            "subject": mask(f.get("subject")),
+            "connector": mask(f.get("connector")),
+            "tenant": mask(f.get("tenant")),
+            "recipient_status": mask(f.get("recipient_status")),
+            "source": mask(f.get("source")),
+            "traffic_type": mask(f.get("traffic_type")),
         }
         self.keep(con, run, r, kind, body, keys)
         return True
 
-    def _build_db(self, db: sqlite3.Connection, entities_dir) -> None:
-        """Spool deduplicated observations into an indexed temp SQLite DB and resolve correlation keys."""
+    def _build_db(self, db: sqlite3.Connection, entities_dir) -> set[str]:
+        """Spool deduplicated observations into an indexed temp SQLite DB; return inferred org base domains (#221)."""
         db.executescript(
             "CREATE TABLE grp(k TEXT PRIMARY KEY, kind TEXT, sub TEXT, corr_key TEXT, idx TEXT, st TEXT, "
             "host TEXT, net_id TEXT, msg_id TEXT, int_id TEXT, t REAL, rec TEXT, seq INTEGER, body TEXT);"
-            "CREATE TABLE evt(k TEXT, eid BLOB, n INTEGER NOT NULL, PRIMARY KEY (k, eid));"
-            "CREATE TABLE prf(k TEXT, eid TEXT, ref TEXT, PRIMARY KEY (k, eid, ref));"
+            + DEDUP_TABLES_SQL +
             "CREATE TABLE id_map(idx TEXT, st TEXT, host TEXT, int_id TEXT, t REAL, corr_key TEXT);"
             "CREATE TABLE egress_msg(id INTEGER PRIMARY KEY AUTOINCREMENT, idx TEXT, st TEXT, sender TEXT, "
-            "t REAL, bytes INTEGER, client_ip TEXT, hosts TEXT, ext_rcpts TEXT, items TEXT);"
+            "t REAL, bytes INTEGER, client_ip TEXT, client_hosts TEXT, ext_rcpts TEXT, was_single INTEGER, refs TEXT);"
+            "CREATE TABLE bulk_spoof(id INTEGER PRIMARY KEY AUTOINCREMENT, idx TEXT, st TEXT, s_base TEXT, "
+            "r_base TEXT, t REAL, sender TEXT, return_path TEXT, client_ip TEXT, client_hosts TEXT, refs TEXT);"
             "CREATE TABLE fail_evt(id INTEGER PRIMARY KEY AUTOINCREMENT, idx TEXT, st TEXT, host TEXT, "
-            "grp_ip TEXT, grp_sender TEXT, t REAL, rec TEXT, body TEXT, refs TEXT);"
+            "grp_ip TEXT, grp_sender TEXT, dedup_key TEXT, t REAL, chost TEXT, status TEXT, refs TEXT, "
+            "UNIQUE(idx, st, host, dedup_key));"
             "CREATE INDEX idx_id_map ON id_map(idx, st, host, int_id, t);"
             "CREATE INDEX idx_corr ON grp(corr_key, t, seq);"
             "CREATE INDEX idx_egress ON egress_msg(idx, st, sender, t, id);"
-            "CREATE INDEX idx_fail ON fail_evt(idx, st, host, grp_ip, grp_sender, t, rec, id);"
+            "CREATE INDEX idx_bspoof ON bulk_spoof(idx, st, s_base, r_base, t, id);"
+            "CREATE INDEX idx_fail ON fail_evt(idx, st, host, grp_ip, grp_sender, t, id);"
         )
+        org_domains: set[str] = set()
         seq = 0
         for o in self.observations(entities_dir):
             seq += 1
             okind, b = o["kind"], o["body"]
+            self._collect_org_domains(b, org_domains)
             nid, mid, iid = _norm_id(b["network_message_id"]), _norm_id(b["message_id"]), _norm_id(b["internal_id"])
             if nid:
                 ckey = f"net\x1f{b['idx']}\x1f{b['st']}\x1f{nid}"
@@ -746,16 +826,8 @@ class MailAnalyzer(Analyzer):
                 (k, okind, b["sub"], ckey, b["idx"], b["st"], b["host"], nid, mid, iid,
                  b["t"], b["rec"], seq, json.dumps(b, sort_keys=True)),
             )
-            db.execute(
-                "INSERT INTO evt(k, eid, n) VALUES (?,?,1) ON CONFLICT(k, eid) DO UPDATE SET n = n + 1",
-                (k, o["eid"]),
-            )
-            db.execute(
-                "INSERT OR IGNORE INTO prf(k, eid, ref) VALUES (?,?,?)",
-                (k, o["eid"].hex(), o["ref"].hex() if o["ref"] else ""),
-            )
+            record_obs_refs(db, k, o["eid"], o["ref"])
 
-        # Bridge Sendmail/MTA internal queue IDs (sm.qid) to full message IDs within LIFECYCLE_GAP in either order
         db.execute(
             "INSERT INTO id_map(idx, st, host, int_id, t, corr_key) "
             "SELECT idx, st, host, int_id, t, corr_key FROM grp "
@@ -773,156 +845,211 @@ class MailAnalyzer(Analyzer):
             ).fetchone()
             if hit:
                 upd.execute("UPDATE grp SET corr_key = ? WHERE k = ?", (hit[0], k_row))
+        return org_domains
 
     @staticmethod
-    def _refs_and_n(db: sqlite3.Connection, k: str) -> tuple[list[tuple[str, str]], int]:
-        refs = [tuple(r) for r in db.execute("SELECT eid, ref FROM prf WHERE k = ? ORDER BY eid, ref", (k,))]
-        row = db.execute("SELECT max(n) FROM evt WHERE k = ?", (k,)).fetchone()
-        return refs, (row[0] or 1) if row else 1
+    def _collect_org_domains(b: dict, org_domains: set[str]) -> None:
+        d = b["direction"]
+        if d in ("Originating", "Outgoing") and b["sender"]:
+            if bd := _base_domain(_email_domain(b["sender"])):
+                org_domains.add(bd)
+        elif d == "Incoming" or b["connector"].strip().lower() in _LOCAL_MAILERS:
+            for r in b["recipients"]:
+                if bd := _base_domain(_email_domain(r)):
+                    org_domains.add(bd)
+        for h in (b["host"], b["server_host"]):
+            if h and "." in h and not ip(h):
+                if bd := _base_domain(h):
+                    org_domains.add(bd)
 
-    def _pass_messages(self, db: sqlite3.Connection, sink: _GraphSink) -> None:
-        """Stream correlated message lifecycles in (corr_key, t, seq) order, spooling failures and egress."""
+    def _pass_messages(self, db: sqlite3.Connection, sink: GraphSink, org_domains: set[str]) -> None:
+        """Stream correlated message lifecycles in (corr_key, t, seq) order (#220, #223)."""
         cur_ckey = None
         state = _MsgState()
         for k, ckey, body_s in db.execute("SELECT k, corr_key, body FROM grp ORDER BY corr_key, t, seq"):
             b = json.loads(body_s)
-            refs, max_n = self._refs_and_n(db, k)
+            refs, _ = refs_and_n(db, k, count_once=True)
             if ckey != cur_ckey or (state.t1 is not None and (b["t"] - state.t1) > LIFECYCLE_GAP):
-                _evaluate_message(db, sink, state)
+                _evaluate_message(db, sink, state, org_domains)
                 state = _MsgState()
                 cur_ckey = ckey
-            state.add(b, refs, max_n)
+            state.add(b, refs, ckey)
 
-            # Spool failure/rejection events for rolling 3600s relay-failure burst detection
             ev = b["event"]
-            if ev in _FAILURE_EVENTS or _SMTP_FAIL_RE.search(b["recipient_status"]):
+            st_s = b["recipient_status"]
+            is_fail = ev in _FAILURE_EVENTS or _status_disposition(st_s, is_mta=bool(b.get("is_mta"))) in ("perm_fail", "defer")
+            if is_fail:
                 cip = (b["original_client_ip"] or b["client_ip"]).lower()
                 snd = b["sender"].lower()
                 if cip or snd:
-                    row = (b["idx"], b["st"], b["host"], cip, snd, b["t"], b["rec"], body_s,
-                           json.dumps([list(r) for r in refs]))
-                    for _ in range(max_n):
+                    transport = {b["host"].lower(), b["server_host"].lower()} - {""}
+                    ch = b["client_host"] if (b["client_host"] and not ip(b["client_host"]) and b["client_host"].lower() not in transport) else ""
+                    rcpts = b["recipients"] or [""]
+                    refs_json = json.dumps([list(r) for r in refs])
+                    for rc in rcpts:
+                        # A4 (#223): failure row counted once per (message id, recipient)
+                        dkey = f"{ckey}\x1f{rc.lower()}" if not ckey.startswith("rec\x1f") else f"{k}\x1f{rc.lower()}"
                         db.execute(
-                            "INSERT INTO fail_evt(idx, st, host, grp_ip, grp_sender, t, rec, body, refs) "
-                            "VALUES (?,?,?,?,?,?,?,?,?)",
-                            row,
+                            "INSERT OR IGNORE INTO fail_evt(idx, st, host, grp_ip, grp_sender, dedup_key, t, chost, status, refs) "
+                            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                            (b["idx"], b["st"], b["host"], cip, snd, dkey, b["t"], ch, st_s, refs_json),
                         )
-        _evaluate_message(db, sink, state)
+        _evaluate_message(db, sink, state, org_domains)
 
     @staticmethod
-    def _pass_exfil_bursts(db: sqlite3.Connection, sink: _GraphSink) -> None:
-        """Stream confirmed outbound external messages in O(N) amortized time for 3600s volume bursts."""
+    def _pass_bulk_spoof(db: sqlite3.Connection, sink: GraphSink) -> None:
+        """Emit one low-severity disk-aggregated finding per (source, sender_base, return_path_base) (#222, #224)."""
+        if not sink.want_findings:
+            return
+        cur_key = None
+        agg: dict | None = None
+
+        def _flush():
+            nonlocal agg
+            if agg is None:
+                return
+            idx, st, sb, rb = agg["key"]
+            n = agg["count"]
+            tparts = [
+                ("text", "Sender/return-path domain mismatch: "),
+                ("domain", sb), ("text", " vs "), ("domain", rb),
+                ("text", f" ({n}x)"),
+            ]
+            detail, dparts = detail_parts([
+                ("domain", "sender domain ", sb),
+                ("domain", "return-path domain ", rb),
+                ("account", "sample sender ", agg["sender"]),
+                ("email", "sample return-path ", agg["rp"]),
+                ("ip", "from ", agg["ip"]),
+            ])
+            sink.add_finding({
+                "rule": "mail.spoofing", "severity": "low", "outcome": "unknown",
+                "title": "".join(t for _, t in tparts), "title_parts": tparts,
+                "t0": agg["proof"].t0, "t1": agg["proof"].t1, "count": n,
+                "accounts": [agg["sender"]] if agg["sender"] else [],
+                "addresses": [agg["ip"]] if agg["ip"] else [],
+                "hosts": agg["hosts"], "idx": idx, "st": st,
+                "criterion": "non-impersonating sender/return-path domain mismatch aggregated per domain pair",
+                "detail": detail, "detail_parts": dparts,
+                "values": {"domain": [sb, rb]},
+                "proof": agg["proof"].to_proof("aggregated sender/return-path mismatch records"),
+            })
+            agg = None
+
+        for idx, st, sb, rb, t, sender, rp, cip, chosts_s, refs_s in db.execute(
+            "SELECT idx, st, s_base, r_base, t, sender, return_path, client_ip, client_hosts, refs "
+            "FROM bulk_spoof ORDER BY idx, st, s_base, r_base, t, id"
+        ):
+            gkey = (idx, st, sb, rb)
+            if gkey != cur_key:
+                _flush()
+                cur_key = gkey
+                agg = {"key": gkey, "count": 0, "sender": sender, "rp": rp, "ip": cip,
+                       "hosts": [], "proof": ProofAgg()}
+            agg["count"] += 1
+            for h in json.loads(chosts_s):
+                if h not in agg["hosts"]:
+                    agg["hosts"].append(h)
+            agg["proof"].add(idx, st, t, [tuple(x) for x in json.loads(refs_s)], default_src="mail")
+        _flush()
+
+    @staticmethod
+    def _pass_exfil_bursts(db: sqlite3.Connection, sink: GraphSink) -> None:
+        """O(N)-amortized rolling 3600s outbound volume burst using running ProofAgg only (#224, A9)."""
         cur_key = None
         win: deque[tuple[float, int]] = deque()
         win_bytes = 0
-        unpromoted: deque[dict] = deque()
-        active: list[dict] = []
+        unpromoted: deque[tuple] = deque()
+        active: _ExfilBurstAgg | None = None
 
         def _flush():
             nonlocal win_bytes, active
-            if active:
-                _emit_exfil_burst(sink, active)
-                active = []
+            if active is not None:
+                active.emit(sink)
+                active = None
             win.clear()
             win_bytes = 0
             unpromoted.clear()
 
-        for idx, st, sender, t, nbytes, cip, hosts_s, rcpts_s, items_s in db.execute(
-            "SELECT idx, st, sender, t, bytes, client_ip, hosts, ext_rcpts, items "
+        for idx, st, sender, t, nbytes, cip, chosts_s, rcpts_s, was_single, refs_s in db.execute(
+            "SELECT idx, st, sender, t, bytes, client_ip, client_hosts, ext_rcpts, was_single, refs "
             "FROM egress_msg ORDER BY idx, st, sender, t, id"
         ):
             gkey = (idx, st, sender)
             if gkey != cur_key:
                 _flush()
                 cur_key = gkey
-            item = {
-                "idx": idx, "st": st, "sender": sender, "t": t, "bytes": nbytes,
-                "client_ip": cip, "hosts": json.loads(hosts_s), "ext_rcpts": json.loads(rcpts_s),
-                "items": [{"body": it["body"], "refs": [tuple(r) for r in it["refs"]]} for it in json.loads(items_s)],
-            }
-            if active and (t - active[-1]["t"]) > EXFIL_BURST_GAP:
-                _emit_exfil_burst(sink, active)
-                active = []
+            item = (t, nbytes, cip, json.loads(chosts_s), json.loads(rcpts_s), bool(was_single),
+                    [tuple(x) for x in json.loads(refs_s)])
+            if active is not None and (t - active.last_t) > EXFIL_BURST_GAP:
+                active.emit(sink)
+                active = None
             while win and (t - win[0][0]) > EXFIL_BURST_GAP:
                 _, old_b = win.popleft()
                 win_bytes -= old_b
-            while unpromoted and (t - unpromoted[0]["t"]) > EXFIL_BURST_GAP:
+            while unpromoted and (t - unpromoted[0][0]) > EXFIL_BURST_GAP:
                 unpromoted.popleft()
             win.append((t, nbytes))
             win_bytes += nbytes
             unpromoted.append(item)
             if len(win) >= EXFIL_BURST_MIN and win_bytes >= EXFIL_BURST_BYTES:
+                if active is None:
+                    active = _ExfilBurstAgg(idx, st, sender)
                 while unpromoted:
-                    active.append(unpromoted.popleft())
+                    active.add(unpromoted.popleft(), sink)
         _flush()
 
     @staticmethod
-    def _pass_relay_failures(db: sqlite3.Connection, sink: _GraphSink) -> None:
-        """Stream spooled SMTP/MTA failures in O(N) amortized time with exact 3600s rolling window."""
+    def _pass_relay_failures(db: sqlite3.Connection, sink: GraphSink) -> None:
+        """O(N)-amortized rolling 3600s SMTP failure burst using running ProofAgg only (#224)."""
         if not sink.want_findings:
             return
         cur_key = None
         win: deque[float] = deque()
-        unpromoted: deque[dict] = deque()
-        active: list[dict] = []
+        unpromoted: deque[tuple] = deque()
+        active: _FailBurstAgg | None = None
 
         def _flush():
             nonlocal active
-            if active:
-                _emit_fail_burst(sink, active)
-                active = []
+            if active is not None:
+                active.emit(sink)
+                active = None
             win.clear()
             unpromoted.clear()
 
-        for idx, st, host, grp_ip, grp_sender, t, body_s, refs_s in db.execute(
-            "SELECT idx, st, host, grp_ip, grp_sender, t, body, refs "
-            "FROM fail_evt ORDER BY idx, st, host, grp_ip, grp_sender, t, rec, id"
+        for idx, st, host, grp_ip, grp_sender, t, chost, status, refs_s in db.execute(
+            "SELECT idx, st, host, grp_ip, grp_sender, t, chost, status, refs "
+            "FROM fail_evt ORDER BY idx, st, host, grp_ip, grp_sender, t, id"
         ):
             gkey = (idx, st, host, grp_ip, grp_sender)
             if gkey != cur_key:
                 _flush()
                 cur_key = gkey
-            item = {
-                "body": json.loads(body_s), "client_ip": grp_ip, "sender": grp_sender,
-                "refs": [tuple(x) for x in json.loads(refs_s)],
-            }
-            if active and (t - active[-1]["body"]["t"]) > FAIL_BURST_GAP:
-                _emit_fail_burst(sink, active)
-                active = []
+            item = (t, grp_ip, grp_sender, chost, status, [tuple(x) for x in json.loads(refs_s)])
+            if active is not None and (t - active.last_t) > FAIL_BURST_GAP:
+                active.emit(sink)
+                active = None
             while win and (t - win[0]) > FAIL_BURST_GAP:
                 win.popleft()
-            while unpromoted and (t - unpromoted[0]["body"]["t"]) > FAIL_BURST_GAP:
+            while unpromoted and (t - unpromoted[0][0]) > FAIL_BURST_GAP:
                 unpromoted.popleft()
             win.append(t)
             unpromoted.append(item)
             if len(win) >= FAIL_BURST_MIN:
+                if active is None:
+                    active = _FailBurstAgg(idx, st)
                 while unpromoted:
-                    active.append(unpromoted.popleft())
+                    active.add(unpromoted.popleft())
         _flush()
 
     def _scan(self, entities_dir, *, want_findings: bool, want_facts: bool):
-        sink = _GraphSink(want_findings=want_findings, want_facts=want_facts)
-        with tempfile.TemporaryDirectory(prefix="sv-mail-") as tmpdir:
-            db = sqlite3.connect(str(Path(tmpdir) / "mail.db"))
-            try:
-                self._build_db(db, entities_dir)
-                self._pass_messages(db, sink)
-                self._pass_exfil_bursts(db, sink)
-                self._pass_relay_failures(db, sink)
-            finally:
-                db.close()
-        sink.findings.sort(key=lambda f: (f["t0"] is None, f["t0"] or 0.0, f["rule"], f["title"]))
-        return sink.findings, (list(sink.ents.values()), list(sink.rels.values()))
-
-    def findings_and_facts(self, entities_dir):
-        """Single-pass report interface: builds the temp SQLite DB once per report."""
-        return self._scan(entities_dir, want_findings=True, want_facts=True)
-
-    def findings(self, entities_dir):
-        return self._scan(entities_dir, want_findings=True, want_facts=False)[0]
-
-    def facts(self, entities_dir):
-        return self._scan(entities_dir, want_findings=False, want_facts=True)[1]
+        def _run(db: sqlite3.Connection, sink: GraphSink):
+            org_domains = self._build_db(db, entities_dir)
+            self._pass_messages(db, sink, org_domains)
+            self._pass_bulk_spoof(db, sink)
+            self._pass_exfil_bursts(db, sink)
+            self._pass_relay_failures(db, sink)
+        return scan_temp_db("sv-mail-", _run, want_findings=want_findings, want_facts=want_facts)
 
 
 ANALYZER = MailAnalyzer()

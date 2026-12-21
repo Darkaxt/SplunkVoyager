@@ -51,7 +51,7 @@ class Mail(Family):
         r",(?:Incoming|Originating|Outgoing|Undefined),",
         r'"sm"\s*:\s*\{[^}]*"(?:qid|msgid|mailer|dsn)"',
     )
-    version = 2
+    version = 3
     fields = COLUMNS
     identity_fields = ("sender", "recipient", "client_ip", "client_host", "server_ip", "server_host")
     aliases = {
@@ -79,11 +79,22 @@ class Mail(Family):
         from voyager.families.base import unwrap
         f, src, unmapped = super().parse(raw, fmt, pairs)
         if "event" not in f and (src.get("message_id", "").startswith("sm.") or src.get("internal_id") == "sm.qid"):
-            # Structured JSON SMTP/MTA (Sendmail-style sm.*) record: infer event from delivery vs receive fields.
+            # Structured JSON SMTP/MTA (Sendmail-style sm.*) record: infer event from DSN and stat (#220).
             pdict = {k: str(v) for k, v in unwrap(raw, fmt, pairs)[2]}
             dsn = pdict.get("sm.dsn", "").strip()
+            stat_low = pdict.get("sm.stat", "").strip().lower()
             if any(k in pdict for k in ("sm.to[]", "sm.to", "sm.stat", "sm.dsn")):
-                ev = "FAIL" if dsn.startswith("5.") else ("DEFER" if dsn.startswith("4.") else "DELIVER")
+                if dsn.startswith("5.") or stat_low.startswith(
+                    ("user unknown", "rejected", "denied", "host unknown", "service unavailable",
+                     "data format error", "cannot", "550", "551", "552", "553", "554")
+                ):
+                    ev = "FAIL"
+                elif dsn.startswith("4.") or stat_low.startswith(("deferred", "queued", "421", "450", "451", "452")):
+                    ev = "DEFER"
+                elif dsn.startswith("2.") or stat_low.startswith("sent"):
+                    ev = "DELIVER"
+                else:
+                    ev = "PROCESS"
                 f["event"], src["event"] = ev, "sm.dsn" if dsn else "sm.stat"
             elif any(k in pdict for k in ("sm.from", "sm.msgid", "sm.nrcpts", "sm.sizeBytes")):
                 f["event"], src["event"] = "RECEIVE", "sm.from" if "sm.from" in pdict else "sm.qid"
