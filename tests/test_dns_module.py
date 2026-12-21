@@ -536,6 +536,43 @@ class AuditRoundTwoTest(_Case):
         small, large = timed(8000), timed(32000)
         self.assertLess(large, 8 * small + 0.05, (small, large))
 
+    def test_streaming_spool_bounds_peak_memory(self):
+        """Spooling observations to temp SQLite and sweeping per destination IP keeps peak Python memory
+        bounded instead of holding every unmatched answer and flow resident."""
+        import tracemalloc
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            con = sqlite3.connect(str(p / "mapper.db"))
+            self.dns.open(con)
+            rows = []
+            for i in range(2000):
+                eid = (i + 1).to_bytes(12, "big")
+                ref = (i + 100001).to_bytes(12, "big")
+                rows.append(("dns", "flow", "r1", T0 + i, eid, ref, "plain", C, None, None, None, 0,
+                             json.dumps({"client": C, "dest": f"192.0.2.{200 + (i % 50)}", "t": T0 + i,
+                                         "outcome": "reached", "out": 10, "out_basis": "wire", "in": 20,
+                                         "in_basis": "wire", "total": None, "idx": "net", "st": "corp:fw",
+                                         "rec": f"uf{i}"}, sort_keys=True)))
+                eid2 = (i + 200001).to_bytes(12, "big")
+                ref2 = (i + 300001).to_bytes(12, "big")
+                rows.append(("dns", "dns_answer", "r1", T0 + i, eid2, ref2, "plain", C, None, None, None, 0,
+                             json.dumps({"client": C, "name": f"u{i}.example.com", "shown": f"u{i}.example.com",
+                                         "answered": T0 + i, "answers": [[f"198.51.100.{200 + (i % 50)}", 60.0, None, []]],
+                                         "idx": "net", "st": "corp:dns", "rec": f"ua{i}"}, sort_keys=True)))
+            con.executemany(
+                "INSERT INTO an_obs (analyzer, kind, run, t, eid, ref, view, principal, session, request, object, cites, body) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", rows,
+            )
+            con.commit()
+            con.close()
+            tracemalloc.start()
+            out = self.dns.findings(p)
+            _, peak = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
+            self.assertEqual(out, [])
+            self.assertLess(peak, 4 * 1024 * 1024, f"peak {peak} bytes")
+
 
 if __name__ == "__main__":
     unittest.main()

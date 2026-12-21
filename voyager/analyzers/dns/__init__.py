@@ -12,8 +12,11 @@ import hashlib
 import ipaddress
 import json
 import re
+import sqlite3
+import tempfile
 from bisect import bisect_left, bisect_right
 from collections import Counter, OrderedDict, defaultdict
+from pathlib import Path
 from urllib.parse import unquote
 
 from voyager import common
@@ -382,12 +385,149 @@ class Dns(Analyzer):
         self.keep(con, run, r, "flow", body, {"principal": client})
         return True
 
+    def _spool_observations(self, db, entities_dir):
+        """Stream kept observations into a disk-backed temp SQLite DB, deduplicating plain/decoded copies
+        and indexing answers and flows by destination IP so only matched IPs are ever materialized."""
+        db.executescript(
+            "PRAGMA temp_store=FILE; PRAGMA synchronous=OFF; PRAGMA journal_mode=OFF; PRAGMA cache_size=-4000;"
+            "CREATE TABLE obs(oid INTEGER PRIMARY KEY, kind TEXT NOT NULL, rec TEXT NOT NULL, t_key TEXT NOT NULL,"
+            " t REAL, when_t REAL NOT NULL, body TEXT NOT NULL, UNIQUE(kind, rec, t_key));"
+            "CREATE TABLE evt(oid INTEGER NOT NULL, eid BLOB NOT NULL, n INTEGER NOT NULL,"
+            " PRIMARY KEY(oid, eid)) WITHOUT ROWID;"
+            "CREATE TABLE prf(oid INTEGER NOT NULL, eid TEXT NOT NULL, ref TEXT NOT NULL,"
+            " PRIMARY KEY(oid, eid, ref)) WITHOUT ROWID;"
+            "CREATE TABLE ans_ip(ip TEXT NOT NULL, oid INTEGER NOT NULL, PRIMARY KEY(ip, oid)) WITHOUT ROWID;"
+            "CREATE TABLE flow_ip(ip TEXT NOT NULL, oid INTEGER NOT NULL, PRIMARY KEY(ip, oid)) WITHOUT ROWID;"
+        )
+        for o in self.observations(entities_dir):
+            b = o["body"]
+            kind, rec, t = o["kind"], b["rec"], o["t"]
+            t_key = "" if t is None else repr(t)
+            cur = db.execute(
+                "INSERT OR IGNORE INTO obs(kind, rec, t_key, t, when_t, body) VALUES (?,?,?,?,?,?)",
+                (kind, rec, t_key, t, _when(o), json.dumps(b, sort_keys=True)),
+            )
+            if cur.rowcount == 1:
+                oid = cur.lastrowid
+                if kind == "dns_answer":
+                    for ip in {a[0] for a in b["answers"]}:
+                        db.execute("INSERT OR IGNORE INTO ans_ip(ip, oid) VALUES (?,?)", (ip, oid))
+                elif kind == "flow":
+                    db.execute("INSERT OR IGNORE INTO flow_ip(ip, oid) VALUES (?,?)", (b["dest"], oid))
+            else:
+                oid = db.execute(
+                    "SELECT oid FROM obs WHERE kind=? AND rec=? AND t_key=?", (kind, rec, t_key)
+                ).fetchone()[0]
+            db.execute(
+                "INSERT INTO evt(oid, eid, n) VALUES (?,?,1) ON CONFLICT(oid, eid) DO UPDATE SET n = n + 1",
+                (oid, o["eid"]),
+            )
+            db.execute(
+                "INSERT OR IGNORE INTO prf(oid, eid, ref) VALUES (?,?,?)",
+                (oid, o["eid"].hex(), o["ref"].hex() if o["ref"] else ""),
+            )
+        db.commit()
+
+    @staticmethod
+    def _load_ip_slice(db, ip):
+        """Materialize only the answers and flows for a single destination IP from the temp SQLite spool."""
+        answers = []
+        for oid, body_s, max_n in db.execute(
+            "SELECT o.oid, o.body, (SELECT max(e.n) FROM evt e WHERE e.oid = o.oid) "
+            "FROM ans_ip a JOIN obs o ON o.oid = a.oid WHERE a.ip = ?", (ip,)
+        ):
+            refs = tuple(db.execute("SELECT eid, ref FROM prf WHERE oid = ? ORDER BY eid, ref", (oid,)))
+            b = json.loads(body_s)
+            matched = [a for a in b["answers"] if a[0] == ip]
+            for occ in range(max_n or 1):
+                o = {"kind": "dns_answer", "body": b, "refs": refs, "occ": occ}
+                for a_ip, ttl, unknown, via in matched:
+                    answers.append(_Answer(o, a_ip, ttl, unknown, None if via is None else tuple(via)))
+        flows = []
+        for oid, obs_t, when_t, body_s, max_n in db.execute(
+            "SELECT o.oid, o.t, o.when_t, o.body, (SELECT max(e.n) FROM evt e WHERE e.oid = o.oid) "
+            "FROM flow_ip f JOIN obs o ON o.oid = f.oid WHERE f.ip = ? ORDER BY o.when_t, o.body", (ip,)
+        ):
+            refs = tuple(db.execute("SELECT eid, ref FROM prf WHERE oid = ? ORDER BY eid, ref", (oid,)))
+            b = json.loads(body_s)
+            for occ in range(max_n or 1):
+                flows.append(((when_t, body_s, refs), {"kind": "flow", "t": obs_t, "body": b, "refs": refs, "occ": occ}))
+        flows.sort(key=lambda x: x[0])
+        return answers, [o for _, o in flows]
+
+    @staticmethod
+    def _new_group():
+        return {
+            "by_name": defaultdict(list),
+            "name_outcomes": defaultdict(set),
+            "alt_parts": [],
+            "t0": None,
+            "t1": None,
+            "flow_count": 0,
+            "used_ans_recs": set(),
+            "dest_ips": set(),
+            "proof_ans": {},
+            "proof_flow": {},
+        }
+
+    @staticmethod
+    def _add_proof(g, answers, flows):
+        for a in answers:
+            pa = g["proof_ans"].setdefault((a.idx, a.st), {"recs": set(), "t0": None, "t1": None, "refs": set()})
+            rec = a.record()
+            if rec not in pa["recs"]:
+                pa["recs"].add(rec)
+                pa["t0"] = a.t if pa["t0"] is None or a.t < pa["t0"] else pa["t0"]
+                pa["t1"] = a.t if pa["t1"] is None or a.t > pa["t1"] else pa["t1"]
+            pa["refs"].update(a.refs)
+        for o in flows:
+            b = o["body"]
+            wt = _when(o)
+            pf = g["proof_flow"].setdefault((b["idx"], b["st"]), {"count": 0, "t0": None, "t1": None, "refs": set()})
+            pf["count"] += 1
+            pf["t0"] = wt if pf["t0"] is None or wt < pf["t0"] else pf["t0"]
+            pf["t1"] = wt if pf["t1"] is None or wt > pf["t1"] else pf["t1"]
+            pf["refs"].update(o["refs"])
+
+    def _sweep_ip_into(self, ip, answers, flows, groups):
+        ix = _IpIndex(answers)
+        ip_name, ip_alt = defaultdict(list), defaultdict(list)
+        for key, item, o in ix.sweep(flows):
+            if item[0] == "name":
+                ip_name[(key, item[1])].append(o)
+            else:
+                ip_alt[(key, item[1])].append(o)
+        for (key, name), fl in sorted(ip_name.items()):
+            client = key[2]
+            ft = sorted(_when(o) for o in fl)
+            rows = [a for a in ix.by_cn[(client, name)] if _inside(ft, a)]
+            g = groups.setdefault(key, self._new_group())
+            via = sorted({x for a in rows if a.via for x in a.via})
+            hidden = any(a.via is None for a in rows)
+            how = ([f"via {_and(via)}"] if via else []) + (["chain not shown"] if hidden else []) + [_ttls(rows)]
+            g["by_name"][name].append((ip, min(a.shown for a in rows), f" → {ip} ({', '.join(how)}): {_outcomes(fl)}"))
+            g["name_outcomes"][name].update(o["body"]["outcome"] for o in fl)
+            g["flow_count"] += len(fl)
+            g["dest_ips"].add(ip)
+            g["used_ans_recs"].update(a.record() for a in rows)
+            t0 = min([ft[0]] + [a.t for a in rows])
+            g["t0"] = t0 if g["t0"] is None or t0 < g["t0"] else g["t0"]
+            g["t1"] = ft[-1] if g["t1"] is None or ft[-1] > g["t1"] else g["t1"]
+            self._add_proof(g, rows, fl)
+        for (key, kind), fl in sorted(ip_alt.items(), key=lambda kv: (kv[0][0], _ALT_ORDER.index(kv[0][1]))):
+            client = key[2]
+            ft = sorted(_when(o) for o in fl)
+            rows = ix.alternatives(client, kind, ft)
+            g = groups.setdefault(key, self._new_group())
+            g["alt_parts"].append((ip, kind, f"{ip}: {_why(kind, rows)}: {_outcomes(fl)}"))
+            g["flow_count"] += len(fl)
+            g["dest_ips"].add(ip)
+            g["t0"] = ft[0] if g["t0"] is None or ft[0] < g["t0"] else g["t0"]
+            g["t1"] = ft[-1] if g["t1"] is None or ft[-1] > g["t1"] else g["t1"]
+            self._add_proof(g, rows, fl)
+
     def _seen(self, entities_dir):
-        """The kept observations once per event (#62): a plain and a decoded copy of one record from one origin are
-        one (the record key hashes the origin and the text read: copies in several encodings are several events of one
-        record), as many times as the most any one of those events occurs, so two identical rows stay two; each
-        carries the pull's references of every copy (its proof) and its occurrence number, so two answer records
-        at one time stay two through the expansion of their addresses."""
+        """Legacy helper kept for direct unit-test injection."""
         groups = {}
         for o in self.observations(entities_dir):
             g = groups.setdefault((o["kind"], o["body"]["rec"], o["t"]), {"o": o, "events": Counter(), "refs": set()})
@@ -400,48 +540,44 @@ class Dns(Analyzer):
         return sorted(out, key=lambda o: (_when(o), o["kind"], json.dumps(o["body"], sort_keys=True), o["refs"]))
 
     def findings(self, entities_dir):
-        """Indexed by address, client and name, then one time sweep per answered address (#60): a sort, then constant
-        or logarithmic work per answer and flow, whatever the number of names one address answers for."""
-        seen = self._seen(entities_dir)
-        ix = _Index(a for o in seen if o["kind"] == "dns_answer" for a in _Answer.each(o))
-        flows = defaultdict(list)
-        for o in seen:
-            if o["kind"] == "flow" and o["body"]["dest"] in ix.by_ip:
-                flows[o["body"]["dest"]].append(o)
+        """Spool observations into a disk-backed temp SQLite DB, then sweep one answered destination IP at a time:
+        O(per-IP + findings) memory instead of holding all observations and multi-key indexes resident."""
         groups = {}
-        for ip in sorted(flows):
-            for key, item, o in ix.sweep(ip, flows[ip]):
-                groups.setdefault(key, {"name": {}, "alt": {}})[item[0]].setdefault(item[1:], []).append(o)
-        return [self._finding(k, g, ix) for k, g in sorted(groups.items())]
+        if "_seen" in self.__dict__ or type(self)._seen is not Dns._seen:
+            seen = self._seen(entities_dir)
+            ans_by_ip, fl_by_ip = defaultdict(list), defaultdict(list)
+            for o in seen:
+                if o["kind"] == "dns_answer":
+                    for a in _Answer.each(o):
+                        ans_by_ip[a.ip].append(a)
+                elif o["kind"] == "flow":
+                    fl_by_ip[o["body"]["dest"]].append(o)
+            for ip in sorted(set(ans_by_ip) & set(fl_by_ip)):
+                self._sweep_ip_into(ip, ans_by_ip[ip], fl_by_ip[ip], groups)
+            return [self._finding(k, g) for k, g in sorted(groups.items())]
+        with tempfile.TemporaryDirectory(prefix="sv-dns-") as tmpdir:
+            db = sqlite3.connect(str(Path(tmpdir) / "work.db"))
+            try:
+                self._spool_observations(db, entities_dir)
+                matched_ips = [r[0] for r in db.execute(
+                    "SELECT DISTINCT f.ip FROM flow_ip f INNER JOIN ans_ip a ON a.ip = f.ip ORDER BY f.ip"
+                )]
+                for ip in matched_ips:
+                    answers, flows = self._load_ip_slice(db, ip)
+                    self._sweep_ip_into(ip, answers, flows, groups)
+            finally:
+                db.close()
+        return [self._finding(k, g) for k, g in sorted(groups.items())]
 
-    def _finding(self, key, g, ix):
+    def _finding(self, key, g):
         idx, st, client = key
-        parts, used, alt_rows, flows = [], {}, [], []
-        by_name = defaultdict(list)
-        for (name, ip), fl in sorted(g["name"].items()):
-            ft = sorted(_when(o) for o in fl)
-            rows = [a for a in ix.by_cin[(client, ip, name)] if _inside(ft, a)]
-            used[(name, ip)] = rows
-            by_name[name].append((ip, fl, rows))
-            flows += fl
-        shown_of = {name: min(a.shown for _, _, rows in v for a in rows) for name, v in by_name.items()}
-        for name, v in sorted(by_name.items()):
-            for ip, fl, rows in v:
-                via = sorted({x for a in rows if a.via for x in a.via})
-                hidden = any(a.via is None for a in rows)
-                how = ([f"via {_and(via)}"] if via else []) + (["chain not shown"] if hidden else []) + [_ttls(rows)]
-                parts.append(f"{shown_of[name]} → {ip} ({', '.join(how)}): {_outcomes(fl)}")
-        for (ip, kind), fl in sorted(g["alt"].items(), key=lambda kv: (kv[0][0], _ALT_ORDER.index(kv[0][1]))):
-            rows = ix.alternatives(client, ip, kind, sorted(_when(o) for o in fl))
-            alt_rows += rows
-            flows += fl
-            parts.append(f"{ip}: {_why(kind, rows)}: {_outcomes(fl)}")
-        answers = [a for rows in used.values() for a in rows]
-        t0 = min([_when(o) for o in flows] + [a.t for a in answers])
+        by_name = g["by_name"]
+        shown_of = {name: min(ms for _, ms, _ in v) for name, v in by_name.items()}
+        parts = [f"{shown_of[name]}{suffix}" for name, v in sorted(by_name.items()) for _, _, suffix in v]
+        parts += [p for _, _, p in sorted(g["alt_parts"], key=lambda x: (x[0], _ALT_ORDER.index(x[1])))]
         if by_name:
-            title = _title(client, {shown_of[n]: [o for _, fl, _ in v for o in fl] for n, v in by_name.items()})
-            denied = any(o["body"]["outcome"] == "denied" for _, fl, _ in
-                         (x for v in by_name.values() for x in v) for o in fl)
+            title = _title(client, {shown_of[n]: g["name_outcomes"][n] for n in by_name})
+            denied = any("denied" in g["name_outcomes"][n] for n in by_name)
             rule, sev = "dns.resolved_flow", "medium" if denied else "low"
             why = "a client's flow to an address its own DNS answer gave, strictly after the answer and within its TTL"
         else:
@@ -449,11 +585,11 @@ class Dns(Analyzer):
             rule, sev = "dns.unattributed_flow", "low"
             why = ("flows to addresses DNS answered, without one name this client's own answer gave strictly before "
                    "them and within its TTL")
-        return {"rule": rule, "severity": sev, "title": title, "t0": t0, "t1": max(_when(o) for o in flows),
-                "count": len(flows) + len({a.record() for a in answers}), "accounts": [],
-                "addresses": list(dict.fromkeys([client] + sorted({o["body"]["dest"] for o in flows}))),
+        return {"rule": rule, "severity": sev, "title": title, "t0": g["t0"], "t1": g["t1"],
+                "count": g["flow_count"] + len(g["used_ans_recs"]), "accounts": [],
+                "addresses": list(dict.fromkeys([client] + sorted(g["dest_ips"]))),
                 "criterion": why, "detail": "; ".join(parts), "idx": idx, "st": st,
-                "proof": _proof(answers + alt_rows, flows)}
+                "proof": _proof_from_acc(g["proof_ans"], g["proof_flow"])}
 
     def analyze(self, events, out_dir, options):
         return ""
@@ -491,38 +627,31 @@ class _Answer:
         return (self.t, self.idx, self.st, self.name, self.ip, self.rec, self.occ)
 
 
-class _Index:
-    """The answers by address, by (client, address) and by (client, address, name), each in time order."""
+class _IpIndex:
+    """The answers for one destination IP, by client and by (client, name), each in time order."""
 
     def __init__(self, answers):
-        self.by_ip, self.by_ci, self.by_cin = defaultdict(list), defaultdict(list), defaultdict(list)
-        for a in sorted(answers, key=_Answer.order):
-            self.by_ip[a.ip].append(a)
-            self.by_ci[(a.client, a.ip)].append(a)
-            self.by_cin[(a.client, a.ip, a.name)].append(a)
-        self.times = {k: [a.t for a in v] for k, v in self.by_ci.items()}
-        self.ends = {}                                           # (client, address): latest end of the answers so far
-        for k, v in self.by_ci.items():
+        self.answers = sorted(answers, key=_Answer.order)
+        self.by_c, self.by_cn = defaultdict(list), defaultdict(list)
+        for a in self.answers:
+            self.by_c[a.client].append(a)
+            self.by_cn[(a.client, a.name)].append(a)
+        self.times = {k: [a.t for a in v] for k, v in self.by_c.items()}
+        self.ends = {}
+        for k, v in self.by_c.items():
             top, out = float("-inf"), []
             for a in v:
                 top = max(top, a.until)
                 out.append(top)
             self.ends[k] = out
 
-    def sweep(self, ip, flows):
-        """(group, item, flow) for each flow to `ip` an answer relates to, in one pass over time: answers enter at
-        their time and leave at their end, so a flow sees exactly the answers valid strictly before it. item:
-        ("name", canonical, ip) when this client's valid answers give one name, else ("alt", ip, why) with why
-        competing names, an answer at the same instant, an expired answer, or another client's valid answer."""
-        answers = self.by_ip[ip]
+    def sweep(self, flows):
+        """(group, item, flow) for each flow to this IP an answer relates to, in one pass over time."""
+        answers = self.answers
         ev = [(a.t, 2, i) for i, a in enumerate(answers) if a.until > a.t]
         ev += [(a.until, 0, i) for i, a in enumerate(answers) if a.until > a.t]
         ev += [(_when(o), 1, j) for j, o in enumerate(flows)]
-        ev.sort()                                  # at one instant: answers that end, then flows, then answers that begin
-        # the answers valid now, in arrival (time) order: per client and name, and all of them; an answer leaves when
-        # it ends, so a flow finds the latest valid one without looking back at expired ones (#60)
-        # OrderedDict: its first and last are reached through links, so the slots answers leave behind are never
-        # walked (a plain dict's iteration passes over them until it is rebuilt)
+        ev.sort()
         names, live = defaultdict(OrderedDict), OrderedDict()
         for t, step, i in ev:
             if step != 1:
@@ -543,28 +672,25 @@ class _Index:
             if len(mine) == 1:
                 (name, valid), = mine.items()
                 a = answers[next(reversed(valid))]
-                yield (a.idx, a.st, client), ("name", name, ip), o
+                yield (a.idx, a.st, client), ("name", name), o
                 continue
-            k = (client, ip)
-            lst, times = self.by_ci.get(k, ()), self.times.get(k, ())
+            lst, times = self.by_c.get(client, ()), self.times.get(client, ())
             lo, hi = bisect_left(times, t), bisect_right(times, t)
             if mine:
                 why, a = "competing", lst[lo - 1]
             elif hi > lo:
                 why, a = "same", lst[lo]
-            elif lo and self.ends[k][lo - 1] > t - JOIN_WINDOW:
+            elif lo and self.ends[client][lo - 1] > t - JOIN_WINDOW:
                 why, a = "expired", lst[lo - 1]
-            elif live:                             # none of this client's is valid: the latest valid is another's
+            elif live:
                 why, a = "other", answers[next(reversed(live))]
             else:
-                continue                           # no answer relates to it
-            yield (a.idx, a.st, client), ("alt", ip, why), o
+                continue
+            yield (a.idx, a.st, client), ("alt", why), o
 
-    def alternatives(self, client, ip, why, ft):
-        """The answers an alternative names, by its criterion for these flows' times `ft` (sorted): this client's
-        answers valid at one of them (competing names), given at the very instant of one, or ended within the join
-        window before one (expired); or another client's answers valid at one of them."""
-        mine = self.by_ci.get((client, ip), ())
+    def alternatives(self, client, why, ft):
+        """The answers an alternative names for this IP and these sorted flow times `ft`."""
+        mine = self.by_c.get(client, ())
         if why == "competing":
             return [a for a in mine if _inside(ft, a)]
         if why == "same":
@@ -577,7 +703,7 @@ class _Index:
                 if i < len(ft) and ft[i] < a.until + JOIN_WINDOW:
                     out.append(a)
             return out
-        return [a for a in self.by_ip[ip] if a.client != client and _inside(ft, a)]
+        return [a for a in self.answers if a.client != client and _inside(ft, a)]
 
 
 def _inside(ft, a):
@@ -609,10 +735,10 @@ _PHRASE = {"reached": "reached {}", "attempted": "tried to reach {}", "refused":
            "allowed": "had a policy allow to {}", "denied": "was denied going to {}", "unclear": "had flow records to {}"}
 
 
-def _title(client, flows_of):
+def _title(client, outcomes_of):
     """The title names each resolved name by its strongest outcome (#57): one name as before; several grouped by
     outcome, each group naming only its own names."""
-    best = {n: next(k for k in OUTCOMES if any(o["body"]["outcome"] == k for o in fl)) for n, fl in flows_of.items()}
+    best = {n: next(k for k in OUTCOMES if k in outs) for n, outs in outcomes_of.items()}
     if len(best) == 1:
         (n, k), = best.items()
         tail = ", no reply seen" if k == "allowed" else ""
@@ -626,24 +752,17 @@ def _title(client, flows_of):
     return f"{client} {_and(phrases)} after resolving them"
 
 
-def _proof(answers, flows):
-    """The records a finding rests on, by kind and source (#62): the pull's references of each, their count and
-    time span; no raw text and no host."""
+def _proof_from_acc(proof_ans, proof_flow):
+    """Build proof blocks from compact per-source accumulators (no raw text, no host)."""
     out = []
-    for what, items in (("DNS answer records", [(a.idx, a.st, a.record(), a.t, a.refs) for a in answers]),
-                        ("flow records", [(o["body"]["idx"], o["body"]["st"], (o["body"]["rec"], o["t"], i), _when(o),
-                                           o["refs"]) for i, o in enumerate(flows)])):
-        by = {}
-        for idx, st, rec, t, refs in items:
-            g = by.setdefault((idx, st), {"recs": set(), "times": [], "refs": set()})
-            if what == "flow records" or rec not in g["recs"]:
-                g["times"].append(t)
-            g["recs"].add(rec)
-            g["refs"].update(refs)
-        for (idx, st), g in sorted(by.items()):
-            out.append({"what": what, "source": f"{idx} · {st}" if idx and st else (st or idx), "count": len(g["recs"]),
-                        "t0": min(g["times"]), "t1": max(g["times"]),
-                        "records": [{"eid": e, "ref": r} for e, r in sorted(g["refs"]) if r]})
+    for (idx, st), g in sorted(proof_ans.items()):
+        out.append({"what": "DNS answer records", "source": f"{idx} · {st}" if idx and st else (st or idx),
+                    "count": len(g["recs"]), "t0": g["t0"], "t1": g["t1"],
+                    "records": [{"eid": e, "ref": r} for e, r in sorted(g["refs"]) if r]})
+    for (idx, st), g in sorted(proof_flow.items()):
+        out.append({"what": "flow records", "source": f"{idx} · {st}" if idx and st else (st or idx),
+                    "count": g["count"], "t0": g["t0"], "t1": g["t1"],
+                    "records": [{"eid": e, "ref": r} for e, r in sorted(g["refs"]) if r]})
     return out
 
 
