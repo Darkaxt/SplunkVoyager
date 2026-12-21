@@ -73,7 +73,7 @@ __all__ = ["actions", "_AFTER_MASK", "_AKID", "_amount", "ANALYZER", "_asset", "
 
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 113                      # repeats and rhythms told once; a change told without its source
+REPORT_VERSION = 114                      # cmd wrapper switch/nesting and unquoted image parsing in command_evidence
 # What each bump applies to (voyager/report_scope.py): only investigations holding records it reads are written
 # again. EVERY bump adds its own entry here: "families" (the families whose records its change reads, an analyzer
 # built on them included), "network": True when it changes the network-run analysis, "unread": True when a family
@@ -128,6 +128,7 @@ REPORT_SCOPE = {
     # rhythm once with its occurrences (report._group_lines): only a report whose saved linked groups hold a change or
     # the same step twice reads otherwise
     113: {"linked_wording": True},
+    114: {"commands": True, "launch_proof": True},
 }
 
 

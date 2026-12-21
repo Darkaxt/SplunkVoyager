@@ -565,12 +565,27 @@ def test_short_options_require_a_powershell_executable():
 def test_wrapped_and_unquoted_shell_short_payloads():
     from voyager.analyzers.incident import command_evidence as ce
     payload = _b64_utf16le('hello')
-    for prefix in ('cmd /c powershell', r'C:\Program Files\Shell\pwsh.exe'):
-        view = ce.decode_and_mask_command(f'{prefix} -e {payload}')
-        assert view['encoded'] and 'hello' in view['decoded_masked'] and payload not in str(view)
-    for prefix in ('cmd /c grep', 'echo powershell', r'C:\tools\grep.exe -e C:\tools\pwsh.exe'):
+    for prefix in (
+        'cmd /c powershell',
+        'cmd /q /c powershell',
+        'cmd /c /s /d powershell',
+        'cmd /d /s /e:on /v:off /c pwsh',
+        'cmd /q /c cmd /s /c powershell',
+        r'C:\Program Files\Shell\pwsh.exe',
+    ):
+        for opt in ('-e', '-enc'):
+            view = ce.decode_and_mask_command(f'{prefix} -e {payload}' if opt == '-e' else f'{prefix} {opt} {payload}')
+            assert view['encoded'] and 'hello' in view['decoded_masked'] and payload not in str(view)
+    nested_quoted = ce.decode_and_mask_command(f'cmd /q /c "cmd /s /c powershell -e {payload}"')
+    assert nested_quoted['encoded'] and 'hello' in nested_quoted['decoded_masked'] and payload not in str(nested_quoted)
+    for prefix in ('cmd /c grep', 'cmd /q /c grep', 'echo powershell', r'C:\tools\grep.exe -e C:\tools\pwsh.exe'):
         text = f'{prefix} -e error'
         assert ce.decode_and_mask_command(text)['command_masked'] == text
+    assert ce._image(r'C:\tools\mytool -e C:\tools\pwsh.exe') == ('mytool', r'-e C:\tools\pwsh.exe')
+    assert ce._image(r'C:\tools\mytool arg C:\tools\pwsh.exe') == ('mytool', r'arg C:\tools\pwsh.exe')
+    assert ce._image(r'C:\Program Files\My Tools\run.bat /arg') == ('run.bat', '/arg')
+    text = r'C:\tools\mytool -e C:\tools\pwsh.exe'
+    assert ce.decode_and_mask_command(text)['command_masked'] == text
 
 
 def _inventory_report(monkeypatch, lines):

@@ -292,7 +292,8 @@ class ScopedRegeneration(unittest.TestCase):
         self.assertEqual(self.background(), ["case-context", "case-password", "case-unknown", "case-window"])
 
     def test_the_legacy_and_explicit_facts_and_their_span(self):
-        self.assertEqual(VERSION, 113)
+        self.assertEqual(VERSION, 114)
+        self.assertEqual(SCOPE[114], SCOPE[112])
         self.assertEqual(SCOPE[112], SCOPE[111])
         self.assertEqual(SCOPE[111], SCOPE[110])
         self.assertEqual(SCOPE[110], SCOPE[109])

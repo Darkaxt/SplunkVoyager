@@ -26,6 +26,9 @@ EXECUTION_OBSERVED_OUTCOME = "process launch observed (execution telemetry, no r
 _ENC_HINT = re.compile(r"(?i)\bfrombase64string\s*\(|(?<!\S)-encodedcommand\b")
 _SHORT_HINT = re.compile(r"(?i)(?<!\S)-(?:e|ec|en|enc)(?=\s|$)")
 _PS_NAMES = {'powershell', 'powershell.exe', 'pwsh', 'pwsh.exe'}
+_EXEC_EXTS = ('.exe', '.com', '.bat', '.cmd', '.ps1')
+_ABS_WIN_RE = re.compile(r'(?i)(?:[a-z]:[\\/]|\\\\)')
+_CMD_WRAPPER_RE = re.compile(r'(?i)(?:/[a-z](?::\S+)?\s+)*/[ck](?:\s+/[a-z](?::\S+)?)*\s+')
 
 
 def _image(text):
@@ -35,10 +38,23 @@ def _image(text):
     if text[0] in "'\"":
         token, _, rest = text[1:].partition(text[0])
     else:
-        # An unquoted absolute Windows image may contain spaces. Stop at the
-        # first executable, never a later image name in another tool's arguments.
-        match = re.match(r'(?i)(?:[a-z]:[\\/]|\\\\)[^\r\n"|&<>]*?\.exe(?=\s|$)', text)
-        token = match[0] if match else text.split(None, 1)[0]
+        first = text.split(None, 1)[0]
+        token = first
+        if _ABS_WIN_RE.match(first) and not first.lower().endswith(_EXEC_EXTS):
+            # An unquoted absolute Windows image may contain spaces. Scan path
+            # tokens until the first executable extension; stop before options
+            # or another absolute path so arguments are never swallowed.
+            end = None
+            for match in re.finditer(r'\S+', text):
+                word = match[0]
+                if match.start() > 0:
+                    if word[0] in '-/' or any(ch in word for ch in ':"\'|&<>'):
+                        break
+                if word.lower().endswith(_EXEC_EXTS):
+                    end = match.end()
+                    break
+            if end is not None:
+                token = text[:end]
         rest = text[len(token):]
     return _short_proc(token).lower(), rest.lstrip()
 
@@ -47,15 +63,27 @@ def _powershell(text, process=''):
     image = _short_proc(process).lower()
     if image in _PS_NAMES:
         return True
-    token, rest = _image(text)
-    if token in _PS_NAMES:
-        return True
-    if token in ('cmd', 'cmd.exe') or image in ('cmd', 'cmd.exe'):
-        args = rest if token in ('cmd', 'cmd.exe') else text.lstrip()
-        wrapper = re.match(r'(?i)(?:/[ds]\s+)*/[ck]\s+', args)
-        if wrapper:
-            child = args[wrapper.end():]
-            return _image(child)[0] in _PS_NAMES or _image(child.strip('"'))[0] in _PS_NAMES
+    cur = text.lstrip()
+    while cur:
+        token, rest = _image(cur)
+        if token in _PS_NAMES:
+            return True
+        if token in ('cmd', 'cmd.exe') or image in ('cmd', 'cmd.exe'):
+            args = rest if token in ('cmd', 'cmd.exe') else cur
+            image = ''
+            wrapper = _CMD_WRAPPER_RE.match(args)
+            if not wrapper:
+                return False
+            child = args[wrapper.end():].lstrip()
+            if len(child) >= 2 and child[0] == child[-1] and child[0] in '"\'':
+                child = child[1:-1].lstrip()
+            elif child.startswith('"') and not _image(child)[0]:
+                child = child.strip('"').lstrip()
+            if not child or child == cur:
+                return False
+            cur = child
+            continue
+        return False
     return False
 
 
