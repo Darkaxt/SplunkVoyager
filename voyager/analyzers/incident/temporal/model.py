@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import heapq
 
+from voyager import memguard
 from voyager.analyzers.incident.temporal.observations import (
     _is_successful_logon_obs, _obs_hosts, _obs_occurrences,
 )
@@ -46,7 +47,7 @@ def build_temporal_model(
     accts_by_obs = hop_ctx["accts_by_obs"]
     rev_ctx = hop_ctx["rev_ctx"]
 
-    all_links = [dict(lk) for lk in (links or ()) if lk.get("from_obs") and lk.get("to_obs")]
+    all_links = [lk for lk in (links or ()) if lk.get("from_obs") and lk.get("to_obs")]
 
     # Build gated directed inference adjacency using shared `build_gated_adj` / `hop_gate_ok`
     gated_adj = build_gated_adj(all_links, obs_by_id, hop_ctx, exclude_anchor=False)
@@ -73,10 +74,15 @@ def build_temporal_model(
         }
 
     # Timeless reachability on gated causal graph so we distinguish "happened before" from "not linked"
+    from collections import deque
     gated_reach: set[str] = {anchor["obs_id"]}
-    q_r = [anchor["obs_id"]]
+    q_r = deque([anchor["obs_id"]])
+    bfs_steps = 0
     while q_r:
-        cur = q_r.pop(0)
+        cur = q_r.popleft()
+        bfs_steps += 1
+        if bfs_steps % 4096 == 0:
+            memguard.check()
         for lk in gated_adj.get(cur, ()):
             nxt = str(lk["to_obs"])
             if nxt not in gated_reach:
@@ -110,6 +116,8 @@ def build_temporal_model(
                 incomplete_reason = STATUS_TEXT["search_incomplete"]
                 break
             expansions += 1
+            if expansions % 4096 == 0:
+                memguard.check()
             u = obs_by_id[u_id]
             in_path = {anc_id} | {h["to_obs"] for h in path}
             for lk in gated_adj.get(u_id, ()):

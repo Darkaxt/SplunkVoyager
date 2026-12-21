@@ -105,3 +105,81 @@ def test_lazy_hit_and_step_events_do_not_hold_raw_in_dict(tmp_path):
     assert ev[:2] == [(100.0, "web-01", "GET /a?x=1"), (150.0, "dc-01", "logon raw")]
 
 
+def test_causal_links_large_hub_matches_pairwise_inference_and_stays_linear():
+    from unittest import mock
+    from voyager import memguard
+    from voyager.analyzers.incident.temporal import links as t_links, model as t_model, principals
+
+    resolver = principals.PrincipalResolver()
+    nodes = {
+        "n_anc": {"id": "n_anc", "typ": "ip", "label": "203.0.113.7"},
+        "n_host": {"id": "n_host", "typ": "host", "label": "srv-01.corp.example.com"},
+        "n_a1": {"id": "n_a1", "typ": "account", "label": "CORP\\alice", "principal": "corp\\alice"},
+        "n_a2": {"id": "n_a2", "typ": "account", "label": "CORP\\bob", "principal": "corp\\bob"},
+    }
+    observations = [
+        {"obs_id": "ANC", "kind": "anchor", "subject_typ": "ip", "subject_val": "203.0.113.7",
+         "target_typ": "ip", "target_val": "203.0.113.7", "t0": 1000.0, "t1": 1000.0,
+         "time_kind": "point", "outcome": "effect", "source": "web"},
+        {"obs_id": "EXP_0", "kind": "exploit", "subject_typ": "ip", "subject_val": "203.0.113.7",
+         "target_typ": "host", "target_val": "srv-01.corp.example.com", "t0": 1100.0, "t1": 1100.0,
+         "time_kind": "point", "outcome": "effect", "source": "web"},
+        # Out-of-order observation before anchor
+        {"obs_id": "EARLY", "kind": "execution", "subject_typ": "account", "subject_val": "CORP\\bob",
+         "target_typ": "host", "target_val": "srv-01.corp.example.com", "t0": 500.0, "t1": 500.0,
+         "time_kind": "point", "outcome": "effect", "source": "win"},
+        # Credential exposure with revocation
+        {"obs_id": "CRED_BOB", "kind": "cred_exposed", "subject_typ": "host",
+         "subject_val": "srv-01.corp.example.com", "target_typ": "account", "target_val": "CORP\\bob",
+         "t0": 1200.0, "t1": 1200.0, "revoked_at": 1500.0, "revoked_kind": "password_reset",
+         "time_kind": "valid_interval", "outcome": "effect", "source": "os"},
+        {"obs_id": "REV_BOB", "kind": "revocation", "revocation_kind": "password_reset",
+         "subject_typ": "account", "subject_val": "CORP\\bob",
+         "target_typ": "host", "target_val": "srv-01.corp.example.com", "t0": 1500.0, "t1": 1500.0,
+         "time_kind": "point", "outcome": "effect", "source": "win"},
+    ]
+    meta = {
+        "ANC": {"from_nid": "n_anc", "to_nid": "n_anc"},
+        "EXP_0": {"from_nid": "n_anc", "to_nid": "n_host"},
+        "EARLY": {"from_nid": "n_a2", "to_nid": "n_host"},
+        "CRED_BOB": {"from_nid": "n_host", "to_nid": "n_a2"},
+        "REV_BOB": {"from_nid": "n_a2", "to_nid": "n_host"},
+    }
+    # Add 25 execution observations across alice & bob on srv-01 (25*25 = 625 > _SMALL_PAIR_LIMIT=64)
+    for i in range(25):
+        oid = f"EX_{i}"
+        acct = "CORP\\alice" if i % 2 == 0 else "CORP\\bob"
+        nid = "n_a1" if i % 2 == 0 else "n_a2"
+        t = 1250.0 + i * 20.0
+        observations.append({
+            "obs_id": oid, "kind": "execution", "subject_typ": "account", "subject_val": acct,
+            "target_typ": "host", "target_val": "srv-01.corp.example.com", "t0": t, "t1": t,
+            "time_kind": "point", "outcome": "effect", "source": "win",
+        })
+        meta[oid] = {"from_nid": nid, "to_nid": "n_host"}
+
+    comp = {"srv-01.corp.example.com": 1100.0}
+    with mock.patch.object(t_links, "_SMALL_PAIR_LIMIT", 10**9):
+        ref_links = t_links.causal_links(observations, meta, nodes, resolver, {}, "n_anc", "ANC")
+        ref_model = t_model.build_temporal_model("ANC", observations, links=ref_links, compromised_hosts=comp)
+
+    fast_links = t_links.causal_links(observations, meta, nodes, resolver, {}, "n_anc", "ANC")
+    fast_model = t_model.build_temporal_model("ANC", observations, links=fast_links, compromised_hosts=comp)
+
+    ref_statuses = {oid: h["status"] for oid, h in ref_model["inference"]["hypotheses"].items()}
+    fast_statuses = {oid: h["status"] for oid, h in fast_model["inference"]["hypotheses"].items()}
+    assert fast_statuses == ref_statuses
+    assert len(fast_links) < len(ref_links)
+
+    # Verify memguard.check() stops causal_links softly when tripped
+    with mock.patch.object(memguard, "_measure_bytes", return_value=512 * 1048576):
+        g = memguard.MemoryGuard(limit_mb=256, poll_s=60.0, inject_async=False)
+        with g:
+            try:
+                t_links.causal_links(observations, meta, nodes, resolver, {}, "n_anc", "ANC")
+                assert False, "Expected MemoryLimit"
+            except memguard.MemoryLimit:
+                pass
+
+
+
