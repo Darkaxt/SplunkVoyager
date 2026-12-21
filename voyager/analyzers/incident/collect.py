@@ -317,7 +317,7 @@ def _module_result(a, ed, hit_of=None):
     return steps, (es, rs), _module_cov(a, a.coverage(ed, found=len(steps)))
 
 
-def _modules(ed, res):
+def _modules(ed, res, plog=None):
     """4i: the typed and joins-only analyzers' findings, facts and coverage, read from what they kept at pull time
     (no event is read again). Nothing changes in res when none is installed. Each module's result is checked whole
     before any of it is merged; one that fails or does not have the shapes is failed coverage (its reason names no
@@ -329,7 +329,11 @@ def _modules(ed, res):
         if a.broken and getattr(a, "declared_module", False):
             res["coverage"][name] = coverage.make(name, failed=1, reason="unavailable: its declaration was rejected")
     hit_of = {h["ref"]: i for i, h in enumerate(res.get("hits") or ()) if h.get("ref")}
+    t_mods = time.perf_counter()
     for a in analyzers.modules():
+        t_m = time.perf_counter()
+        if plog is not None:
+            plog.pulse(f"Incident report: module {a.name}", f"Stage 2b/7: running module '{a.name}'...")
         try:
             with memguard.scope("modules", a.name):
                 steps, fs, cov = _module_result(a, ed, hit_of)
@@ -347,6 +351,10 @@ def _modules(ed, res):
         facts.append(fs)
         if cov is not None:
             res["coverage"][a.name] = cov
+        if plog is not None and (steps or time.perf_counter() - t_m >= 1.0):
+            plog.emit(f"Stage 2b/7: module '{a.name}' done in {plog.elapsed(t_m)} ({len(steps):,} findings)")
+    if plog is not None:
+        plog.emit(f"Stage 2b/7: module analyzers done in {plog.elapsed(t_mods)} ({n:,} findings total)")
     if facts:
         res["module_facts"] = facts
 
@@ -395,18 +403,23 @@ def prepare(ed, res=None, log=None, *, auth_handoff=None, memo=None):
         f["id"] = f"l{i + 1}"
         res["findings"].append(f)
     from voyager.analyzers.incident import kerberos as _kerb
+    t_kerb = time.perf_counter()
+    plog.emit("Stage 2b/7: analyzing Kerberos & running module analyzers...", stage="Incident report: Kerberos & modules")
     try:
         with memguard.scope("kerberos"):
             ka = _kerb.analyze_kerberos(ed)
         res["kerberos_analysis"] = ka
-        for i, f in enumerate(_kerb.findings_as_steps(ka)):
+        k_steps = _kerb.findings_as_steps(ka)
+        for i, f in enumerate(k_steps):
             f["id"] = f"k{i + 1}"
             res["findings"].append(f)
+        plog.emit(f"Stage 2b/7: Kerberos done in {plog.elapsed(t_kerb)} ({len(k_steps):,} findings)")
     except memguard.MemoryLimit:
         raise
     except Exception as exc:                             # noqa: BLE001 - surface explicit failure, never silent zero
         ka = _kerb.failed_result(exc)
         res["kerberos_analysis"] = ka
+        plog.emit(f"Stage 2b/7: Kerberos failed in {plog.elapsed(t_kerb)} ({type(exc).__name__})")
     det_cov = (res.get("coverage") or {}).get("detections")
     res["coverage"] = {
         "splunk_export": splunk_cov,
@@ -414,7 +427,7 @@ def prepare(ed, res=None, log=None, *, auth_handoff=None, memo=None):
         "kerberos": ka.get("coverage") or coverage.make("kerberos", status="unobserved"),
         **({"detections": det_cov} if isinstance(det_cov, dict) else {}),
     }
-    _modules(ed, res)
+    _modules(ed, res, plog=plog)
     res["findings"].sort(key=lambda f: (f["t0"] if f["t0"] is not None else float("inf"),
                                         SEV_ORDER.get(f["sev"], 2), f["cat"], f["source"]))
     res["logons"] = logon_data
