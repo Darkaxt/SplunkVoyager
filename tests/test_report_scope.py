@@ -251,30 +251,45 @@ class ScopedRegeneration(unittest.TestCase):
         return d
 
     def told(self, d, *groups):
-        """The saved model of the case's last report: linked groups of episodes, each (kind, what, detections)."""
-        snap = {"episodes": [{"id": f"E{g}{i}", "key": f"k{g}{i}", "group": g, "kind": kind, "what": what,
-                              "detections": dets, "key_entities": []}
-                             for g, eps in enumerate(groups) for i, (kind, what, dets) in enumerate(eps)]
-                + [{"id": "U1", "key": "u1", "group": None, "kind": "change", "what": "a change", "detections": [],
-                    "key_entities": []}]}
+        """The saved model of the case's last report: linked groups of episodes, each (kind, what, detections)
+        or (kind, what, detections, t, t1)."""
+        eps = []
+        for g, geps in enumerate(groups):
+            for i, item in enumerate(geps):
+                kind, what, dets = item[0], item[1], item[2]
+                ep = {"id": f"E{g}{i}", "key": f"k{g}{i}", "group": g, "kind": kind, "what": what,
+                      "detections": dets, "key_entities": []}
+                if len(item) >= 5:
+                    ep["t"], ep["t1"] = item[3], item[4]
+                eps.append(ep)
+        eps.append({"id": "U1", "key": "u1", "group": None, "kind": "change", "what": "a change", "detections": [],
+                    "key_entities": []})
+        snap = {"episodes": eps}
         self.sql(d, "CREATE TABLE ws_snapshot (k TEXT PRIMARY KEY, v TEXT)",
                  ("INSERT INTO ws_snapshot VALUES ('snapshot', ?)", (json.dumps(snap),)))
         return d
 
     def test_linked_wording_scope_rewrites_only_reports_whose_linked_groups_read_otherwise(self):
         """v113: a linked group's changes are told without their source, repeats once with their count, a rhythm once
-        with its occurrences: only a report whose saved linked groups hold a change, or the same step twice, is written
-        again; a change outside every linked group is not told there."""
+        with its occurrences: only a report whose saved linked groups hold a change, or the primary group repeats the
+        same step in adjacent or overlapping windows, is written again; a change outside every linked group, a
+        detection-only secondary group repeat, and a nonadjacent primary repeat are not folded."""
         sqli = ("detection", "SQL injection", ["SQL injection"])
-        self.told(make_case(self.root, "case-plain", ["windows"], stored=112),
-                  [sqli, ("detection", "Command injection", ["Command injection"])])
+        cmdi = ("detection", "Command injection", ["Command injection"])
+        self.told(make_case(self.root, "case-plain", ["windows"], stored=112), [sqli, cmdi])
         self.told(make_case(self.root, "case-none", ["windows"], stored=112))
         self.told(make_case(self.root, "case-change", ["windows"], stored=112),
                   [sqli, ("change", "first events of alice.example in this source", [])])
         self.told(make_case(self.root, "case-repeat", ["windows"], stored=112), [sqli, sqli])
+        self.told(make_case(self.root, "case-secondary-repeat", ["windows"], stored=112),
+                  [cmdi], [sqli, sqli])
+        self.told(make_case(self.root, "case-nonadjacent-repeat", ["windows"], stored=112),
+                  [(*sqli, 10.0, 20.0), (*cmdi, 30.0, 40.0), (*sqli, 50.0, 60.0)])
+        self.told(make_case(self.root, "case-overlapping-repeat", ["windows"], stored=112),
+                  [(*sqli, 10.0, 50.0), (*cmdi, 20.0, 30.0), (*sqli, 40.0, 60.0)])
         make_case(self.root, "case-unknown", ["windows"], stored=112)          # no saved model: unknown
         self.version(113, {113: SCOPE[113]})
-        self.assertEqual(self.background(), ["case-change", "case-repeat", "case-unknown"])
+        self.assertEqual(self.background(), ["case-change", "case-overlapping-repeat", "case-repeat", "case-unknown"])
 
     def test_scenario_keys_scope_rewrites_only_reports_whose_linked_groups_it_retells(self):
         """v101: a password seed is a key entity of its chain, and a chain no key entity takes part in is context:

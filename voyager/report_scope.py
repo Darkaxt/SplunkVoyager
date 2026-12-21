@@ -290,25 +290,41 @@ def _scenario_keys(d):
 def _linked_wording(d):
     """Whether the case's last report tells its linked groups in other words now that a change is told without its
     source, the same step in sequence once with its count, and a recurring rhythm once with its occurrences: a linked
-    group holds a change, or the same step (kind, what, detections) twice. Read from the saved model (the workspace
-    snapshot), never analysing again: True, False, or None when it cannot be read."""
+    group holds a change, or the primary group (group 0) repeats the same step (kind, what, detections) within an
+    overlapping window run or in adjacent time-ordered runs. Read from the saved model (the workspace snapshot),
+    never analysing again: True, False, or None when it cannot be read."""
     if _mapper(d) is None:
         return False
     try:
+        from voyager.analyzers.incident import episodes
         from voyager.analyzers.incident.workspace import store
         snap = store.read(Path(d) / "entities", timeout=1.0)
         if snap is None:
             return None
-        seen = set()
+        primary = []
         for e in snap.get("episodes") or ():
-            if e.get("group") is None:
+            grp = e.get("group")
+            if grp is None:
                 continue
             if e.get("kind") == "change":
                 return True
-            step = (e["group"], e.get("kind"), e.get("what"), tuple(e.get("detections") or ()))
-            if step in seen:
+            if grp == 0:
+                primary.append(e)
+        if not primary:
+            return False
+
+        def step(e):
+            return (e.get("kind"), e.get("what"), tuple(e.get("detections") or ()))
+
+        prev = None
+        for run in episodes.in_time_order(primary):
+            steps = [step(e) for e in run]
+            if len(steps) != len(set(steps)):
                 return True
-            seen.add(step)
+            sig = tuple(steps)
+            if prev is not None and sig == prev:
+                return True
+            prev = sig
         return False
     except Exception:           # unknown: refreshed locally, never more
         return None

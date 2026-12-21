@@ -69,6 +69,16 @@ def _text_helpers() -> dict[str, Callable]:
     }
 
 
+_TEXT_HELPER_FIELDS = {
+    "http_combined": frozenset({
+        "method", "uri", "query", "time", "status", "bytes_out",
+        "client_ip", "user", "host", "referrer", "user_agent",
+    }),
+    "http_pipe_access": frozenset({"method", "uri", "query", "client_ip", "status"}),
+    "http_tabular_access": frozenset({"method", "uri", "query", "time", "client_ip", "status", "bytes_out"}),
+}
+
+
 def _post_parse_helpers() -> dict[str, Callable]:
     from voyager.families.http import (
         http_json_request_params_post_parse,
@@ -78,6 +88,12 @@ def _post_parse_helpers() -> dict[str, Callable]:
         "http_response_status": http_response_status_post_parse,
         "http_json_request_params": http_json_request_params_post_parse,
     }
+
+
+_POST_PARSE_HELPER_FIELDS = {
+    "http_response_status": frozenset({"status"}),
+    "http_json_request_params": frozenset({"method", "uri", "query"}),
+}
 
 
 def _compile_regex(pattern: str, context: str) -> re.Pattern:
@@ -108,7 +124,7 @@ def _str_list(val, context: str) -> tuple[str, ...]:
     return tuple(val)
 
 
-def _compile_reader(spec: dict, idx: int, helpers: dict[str, Callable]) -> dict:
+def _compile_reader(spec: dict, idx: int, helpers: dict[str, Callable], field_set: frozenset[str]) -> dict:
     ctx = f"text_readers[{idx}]"
     _check_keys(spec, _READER_ALLOWED, ctx, required=frozenset({"label"}))
     label = spec["label"]
@@ -129,6 +145,9 @@ def _compile_reader(spec: dict, idx: int, helpers: dict[str, Callable]) -> dict:
         hname = spec["helper"]
         if not isinstance(hname, str) or hname not in helpers:
             raise DefinitionError(f"{ctx}.helper: unknown helper {hname!r}")
+        missing = _TEXT_HELPER_FIELDS[hname] - field_set
+        if missing:
+            raise DefinitionError(f"{ctx}.helper: helper {hname!r} emits undeclared fields: {sorted(missing)}")
         return {
             "label": label,
             "formats": formats,
@@ -140,10 +159,21 @@ def _compile_reader(spec: dict, idx: int, helpers: dict[str, Callable]) -> dict:
     if match_mode not in _VALID_MATCH_MODES:
         raise DefinitionError(f"{ctx}.match_mode: must be 'match' or 'search'")
     compiled = _compile_regex(spec["pattern"], f"{ctx}.pattern")
+    undeclared_groups = set(compiled.groupindex) - field_set
+    if undeclared_groups:
+        raise DefinitionError(f"{ctx}.pattern: undeclared capture fields: {sorted(undeclared_groups)}")
     require_ip = _str_list(spec["require_ip"], f"{ctx}.require_ip") if "require_ip" in spec else ()
+    for k in require_ip:
+        if k not in field_set or k not in compiled.groupindex:
+            raise DefinitionError(f"{ctx}.require_ip: field {k!r} must be a declared capture group")
     split_query = spec.get("split_query")
-    if split_query is not None and not isinstance(split_query, str):
-        raise DefinitionError(f"{ctx}.split_query: expected string")
+    if split_query is not None:
+        if not isinstance(split_query, str):
+            raise DefinitionError(f"{ctx}.split_query: expected string")
+        if split_query not in field_set or split_query not in compiled.groupindex:
+            raise DefinitionError(f"{ctx}.split_query: field {split_query!r} must be a declared capture group")
+        if "query" not in field_set:
+            raise DefinitionError(f"{ctx}.split_query: 'query' must be a declared field")
     return {
         "label": label,
         "formats": formats,
@@ -156,26 +186,34 @@ def _compile_reader(spec: dict, idx: int, helpers: dict[str, Callable]) -> dict:
     }
 
 
-def _compile_recognised(spec: dict) -> dict:
+def _compile_recognised(spec: dict, field_set: frozenset[str]) -> dict:
     ctx = "recognised"
     _check_keys(spec, _RECOGNISED_ALLOWED, ctx)
     if not spec:
         raise DefinitionError(f"{ctx}: must specify at least one condition")
     out: dict = {}
-    if "all_of" in spec:
-        out["all_of"] = _str_list(spec["all_of"], f"{ctx}.all_of")
-    if "any_of" in spec:
-        out["any_of"] = _str_list(spec["any_of"], f"{ctx}.any_of")
+    for key in ("all_of", "any_of"):
+        if key in spec:
+            names = _str_list(spec[key], f"{ctx}.{key}")
+            if not names:
+                raise DefinitionError(f"{ctx}.{key}: expected non-empty list")
+            undeclared = set(names) - field_set
+            if undeclared:
+                raise DefinitionError(f"{ctx}.{key}: undeclared fields: {sorted(undeclared)}")
+            out[key] = names
     for key in ("matches", "any_of_matches"):
         if key in spec:
             m = spec[key]
             if not isinstance(m, dict) or not m:
                 raise DefinitionError(f"{ctx}.{key}: expected non-empty object")
+            undeclared = set(m) - field_set
+            if undeclared:
+                raise DefinitionError(f"{ctx}.{key}: undeclared fields: {sorted(undeclared)}")
             out[key] = tuple((k, _compile_regex(v, f"{ctx}.{key}.{k}")) for k, v in m.items())
     return out
 
 
-def _compile_facts(specs: list) -> tuple[dict, ...]:
+def _compile_facts(specs: list, field_set: frozenset[str]) -> tuple[dict, ...]:
     if not isinstance(specs, list):
         raise DefinitionError("facts: expected list")
     out = []
@@ -185,6 +223,9 @@ def _compile_facts(specs: list) -> tuple[dict, ...]:
         for k in _FACT_REQUIRED:
             if not isinstance(item[k], str) or not item[k]:
                 raise DefinitionError(f"{ctx}.{k}: must be a non-empty string")
+        for k in ("subject_field", "object_field"):
+            if item[k] not in field_set:
+                raise DefinitionError(f"{ctx}.{k}: undeclared field {item[k]!r}")
         for k in ("subject_lower", "object_lower"):
             if k in item and not isinstance(item[k], bool):
                 raise DefinitionError(f"{ctx}.{k}: expected boolean")
@@ -227,7 +268,13 @@ class DefinedFamily(Family):
             sigs.append(item["pattern"])
 
         fields = _str_list(spec["fields"], "fields")
+        if not fields or any(not f for f in fields):
+            raise DefinitionError("fields: expected non-empty list of non-empty strings")
+        field_set = frozenset(fields)
         identity_fields = _str_list(spec.get("identity_fields", []), "identity_fields")
+        undeclared_id = set(identity_fields) - field_set
+        if undeclared_id:
+            raise DefinitionError(f"identity_fields: undeclared fields: {sorted(undeclared_id)}")
         ignore_keys = frozenset(k.lower() for k in _str_list(spec.get("ignore_keys", []), "ignore_keys"))
 
         raw_aliases = spec.get("aliases", {})
@@ -237,13 +284,15 @@ class DefinedFamily(Family):
         for canon, names in raw_aliases.items():
             if not isinstance(canon, str):
                 raise DefinitionError("aliases: keys must be strings")
+            if canon not in field_set:
+                raise DefinitionError(f"aliases.{canon}: undeclared field {canon!r}")
             aliases[canon] = list(_str_list(names, f"aliases.{canon}"))
 
         t_helpers = _text_helpers()
         raw_readers = spec.get("text_readers", [])
         if not isinstance(raw_readers, list):
             raise DefinitionError("text_readers: expected list")
-        readers = tuple(_compile_reader(r, i, t_helpers) for i, r in enumerate(raw_readers))
+        readers = tuple(_compile_reader(r, i, t_helpers, field_set) for i, r in enumerate(raw_readers))
 
         p_helpers = _post_parse_helpers()
         post_names = _str_list(spec.get("post_parse_helpers", []), "post_parse_helpers")
@@ -251,10 +300,13 @@ class DefinedFamily(Family):
         for hname in post_names:
             if hname not in p_helpers:
                 raise DefinitionError(f"post_parse_helpers: unknown helper {hname!r}")
+            missing = _POST_PARSE_HELPER_FIELDS[hname] - field_set
+            if missing:
+                raise DefinitionError(f"post_parse_helpers: helper {hname!r} emits undeclared fields: {sorted(missing)}")
             post_funcs.append(p_helpers[hname])
 
-        recognised_spec = _compile_recognised(spec["recognised"])
-        facts_spec = _compile_facts(spec.get("facts", []))
+        recognised_spec = _compile_recognised(spec["recognised"], field_set)
+        facts_spec = _compile_facts(spec.get("facts", []), field_set)
 
         analyzer_status = spec.get("analyzer_status", "required")
         if analyzer_status not in _VALID_ANALYZER_STATUS:

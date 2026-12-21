@@ -133,6 +133,71 @@ class DefinitionValidationTest(unittest.TestCase):
         self.assertIn("http", loaded)
         self.assertEqual(loaded["http"].version, 5)
 
+    def test_undeclared_fields_in_aliases_captures_helpers_recognised_and_facts_rejected(self):
+        # Undeclared alias target
+        with self.assertRaises(DefinitionError):
+            build_family(_minimal_def(aliases={"uri": ["uri"], "undeclared": ["x"]}))
+        # Undeclared identity field
+        with self.assertRaises(DefinitionError):
+            build_family(_minimal_def(identity_fields=["undeclared"]))
+        # Undeclared named regex capture
+        with self.assertRaises(DefinitionError):
+            build_family(_minimal_def(text_readers=[{"label": "r", "pattern": r"(?P<undeclared>\S+)"}]))
+        # split_query requires both the target capture and 'query' to be declared
+        with self.assertRaises(DefinitionError):
+            build_family(_minimal_def(text_readers=[{
+                "label": "r",
+                "pattern": r"(?P<uri>\S+)",
+                "split_query": "uri",
+            }]))
+        # require_ip must reference a declared capture field
+        with self.assertRaises(DefinitionError):
+            build_family(_minimal_def(text_readers=[{
+                "label": "r",
+                "pattern": r"(?P<uri>\S+)",
+                "require_ip": ["client_ip"],
+            }]))
+        # Text helper emitting undeclared fields
+        with self.assertRaises(DefinitionError):
+            build_family(_minimal_def(text_readers=[{"label": "r", "helper": "http_pipe_access"}]))
+        # Post-parse helper emitting undeclared fields
+        with self.assertRaises(DefinitionError):
+            build_family(_minimal_def(post_parse_helpers=["http_response_status"]))
+        # Undeclared field in recognised
+        with self.assertRaises(DefinitionError):
+            build_family(_minimal_def(recognised={"all_of": ["undeclared"]}))
+        with self.assertRaises(DefinitionError):
+            build_family(_minimal_def(recognised={"matches": {"undeclared": "^x$"}}))
+        # Undeclared field in facts
+        with self.assertRaises(DefinitionError):
+            build_family(_minimal_def(facts=[{
+                "subject_kind": "ip",
+                "subject_field": "undeclared",
+                "relation": "r",
+                "object_kind": "domain",
+                "object_field": "uri",
+            }]))
+
+    def test_vacuous_recognised_rules_rejected(self):
+        with self.assertRaises(DefinitionError):
+            build_family(_minimal_def(recognised={"all_of": []}))
+        with self.assertRaises(DefinitionError):
+            build_family(_minimal_def(recognised={"any_of": []}))
+
+    def test_invalid_override_in_extra_dir_rejected(self):
+        with tempfile.TemporaryDirectory() as base_dir, tempfile.TemporaryDirectory() as extra_dir:
+            (Path(base_dir) / "alpha.json").write_text(
+                json.dumps(_minimal_def(id="alpha", family="alpha", version=1)),
+                encoding="utf-8",
+            )
+            (Path(extra_dir) / "alpha_bad.json").write_text(
+                json.dumps(_minimal_def(id="alpha-env", family="alpha", layer="environment",
+                                        aliases={"uri": ["uri"], "extra_key": ["x"]})),
+                encoding="utf-8",
+            )
+            with self.assertRaises(DefinitionError):
+                load_definitions(base_dir=Path(base_dir), extra_dir=Path(extra_dir))
+
 
 class HttpDefinitionBehaviorTest(unittest.TestCase):
     def test_definition_built_http_parses_all_renderings_and_facts(self):
