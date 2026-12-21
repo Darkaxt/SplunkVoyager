@@ -236,12 +236,19 @@ def main(argv=None) -> int:
     else:
         jd = None
     from voyager import workslot
+    check = locking.JobCheck(jd) if jd else None
     with workslot.heavy_slot(inv.parent, kind="compact", priority="background" if a.automatic else "user", inv=inv.name):
         res = compact_investigation(inv, by="automatic" if a.automatic else "Compact",
-                                    pre_swap_check=locking.JobCheck(jd) if jd else None, recovery_only=a.recover_only,
+                                    pre_swap_check=check, recovery_only=a.recover_only,
                                     convert=a.convert,
                                     log=lambda m: print(m, file=sys.stderr))
     res["status"] = _compaction_status(res)
+    owner_stopped = jd is not None and jobrun.optional(jd / "yield.json").get("reason") == "stopped by you"
+    if (not a.automatic and jd is not None and check is not None
+            and check.reason == locking.SLOT_YIELD_REASON
+            and res.get("aborted") and not res.get("failed") and not owner_stopped):
+        print(json.dumps(res, indent=2))
+        return jobrun.YIELD_SLOT_CODE
     if jd:
         outcome = {k: res.get(k, 0) for k in ("reclaimed_bytes", "reusable_bytes", "rounds", "bytes_before", "bytes_after")}
         outcome.update({k: bool(res.get(k)) for k in ("failed", "aborted", "busy", "recovered")})

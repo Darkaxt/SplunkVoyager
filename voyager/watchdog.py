@@ -42,8 +42,8 @@ def state_path() -> Path:
 
 
 def memory_limit_mb() -> int:
-    """Server RSS ceiling in MiB, reusing memguard's calculation and env override (0 disables)."""
-    return memguard.default_limit_mb()
+    """Server RSS ceiling in MiB: fixed share of physical RAM (ignoring transient free RAM) and env override."""
+    return memguard.default_limit_mb(respect_available=False)
 
 
 def _utc(value) -> str:

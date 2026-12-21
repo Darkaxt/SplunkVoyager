@@ -266,9 +266,14 @@ def rss_mb() -> int:
     return int(_measure_bytes() // 1048576)
 
 
-def default_limit_mb(total_phys_mb: int | None = None, avail_phys_mb: int | None = None) -> int:
+def default_limit_mb(
+    total_phys_mb: int | None = None,
+    avail_phys_mb: int | None = None,
+    *,
+    respect_available: bool = True,
+) -> int:
     """Default per-worker memory ceiling in MiB: RAM_FRACTION of physical RAM, clamped to [FLOOR_MB, CAP_MB],
-    and further capped to available RAM minus a safety margin (never below FLOOR_MB)."""
+    and (when respect_available is True) capped to available RAM minus a safety margin (never below FLOOR_MB)."""
     raw = os.environ.get(LIMIT_ENV)
     if raw is not None and str(raw).strip() != "":
         try:
@@ -278,6 +283,8 @@ def default_limit_mb(total_phys_mb: int | None = None, avail_phys_mb: int | None
             pass
     phys = total_physical_mb() if total_phys_mb is None else int(total_phys_mb)
     base = 2048 if phys <= 0 else max(FLOOR_MB, min(CAP_MB, int(phys * RAM_FRACTION)))
+    if not respect_available:
+        return base
     avail = available_physical_mb() if avail_phys_mb is None else int(avail_phys_mb)
     if avail > 0:
         margin = min(1024, max(256, int(phys * 0.10))) if phys > 0 else 512

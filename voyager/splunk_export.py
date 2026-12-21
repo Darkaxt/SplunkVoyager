@@ -1007,8 +1007,40 @@ def _run(args, sp, sink=None):
     from voyager import progress, workslot
     quota_mb = getattr(args, "quota_mb", 0) or 0
     disk, told_quota, told_search_slot = {}, False, False
+    prev_stage = None
     held_slots = {}
     sroot = workslot.infer_slot_dir(man.dir)
+
+    def _enter_search_wait():
+        nonlocal told_search_slot, prev_stage
+        if not told_search_slot:
+            sf = os.environ.get(progress.ENV)
+            if sf and Path(sf).is_file():
+                try:
+                    prev_stage = json.loads(Path(sf).read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    prev_stage = None
+            else:
+                prev_stage = None
+            log("Waiting for a Splunk search slot")
+            progress.stage("Waiting for a Splunk search slot")
+            told_search_slot = True
+
+    def _leave_search_wait():
+        nonlocal told_search_slot, prev_stage
+        if not told_search_slot:
+            return
+        told_search_slot = False
+        if isinstance(prev_stage, dict) and prev_stage.get("stage"):
+            progress.stage(prev_stage["stage"], done=prev_stage.get("done"), total=prev_stage.get("total"))
+        else:
+            sf = os.environ.get(progress.ENV)
+            if sf:
+                try:
+                    Path(sf).unlink(missing_ok=True)
+                except OSError:
+                    pass
+        prev_stage = None
 
     def _release_slot(wn):
         ss = held_slots.pop(wn, None)
@@ -1051,22 +1083,16 @@ def _run(args, sp, sink=None):
                     elif slots:
                         told_quota = False
                 if unslotted_active and pending and slots > 0 and time.time() >= next_submit:
-                    if not told_search_slot:
-                        log("Waiting for a Splunk search slot")
-                        progress.stage("Waiting for a Splunk search slot")
-                        told_search_slot = True
+                    _enter_search_wait()
                     to_submit = []
                 else:
                     to_submit = pending[:slots] if time.time() >= next_submit else []
                 for w in to_submit:
                     ss = workslot.try_acquire_search_slot(sroot, limit=global_limit)
                     if ss is None:
-                        if not told_search_slot:
-                            log("Waiting for a Splunk search slot")
-                            progress.stage("Waiting for a Splunk search slot")
-                            told_search_slot = True
+                        _enter_search_wait()
                         break
-                    told_search_slot = False
+                    _leave_search_wait()
                     # recorded before create, so a job created just before a crash can be found and cancelled
                     w["attempts"] += 1
                     w["state"], w["marker"] = "submitting", uuid.uuid4().hex
@@ -1246,6 +1272,7 @@ def _run(args, sp, sink=None):
                 log(f"Network problem ({type(e).__name__}); laptop asleep or VPN down? Retrying in 30s...")
                 time.sleep(30)
     finally:
+        _leave_search_wait()
         for wn in list(held_slots):
             _release_slot(wn)
 

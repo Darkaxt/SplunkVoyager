@@ -155,6 +155,7 @@ def is_compaction_locked(path: Path) -> bool:
 
 
 UPDATE_YIELD_REASON = "an update is waiting"
+SLOT_YIELD_REASON = "a user job is waiting for the heavy slot"
 
 
 class StopRequested(Exception):
@@ -197,11 +198,11 @@ class JobCheck:
             reason = jobrun.optional(self.jd / "yield.json").get("reason")
             if reason and reason != UPDATE_YIELD_REASON:
                 self.reason = reason
-            else:
+            elif self.unit_done:
                 from voyager import workslot
                 if workslot.user_waiting(workslot.infer_slot_dir(self.jd)):
                     self.competing = True
-                    self.reason = "a user job is waiting for the heavy slot"
+                    self.reason = SLOT_YIELD_REASON
         return bool(self.reason)
 
     def check_stop(self, *, force=False):
@@ -227,11 +228,11 @@ class JobCheck:
                     self.competing = True
                     self.reason = f"another job is waiting or working on this investigation ({job.get('title') or other.name})"
                     break
-        if not self.reason:
+        if not self.reason and self.unit_done:
             from voyager import workslot
             if workslot.user_waiting(workslot.infer_slot_dir(self.jd)):
                 self.competing = True
-                self.reason = "a user job is waiting for the heavy slot"
+                self.reason = SLOT_YIELD_REASON
         if self.reason:
             progress.stage("stopping at a safe point")
         return not self.reason

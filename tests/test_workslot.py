@@ -593,7 +593,10 @@ with workslot.heavy_slot(Path({str(root)!r}), kind="report", priority="user", in
                 while not waiter_ready.is_file() and time.monotonic() < deadline:
                     time.sleep(0.05)
                 assert waiter_ready.is_file()
-                assert check() is False
+                # Before completing one unit, compaction keeps going so it makes progress
+                assert check() is True
+                # After completing one unit, it yields cleanly at its safe point
+                assert check.completed_unit() is False
                 assert "user" in check.reason.lower()
             finally:
                 if p.poll() is None:
@@ -687,3 +690,172 @@ def test_search_slot_profiler_and_resumed_export_and_wait_log(tmp_path):
             assert len(sp.created) == 1
         finally:
             s0.release()
+
+
+def test_watchdog_memory_limit_ignores_low_free_ram():
+    """Supervisor watchdog ceiling stays at physical-RAM share even when free RAM is very low."""
+    from voyager import memguard, watchdog
+
+    with mock.patch.dict(os.environ, {}, clear=False):
+        os.environ.pop(memguard.LIMIT_ENV, None)
+        with mock.patch.object(memguard, "total_physical_mb", return_value=32768), \
+                mock.patch.object(memguard, "available_physical_mb", return_value=200):
+            assert watchdog.memory_limit_mb() == memguard.CAP_MB
+
+
+def test_owner_compact_yields_and_resumes_when_slot_frees(tmp_path):
+    """Owner-started Compact that yields to a waiting user job returns to waiting and resumes itself to done."""
+    from app.services import workbench as wb
+
+    root = tmp_path / "investigations"
+    inv_a = _make_inv(root, "case-a", "Case Alpha")
+    _make_inv(root, "case-b", "Case Beta")
+    jd = inv_a / "jobs" / "compact-owner"
+    jd.mkdir(parents=True)
+    runs_log = tmp_path / "compact_runs.txt"
+    yielded_flag = tmp_path / "compact_yielded.flag"
+
+    # Simulated owner-started compact step that exits YIELD_SLOT_CODE on first run, 0 on second run
+    step_script = tmp_path / "fake_compact.py"
+    step_script.write_text(
+        f"""
+import sys
+from pathlib import Path
+from voyager import jobrun
+log = Path({str(runs_log)!r})
+n = len(log.read_text(encoding="utf-8").splitlines()) if log.is_file() else 0
+with open(log, "a", encoding="utf-8") as fh:
+    fh.write(f"run-{{n + 1}}\\n")
+if n == 0:
+    Path({str(yielded_flag)!r}).write_text("yielded", encoding="utf-8")
+    sys.exit(jobrun.YIELD_SLOT_CODE)
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    job = {
+        "id": "compact-owner",
+        "kind": "compact",
+        "title": "Compact storage",
+        "status": "queued",
+        "step": 0,
+        "meta": {"compact": True, "by": "Compact"},
+        "steps": [{"name": "Compact storage", "argv": ["{python}", "-m", "voyager.storage_compact", "compact", str(inv_a)]}],
+    }
+    (jd / "job.json").write_text(json.dumps(job), encoding="utf-8")
+
+    # Run jobrun with step argv overridden to fake_compact.py (still classified as heavy kind="compact" via a wrapper)
+    runner_code = f"""
+import sys
+from pathlib import Path
+from voyager import jobrun, workslot
+orig = workslot.step_heavy_kind
+workslot.step_heavy_kind = lambda argv: "compact"
+job = jobrun.Job({str(jd)!r})
+d = jobrun.read(job.path)
+d["steps"][0]["argv"] = [sys.executable, "-B", {str(step_script)!r}]
+jobrun.write(job.path, d)
+sys.exit(job.run())
+"""
+    user_done = tmp_path / "user_done.flag"
+    user_code = f"""
+import time
+from pathlib import Path
+from voyager import workslot
+with workslot.heavy_slot(Path({str(root)!r}), kind="report", priority="user", inv="case-b",
+                         inv_name="Case Beta", poll_s=0.02):
+    time.sleep(0.35)
+Path({str(user_done)!r}).write_text("done", encoding="utf-8")
+"""
+    p_compact = _spawn_helper(runner_code, {"VOYAGER_MIN_FREE_RAM_MB": "0"})
+    p_user = None
+    try:
+        # Wait until compact finishes run-1 and yields
+        deadline = time.monotonic() + 10
+        while not yielded_flag.is_file() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert yielded_flag.is_file()
+        # Immediately start user job so compact sees the slot busy while re-waiting
+        p_user = _spawn_helper(user_code, {"VOYAGER_MIN_FREE_RAM_MB": "0"})
+        _, err_u = p_user.communicate(timeout=15)
+        assert p_user.returncode == 0, err_u
+        _, err_c = p_compact.communicate(timeout=15)
+        assert p_compact.returncode == 0, err_c
+    finally:
+        for p in (p_compact, p_user):
+            if p is not None and p.poll() is None:
+                p.kill()
+                p.wait()
+
+    assert user_done.is_file()
+    assert runs_log.read_text(encoding="utf-8").splitlines() == ["run-1", "run-2"]
+    assert wb.job_status(inv_a, "compact-owner", tail=0)["status"] == "done"
+    assert not wb.compaction._user_stopped(inv_a)
+
+
+def test_search_slot_wait_stage_is_restored_after_slot_acquired(tmp_path):
+    """progress.stage('Waiting for a Splunk search slot') is restored once a search slot is acquired."""
+    import argparse
+    from voyager import progress, splunk_export as se, voyager_settings, workslot
+
+    root = tmp_path / "investigations"
+    inv = _make_inv(root, "case-a", "Case Alpha")
+    out_dir = inv / "pull"
+    out_dir.mkdir(parents=True)
+    stage_file = tmp_path / "stage.json"
+    stages_seen = []
+
+    with mock.patch.dict(os.environ, {progress.ENV: str(stage_file)}), \
+            mock.patch.object(voyager_settings, "load", return_value={"max_jobs": 1}):
+        progress.stage("Searching group g1")
+        s0 = workslot.try_acquire_search_slot(root, limit=1)
+        assert s0 is not None
+        try:
+            man = se.Manifest(out_dir)
+            man.data = {
+                "version": 1, "query": "index=main", "query_sha256": se.query_hash("index=main"),
+                "earliest": 100, "latest": 200, "chunk": "100s", "format": "jsonl", "app": "search",
+                "search_level": "fast",
+                "windows": [
+                    {"n": 1, "earliest": 100, "latest": 200, "state": "pending", "sid": None,
+                     "attempts": 0, "notes": []},
+                ],
+            }
+            man.save()
+            sleeps = [0]
+
+            def fake_sleep(_s):
+                sleeps[0] += 1
+                if stage_file.is_file():
+                    stages_seen.append(json.loads(stage_file.read_text(encoding="utf-8")).get("stage"))
+                if sleeps[0] == 1:
+                    s0.release()
+
+            class FakeSp:
+                def create(self, *a, **kw):
+                    if stage_file.is_file():
+                        stages_seen.append(json.loads(stage_file.read_text(encoding="utf-8")).get("stage"))
+                    return "sid-1"
+
+                def job(self, sid):
+                    return {"isDone": True, "resultCount": 0, "diskUsage": 0}
+
+                def control(self, sid, action, **kw):
+                    pass
+
+            args = argparse.Namespace(
+                query="index=main", out_dir=str(out_dir), earliest="100", latest="200", chunk="100s",
+                format="jsonl", app="search", max_jobs=1, poll=0.01, job_ttl=600, max_attempts=2,
+                accept_incomplete=False, keep_jobs=False, page_size=100, merge=False, no_pack=True,
+                retry_failed=False, search_level="fast", quota_mb=0,
+            )
+            with mock.patch.object(se.time, "sleep", side_effect=fake_sleep), \
+                    mock.patch.object(se, "download_job", return_value=0), \
+                    mock.patch.object(se, "summarize"):
+                se.run(args, FakeSp())
+        finally:
+            s0.release()
+
+    assert "Waiting for a Splunk search slot" in stages_seen
+    final_stage = json.loads(stage_file.read_text(encoding="utf-8")).get("stage")
+    assert final_stage == "Searching group g1", f"stage was not restored: {final_stage!r} (seen={stages_seen})"

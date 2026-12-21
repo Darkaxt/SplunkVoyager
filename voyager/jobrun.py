@@ -19,6 +19,7 @@ from voyager import common
 
 HERE = Path(__file__).resolve().parents[1]          # the repository root
 RELOAD_CODE = 42                                    # step exit code asking jobrun to respawn the step on updated code
+YIELD_SLOT_CODE = 43                                # step exit code asking jobrun to release the heavy slot and re-wait
 
 
 def now():
@@ -436,43 +437,59 @@ class Job:
                     pass
                 env["VOYAGER_STAGE_FILE"] = str(self.dir / "stage.json")
                 heavy_kind = workslot.step_heavy_kind(st.get("argv"))
-                slot_cm = (
-                    workslot.heavy_slot(
-                        inv.parent, kind=heavy_kind, priority=priority, inv=inv.name,
-                        inv_name=inv_name, job=self.dir.name, job_dir=self.dir,
-                        on_wait=lambda r, _k: self.say(r),
+                step_priority = priority
+                while True:
+                    slot_cm = (
+                        workslot.heavy_slot(
+                            inv.parent, kind=heavy_kind, priority=step_priority, inv=inv.name,
+                            inv_name=inv_name, job=self.dir.name, job_dir=self.dir,
+                            on_wait=lambda r, _k: self.say(r),
+                        )
+                        if heavy_kind else nullcontext()
                     )
-                    if heavy_kind else nullcontext()
-                )
-                with slot_cm as slot_tok:
-                    step_env = dict(env)
-                    if heavy_kind and slot_tok:
-                        step_env[workslot.HELD_ENV] = slot_tok
-                    else:
-                        step_env.pop(workslot.HELD_ENV, None)
-                    self.update(step=i, step_started=time.time(), status="running",
-                                waiting_reason=None, waiting_kind=None)
-                    self.say(f"== step {i + 1}/{len(d['steps'])}: {st['name']}")
-                    reloads, last_reload = 0, 0.0
-                    while True:
-                        argv = resolve_argv(st["argv"])
-                        self.child = subprocess.Popen(argv, cwd=st.get("cwd") or str(HERE), stdout=self.log,
-                                                      stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=step_env)
-                        rc = self.child.wait()
-                        if rc == RELOAD_CODE and archive.archived(inv, self.dir.name) is not None:
-                            self.say(f"Step '{st['name']}' not restarted: the investigation is archived.")
+                    with slot_cm as slot_tok:
+                        step_env = dict(env)
+                        if heavy_kind and slot_tok:
+                            step_env[workslot.HELD_ENV] = slot_tok
+                        else:
+                            step_env.pop(workslot.HELD_ENV, None)
+                        self.update(step=i, step_started=time.time(), status="running",
+                                    waiting_reason=None, waiting_kind=None)
+                        self.say(f"== step {i + 1}/{len(d['steps'])}: {st['name']}")
+                        reloads, last_reload = 0, 0.0
+                        while True:
+                            argv = resolve_argv(st["argv"])
+                            self.child = subprocess.Popen(argv, cwd=st.get("cwd") or str(HERE), stdout=self.log,
+                                                          stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=step_env)
+                            rc = self.child.wait()
+                            if rc == RELOAD_CODE and archive.archived(inv, self.dir.name) is not None:
+                                self.say(f"Step '{st['name']}' not restarted: the investigation is archived.")
+                                self.update(status="stopped", ended=now(), pid=None)
+                                return 0
+                            if rc == RELOAD_CODE:
+                                reloads += 1
+                                now_t = time.time()
+                                if now_t - last_reload < 2.0 and reloads > 5:
+                                    self.say(f"Step '{st['name']}' stopped after {reloads} rapid reloads.")
+                                    break
+                                last_reload = now_t
+                                self.say(f"Step '{st['name']}' reloading on updated code (#{reloads}).")
+                                continue
+                            break
+                    if rc == YIELD_SLOT_CODE:
+                        if archive.archived(inv, self.dir.name) is not None:
+                            self.say(f"Step '{st['name']}' stopped after yielding: the investigation is archived.")
                             self.update(status="stopped", ended=now(), pid=None)
                             return 0
-                        if rc == RELOAD_CODE:
-                            reloads += 1
-                            now_t = time.time()
-                            if now_t - last_reload < 2.0 and reloads > 5:
-                                self.say(f"Step '{st['name']}' stopped after {reloads} rapid reloads.")
-                                break
-                            last_reload = now_t
-                            self.say(f"Step '{st['name']}' reloading on updated code (#{reloads}).")
-                            continue
-                        break
+                        if optional(self.dir / "yield.json").get("reason") == "stopped by you":
+                            self.say("Stopped at a safe point.")
+                            self.update(status="stopped", rc=0, ended=now(), pid=None)
+                            return 0
+                        self.say("Yielded heavy slot to a waiting user job; waiting to resume from safe point.")
+                        step_priority = "background"
+                        time.sleep(0.15)
+                        continue
+                    break
                 if d.get("kind") == "compact" and optional(self.dir / "outcome.json").get("status") == "stopped":
                     self.say("Stopped at a safe point.")
                     self.update(status="stopped", rc=0, ended=now(), pid=None)
