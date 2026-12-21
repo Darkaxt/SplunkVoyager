@@ -38,6 +38,7 @@ from voyager.analyzers.mail.state import (
     _FAILURE_EVENTS,
     _LOCAL_MAILERS,
     _NEUTRAL_EVENTS,
+    _SERVER_HANDIN_EVENTS,
     _MsgState,
     _base_domain,
     _clean_email,
@@ -45,6 +46,7 @@ from voyager.analyzers.mail.state import (
     _email_domain,
     _is_srs,
     _norm_id,
+    _short_host,
     _split_emails,
     _status_disposition,
 )
@@ -189,8 +191,8 @@ class MailAnalyzer(TypedScanMixin, Analyzer):
         self.keep(con, run, r, kind, body, keys)
         return True
 
-    def _build_db(self, db: sqlite3.Connection, entities_dir) -> set[str]:
-        """Spool deduplicated observations into an indexed temp SQLite DB; return inferred org base domains (#221)."""
+    def _build_db(self, db: sqlite3.Connection, entities_dir) -> tuple[set[str], set[str], set[str]]:
+        """Spool deduplicated observations into an indexed temp SQLite DB; return (org_domains, host_domains, mail_servers)."""
         db.executescript(
             "CREATE TABLE grp(k TEXT PRIMARY KEY, kind TEXT, sub TEXT, corr_key TEXT, idx TEXT, st TEXT, "
             "host TEXT, net_id TEXT, msg_id TEXT, int_id TEXT, t REAL, rec TEXT, seq INTEGER, body TEXT);"
@@ -210,11 +212,13 @@ class MailAnalyzer(TypedScanMixin, Analyzer):
             "CREATE INDEX idx_fail ON fail_evt(idx, st, host, grp_ip, grp_sender, t, id);"
         )
         org_domains: set[str] = set()
+        host_domains: set[str] = set()
+        mail_servers: set[str] = set()
         seq = 0
         for o in self.observations(entities_dir):
             seq += 1
             okind, b = o["kind"], o["body"]
-            self._collect_org_domains(b, org_domains)
+            self._collect_org_and_servers(b, org_domains, host_domains, mail_servers)
             nid, mid, iid = _norm_id(b["network_message_id"]), _norm_id(b["message_id"]), _norm_id(b["internal_id"])
             if nid:
                 ckey = f"net\x1f{b['idx']}\x1f{b['st']}\x1f{nid}"
@@ -250,11 +254,12 @@ class MailAnalyzer(TypedScanMixin, Analyzer):
             ).fetchone()
             if hit:
                 upd.execute("UPDATE grp SET corr_key = ? WHERE k = ?", (hit[0], k_row))
-        return org_domains
+        return org_domains, host_domains, mail_servers
 
     @staticmethod
-    def _collect_org_domains(b: dict, org_domains: set[str]) -> None:
-        """Infer org base domains from mail addresses and logging host alone (never server_host: #221)."""
+    def _collect_org_and_servers(b: dict, org_domains: set[str], host_domains: set[str],
+                                 mail_servers: set[str]) -> None:
+        """Collect mail-address org domains, logging-host inbound-only domains (A21), and mail server short names (#225)."""
         d = b["direction"]
         if d in ("Originating", "Outgoing") and b["sender"]:
             if bd := _base_domain(_email_domain(b["sender"])):
@@ -264,11 +269,17 @@ class MailAnalyzer(TypedScanMixin, Analyzer):
                 if bd := _base_domain(_email_domain(r)):
                     org_domains.add(bd)
         h = b["host"]
-        if h and "." in h and not ip(h):
-            if bd := _base_domain(h):
-                org_domains.add(bd)
+        if h and not ip(h):
+            mail_servers.add(_short_host(h))
+            if "." in h:
+                if bd := _base_domain(h):
+                    host_domains.add(bd)
+        sh = b["server_host"]
+        if sh and not ip(sh) and (b["event"] in _SERVER_HANDIN_EVENTS or d == "Incoming"):
+            mail_servers.add(_short_host(sh))
 
-    def _pass_messages(self, db: sqlite3.Connection, sink: GraphSink, org_domains: set[str]) -> None:
+    def _pass_messages(self, db: sqlite3.Connection, sink: GraphSink,
+                       org_domains: set[str], host_domains: set[str], mail_servers: set[str]) -> None:
         """Stream correlated message lifecycles in (corr_key, t, seq) order (#220, #223, #225)."""
         cur_ckey = None
         state = _MsgState()
@@ -276,10 +287,10 @@ class MailAnalyzer(TypedScanMixin, Analyzer):
             b = json.loads(body_s)
             refs, _ = refs_and_n(db, k, count_once=True)
             if ckey != cur_ckey or (state.t1 is not None and (b["t"] - state.t1) > LIFECYCLE_GAP):
-                _evaluate_message(db, sink, state, org_domains)
+                _evaluate_message(db, sink, state, org_domains, host_domains)
                 state = _MsgState()
                 cur_ckey = ckey
-            state.add(b, refs, ckey)
+            state.add(b, refs, ckey, mail_servers)
 
             ev = b["event"]
             st_s = b["recipient_status"]
@@ -288,7 +299,7 @@ class MailAnalyzer(TypedScanMixin, Analyzer):
                 cip = (b["original_client_ip"] or b["client_ip"]).lower()
                 snd = b["sender"].lower()
                 if cip or snd:
-                    ch = _client_host_of(b)
+                    ch = _client_host_of(b, mail_servers)
                     rcpts = b["recipients"] or [""]
                     refs_json = json.dumps([list(r) for r in refs])
                     for rc in rcpts:
@@ -299,7 +310,7 @@ class MailAnalyzer(TypedScanMixin, Analyzer):
                             "VALUES (?,?,?,?,?,?,?,?,?,?)",
                             (b["idx"], b["st"], b["host"], cip, snd, dkey, b["t"], ch, st_s, refs_json),
                         )
-        _evaluate_message(db, sink, state, org_domains)
+        _evaluate_message(db, sink, state, org_domains, host_domains)
 
     @staticmethod
     def _pass_bulk_spoof(db: sqlite3.Connection, sink: GraphSink) -> None:
@@ -450,8 +461,8 @@ class MailAnalyzer(TypedScanMixin, Analyzer):
 
     def _scan(self, entities_dir, *, want_findings: bool, want_facts: bool):
         def _run(db: sqlite3.Connection, sink: GraphSink):
-            org_domains = self._build_db(db, entities_dir)
-            self._pass_messages(db, sink, org_domains)
+            org_domains, host_domains, mail_servers = self._build_db(db, entities_dir)
+            self._pass_messages(db, sink, org_domains, host_domains, mail_servers)
             self._pass_bulk_spoof(db, sink)
             self._pass_exfil_bursts(db, sink)
             self._pass_relay_failures(db, sink)

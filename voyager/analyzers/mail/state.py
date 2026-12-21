@@ -18,6 +18,8 @@ _PERM_FAIL_EVENTS = frozenset({
     "FAIL", "DSN", "SUBMITDROP", "POISONMESSAGE", "BADMAIL", "DROP", "HAREDIRECTFAIL", "MODERATORREJECT",
 })
 _FAILURE_EVENTS = _DEFER_EVENTS | _PERM_FAIL_EVENTS
+_CLIENT_HOST_EVENTS = _CLIENT_SUBMIT_EVENTS | _FAILURE_EVENTS
+_SERVER_HANDIN_EVENTS = _CLIENT_SUBMIT_EVENTS | frozenset({"DELIVER"})
 _COMPATIBLE_EVENTS = _DELIVERY_EVENTS | _NEUTRAL_EVENTS | _FAILURE_EVENTS
 _VALID_DIRECTIONS = frozenset({"Incoming", "Originating", "Outgoing", "Undefined"})
 _LOCAL_MAILERS = frozenset({"local", "local2", "cyrus", "cyrusv2", "dovecot", "procmail", "maildrop"})
@@ -116,20 +118,22 @@ def _status_disposition(status: str, *, is_mta: bool) -> str:
     return "neutral"
 
 
-def _client_host_of(b: dict) -> str:
-    """Extract client_host ONLY from client-submission rows, never SEND/DELIVER (#225)."""
-    if b["event"] not in _CLIENT_SUBMIT_EVENTS:
+def _short_host(h: str) -> str:
+    return (h or "").strip().lower().split(".", 1)[0]
+
+
+def _client_host_of(b: dict, mail_servers: set[str] | None = None) -> str:
+    """Extract client_host from submission/failure rows, dropping any known mail server by short name (#225)."""
+    if b["event"] not in _CLIENT_HOST_EVENTS:
         return ""
     ch = b["client_host"]
     if not ch or ip(ch):
         return ""
-    ch_low = ch.lower()
-    ch_short = ch_low.split(".", 1)[0]
+    ch_short = _short_host(ch)
+    if mail_servers and ch_short in mail_servers:
+        return ""
     for h in (b["host"], b["server_host"]):
-        if not h:
-            continue
-        h_low = h.lower()
-        if ch_low == h_low or ch_short == h_low.split(".", 1)[0]:
+        if h and not ip(h) and ch_short == _short_host(h):
             return ""
     return ch
 
@@ -175,7 +179,8 @@ class _MsgState:
             self.rcpt_state[low] = st
         return st
 
-    def add(self, b: dict, refs: list[tuple[str, str]], corr_key: str) -> None:
+    def add(self, b: dict, refs: list[tuple[str, str]], corr_key: str,
+            mail_servers: set[str] | None = None) -> None:
         if not self.idx:
             self.idx, self.st, self.corr_key = b["idx"], b["st"], corr_key
         t = b["t"]
@@ -205,7 +210,7 @@ class _MsgState:
         cip = b["original_client_ip"] or b["client_ip"]
         if cip and not self.client_ip:
             self.client_ip = cip
-        ch = _client_host_of(b)
+        ch = _client_host_of(b, mail_servers)
         if ch and ch.lower() not in self._chost_seen:
             self._chost_seen.add(ch.lower())
             self.client_hosts.append(ch)
@@ -257,15 +262,14 @@ class _MsgState:
 
     @staticmethod
     def _resolve_times(dt: float | None, ft: float | None, df: float | None) -> str:
-        """Resolve delivery vs failure timestamps: strictly later delivery wins; same-second tie is unknown (A16)."""
-        fail_t = ft if df is None else (df if ft is None else max(ft, df))
+        """Resolve delivery vs failure timestamps: delivery beats same-second/earlier DEFER, ties perm FAIL (A16, A22)."""
         if dt is not None:
-            if fail_t is None or dt > fail_t:
-                return "delivered"
-            if dt == fail_t:
+            if (ft is not None and dt < ft) or (df is not None and dt < df):
+                return "failed"
+            if ft is not None and dt == ft:
                 return "unknown"
-            return "failed"
-        return "failed" if fail_t is not None else "unknown"
+            return "delivered"
+        return "failed" if (ft is not None or df is not None) else "unknown"
 
     def _rcpt_status(self, r_low: str) -> str:
         st = self.rcpt_state.get(r_low)
@@ -299,8 +303,8 @@ class _MsgState:
             return []
         return [r for r in self.recipients if _base_domain(_email_domain(r)) not in ("", sdom)]
 
-    def classify_direction(self, org_domains: set[str]) -> str:
-        """Return 'outbound', 'inbound', or 'unknown' using explicit direction or positive org-domain evidence (#221)."""
+    def classify_direction(self, org_domains: set[str], host_domains: set[str] | None = None) -> str:
+        """Return 'outbound', 'inbound', or 'unknown'. Logging-host domains may only recognise inbound (A21)."""
         if self.direction == "Incoming":
             return "inbound"
         if self.direction in ("Originating", "Outgoing"):
@@ -313,5 +317,8 @@ class _MsgState:
             if s_base in org_domains and any(rb not in org_domains for rb in r_bases):
                 return "outbound"
             if s_base not in org_domains and any(rb in org_domains for rb in r_bases):
+                return "inbound"
+        if host_domains and s_base and r_bases:
+            if s_base not in host_domains and any(rb in host_domains for rb in r_bases):
                 return "inbound"
         return "unknown"

@@ -116,7 +116,7 @@ class MailModuleTest(unittest.TestCase):
         self.assertEqual(ledger.validate_ledger(), [])
         self.assertTrue(ledger.is_analyzed("mail"))
 
-        self.assertEqual(incident.REPORT_VERSION, 117)
+        self.assertGreaterEqual(incident.REPORT_VERSION, 117)
         s = incident.REPORT_SCOPE[117]
         self.assertTrue(report_scope.valid(s), s)
         self.assertEqual(s["families"], {"mail"})
@@ -265,8 +265,13 @@ class MailModuleTest(unittest.TestCase):
         self.assertEqual(ex[0]["count"], 3)
 
     def test_sendmail_sm_json_correlates_qid_and_msgid_in_either_order(self):
+        # Routine local delivery proves corp.example is an organisation domain from mail addresses (A21)
         # Pair 1: RECEIVE then DELIVER via sm.qid; Pair 2: DELIVER then RECEIVE (out-of-order!)
         rows = [
+            ev(json.dumps({"sm": {
+                "qid": "4bLoc0", "to": ["bob@corp.example"], "dsn": "2.0.0",
+                "stat": "Sent", "mailer": "local",
+            }}), -10),
             ev(json.dumps({"sm": {
                 "qid": "4bQ101", "msgid": "<sm1@corp.example>",
                 "from": "alice@corp.example", "sizeBytes": 6291456, "nrcpts": 1,
@@ -919,6 +924,157 @@ class MailModuleTest(unittest.TestCase):
         self.assertTrue(hasattr(agg, "_hosts_seen") and isinstance(agg._hosts_seen, set))
         fagg = mail_emit._FailBurstAgg("main", "corp:mail")
         self.assertTrue(hasattr(fagg, "_hosts_seen") and isinstance(fagg._hosts_seen, set))
+
+    # --- 9. Audit Round 3 follow-up regressions: #225 remainder, A21, A22 ---
+
+    def test_r3_issue_225_mail_server_set_unlinks_hubs_and_keeps_fail_client_host(self):
+        # Probe 1: mbx01 receives mail, then relays to two hub sources (hub01, hub02) for two unrelated senders
+        # 5 minutes apart -> mbx01.corp.example must be dropped from hosts so episodes are NOT linked!
+        self.pull([
+            ev(csv_row(
+                event="RECEIVE", message_id="<m_alice@corp.example>",
+                network_message_id="f1111111-aaaa-4bbb-8ccc-000000000001",
+                total_bytes="6200000", sender="alice@corp.example", return_path="alice@corp.example",
+                recipient="drop1@ext1.example.net", client_host="ws01.corp.example",
+                server_host="mbx01.corp.example", client_ip="192.0.2.11", original_client_ip="192.0.2.11",
+                direction="Originating",
+            ), 0, host="mbx01.corp.example", st="corp:mbx"),
+        ], name="p_mbx", st="corp:mbx")
+        self.pull([
+            ev(csv_row(
+                event="RECEIVE", message_id="<m_alice@corp.example>",
+                network_message_id="f1111111-aaaa-4bbb-8ccc-000000000001",
+                total_bytes="6200000", sender="alice@corp.example", return_path="alice@corp.example",
+                recipient="drop1@ext1.example.net", client_host="mbx01.corp.example",
+                server_host="hub01.corp.example", client_ip="192.0.2.11", original_client_ip="192.0.2.11",
+                direction="Originating",
+            ), 1, host="hub01", st="corp:hub1"),
+            ev(csv_row(
+                event="SEND", message_id="<m_alice@corp.example>",
+                network_message_id="f1111111-aaaa-4bbb-8ccc-000000000001",
+                total_bytes="6200000", sender="alice@corp.example", return_path="alice@corp.example",
+                recipient="drop1@ext1.example.net", client_host="hub01.corp.example",
+                server_host="mx.ext1.example.net", client_ip="192.0.2.11", original_client_ip="192.0.2.11",
+                direction="Originating",
+            ), 2, host="hub01", st="corp:hub1"),
+        ], name="p_hub1", st="corp:hub1")
+        self.pull([
+            ev(csv_row(
+                event="RECEIVE", message_id="<m_bob@corp.example>",
+                network_message_id="f1111111-aaaa-4bbb-8ccc-000000000002",
+                total_bytes="6200000", sender="bob@corp.example", return_path="bob@corp.example",
+                recipient="drop2@ext2.example.org", client_host="mbx01.corp.example",
+                server_host="hub02.corp.example", client_ip="192.0.2.22", original_client_ip="192.0.2.22",
+                direction="Originating",
+            ), 300, host="hub02", st="corp:hub2"),
+            ev(csv_row(
+                event="SEND", message_id="<m_bob@corp.example>",
+                network_message_id="f1111111-aaaa-4bbb-8ccc-000000000002",
+                total_bytes="6200000", sender="bob@corp.example", return_path="bob@corp.example",
+                recipient="drop2@ext2.example.org", client_host="hub02.corp.example",
+                server_host="mx.ext2.example.org", client_ip="192.0.2.22", original_client_ip="192.0.2.22",
+                direction="Originating",
+            ), 301, host="hub02", st="corp:hub2"),
+        ], name="p_hub2", st="corp:hub2")
+        # Probe 2: six FAIL rows with client wsapp.corp.example -> hosts ['wsapp.corp.example']
+        fail_rows = [
+            ev(csv_row(
+                event="FAIL", message_id=f"<failapp{i}@corp.example>",
+                network_message_id=f"f1111111-aaaa-4bbb-8ccc-00000000010{i}",
+                sender="mailerapp@corp.example", return_path="mailerapp@corp.example",
+                client_host="wsapp.corp.example", server_host="hub01.corp.example",
+                client_ip="198.51.100.55", original_client_ip="198.51.100.55",
+                recipient=f"t{i}@ext3.example.net", recipient_status="550 5.7.1 Relay denied",
+            ), 600 + i * 30, host="hub01", st="corp:hub1")
+            for i in range(6)
+        ]
+        self.pull(fail_rows, name="p_fail", st="corp:hub1")
+
+        fs = self.mod.findings(self.ed)
+        for f in fs:
+            self.assertNotIn("mbx01.corp.example", f["hosts"], f)
+            self.assertNotIn("hub01.corp.example", f["hosts"], f)
+            self.assertNotIn("hub02.corp.example", f["hosts"], f)
+        rf = [f for f in fs if f["rule"] == "mail.relay_failure"]
+        self.assertEqual(len(rf), 1, rf)
+        self.assertEqual(rf[0]["hosts"], ["wsapp.corp.example"])
+
+        # Confirm hub1 (alice) and hub2 (bob) do NOT link via mbx01 in incident report
+        (self.ed / "case.json").write_text(
+            json.dumps({"seeds": [{"value": "alice@corp.example", "slug": "k"}]}), encoding="utf-8",
+        )
+        _, model, _, _ = incident.prepare(self.ed)
+        hub2_eps = [e for e in model["episodes"]["all"] if "corp:hub2" in (e.get("source") or "")]
+        self.assertTrue(hub2_eps, model["episodes"]["all"])
+        for ep in hub2_eps:
+            self.assertFalse(ep.get("link") or ep.get("led") or ep.get("also"),
+                             f"unrelated hub2 episode must not link to hub1: {ep}")
+            self.assertNotEqual(ep.get("state"), "chain")
+
+    def test_r3_a21_logging_host_domain_never_makes_message_outbound(self):
+        # Probe: directionless source logged by mx3.hosting.example.org:
+        # digest@hosting.example.org -> alice@corp.example 6.3 MB delivered must NOT read as outbound exfiltration!
+        rows = [
+            ev(csv_row(
+                event="DELIVER", message_id="<hosted1@hosting.example.org>",
+                network_message_id="f2222222-aaaa-4bbb-8ccc-000000000001",
+                total_bytes="6300000", sender="digest@hosting.example.org",
+                return_path="digest@hosting.example.org",
+                recipient="alice@corp.example", recipient_status="250 2.0.0 OK",
+                direction="", server_host="mx3.hosting.example.org",
+            ), 0, host="mx3.hosting.example.org"),
+        ]
+        self.pull(rows)
+        fs, (_, rels) = self.mod.findings_and_facts(self.ed)
+        ex = [f for f in fs if f["rule"] == "mail.exfil"]
+        self.assertEqual(len(ex), 1, ex)
+        self.assertEqual((ex[0]["outcome"], ex[0]["severity"]), ("unknown", "low"))
+        self.assertEqual(phases.phase_of(ex[0]), "follow")
+        self.assertNotIn("sent large external email", ex[0]["title"])
+        self.assertEqual(rels, [])
+
+    def test_r3_a22_same_second_defer_and_send_250_is_delivered(self):
+        # Probe: DEFER + SEND 250 in the same second -> delivered (success, exfil, fact);
+        # while FAIL 550 + SEND 250 in the same second remains unknown (A16).
+        nid_def = "f3333333-aaaa-4bbb-8ccc-000000000001"
+        nid_fail = "f3333333-aaaa-4bbb-8ccc-000000000002"
+        rows = [
+            ev(csv_row(
+                event="DEFER", message_id="<samesec_def@corp.example>", network_message_id=nid_def,
+                total_bytes="6200000", sender="alice@corp.example", return_path="alice@corp.example",
+                recipient="ok@ext.example.net", recipient_status="451 4.4.1 Try again",
+                direction="Originating",
+            ), 0),
+            ev(csv_row(
+                event="SEND", message_id="<samesec_def@corp.example>", network_message_id=nid_def,
+                total_bytes="6200000", sender="alice@corp.example", return_path="alice@corp.example",
+                recipient="ok@ext.example.net", recipient_status="250 2.0.0 OK",
+                direction="Originating",
+            ), 0),
+            ev(csv_row(
+                event="FAIL", message_id="<samesec_fail@corp.example>", network_message_id=nid_fail,
+                total_bytes="6200000", sender="bob@corp.example", return_path="bob@corp.example",
+                recipient="nope@ext.example.net", recipient_status="550 5.7.1 Rejected",
+                direction="Originating",
+            ), 20),
+            ev(csv_row(
+                event="SEND", message_id="<samesec_fail@corp.example>", network_message_id=nid_fail,
+                total_bytes="6200000", sender="bob@corp.example", return_path="bob@corp.example",
+                recipient="nope@ext.example.net", recipient_status="250 2.0.0 OK",
+                direction="Originating",
+            ), 20),
+        ]
+        self.pull(rows)
+        fs, (_, rels) = self.mod.findings_and_facts(self.ed)
+        by_acc = {f["accounts"][0]: f for f in fs if f["rule"] == "mail.exfil"}
+        self.assertEqual(by_acc["alice@corp.example"]["outcome"], "success")
+        self.assertEqual(phases.phase_of(by_acc["alice@corp.example"]), "exfil")
+        self.assertEqual(by_acc["bob@corp.example"]["outcome"], "unknown")
+        self.assertEqual(phases.phase_of(by_acc["bob@corp.example"]), "follow")
+        self.assertEqual(
+            [r["target"] for r in rels if r["kind"] == "sent-mail-to"],
+            ["email:ok@ext.example.net"],
+        )
 
 
 if __name__ == "__main__":

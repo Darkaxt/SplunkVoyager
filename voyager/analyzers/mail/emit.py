@@ -197,12 +197,13 @@ def _emit_fanout(sink: GraphSink, m: _MsgState, rcpt_total: int, outcome: str, d
         _add_delivery_facts(sink, m, delivered, "mail.fanout")
 
 
-def _evaluate_message(db: sqlite3.Connection, sink: GraphSink, m: _MsgState, org_domains: set[str]) -> None:
-    """Evaluate one correlated message lifecycle (counted once per message: #220, #221, #222, #223, A9)."""
+def _evaluate_message(db: sqlite3.Connection, sink: GraphSink, m: _MsgState,
+                      org_domains: set[str], host_domains: set[str] | None = None) -> None:
+    """Evaluate one correlated message lifecycle (counted once per message: #220, #221, #222, #223, A9, A21)."""
     if m.proof_agg.count == 0:
         return
     ext_rcpts = m.external_recipients()
-    dir_kind = m.classify_direction(org_domains)
+    dir_kind = m.classify_direction(org_domains, host_domains)
 
     # 1. Outbound external exfiltration (per-recipient outcome over external recipients)
     if dir_kind == "outbound" and ext_rcpts:
