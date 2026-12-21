@@ -474,7 +474,8 @@ def build(analysis, out=None, requests=None, log=None, workers=None, batch=20000
     meta = {}
     n_pay = n_grp = 0
     pay_rows, grp_rows, det_rows, items = [], [], [], []
-    workers = workers or max(1, min(4, (os.cpu_count() or 2) // 2))
+    from voyager import memguard
+    workers = memguard.pool_workers(workers, per_worker_mb=512, max_workers=4, cpu_divisor=2)
 
     def tid(site, path):
         k = (site, path)
@@ -1074,9 +1075,17 @@ def main():
     q.add_argument("--limit", type=int, default=50)
     a = ap.parse_args()
     if a.cmd == "build":
-        build(a.analysis, a.output, a.requests)
+        from contextlib import nullcontext
+        from voyager import memguard, workslot
+        with workslot.heavy_slot(Path(a.analysis).resolve().parent, kind="network"):
+            with (memguard.MemoryGuard() if memguard.current() is None else nullcontext()):
+                build(a.analysis, a.output, a.requests)
     elif a.cmd == "update":
-        update(a.store)
+        from contextlib import nullcontext
+        from voyager import memguard, workslot
+        with workslot.heavy_slot(Path(a.store).resolve().parent, kind="network"):
+            with (memguard.MemoryGuard() if memguard.current() is None else nullcontext()):
+                update(a.store)
     else:
         cols, rows, more = query(a.store, a.sql, limit=a.limit)
         print("\t".join(cols))

@@ -255,7 +255,8 @@ def merge(export_dir, out, log=None, bucket_rows=MERGE_BUCKET_ROWS, workers=None
     tmp = out.with_name(f"{out.stem}.rebuild-{owner}{out.suffix}.tmp") if owner else Path(str(out) + ".tmp")
     expected = _expected_rows(export_dir, files)
     nb = max(1, -(-expected // bucket_rows))
-    workers = workers or max(1, min(4, (os.cpu_count() or 2) - 1))
+    from voyager import memguard
+    workers = memguard.pool_workers(workers, per_worker_mb=512, max_workers=4, cpu_divisor=1)
     t0, rows = time.time(), 0
 
     def eta(done, total, since):

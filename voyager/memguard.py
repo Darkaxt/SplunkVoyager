@@ -151,6 +151,83 @@ def _measure_bytes() -> int:
         return 0
 
 
+def available_physical_mb() -> int:
+    """Currently available physical RAM of this machine in MiB, or 0 if unavailable."""
+    if os.name == "nt":
+        try:
+            st = _MEMORYSTATUSEX()
+            st.dwLength = ctypes.sizeof(st)
+            if _kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                return int(st.ullAvailPhys // 1048576)
+        except OSError:
+            return 0
+        return 0
+    try:
+        with open("/proc/meminfo", encoding="ascii") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) // 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        import psutil
+        return int(psutil.virtual_memory().available // 1048576)
+    except Exception:
+        return 0
+
+
+def _children_bytes() -> int:
+    """Sum of RSS/private footprint across all live descendant processes (e.g. ProcessPoolExecutor)."""
+    try:
+        import psutil
+        total = 0
+        for child in psutil.Process().children(recursive=True):
+            try:
+                mi = child.memory_info()
+                total += int(max(getattr(mi, "rss", 0), getattr(mi, "private", 0)))
+            except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                continue
+        return total
+    except Exception:
+        return 0
+
+
+def _terminate_children() -> None:
+    """Best-effort termination of descendant processes before a hard MemoryLimit exit."""
+    try:
+        import psutil
+        for child in psutil.Process().children(recursive=True):
+            try:
+                child.terminate()
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def _measure_tree_bytes() -> int:
+    """Current process plus all descendant processes memory footprint in bytes."""
+    return _measure_bytes() + _children_bytes()
+
+
+def pool_workers(
+    requested: int | None = None,
+    *,
+    per_worker_mb: int = 512,
+    max_workers: int = 4,
+    cpu_divisor: int = 1,
+) -> int:
+    """Bound ProcessPoolExecutor workers so parent + pool children stay within the shared ceiling."""
+    g = _ACTIVE
+    limit = g.limit_mb if (g is not None and g.limit_mb > 0) else default_limit_mb()
+    mem_cap = max(1, limit // max(1, int(per_worker_mb))) if limit > 0 else max_workers
+    if requested is not None:
+        return max(1, min(int(requested), mem_cap))
+    cpus = os.cpu_count() or 2
+    cpu_cap = max(1, (cpus // cpu_divisor) if cpu_divisor > 1 else (cpus - 1))
+    return max(1, min(max_workers, cpu_cap, mem_cap))
+
+
 def rss_mb() -> int:
     """Current process RSS / private footprint in MiB."""
     return int(_measure_bytes() // 1048576)
@@ -250,8 +327,8 @@ class MemoryGuard:
         return f"{phase}:{analyzer}" if analyzer else phase
 
     def sample(self) -> int:
-        """Measure current footprint in bytes and update peak_mb and per-scope peaks."""
-        used = _measure_bytes()
+        """Measure current process-tree footprint in bytes and update peak_mb and per-scope peaks."""
+        used = _measure_tree_bytes()
         mb = int(used // 1048576)
         with self._lock:
             if mb > self.peak_mb:
@@ -337,6 +414,7 @@ class MemoryGuard:
             if trip is not None:
                 if self.inject_async and self.hard_grace_s is not None and tripped_at is not None:
                     if time.monotonic() - tripped_at >= self.hard_grace_s:
+                        _terminate_children()
                         os._exit(137)
                 continue
             if used > self.limit_bytes:

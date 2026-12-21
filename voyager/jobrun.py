@@ -296,7 +296,7 @@ class Job:
         except Exception:
             pass
         self.release()
-        self.update(status="stopped", ended=now(), pid=None)
+        self.update(status="stopped", ended=now(), pid=None, waiting_reason=None, waiting_kind=None)
         sys.exit(1)
 
     def _wait_for_compaction(self, still_queued=lambda: True):
@@ -404,6 +404,17 @@ class Job:
                 self.update(status="running", waiting_for_results=False, waiting_for_compaction=False)
             env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
             env["PYTHONPATH"] = os.pathsep.join(p for p in (str(HERE), env.get("PYTHONPATH")) if p)   # python -m voyager.x
+            from contextlib import nullcontext
+            from voyager import workslot
+            meta = d.get("meta") or {}
+            priority = ("background" if meta.get("priority") == "background" or meta.get("by") == "automatic"
+                        else "user")
+            inv_name = (optional(inv / "investigation.json").get("name") or inv.name)
+            env[workslot.SLOT_DIR_ENV] = str(inv.parent)
+            env[workslot.JOB_DIR_ENV] = str(self.dir)
+            env[workslot.PRIORITY_ENV] = priority
+            env[workslot.INV_ENV] = inv.name
+            env[workslot.INV_NAME_ENV] = inv_name
             for i in range(d.get("step", 0), len(d["steps"])):
                 st = d["steps"][i]
                 if archive.archived(inv, self.dir.name) is not None:  # a Stop this runner missed: no further step
@@ -424,28 +435,44 @@ class Job:
                 except OSError:                 # the server reading it (Windows): the next stage overwrites it
                     pass
                 env["VOYAGER_STAGE_FILE"] = str(self.dir / "stage.json")
-                self.update(step=i, step_started=time.time())
-                self.say(f"== step {i + 1}/{len(d['steps'])}: {st['name']}")
-                reloads, last_reload = 0, 0.0
-                while True:
-                    argv = resolve_argv(st["argv"])
-                    self.child = subprocess.Popen(argv, cwd=st.get("cwd") or str(HERE), stdout=self.log,
-                                                  stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env)
-                    rc = self.child.wait()
-                    if rc == RELOAD_CODE and archive.archived(inv, self.dir.name) is not None:
-                        self.say(f"Step '{st['name']}' not restarted: the investigation is archived.")
-                        self.update(status="stopped", ended=now(), pid=None)
-                        return 0
-                    if rc == RELOAD_CODE:
-                        reloads += 1
-                        now_t = time.time()
-                        if now_t - last_reload < 2.0 and reloads > 5:
-                            self.say(f"Step '{st['name']}' stopped after {reloads} rapid reloads.")
-                            break
-                        last_reload = now_t
-                        self.say(f"Step '{st['name']}' reloading on updated code (#{reloads}).")
-                        continue
-                    break
+                heavy_kind = workslot.step_heavy_kind(st.get("argv"))
+                slot_cm = (
+                    workslot.heavy_slot(
+                        inv.parent, kind=heavy_kind, priority=priority, inv=inv.name,
+                        inv_name=inv_name, job=self.dir.name, job_dir=self.dir,
+                        on_wait=lambda r, _k: self.say(r),
+                    )
+                    if heavy_kind else nullcontext()
+                )
+                with slot_cm:
+                    step_env = dict(env)
+                    if heavy_kind and os.environ.get(workslot.HELD_ENV):
+                        step_env[workslot.HELD_ENV] = os.environ[workslot.HELD_ENV]
+                    else:
+                        step_env.pop(workslot.HELD_ENV, None)
+                    self.update(step=i, step_started=time.time(), status="running",
+                                waiting_reason=None, waiting_kind=None)
+                    self.say(f"== step {i + 1}/{len(d['steps'])}: {st['name']}")
+                    reloads, last_reload = 0, 0.0
+                    while True:
+                        argv = resolve_argv(st["argv"])
+                        self.child = subprocess.Popen(argv, cwd=st.get("cwd") or str(HERE), stdout=self.log,
+                                                      stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=step_env)
+                        rc = self.child.wait()
+                        if rc == RELOAD_CODE and archive.archived(inv, self.dir.name) is not None:
+                            self.say(f"Step '{st['name']}' not restarted: the investigation is archived.")
+                            self.update(status="stopped", ended=now(), pid=None)
+                            return 0
+                        if rc == RELOAD_CODE:
+                            reloads += 1
+                            now_t = time.time()
+                            if now_t - last_reload < 2.0 and reloads > 5:
+                                self.say(f"Step '{st['name']}' stopped after {reloads} rapid reloads.")
+                                break
+                            last_reload = now_t
+                            self.say(f"Step '{st['name']}' reloading on updated code (#{reloads}).")
+                            continue
+                        break
                 if d.get("kind") == "compact" and optional(self.dir / "outcome.json").get("status") == "stopped":
                     self.say("Stopped at a safe point.")
                     self.update(status="stopped", rc=0, ended=now(), pid=None)

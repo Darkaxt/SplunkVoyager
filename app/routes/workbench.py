@@ -875,11 +875,16 @@ def api_workspace_export(slug):
             "mask_creds": bool(payload.get("mask_creds", False)),
             "include_base": bool(payload.get("include_base", False)),
         }
+        from voyager import workslot
         try:
-            pdf_bytes, engine = pdf_binary.generate_pdf_report(
-                name, snap, creds=creds, marked=marked, slug=slug,
-                report_version=incident.REPORT_VERSION, positions=positions, options=options,
-            )
+            with workslot.heavy_slot(d.parent, kind="pdf", inv=slug, inv_name=name, blocking=False):
+                pdf_bytes, engine = pdf_binary.generate_pdf_report(
+                    name, snap, creds=creds, marked=marked, slug=slug,
+                    report_version=incident.REPORT_VERSION, positions=positions, options=options,
+                )
+        except workslot.SlotBusy:
+            problems.record(d, "pdf", "failed", "locked", "pdf")
+            return _err("Another heavy operation is running; retry shortly", 503)
         except Exception:  # noqa: BLE001 - record fixed failure word and return JSON error
             problems.record(d, "pdf", "failed", "error", "pdf")
             return _err("PDF generation failed", 500)

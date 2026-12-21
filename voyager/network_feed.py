@@ -92,18 +92,27 @@ def main():
         q.add_argument(f"--{f.replace('_', '-')}", dest=f, default=dflt,
                        help=f"size fields, first present wins (default {dflt}; '-' = none)")
     a = ap.parse_args()
+    from contextlib import nullcontext
+    from voyager import memguard, workslot
+
+    def _run_heavy(path_hint, fn):
+        with workslot.heavy_slot(path_hint, kind="network"):
+            guard_cm = memguard.MemoryGuard() if memguard.current() is None else nullcontext()
+            with guard_cm:
+                return fn()
+
     if a.cmd == "merge":
-        merge(a.export_dir, a.output)
+        _run_heavy(Path(a.output).resolve().parent, lambda: merge(a.export_dir, a.output))
     elif a.cmd == "analyse":
-        analyse(a.requests, a.output, a.low_memory)
+        _run_heavy(Path(a.output).resolve().parent, lambda: analyse(a.requests, a.output, a.low_memory))
     elif a.cmd == "iocs":
-        iocs(a.analysis, a.output)
+        _run_heavy(Path(a.output).resolve().parent, lambda: iocs(a.analysis, a.output))
     elif a.cmd == "stats":
         stats(a.analysis, a.top)
     elif a.cmd == "compress":
-        compress_requests(a.requests)
+        _run_heavy(Path(a.requests).resolve().parent, lambda: compress_requests(a.requests))
     elif a.cmd == "view":
-        view(a.analysis, a.output, a.budget, not a.keep_plain)
+        _run_heavy(Path(a.analysis).resolve().parent, lambda: view(a.analysis, a.output, a.budget, not a.keep_plain))
     elif a.cmd in ("stream", "refresh"):
         from voyager import network_stream
         if a.cmd == "refresh":

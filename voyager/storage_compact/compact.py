@@ -235,10 +235,12 @@ def main(argv=None) -> int:
         jd = inv / "jobs" / jd.name
     else:
         jd = None
-    res = compact_investigation(inv, by="automatic" if a.automatic else "Compact",
-                                pre_swap_check=locking.JobCheck(jd) if jd else None, recovery_only=a.recover_only,
-                                convert=a.convert,
-                                log=lambda m: print(m, file=sys.stderr))
+    from voyager import workslot
+    with workslot.heavy_slot(inv.parent, kind="compact", priority="background" if a.automatic else "user", inv=inv.name):
+        res = compact_investigation(inv, by="automatic" if a.automatic else "Compact",
+                                    pre_swap_check=locking.JobCheck(jd) if jd else None, recovery_only=a.recover_only,
+                                    convert=a.convert,
+                                    log=lambda m: print(m, file=sys.stderr))
     res["status"] = _compaction_status(res)
     if jd:
         outcome = {k: res.get(k, 0) for k in ("reclaimed_bytes", "reusable_bytes", "rounds", "bytes_before", "bytes_after")}

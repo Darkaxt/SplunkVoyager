@@ -328,17 +328,29 @@ def pull(args, top, q, out, earliest=None, latest=None, masks=None, meta=None):
         (rdir / "exported.json").write_text(json.dumps({"attempt": top.attempt}), encoding="utf-8")
         rec.data["pulls"][run]["exported"] = True
         rec.save()
-        for name in names:
-            top.ready()
-            wins = [({"n": n, "earliest": e, "latest": lt}, batches(files.file(n)))
-                    for n, (e, lt) in sorted(held.items())]
-            with memguard.scope("unit", name):
-                status, why = topup_unit.topup_unit(args.case, out, meta, name, wins, still=still, pin=pin,
-                                                    boundary=top.boundary, legacy=proof)
-            said = status if why is None else f"{status}: {why}"
-            rec.unit(run, name, said)
-            print(f"         top-up {name}: {said}")
-            gc.collect()
+        from voyager import common, workslot
+        inv = top.ed.parent
+        inv_name = (common.read_json(inv / "investigation.json", {}) or {}).get("name") or inv.name
+        try:
+            with workslot.heavy_slot(
+                inv.parent, kind="topup", priority="background",
+                inv=inv.name, inv_name=inv_name, job=rec.data.get("job") or "",
+                stop=top.halt, on_wait=lambda why, _k: rec.save(waiting=why),
+            ):
+                rec.save(waiting=None)
+                for name in names:
+                    top.ready()
+                    wins = [({"n": n, "earliest": e, "latest": lt}, batches(files.file(n)))
+                            for n, (e, lt) in sorted(held.items())]
+                    with memguard.scope("unit", name):
+                        status, why = topup_unit.topup_unit(args.case, out, meta, name, wins, still=still, pin=pin,
+                                                            boundary=top.boundary, legacy=proof)
+                    said = status if why is None else f"{status}: {why}"
+                    rec.unit(run, name, said)
+                    print(f"         top-up {name}: {said}")
+                    gc.collect()
+        except workslot.SlotBusy as exc:
+            raise topup.Stopped(top.halt() or str(exc)) from exc
         return 0
     finally:
         if archive.frozen(top.ed.parent) is None:
@@ -545,8 +557,16 @@ def _locked(args, d, ed, jd, rec, halt, locks):
 def _local_report(d, jd, rec, guard=None):
     """A successor already running under its own attempt lock will re-report even if its fetch changes nothing.
     Never release the case lock mid-write: unwind the unpublished generation first, then exit normally."""
-    from voyager import common, progress
+    from voyager import common, progress, workslot
     marker = jd / 'handoff.json'
+    inv_name = (common.read_json(d / "investigation.json", {}) or {}).get("name") or d.name
+
+    def _stop_wait():
+        if topup.stopped(jd):
+            return "stopped by the owner"
+        if archive.frozen(d) is not None or (jd / "cancel").exists():
+            return "the investigation was archived"
+        return None
 
     def check():
         if not marker.is_file():
@@ -565,8 +585,16 @@ def _local_report(d, jd, rec, guard=None):
     rec.save(phase='local report', phase_started=time.time(), can_yield=True)
     token = progress.report_check.set(check)
     try:
-        with memguard.scope('local report'):
-            _report(d)
+        with workslot.heavy_slot(
+            d.parent, kind="report", priority="background", inv=d.name, inv_name=inv_name,
+            job=jd.name, stop=_stop_wait, on_wait=lambda why, _k: rec.save(waiting=why),
+        ):
+            rec.save(waiting=None)
+            with memguard.scope('local report'):
+                _report(d)
+    except workslot.SlotBusy:
+        rec.save(waiting=None, deferred=True, report_result='deferred')
+        print('Local report stopped while waiting for heavy slot.')
     except _Deferred:
         rec.save(deferred=True, report_result='deferred')
         print('Report deferred to the next top-up.')

@@ -492,6 +492,8 @@ class StatusBridge:
         from voyager.sources import delivery
         lines.append(delivery.pending(store))
         lines.append('Beacon: ' + delivery.progress('beacon'))
+        from voyager import workslot
+        lines.append(workslot.status_line(core.INV_ROOT))
         named = sorted((store.pseudonym("investigation", slug), fields) for slug, fields in cases.items())
         for ps, (state, active, last, failure, undated, case) in named:
             lines.append(f"\n## {ps}: {state}")

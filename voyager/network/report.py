@@ -454,7 +454,8 @@ def view(analysis, out=None, budget=None, compress=True, log=None, workers=None)
     meta = {}
     n_other = 0
     batch, info = [], []
-    workers = workers or max(1, min(4, (os.cpu_count() or 2) // 2))
+    from voyager import memguard
+    workers = memguard.pool_workers(workers, per_worker_mb=512, max_workers=4, cpu_divisor=2)
     last_log = time.time()
 
     def take(classes, info):

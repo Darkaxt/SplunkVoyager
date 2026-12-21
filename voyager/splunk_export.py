@@ -1004,191 +1004,227 @@ def _run(args, sp, sink=None):
     next_submit, refused_logged = 0, False
     # search-disk margin: Splunk rate-limits the account for hours once its jobs pass the disk quota, so with
     # --quota-mb new jobs wait while this run's jobs already use that much (read from the last poll)
+    from voyager import workslot
     quota_mb = getattr(args, "quota_mb", 0) or 0
     disk, told_quota = {}, False
-    while True:
-        try:
-            for w in man.windows:  # a download interrupted by auth/network errors is redone
-                if w["state"] == "downloading":
-                    w["state"] = "running"
-            active = [w for w in man.windows if w["state"] == "running"]
-            pending = [w for w in man.windows if w["state"] == "pending"]
-            if not active and not pending and not any(w["state"] == "submitting" for w in man.windows):
-                break
-            # 0) a window left `submitting` (crash or network error during create) may own a job we never saw
-            recover_submitting(man, sp)
+    held_slots = {}
 
-            # 1) submit new jobs up to the concurrency limit
-            slots = max(0, args.max_jobs - len(active))
-            if quota_mb:            # one job at a time, and only while under the margin: its size is unknown
-                used = sum(disk.get(w["sid"], 0) for w in active) / 1e6
-                slots = min(slots, 1) if used < quota_mb else 0
-                if not slots and pending and not told_quota:
-                    log(f"Holding new jobs: this run's jobs use {used:,.0f} MB of search disk (margin {quota_mb:,} MB)")
-                    told_quota = True
-                elif slots:
-                    told_quota = False
-            for w in (pending[:slots] if time.time() >= next_submit else []):
-                # recorded before create, so a job created just before a crash can be found and cancelled
-                w["attempts"] += 1
-                w["state"], w["marker"] = "submitting", uuid.uuid4().hex
-                man.save()
-                # A replay can lose admission while waiting for a slot, sign-in or a retry.
-                # Refusal is terminal, not a RuntimeError from the service to back off and retry.
-                if before_submit := getattr(sink, "before_submit", None):
-                    before_submit()
-                try:
-                    w["sid"] = sp.create(app, real_query, w["earliest"], w["latest"], args.job_ttl,
-                                         level=d.get("search_level", "fast"), marker=w["marker"])
-                    refused_logged = False
-                except SystemExit:
-                    # Splunk rejected the query (HTTP 400): no job for this window, and the run ends,
-                    # so the jobs of the other windows would be orphaned
-                    w["state"], w["marker"] = "pending", None
-                    w["attempts"] -= 1
-                    cancel_active(man, sp)
-                    raise
-                except RuntimeError as e:
-                    w["state"], w["marker"] = "pending", None   # Splunk answered with an error: no job exists
-                    w["attempts"] -= 1
-                    if not refused_logged:
-                        log(f"Splunk refused to start window {w['n']} ({str(e)[:200]}). Probably your concurrent "
-                            f"search quota: waiting for running jobs to finish, retrying every 30s.")
-                        refused_logged = True
-                    next_submit = time.time() + 30
+    def _release_slot(wn):
+        ss = held_slots.pop(wn, None)
+        if ss is not None:
+            ss.release()
+
+    try:
+        while True:
+            try:
+                for w in man.windows:  # a download interrupted by auth/network errors is redone
+                    if w["state"] == "downloading":
+                        w["state"] = "running"
+                active = [w for w in man.windows if w["state"] == "running"]
+                active_ns = {w["n"] for w in active}
+                for wn in [k for k in held_slots if k not in active_ns]:
+                    _release_slot(wn)
+                pending = [w for w in man.windows if w["state"] == "pending"]
+                if not active and not pending and not any(w["state"] == "submitting" for w in man.windows):
                     break
-                w["state"] = "running"
-                w["submitted"] = datetime.now().isoformat(timespec="seconds")
-                man.save()
-                log(f"Window {w['n']}/{len(man.windows)} [{ts(w['earliest'])} -> {ts(w['latest'])}] "
-                    f"started, attempt {w['attempts']}, SID {w['sid']}")
+                # 0) a window left `submitting` (crash or network error during create) may own a job we never saw
+                recover_submitting(man, sp)
 
-            # 2) check running jobs
-            for w in [w for w in man.windows if w["state"] == "running"]:
-                c = sp.job(w["sid"])
-                if c is None:
-                    log(f"Window {w['n']}: job {w['sid']} expired on Splunk; restarting it")
-                    restart(w, sp, args, "job expired before download")
+                # 1) submit new jobs up to the installation-wide concurrency limit
+                slots = max(0, args.max_jobs - len(active))
+                if quota_mb:            # one job at a time, and only while under the margin: its size is unknown
+                    used = sum(disk.get(w["sid"], 0) for w in active) / 1e6
+                    slots = min(slots, 1) if used < quota_mb else 0
+                    if not slots and pending and not told_quota:
+                        log(f"Holding new jobs: this run's jobs use {used:,.0f} MB of search disk (margin {quota_mb:,} MB)")
+                        told_quota = True
+                    elif slots:
+                        told_quota = False
+                for w in (pending[:slots] if time.time() >= next_submit else []):
+                    ss = workslot.try_acquire_search_slot(workslot.infer_slot_dir(man.dir), limit=args.max_jobs)
+                    if ss is None:
+                        break
+                    # recorded before create, so a job created just before a crash can be found and cancelled
+                    w["attempts"] += 1
+                    w["state"], w["marker"] = "submitting", uuid.uuid4().hex
                     man.save()
-                    continue
-                disk[w["sid"]] = float(c.get("diskUsage") or 0)
-                sp.control(w["sid"], "setttl", ttl=str(args.job_ttl))  # keep alive across laptop sleep
-                if c.get("isFailed") or c.get("dispatchState") == "FAILED":
-                    msg = "; ".join(t for _, t in job_messages(c))[:300]
-                    log(f"Window {w['n']}: job FAILED: {msg}")
-                    retry_or_fail(w, args, f"failed: {msg}")
+                    # A replay can lose admission while waiting for a slot, sign-in or a retry.
+                    # Refusal is terminal, not a RuntimeError from the service to back off and retry.
+                    if before_submit := getattr(sink, "before_submit", None):
+                        try:
+                            before_submit()
+                        except BaseException:
+                            ss.release()
+                            raise
+                    try:
+                        w["sid"] = sp.create(app, real_query, w["earliest"], w["latest"], args.job_ttl,
+                                             level=d.get("search_level", "fast"), marker=w["marker"])
+                        refused_logged = False
+                    except SystemExit:
+                        ss.release()
+                        # Splunk rejected the query (HTTP 400): no job for this window, and the run ends,
+                        # so the jobs of the other windows would be orphaned
+                        w["state"], w["marker"] = "pending", None
+                        w["attempts"] -= 1
+                        cancel_active(man, sp)
+                        raise
+                    except RuntimeError as e:
+                        ss.release()
+                        w["state"], w["marker"] = "pending", None   # Splunk answered with an error: no job exists
+                        w["attempts"] -= 1
+                        if not refused_logged:
+                            log(f"Splunk refused to start window {w['n']} ({str(e)[:200]}). Probably your concurrent "
+                                f"search quota: waiting for running jobs to finish, retrying every 30s.")
+                            refused_logged = True
+                        next_submit = time.time() + 30
+                        break
+                    except BaseException:
+                        ss.release()
+                        raise
+                    held_slots[w["n"]] = ss
+                    w["state"] = "running"
+                    w["submitted"] = datetime.now().isoformat(timespec="seconds")
                     man.save()
-                    continue
-                if not c.get("isDone"):
-                    continue
-                bad = incomplete_reasons(c)
-                if bad and not args.accept_incomplete:
-                    log(f"Window {w['n']}: finished with indexer errors (data may be partial): {bad[0][:160]}")
-                    sp.control(w["sid"], "cancel")
-                    retry_or_fail(w, args, f"incomplete: {bad[0][:200]}")
-                    man.save()
-                    continue
-                trunc = truncation_warnings(c)
-                if trunc:
-                    for t in trunc:
-                        if t not in warned_trunc:
-                            warned_trunc.add(t)
-                            log(f"WARNING window {w['n']}: {t}  -> results of this window are incomplete; "
-                                f"use smaller --chunk or replace the subsearch with a lookup.")
-                        w["notes"].append(t)
-                    if not args.accept_incomplete:
-                        if not args.keep_jobs:
-                            sp.control(w["sid"], "cancel")
-                        retry_or_fail(w, args, f"truncated: {trunc[0][:200]}")
+                    log(f"Window {w['n']}/{len(man.windows)} [{ts(w['earliest'])} -> {ts(w['latest'])}] "
+                        f"started, attempt {w['attempts']}, SID {w['sid']}")
+
+                # 2) check running jobs
+                for w in [w for w in man.windows if w["state"] == "running"]:
+                    c = sp.job(w["sid"])
+                    if c is None:
+                        log(f"Window {w['n']}: job {w['sid']} expired on Splunk; restarting it")
+                        restart(w, sp, args, "job expired before download")
+                        _release_slot(w["n"])
                         man.save()
                         continue
-                # 3) download
-                w["state"] = "downloading"
-                w["file"] = None if sink else f"part-{w['n']:04d}.{ext}"
-                man.save()
-                log(f"Window {w['n']}: done ({int(c.get('resultCount', 0)):,} results), downloading...")
-                pre_notes = len(w["notes"])
-                if sink:
-                    sink.begin(w)
-                    try:
-                        w["records"] = download_job(sp, w["sid"], app, c, sink.rows, fmt, args.page_size,
+                    disk[w["sid"]] = float(c.get("diskUsage") or 0)
+                    sp.control(w["sid"], "setttl", ttl=str(args.job_ttl))  # keep alive across laptop sleep
+                    if c.get("isFailed") or c.get("dispatchState") == "FAILED":
+                        msg = "; ".join(t for _, t in job_messages(c))[:300]
+                        log(f"Window {w['n']}: job FAILED: {msg}")
+                        retry_or_fail(w, args, f"failed: {msg}")
+                        _release_slot(w["n"])
+                        man.save()
+                        continue
+                    if not c.get("isDone"):
+                        continue
+                    bad = incomplete_reasons(c)
+                    if bad and not args.accept_incomplete:
+                        log(f"Window {w['n']}: finished with indexer errors (data may be partial): {bad[0][:160]}")
+                        sp.control(w["sid"], "cancel")
+                        retry_or_fail(w, args, f"incomplete: {bad[0][:200]}")
+                        _release_slot(w["n"])
+                        man.save()
+                        continue
+                    trunc = truncation_warnings(c)
+                    if trunc:
+                        for t in trunc:
+                            if t not in warned_trunc:
+                                warned_trunc.add(t)
+                                log(f"WARNING window {w['n']}: {t}  -> results of this window are incomplete; "
+                                    f"use smaller --chunk or replace the subsearch with a lookup.")
+                            w["notes"].append(t)
+                        if not args.accept_incomplete:
+                            if not args.keep_jobs:
+                                sp.control(w["sid"], "cancel")
+                            retry_or_fail(w, args, f"truncated: {trunc[0][:200]}")
+                            _release_slot(w["n"])
+                            man.save()
+                            continue
+                    # 3) download
+                    w["state"] = "downloading"
+                    w["file"] = None if sink else f"part-{w['n']:04d}.{ext}"
+                    man.save()
+                    log(f"Window {w['n']}: done ({int(c.get('resultCount', 0)):,} results), downloading...")
+                    pre_notes = len(w["notes"])
+                    if sink:
+                        sink.begin(w)
+                        try:
+                            w["records"] = download_job(sp, w["sid"], app, c, sink.rows, fmt, args.page_size,
+                                                        quiet=True, notes=w["notes"])
+                            short_notes = [n for n in w["notes"][pre_notes:] if n.startswith("short download:")]
+                            if short_notes and not args.accept_incomplete:
+                                sink.abort(w)
+                                if not args.keep_jobs:
+                                    sp.control(w["sid"], "cancel")
+                                retry_or_fail(w, args, short_notes[0][:200])
+                                _release_slot(w["n"])
+                                man.save()
+                                continue
+                            sink.commit(w, w["records"])
+                        except (AuthError, JobGone, requests.exceptions.RequestException):
+                            sink.abort(w)       # the window is fetched again from its start
+                            raise
+                        except Exception:
+                            sink.abort(w)       # the analysis failed: free this run's jobs on Splunk, then stop
+                            cancel_active(man, sp)
+                            raise
+                        except BaseException:
+                            sink.abort(w)       # killed: resumable, the jobs keep their TTL
+                            raise
+                    else:
+                        part_path = man.dir / w["file"]
+                        w["records"] = download_job(sp, w["sid"], app, c, part_path, fmt, args.page_size,
                                                     quiet=True, notes=w["notes"])
                         short_notes = [n for n in w["notes"][pre_notes:] if n.startswith("short download:")]
                         if short_notes and not args.accept_incomplete:
-                            sink.abort(w)
+                            part_path.unlink(missing_ok=True)
                             if not args.keep_jobs:
                                 sp.control(w["sid"], "cancel")
                             retry_or_fail(w, args, short_notes[0][:200])
+                            _release_slot(w["n"])
                             man.save()
                             continue
-                        sink.commit(w, w["records"])
-                    except (AuthError, JobGone, requests.exceptions.RequestException):
-                        sink.abort(w)       # the window is fetched again from its start
-                        raise
-                    except Exception:
-                        sink.abort(w)       # the analysis failed: free this run's jobs on Splunk, then stop
-                        cancel_active(man, sp)
-                        raise
-                    except BaseException:
-                        sink.abort(w)       # killed: resumable, the jobs keep their TTL
-                        raise
-                else:
-                    part_path = man.dir / w["file"]
-                    w["records"] = download_job(sp, w["sid"], app, c, part_path, fmt, args.page_size,
-                                                quiet=True, notes=w["notes"])
-                    short_notes = [n for n in w["notes"][pre_notes:] if n.startswith("short download:")]
-                    if short_notes and not args.accept_incomplete:
-                        part_path.unlink(missing_ok=True)
-                        if not args.keep_jobs:
-                            sp.control(w["sid"], "cancel")
-                        retry_or_fail(w, args, short_notes[0][:200])
-                        man.save()
-                        continue
-                w["state"] = "done"
-                w["finished"] = datetime.now().isoformat(timespec="seconds")
-                if args.accept_incomplete and (trunc or short_notes or bad):
-                    w["outcome"] = "accepted_partial"
-                    if trunc:
+                    w["state"] = "done"
+                    _release_slot(w["n"])
+                    w["finished"] = datetime.now().isoformat(timespec="seconds")
+                    if args.accept_incomplete and (trunc or short_notes or bad):
+                        w["outcome"] = "accepted_partial"
+                        if trunc:
+                            w["truncated"] = True
+                    elif short_notes:
+                        w["outcome"] = "short"
+                    elif trunc:
+                        w["outcome"] = "truncated"
                         w["truncated"] = True
-                elif short_notes:
-                    w["outcome"] = "short"
-                elif trunc:
-                    w["outcome"] = "truncated"
-                    w["truncated"] = True
-                elif int(w.get("attempts") or 1) > 1:
-                    w["outcome"] = "complete after retry"
-                    w.pop("truncated", None)
-                else:
-                    w["outcome"] = "complete"
-                    w.pop("truncated", None)
+                    elif int(w.get("attempts") or 1) > 1:
+                        w["outcome"] = "complete after retry"
+                        w.pop("truncated", None)
+                    else:
+                        w["outcome"] = "complete"
+                        w.pop("truncated", None)
+                    man.save()
+                    next_submit = 0  # a slot on Splunk is free again
+                    log(f"Window {w['n']}: " + (f"analysed {w['records']:,} records" if sink
+                                                else f"saved {w['records']:,} records to {w['file']}"))
+                    if packer:
+                        packer.submit(exportfiles.pack_part, man.dir / w["file"], log)
+                    if not args.keep_jobs:
+                        sp.control(w["sid"], "cancel")  # free disk quota on Splunk
+                        disk.pop(w["sid"], None)
+
+                if time.time() - last_status > 60:
+                    summarize(man, sp)
+                    last_status = time.time()
+                time.sleep(args.poll)
+
+            except AuthError as e:
                 man.save()
-                next_submit = 0  # a slot on Splunk is free again
-                log(f"Window {w['n']}: " + (f"analysed {w['records']:,} records" if sink
-                                            else f"saved {w['records']:,} records to {w['file']}"))
-                if packer:
-                    packer.submit(exportfiles.pack_part, man.dir / w["file"], log)
-                if not args.keep_jobs:
-                    sp.control(w["sid"], "cancel")  # free disk quota on Splunk
-                    disk.pop(w["sid"], None)
-
-            if time.time() - last_status > 60:
-                summarize(man, sp)
-                last_status = time.time()
-            time.sleep(args.poll)
-
-        except AuthError as e:
-            man.save()
-            sp.reauth_wait(str(e))
-        except JobGone as e:
-            for w in man.windows:
-                if w["sid"] == str(e) and w["state"] in ("running", "downloading"):
-                    log(f"Window {w['n']}: job vanished during download; restarting it")
-                    restart(w, sp, args, "job vanished during download")
-            man.save()
-        except requests.exceptions.RequestException as e:
-            man.save()
-            log(f"Network problem ({type(e).__name__}); laptop asleep or VPN down? Retrying in 30s...")
-            time.sleep(30)
+                sp.reauth_wait(str(e))
+            except JobGone as e:
+                for w in man.windows:
+                    if w["sid"] == str(e) and w["state"] in ("running", "downloading"):
+                        log(f"Window {w['n']}: job vanished during download; restarting it")
+                        restart(w, sp, args, "job vanished during download")
+                        _release_slot(w["n"])
+                man.save()
+            except requests.exceptions.RequestException as e:
+                man.save()
+                log(f"Network problem ({type(e).__name__}); laptop asleep or VPN down? Retrying in 30s...")
+                time.sleep(30)
+    finally:
+        for wn in list(held_slots):
+            _release_slot(wn)
 
     if packer:
         packer.shutdown(wait=True)      # finish compressing before reporting, merging or the next step reads them

@@ -273,7 +273,7 @@ def digest_tick(log=None, *, only=None, deferred=None):
     An investigation with active entity jobs waits. A new report generation is published even when its visible
     stamp is unchanged. The builder commit is provenance, not a reason to run again. Starts the poster when it
     queued something while posting is on. Returns how many entries it queued or refreshed. Never raises."""
-    from voyager import archive, storage_compact
+    from voyager import archive, storage_compact, workslot
     import sqlite3
     from voyager.sources import delivery, digest
     from voyager.sources.store import open_sources
@@ -321,6 +321,8 @@ def digest_tick(log=None, *, only=None, deferred=None):
                                 if deferred is not None:
                                     deferred.add(d.name)
                                 continue  # observe the new generation together
+                        except workslot.SlotBusy:
+                            raise
                         except Exception as e:                     # noqa: BLE001 - one investigation never stops the rest
                             delivery.note(st, ps, 'build-db' if isinstance(e, sqlite3.Error) else
                                           'build-io' if isinstance(e, OSError) else
@@ -342,7 +344,7 @@ def digest_tick(log=None, *, only=None, deferred=None):
                             delivery.note(st, ps, 'duplicate')
                         want["mark"] = _digest_mark(ed)            # as the build left it (opening the store may touch it)
                         st.set_meta(key, json.dumps(want))
-                except rebuild.ResultsBusy:
+                except (rebuild.ResultsBusy, workslot.SlotBusy):
                     delivery.note(st, ps, 'busy')
                     if deferred is not None:
                         deferred.add(d.name)

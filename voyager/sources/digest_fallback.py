@@ -200,55 +200,61 @@ def analyze_parts(ed, res, base):
 
 def run_child(ed: Path, base) -> tuple[dict | None, str | None]:
     """Run fallback incident analysis in a memguard-protected child process so a ceiling breach never kills
-    the app server process and is recorded cleanly."""
-    from voyager import updater
+    the app server process and is recorded cleanly. Non-blocking on the global heavy slot: raises
+    workslot.SlotBusy when heavy work is already running so digest_tick defers without holding result_access."""
+    from voyager import updater, workslot
     ed = Path(ed)
     build = updater.running_build()
     root = Path(__file__).resolve().parents[2]
-    with tempfile.TemporaryDirectory(prefix="sv-digest-") as tmp:
-        td = Path(tmp)
-        out_file = td / "parts.json"
-        stage_file = td / "stage.json"
-        err_file = td / "error.json"
-        argv = [sys.executable, "-B", "-m", "voyager.sources.digest_fallback",
-                str(ed), str(out_file), str(stage_file), str(err_file)]
-        if base is not None:
-            argv += ["--base", repr(float(base))]
-        env = dict(os.environ, VOYAGER_STAGE_FILE=str(stage_file), PYTHONIOENCODING="utf-8")
-        kw = {"cwd": str(root), "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
-              "stderr": subprocess.DEVNULL, "env": env}
-        if os.name == "nt":
-            kw["creationflags"] = 0x08000000 | 0x00004000
-        try:
-            proc = subprocess.run(argv, check=False, **kw)
-            rc = proc.returncode
-        except OSError as exc:
-            err_cls = safe_err_class(type(exc).__name__)
-            record_failure(ed, base, err_cls, build=build)
+    inv = ed.parent if ed.name == "entities" else ed
+    with workslot.heavy_slot(inv.parent, kind="digest", priority="background", inv=inv.name, blocking=False):
+        with tempfile.TemporaryDirectory(prefix="sv-digest-") as tmp:
+            td = Path(tmp)
+            out_file = td / "parts.json"
+            stage_file = td / "stage.json"
+            err_file = td / "error.json"
+            argv = [sys.executable, "-B", "-m", "voyager.sources.digest_fallback",
+                    str(ed), str(out_file), str(stage_file), str(err_file)]
+            if base is not None:
+                argv += ["--base", repr(float(base))]
+            env = dict(os.environ, VOYAGER_STAGE_FILE=str(stage_file), PYTHONIOENCODING="utf-8")
+            env[workslot.SLOT_DIR_ENV] = str(inv.parent)
+            if os.environ.get(workslot.HELD_ENV):
+                env[workslot.HELD_ENV] = os.environ[workslot.HELD_ENV]
+            kw = {"cwd": str(root), "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
+                  "stderr": subprocess.DEVNULL, "env": env}
+            if os.name == "nt":
+                kw["creationflags"] = 0x08000000 | 0x00004000
+            try:
+                proc = subprocess.run(argv, check=False, **kw)
+                rc = proc.returncode
+            except OSError as exc:
+                err_cls = safe_err_class(type(exc).__name__)
+                record_failure(ed, base, err_cls, build=build)
+                return None, err_cls
+            mg = {}
+            mg_path = stage_file.with_name("memguard.json")
+            if mg_path.is_file():
+                try:
+                    mg = json.loads(mg_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    mg = {}
+            if rc == 0 and out_file.is_file():
+                try:
+                    parts = json.loads(out_file.read_text(encoding="utf-8"))
+                    if isinstance(parts, dict):
+                        return parts, None
+                except (OSError, ValueError):
+                    pass
+            raw_err = None
+            if err_file.is_file():
+                try:
+                    raw_err = json.loads(err_file.read_text(encoding="utf-8")).get("error_class")
+                except (OSError, ValueError):
+                    raw_err = None
+            err_cls = safe_err_class(raw_err, mg.get("limit_phase"), rc)
+            record_failure(ed, base, err_cls, mg, build=build)
             return None, err_cls
-        mg = {}
-        mg_path = stage_file.with_name("memguard.json")
-        if mg_path.is_file():
-            try:
-                mg = json.loads(mg_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                mg = {}
-        if rc == 0 and out_file.is_file():
-            try:
-                parts = json.loads(out_file.read_text(encoding="utf-8"))
-                if isinstance(parts, dict):
-                    return parts, None
-            except (OSError, ValueError):
-                pass
-        raw_err = None
-        if err_file.is_file():
-            try:
-                raw_err = json.loads(err_file.read_text(encoding="utf-8")).get("error_class")
-            except (OSError, ValueError):
-                raw_err = None
-        err_cls = safe_err_class(raw_err, mg.get("limit_phase"), rc)
-        record_failure(ed, base, err_cls, mg, build=build)
-        return None, err_cls
 
 
 def resolve(ed, res, base, parts):

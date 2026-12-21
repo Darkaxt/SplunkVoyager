@@ -294,7 +294,7 @@ def queue_accounts(d):
     return jid
 
 
-def refresh_report(slug, include_creds=True):
+def refresh_report(slug, include_creds=True, *, background=False):
     """L6: regenerate an investigation's report when missing or written by an older report format, from the results
     already on disk (no remap). Serialized per slug so concurrent page loads and startup background
     refreshers never spawn duplicate Incident report jobs and different investigations never block each other.
@@ -381,8 +381,12 @@ def refresh_report(slug, include_creds=True):
                 auto_attempts += 1
         if auto_attempts >= REPORT_AUTO_RETRIES:
             return None
-        return _entities._report_job(d, meta={"report": incident.REPORT_VERSION, **({"rev": rev} if rev else {})},
-                                     include_creds=False)
+        return _entities._report_job(
+            d,
+            meta={"report": incident.REPORT_VERSION, **({"rev": rev} if rev else {}),
+                  **({"priority": "background"} if background else {})},
+            include_creds=False,
+        )
 
 
 def _wait_for_job(d, jid, stop_event):
@@ -413,7 +417,7 @@ def refresh_stale_reports(wait=True, stop_event=None, log=None):
             continue
         slug = p.name
         try:
-            jid = refresh_report(slug, include_creds=False)
+            jid = refresh_report(slug, include_creds=False, background=True)
         except Exception as e:
             if log:
                 log(f"Background report refresh of {slug} skipped: {e}")
@@ -428,7 +432,7 @@ def refresh_stale_reports(wait=True, stop_event=None, log=None):
             # If the newly written current report dropped stale auto-added credential seeds, prune and rewrite immediately
             if not (stop_event is not None and stop_event.is_set()):
                 try:
-                    jid2 = refresh_report(slug, include_creds=False)
+                    jid2 = refresh_report(slug, include_creds=False, background=True)
                 except Exception:
                     jid2 = None
                 if jid2:

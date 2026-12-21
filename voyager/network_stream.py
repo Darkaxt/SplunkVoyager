@@ -296,16 +296,25 @@ def _stamps(nd):
     return out
 
 
-def refresh(run_dir, log=None, final=False, after_phase=None):
+def refresh(run_dir, log=None, final=False, after_phase=None, *, blocking_slot=True):
     """Analysis, attack store, report view, HTML report and findings from stream.db as it is now (final: the
     whole range is pulled). A final rebuild records each phase it finishes in refresh.json, keyed by the store's
     windows and groups, with the size and time of each output: called again on the same store it skips those
     phases while their outputs are exactly as recorded (a non-final refresh never touches the record), so
     after_phase() returning False after a phase stops it (returns False) and the next call resumes there. The
     record is removed once every phase is done. Returns True when the rebuild is whole."""
+    from contextlib import nullcontext
+    from voyager import memguard, workslot
+    nd = Path(run_dir).resolve()
+    with workslot.heavy_slot(nd, kind="network", blocking=blocking_slot):
+        guard_cm = memguard.MemoryGuard() if memguard.current() is None else nullcontext()
+        with guard_cm:
+            return _refresh_locked(nd, log=log, final=final, after_phase=after_phase)
+
+
+def _refresh_locked(nd, log=None, final=False, after_phase=None):
     progress.stage("Final analysis from the stream" if final else "Analysis from the stream: refreshing")
     log = log or (lambda m: print(m, file=sys.stderr, flush=True))
-    nd = Path(run_dir).resolve()
     db = nd / "stream.db"
     if not db.is_file():
         raise SystemExit(f"{db} not found: this run was not made window by window")
@@ -1101,12 +1110,15 @@ def stream(run_dir, query, earliest, latest, chunk=None, *, base=None, locale=No
     stop = threading.Event()
 
     def worker():
+        from voyager import workslot
         last = 0.0
         while not stop.wait(0.2):
             if sink.changed.is_set() and time.time() - last >= REFRESH_S:
                 sink.changed.clear()
                 try:
-                    refresh(nd, log)
+                    refresh(nd, log, blocking_slot=False)
+                except workslot.SlotBusy:
+                    pass                                         # another heavy job is running; retry later
                 except Exception as e:                           # the final rebuild reports it for good
                     log(f"Analysis refresh failed (retried later): {e}")
                 last = time.time()

@@ -172,7 +172,8 @@ def _queue_job(d, jd, jid):
                    queued_at=_now(), runner_required=True, pid=None)
         if build:
             job["build"] = build
-        for field in ("waiting_for_results", "waiting_for_compaction", "runner", "runner_worker", "launch_id"):
+        for field in ("waiting_for_results", "waiting_for_compaction", "waiting_reason", "waiting_kind",
+                      "runner", "runner_worker", "launch_id"):
             job.pop(field, None)
     _modify_job(jd, queue)
     _spawn(jd)
@@ -483,6 +484,8 @@ def job_status(d, jid, tail=40, *, record=None):
             out["waiting_reason"] = f"Waiting for result access: {rebuild.UNKNOWN_HOLDER}"
         else:
             out["waiting_reason"] = "Waiting to check investigation result access"
+    elif out["status"] == "waiting" and job.get("waiting_reason"):
+        out["waiting_reason"] = str(job["waiting_reason"])
     out["progress"] = _progress(job, jd) if job.get("status") in ("running", "interrupted", "stopped") else None
     running = job.get("status") == "running"
     # the keep-alive warning is for jobs with a Splunk search still to run (this step or a later one)
