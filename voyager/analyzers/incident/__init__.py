@@ -129,10 +129,12 @@ REPORT_SCOPE = {
     # the same step twice reads otherwise
     113: {"linked_wording": True},
     114: {"commands": True, "launch_proof": True},
-    # Module 7: Application Audit & Errors analyzer reads app records
-    115: {"families": {"app"}},
+    # Module 7: Application Audit & Errors analyzer reads app records (and App v25 newly readable structured records)
+    115: {"families": {"app"}, "unread": True, "rebuild": True, "analyzer": "app_audit",
+          "module": "application audit and error records", "stored_inputs": True},
     # Module 8: Directory & LDAP Activity analyzer reads directory family records
-    116: {"families": {"directory"}},
+    116: {"families": {"directory"}, "rebuild": True, "analyzer": "directory",
+          "module": "directory and LDAP activity", "stored_inputs": True},
 }
 
 

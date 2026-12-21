@@ -36,7 +36,7 @@ REBUILDS = "rebuild_check.json"
 REBUILD_MARK = "rebuild_mark.json"
 _FACTS = {"families", "network", "unread", "legacy", "explicit", "account_use", "launch_proof", "scenario_keys", "commands",
           "linked_wording"}
-_KEYS = _FACTS | {"rebuild", "module", "analyzer", "evidence"}
+_KEYS = _FACTS | {"rebuild", "module", "analyzer", "evidence", "stored_inputs"}
 
 
 def valid(scope):
@@ -49,7 +49,7 @@ def valid(scope):
         and all(isinstance(f, str) and families.get(f) for f in scope.get("families", ())) \
         and all(isinstance(scope.get(k, False), bool) for k in ("network", "unread", "legacy", "explicit", "account_use", "launch_proof",
                                                                 "scenario_keys", "commands", "linked_wording",
-                                                                "rebuild")) \
+                                                                "rebuild", "stored_inputs")) \
         and isinstance(scope.get("module", ""), str) and isinstance(scope.get("analyzer", ""), str) \
         and _evidence_ok(scope.get("evidence", {})) \
         and bool(scope.get("families") or scope.get("network") or scope.get("unread") or scope.get("legacy")
@@ -66,10 +66,13 @@ def _evidence_ok(ev):
 
 def _evidence(d, scope):
     """Whether the case's records positively hold one of the scope's "evidence" actions (the kinds the families
-    read: family, event type, and a word their fields hold): True or False; None when it cannot be known. A scope
-    without "evidence" asks for none (True). An external search for a module needs True (#152)."""
+    read: family, event type, and a word their fields hold) or compatible store evidence for a typed analyzer:
+    True or False; None when it cannot be known. A scope without "evidence" and without a compatible_in_store
+    hook asks for none (True). An external search for a module needs True (#152, #201)."""
     want = scope.get("evidence")
-    if not want:
+    a = _typed(scope.get("analyzer"))
+    has_hook = a is not None and hasattr(a, "compatible_in_store")
+    if not want and not has_hook:
         return True
     db = _mapper(d)
     if db is None:
@@ -77,17 +80,19 @@ def _evidence(d, scope):
     try:
         con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=1.0)
         try:
-            for fam, acts in sorted(want.items()):
-                for act, word in sorted(acts.items()):
-                    for (fields,) in con.execute("SELECT fields FROM kind_fam WHERE fam = ? AND action = ?",
-                                                 (fam, act)):
-                        if qualified(word, _fields(fields)):        # the analyzer's own test (A3, #152)
-                            return True
+            if want:
+                for fam, acts in sorted(want.items()):
+                    for act, word in sorted(acts.items()):
+                        for (fields,) in con.execute("SELECT fields FROM kind_fam WHERE fam = ? AND action = ?",
+                                                     (fam, act)):
+                            if qualified(word, _fields(fields)):        # the analyzer's own test (A3, #152)
+                                return True
+                return False
+            return bool(a.compatible_in_store(con))
         finally:
             con.close()
     except sqlite3.Error:
         return None
-    return False
 
 
 def _fields(text):
@@ -111,9 +116,12 @@ def span(stored, current, table):
         scope = table.get(v)
         if not valid(scope):
             return None
-        out["families"] |= set(scope.get("families", ()))
+        if scope.get("stored_inputs") and scope.get("analyzer"):
+            out.setdefault("analyzers", set()).add(scope["analyzer"])
+        else:
+            out["families"] |= set(scope.get("families", ()))
+            out["unread"] |= scope.get("unread", False)
         out["network"] |= scope.get("network", False)
-        out["unread"] |= scope.get("unread", False)
         out["legacy"] |= scope.get("legacy", False)
         out["explicit"] |= scope.get("explicit", False)
         if scope.get("commands"):
@@ -380,7 +388,8 @@ def _due_all(d, stored, current, table):
         if not (need if need is not None else v > stored):
             continue
         got = facts(d) if got is None else got
-        if "evidence" in table[v]:          # a module's own input: only on positive evidence, never unknown facts
+        if "evidence" in table[v] or (a is not None and hasattr(a, "compatible_in_store")):
+            # a module's own input: only on positive evidence, never unknown facts
             if got is not None and _applies(got, table[v]) and _evidence(d, table[v]) is True:
                 out.append(v)
         elif got is None or _applies(got, table[v]):
@@ -509,6 +518,28 @@ def marked(d, stored, current, table):
         return False
 
 
+def _has_analyzer_inputs(d, names):
+    """Whether mapper.db holds any retained observations (an_obs) for the named typed analyzers (#201).
+    False when the table or rows are absent so reports without inputs do not regenerate for nothing."""
+    if not names:
+        return False
+    db = _mapper(d)
+    if db is None:
+        return False
+    try:
+        con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=1.0)
+        try:
+            if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='an_obs'").fetchone():
+                return False
+            qs = ",".join("?" for _ in names)
+            row = con.execute(f"SELECT EXISTS (SELECT 1 FROM an_obs WHERE analyzer IN ({qs}))", tuple(sorted(names))).fetchone()
+            return bool(row and row[0])
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return None
+
+
 def skips(d, stored, current, table):
     """True when the report written at version `stored` stays current at `current`: no bump in between applies to
     the records this case holds. Records the check (or trusts the mark of an unchanged case). Never raises: an
@@ -548,6 +579,8 @@ def skips(d, stored, current, table):
         if scope.get("scenario_keys") and _scenario_keys(d) is not False:
             return False
         if scope.get("linked_wording") and _linked_wording(d) is not False:
+            return False
+        if scope.get("analyzers") and _has_analyzer_inputs(d, scope["analyzers"]) is not False:
             return False
         # an archived case is read as usual, never marked
         _write_unfrozen(d, [(mark_path, {"checked": current, "from": stored, "state": fp})])

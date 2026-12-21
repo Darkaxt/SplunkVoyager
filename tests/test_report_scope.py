@@ -308,8 +308,10 @@ class ScopedRegeneration(unittest.TestCase):
 
     def test_the_legacy_and_explicit_facts_and_their_span(self):
         self.assertEqual(VERSION, 116)
-        self.assertEqual(SCOPE[116], {"families": {"directory"}})
-        self.assertEqual(SCOPE[115], {"families": {"app"}})
+        self.assertEqual(SCOPE[116]["families"], {"directory"})
+        self.assertEqual((SCOPE[116]["rebuild"], SCOPE[116]["analyzer"]), (True, "directory"))
+        self.assertEqual(SCOPE[115]["families"], {"app"})
+        self.assertEqual((SCOPE[115]["rebuild"], SCOPE[115]["analyzer"]), (True, "app_audit"))
         self.assertEqual(SCOPE[114], SCOPE[112])
         self.assertEqual(SCOPE[112], SCOPE[111])
         self.assertEqual(SCOPE[111], SCOPE[110])
@@ -1164,3 +1166,105 @@ def test_a_fresh_analysis_and_a_saved_one_read_the_same_command_gap_words():
     assert row["command_gaps"][0]["reason"] == kerberos.REBUILD
     assert row["commands"][0]["how"] == "process launch; not confirmed: " + kerberos.Q_REBUILD
     assert "rebuild" not in (kerberos.REBUILD + kerberos.Q_REBUILD).lower()
+
+
+class AppAuditAndDirectoryTopUpScope(unittest.TestCase):
+    """#201: v115 (app_audit) and v116 (directory) wire pre-module compatible pulls to additive scoped
+    top-up without destructive rebuilds and without regenerating reports that cannot gain local inputs."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def _pre_module_case(self, slug, *, fam=None, action="", fields="{}", unread_raw=None, measured_for=()):
+        d = make_case(self.root, slug, [], stored=114)
+        with closing(sqlite3.connect(d / "entities" / "mapper.db")) as con, con:
+            con.execute("CREATE TABLE sample_ev (id INTEGER PRIMARY KEY, h BLOB UNIQUE, t REAL, raw TEXT)")
+            con.execute("CREATE TABLE pull_window (run TEXT, n INTEGER, earliest REAL, latest REAL, rows INTEGER)")
+            con.execute("CREATE TABLE an_win (analyzer TEXT, run TEXT, n INTEGER, ver INTEGER)")
+            con.execute("CREATE TABLE an_obs (analyzer TEXT, kind TEXT, run TEXT, t REAL, eid BLOB, ref BLOB, "
+                        "view TEXT, principal TEXT, session TEXT, request TEXT, object TEXT, cites INTEGER, body TEXT)")
+            con.execute("DELETE FROM window_parsers")
+            run = "groups/g1/raw/p1"
+            con.execute("INSERT INTO window_parsers VALUES (?, 1, '{}', 1730000000)", (run,))
+            con.execute("INSERT INTO pull_window VALUES (?, 1, 1730000000, 1730003600, 10)", (run,))
+            if fam:
+                con.execute("INSERT INTO kind VALUES (?, 't', 'k1', 5, 1730000000, 1730000100, 1)", (run,))
+                con.execute("INSERT INTO kind_fam VALUES (?, 't', 'k1', ?, '', ?, ?)", (run, fam, action, fields))
+            if unread_raw is not None:
+                con.execute("INSERT INTO sample_ev VALUES (2, X'01', 1730000000, ?)", (unread_raw,))
+                con.execute("INSERT INTO kind VALUES (?, 't', 'u1', 5, 1730000000, 1730000100, 2)", (run,))
+            for mod_name in measured_for:
+                con.execute("INSERT INTO an_win VALUES (?, ?, 1, 1)", (mod_name, run))
+        return d
+
+    def test_issue_201_scopes_registered_for_additive_topup_no_destructive_rebuild(self):
+        from app.services.workbench import topups
+        from voyager import topup
+
+        for ver, name in ((115, "app_audit"), (116, "directory")):
+            s = incident.REPORT_SCOPE[ver]
+            self.assertTrue(report_scope.valid(s), (ver, s))
+            self.assertEqual((s.get("rebuild"), s.get("analyzer")), (True, name))
+            self.assertIn(name, topups._typed())
+
+        # Compatible pre-module app case (already-parsed app audit) & newly-readable unread ECS case
+        c_app = self._pre_module_case(
+            "app-old", fam="app", action="config.update",
+            fields=json.dumps({"action": "config.update", "user": "alice@example.net", "outcome": "success"}),
+        )
+        c_unread_ecs = self._pre_module_case(
+            "app-unread-ecs",
+            unread_raw=json.dumps({
+                "@timestamp": "2026-12-21T09:00:00Z",
+                "event": {"action": "config.update", "category": ["configuration"], "outcome": "success"},
+                "user": {"name": "alice@example.net"},
+                "resource": {"name": "policy-one"},
+            }),
+        )
+        # Compatible pre-module directory case
+        c_dir = self._pre_module_case("dir-old", fam="directory", action="SRCH")
+        # Already measured cases -> MUST NOT top up
+        c_app_done = self._pre_module_case(
+            "app-done", fam="app", action="config.update",
+            fields=json.dumps({"action": "config.update", "user": "alice@example.net", "outcome": "success"}),
+            measured_for=("app_audit",),
+        )
+        c_dir_done = self._pre_module_case("dir-done", fam="directory", action="SRCH", measured_for=("directory",))
+        # Unrelated cases -> MUST NOT top up (mail, unrelated unread, passive directory snapshot)
+        c_mail = self._pre_module_case("mail-only", fam="mail", action="SEND")
+        c_unread_other = self._pre_module_case("unread-other", unread_raw="proprietary-heartbeat status=ok")
+        c_dir_sync = self._pre_module_case("dir-sync", fam="directory", action="object sync")
+
+        self.assertEqual(topup.applicability(c_app, "app_audit"), (True, True))
+        self.assertEqual(topup.applicability(c_unread_ecs, "app_audit"), (True, True))
+        self.assertEqual(topup.applicability(c_dir, "directory"), (True, True))
+        self.assertTrue(topup.plan(c_app / "entities", ["app_audit"]))
+        self.assertTrue(topup.plan(c_unread_ecs / "entities", ["app_audit"]))
+        self.assertTrue(topup.plan(c_dir / "entities", ["directory"]))
+
+        self.assertEqual(topup.applicability(c_app_done, "app_audit"), (True, False))
+        self.assertEqual(topup.applicability(c_dir_done, "directory"), (True, False))
+        self.assertEqual(topup.plan(c_app_done / "entities", ["app_audit"]), {})
+        self.assertEqual(topup.plan(c_dir_done / "entities", ["directory"]), {})
+
+        self.assertEqual(topup.applicability(c_mail, "app_audit"), (False, False))
+        self.assertEqual(topup.applicability(c_mail, "directory"), (False, False))
+        self.assertEqual(topup.applicability(c_unread_other, "app_audit"), (False, False))
+        self.assertEqual(topup.applicability(c_dir_sync, "directory"), (False, False))
+
+        # No destructive rebuild is ever flagged for typed top-up modules
+        for c in (c_app, c_unread_ecs, c_dir):
+            report_scope.flag_rebuild(c, 116, incident.REPORT_SCOPE)
+            self.assertEqual(report_scope.rebuilds(c), {}, c.name)
+            # Without stored an_obs inputs yet, local regeneration must NOT run for nothing
+            self.assertTrue(report_scope.skips(c, 114, 116, incident.REPORT_SCOPE), c.name)
+
+        # Once stored an_obs rows exist (e.g. after top-up or fresh pull), regeneration applies
+        with closing(sqlite3.connect(c_dir / "entities" / "mapper.db")) as con, con:
+            con.execute(
+                "INSERT INTO an_obs VALUES ('directory','dir_search','groups/g1/raw/p1',1,X'01',X'02','raw',NULL,NULL,NULL,NULL,0,'{}')"
+            )
+        (c_dir / "entities" / report_scope.MARKER).unlink(missing_ok=True)
+        self.assertFalse(report_scope.skips(c_dir, 114, 116, incident.REPORT_SCOPE))
