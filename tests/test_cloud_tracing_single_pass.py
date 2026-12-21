@@ -24,15 +24,15 @@ def _seed_store(tmp_path):
          "_raw": json.dumps({
              "eventTime": "2023-11-14T22:13:20Z", "eventSource": "signin.example.com",
              "eventName": "ConsoleLogin", "sourceIPAddress": "192.0.2.5",
-             "userIdentity": {"type": "IAMUser", "userName": "alice", "accountId": "111122223333"},
+             "userIdentity": {"type": "IAMUser", "userName": "alice", "accountId": "acct-corp-01"},
              "responseElements": {"ConsoleLogin": "Success"},
          }), "voyager_seeds": "1"},
         {"_time": t0 + 10, "index": "main", "sourcetype": "corp:cloud", "host": "cloud.example.com",
          "_raw": json.dumps({
              "eventTime": "2023-11-14T22:13:30Z", "eventSource": "sts.example.com",
              "eventName": "AssumeRole", "sourceIPAddress": "192.0.2.5",
-             "userIdentity": {"type": "IAMUser", "userName": "alice", "accountId": "111122223333"},
-             "requestParameters": {"roleArn": "arn:example:iam::111122223333:role/AdminRole"},
+             "userIdentity": {"type": "IAMUser", "userName": "alice", "accountId": "acct-corp-01"},
+             "requestParameters": {"roleArn": "role:corp-admin"},
          }), "voyager_seeds": "1"},
         {"_time": t0 + 20, "index": "main", "sourcetype": "corp:http", "host": "edge1.example.com",
          "_raw": ('192.0.2.17 - - [14/Nov/2023:22:13:40 +0000] "GET /items HTTP/1.1" 200 219 '
