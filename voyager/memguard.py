@@ -242,6 +242,7 @@ class MemoryGuard:
         self._cpu_start: float | None = None
         self.cpu_s: float = 0.0
         self.phase_cpu_s: dict[str, float] = {}
+        self._scope_stack: list[tuple[str, float]] = []
         self.tripped: tuple[str, str, int, int] | None = None
         self._tripped_at: float | None = None
 
@@ -304,11 +305,13 @@ class MemoryGuard:
         p = safe_phase(phase)
         a = safe_analyzer(analyzer)
         key = self._scope_key(p, a)
+        t0 = time.process_time()
+        entry = (key, t0)
         with self._lock:
             prev_p, prev_a = self.phase, self.analyzer
             self.phase, self.analyzer = p, a
+            self._scope_stack.append(entry)
         self.sample()
-        t0 = time.process_time()
         try:
             self.check()
             yield
@@ -316,6 +319,10 @@ class MemoryGuard:
             dt = max(0.0, time.process_time() - t0)
             self.sample()
             with self._lock:
+                for i in range(len(self._scope_stack) - 1, -1, -1):
+                    if self._scope_stack[i] is entry:
+                        del self._scope_stack[i]
+                        break
                 self.phase_cpu_s[key] = self.phase_cpu_s.get(key, 0.0) + dt
                 self.phase, self.analyzer = prev_p, prev_a
 
@@ -367,14 +374,19 @@ class MemoryGuard:
 
     def summary(self) -> dict:
         with self._lock:
+            now_cpu = time.process_time() if (self._cpu_start is not None or self._scope_stack) else None
             cpu = self.cpu_s
-            if self._cpu_start is not None:
-                cpu = max(cpu, time.process_time() - self._cpu_start)
+            if self._cpu_start is not None and now_cpu is not None:
+                cpu = max(cpu, now_cpu - self._cpu_start)
+            phase_cpu = dict(self.phase_cpu_s)
+            if now_cpu is not None:
+                for s_key, s_t0 in self._scope_stack:
+                    phase_cpu[s_key] = phase_cpu.get(s_key, 0.0) + max(0.0, now_cpu - s_t0)
             out: dict = {
                 "peak_rss_mb": int(self.peak_mb),
                 "phase_rss_mb": dict(self.peaks),
                 "cpu_s": round(max(0.0, cpu), 1),
-                "phase_cpu_s": {k: round(v, 1) for k, v in self.phase_cpu_s.items()},
+                "phase_cpu_s": {k: round(v, 1) for k, v in phase_cpu.items()},
                 "limit_mb": int(self.limit_mb),
             }
             if self.tripped is not None:

@@ -178,3 +178,33 @@ def test_status_page_shows_digest_fallback_memory_limit(tmp_path, monkeypatch):
     assert "analyzer incident" in failure[2]
     assert "peak_rss_mb 6168" in failure[2]
 
+
+def test_guard_reports_active_scope_cpu_when_tripped():
+    """A scope that trips the ceiling (e.g. watchdog calling on_limit -> summary() before scope exit)
+    must still report its elapsed CPU seconds, and must not double-count if the scope later unwinds."""
+    from voyager import memguard
+    captured = []
+    # Clocks: start=10.0, outer enter=10.0, inner enter=12.0, on_limit summary=17.5,
+    # inner exit=18.0, outer exit=18.5, stop=19.0
+    clocks = iter([10.0, 10.0, 12.0, 17.5, 18.0, 18.5, 19.0])
+    high = [False]
+    with mock.patch.object(memguard, "_measure_bytes", side_effect=lambda: (600 if high[0] else 64) * 1048576), \
+            mock.patch.object(memguard.time, "process_time", side_effect=lambda: next(clocks, 19.0)):
+        g = memguard.MemoryGuard(
+            limit_mb=256,
+            poll_s=60.0,
+            inject_async=False,
+            on_limit=lambda *_: captured.append(g.summary()),
+        )
+        with g:
+            with pytest.raises(memguard.MemoryLimit):
+                with g.scope("analyze", "incident"):
+                    with g.scope("model", ""):
+                        high[0] = True
+                        g.check()
+    assert len(captured) == 1
+    assert captured[0]["phase_cpu_s"]["analyze:incident"] == pytest.approx(7.5, abs=0.1)
+    assert captured[0]["phase_cpu_s"]["model"] == pytest.approx(5.5, abs=0.1)
+    final = g.summary()
+    assert final["phase_cpu_s"]["analyze:incident"] == pytest.approx(8.5, abs=0.1)
+    assert final["phase_cpu_s"]["model"] == pytest.approx(6.0, abs=0.1)
