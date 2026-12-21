@@ -33,7 +33,10 @@ def ip(v) -> str:
         return ""
 
 
-def int_or_none(v, *, nonneg: bool = False) -> int | None:
+SQLITE_INT_MAX = (1 << 63) - 1
+
+
+def int_or_none(v, *, nonneg: bool = False, max_val: int | None = None) -> int | None:
     s = str(v or "").strip()
     if not s:
         return None
@@ -41,10 +44,15 @@ def int_or_none(v, *, nonneg: bool = False) -> int | None:
         n = int(s)
     except ValueError:
         try:
-            n = int(float(s))
+            f = float(s)
         except ValueError:
             return None
+        if not math.isfinite(f):
+            return None
+        n = int(f)
     if nonneg and n < 0:
+        return None
+    if max_val is not None and n > max_val:
         return None
     return n
 

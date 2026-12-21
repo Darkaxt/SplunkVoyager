@@ -138,9 +138,11 @@ REPORT_SCOPE = {
     # Module 9: Mail Transport & Messaging analyzer reads mail family records
     117: {"families": {"mail"}, "rebuild": True, "analyzer": "mail",
           "module": "mail transport activity", "stored_inputs": True},
-    # Module 10: Firewall, IPS & Non-DNS Flows analyzer reads network family records
+    # Module 10: Firewall, IPS & Non-DNS Flows analyzer reads network family records;
+    # also refresh already-published v117 mail reports for the corrected mail host/delivery logic (#229)
     118: {"families": {"network"}, "rebuild": True, "analyzer": "firewall",
-          "module": "firewall, IPS and non-DNS flow activity", "stored_inputs": True},
+          "module": "firewall, IPS and non-DNS flow activity", "stored_inputs": True,
+          "refresh_analyzers": {"mail"}},
 }
 
 

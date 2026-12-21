@@ -38,7 +38,7 @@ REBUILD_MARK = "rebuild_mark.json"
 COMPAT_MARK = "compat_mark.json"
 _FACTS = {"families", "network", "unread", "legacy", "explicit", "account_use", "launch_proof", "scenario_keys", "commands",
           "linked_wording"}
-_KEYS = _FACTS | {"rebuild", "module", "analyzer", "evidence", "stored_inputs"}
+_KEYS = _FACTS | {"rebuild", "module", "analyzer", "evidence", "stored_inputs", "refresh_analyzers"}
 
 
 def valid(scope):
@@ -46,9 +46,12 @@ def valid(scope):
     facts it applies to. Only an explicit display-only change needs no facts. Anything else counts as "all"."""
     if isinstance(scope, dict) and len(scope) == 1 and scope.get("display_only") is True:
         return True
+    ra = scope.get("refresh_analyzers", ()) if isinstance(scope, dict) else ()
     return isinstance(scope, dict) and set(scope) <= _KEYS and bool(set(scope) & _FACTS) \
         and isinstance(scope.get("families", set()), (set, frozenset, list, tuple)) \
         and all(isinstance(f, str) and families.get(f) for f in scope.get("families", ())) \
+        and isinstance(ra, (set, frozenset, list, tuple)) \
+        and all(isinstance(a, str) and a for a in ra) \
         and all(isinstance(scope.get(k, False), bool) for k in ("network", "unread", "legacy", "explicit", "account_use", "launch_proof",
                                                                 "scenario_keys", "commands", "linked_wording",
                                                                 "rebuild", "stored_inputs")) \
@@ -140,6 +143,8 @@ def span(stored, current, table):
         else:
             out["families"] |= set(scope.get("families", ()))
             out["unread"] |= scope.get("unread", False)
+        if scope.get("refresh_analyzers"):
+            out.setdefault("analyzers", set()).update(scope["refresh_analyzers"])
         out["network"] |= scope.get("network", False)
         out["legacy"] |= scope.get("legacy", False)
         out["explicit"] |= scope.get("explicit", False)

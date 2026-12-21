@@ -378,7 +378,8 @@ class ShapesLabelAndBeaconTest(unittest.TestCase):
         self.assertEqual(github.family_label(rogue), github.UNSUPPORTED)
 
     def test_a4_ledger_distinguishes_unused_from_unknown_usage(self):
-        # A4 (#146): dns consumes network without declaring reads_fields, so network.dns_type must NOT be reported unused.
+        # A4 (#146) & #241: dns consumes network without declaring reads_fields, so genuinely undeclared
+        # network fields (duration_seconds) stay in fields_unknown_usage while firewall-declared dns_type is read.
         from voyager.families import ledger
 
         snap = ledger.build_ledger()
@@ -386,8 +387,10 @@ class ShapesLabelAndBeaconTest(unittest.TestCase):
         net = by_name["network"]
         self.assertFalse(net["field_usage_complete"])
         self.assertIn("dns", net["undeclared_field_analyzers"])
-        self.assertNotIn("dns_type", net["fields_unused"])
-        self.assertIn("dns_type", net["fields_unknown_usage"])
+        self.assertIn("dns_type", net["fields_used"])
+        self.assertNotIn("dns_type", net["fields_unknown_usage"])
+        self.assertNotIn("duration_seconds", net["fields_unused"])
+        self.assertIn("duration_seconds", net["fields_unknown_usage"])
 
         # Mail is now analyzed with complete field declarations (unused non-transport columns accurately listed).
         self.assertTrue(by_name["mail"]["field_usage_complete"])

@@ -1312,6 +1312,23 @@ class AppAuditAndDirectoryTopUpScope(unittest.TestCase):
         (c_fw / "entities" / report_scope.MARKER).unlink(missing_ok=True)
         self.assertFalse(report_scope.skips(c_fw, 117, 118, incident.REPORT_SCOPE))
 
+        # #229: complete v117 mail-only report with stored mail an_obs MUST regenerate at 117->118 without refetching mail
+        # or broadening firewall selection, while an unrelated v117 store stays current!
+        c_mail_v117 = self._pre_module_case("mail-v117", fam="mail", action="SEND", measured_for=("mail",))
+        with closing(sqlite3.connect(c_mail_v117 / "entities" / "mapper.db")) as con, con:
+            con.execute(
+                "INSERT INTO an_obs VALUES ('mail','mail_delivery','groups/g1/raw/p1',1,X'01',X'02','raw',NULL,NULL,NULL,NULL,0,'{}')"
+            )
+        self.assertFalse(report_scope.skips(c_mail_v117, 117, 118, incident.REPORT_SCOPE))
+        self.assertEqual(topup.applicability(c_mail_v117, "mail"), (True, False))
+        self.assertEqual(topup.applicability(c_mail_v117, "firewall"), (False, False))
+        c_unrel_v117 = self._pre_module_case("unrel-v117", fam="directory", action="SRCH", measured_for=("directory",))
+        with closing(sqlite3.connect(c_unrel_v117 / "entities" / "mapper.db")) as con, con:
+            con.execute(
+                "INSERT INTO an_obs VALUES ('directory','dir_search','groups/g1/raw/p1',1,X'01',X'02','raw',NULL,NULL,NULL,NULL,0,'{}')"
+            )
+        self.assertTrue(report_scope.skips(c_unrel_v117, 117, 118, incident.REPORT_SCOPE))
+
     def test_r2_issue_216_topup_state_skips_measured_and_caches_compatibility(self):
         from app.services.workbench import topups
         from voyager import topup

@@ -231,6 +231,27 @@ def _native(f):
     return t if t is not None and t > 1e8 else None
 
 
+def effective_flow_time(f, fallback_t):
+    """Shared effective event/flow time (native connection time first, else envelope time: #59, #231)."""
+    t = _native(f)
+    return fallback_t if t is None else t
+
+
+def answer_end(answered_t: float, ttl) -> float:
+    """Shared DNS answer validity end timestamp (capped at JOIN_WINDOW; TTL <= 0 gives no live interval: #231)."""
+    val = float(ttl) if isinstance(ttl, (int, float)) else UNKNOWN_TTL
+    span = min(val, JOIN_WINDOW)
+    return answered_t + span if span > 0 else answered_t
+
+
+def same_client_has_answer(times, ends, t: float) -> bool:
+    """Shared predicate: whether a client's own DNS answers own a flow at `t` (same instant or strictly before end+JOIN_WINDOW: #231)."""
+    if not times:
+        return False
+    lo, hi = bisect_left(times, t), bisect_right(times, t)
+    return hi > lo or (lo > 0 and ends[lo - 1] > t - JOIN_WINDOW)
+
+
 def _answers(obj, question):
     """([(address, TTL bound, unknown, via names or None when the chain is not shown)], malformed) the response maps
     the question to; the bound and unknown as _bound gives them. Grouped answers (owner, type, data, ttl) are followed
@@ -323,8 +344,7 @@ class Dns(Analyzer):
     def _dns(self, con, run, r):
         f = r["fields"]
         client, name = _address(f.get("src_ip")), _name(f.get("domain"))
-        t = _native(f)
-        t = r["t"] if t is None else t
+        t = effective_flow_time(f, r["t"])
         if client is None or name is None or t is None:
             return "lacking"
         rcode = str(f.get("dns_rcode") or "").strip().lower()
@@ -350,8 +370,7 @@ class Dns(Analyzer):
     def _flow(self, con, run, r):
         f = r["fields"]
         client, dest = _address(f.get("src_ip")), _address(f.get("dest_ip"))
-        t = _native(f)
-        t = r["t"] if t is None else t
+        t = effective_flow_time(f, r["t"])
         if client is None or dest is None or t is None:
             return "lacking"
         out, out_basis = _side(f, "src_bytes", "src_payload_bytes")
@@ -457,8 +476,7 @@ class _Answer:
         self.ttl, self.unknown, self.via = ttl, unknown, via
         self.t, self.idx, self.st, self.rec, self.refs = b["answered"], b["idx"], b["st"], b["rec"], o["refs"]
         self.occ = o.get("occ", 0)
-        span = min(ttl, JOIN_WINDOW)
-        self.until = self.t + span if span > 0 else self.t       # TTL 0: no interval
+        self.until = answer_end(self.t, ttl)
 
     @classmethod
     def each(cls, o):

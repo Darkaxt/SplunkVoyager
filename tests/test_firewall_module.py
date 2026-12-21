@@ -101,8 +101,12 @@ class FirewallModuleTest(unittest.TestCase):
 
     def test_threat_alerts_cover_ips_domain_risk_and_martian_with_honest_outcomes(self):
         rows = [
-            # 1) IPS alert allowed (detect-only) -> outcome="success", high, emits connected-to fact
-            ev("src=10.0.0.25 dst=198.51.100.40 dpt=443 proto=tcp action=allow rule=ips-exploit-detect risk_score=85", 0),
+            # 1) IPS alert allowed WITH established SF state -> outcome="success", high, emits connected-to fact (#228)
+            ev(json.dumps({
+                "id.orig_h": "10.0.0.25", "id.orig_p": 50010,
+                "id.resp_h": "198.51.100.40", "id.resp_p": 443,
+                "proto": "tcp", "action": "allow", "rule": "ips-exploit-detect", "risk_score": 85, "conn_state": "SF",
+            }), 0),
             # 2) IPS reset/block -> outcome="failure", medium, NO fact
             ev("src=10.0.0.25 dst=198.51.100.41 dpt=4444 proto=tcp action=reset rule=ips-c2-block risk_score=90", 5),
             # 3) Domain threat-object record (no dest_ip) -> outcome="unknown", high (risk >= 80), NO fact
@@ -336,16 +340,20 @@ class FirewallModuleTest(unittest.TestCase):
             incident.prepare(self.ed)
         self.assertEqual(spy.call_count, 1, f"_build_db called {spy.call_count} times in one report")
 
-        src_path = Path(inspect.getsourcefile(fw_mod))
-        src = src_path.read_text(encoding="utf-8")
-        tree = ast.parse(src)
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                span = node.end_lineno - node.lineno + 1
-                self.assertLessEqual(span, 150, f"{node.name} is {span} lines (>150)")
-                if node.name.startswith(("_pass_", "_flush_", "_emit_")):
-                    fn_src = ast.get_source_segment(src, node) or ""
-                    self.assertNotIn("fetchall", fn_src, f"{node.name} must stream cursor without fetchall()")
+        pkg_dir = Path(inspect.getsourcefile(fw_mod)).parent
+        for src_path in sorted(pkg_dir.glob("*.py")):
+            raw_bytes = src_path.read_bytes()
+            src = raw_bytes.decode("utf-8")
+            self.assertLessEqual(len(src.splitlines()), 1000, f"{src_path.name} >1000 lines")
+            self.assertLessEqual(len(raw_bytes), 48 * 1024, f"{src_path.name} >48 KiB")
+            tree = ast.parse(src)
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    span = node.end_lineno - node.lineno + 1
+                    self.assertLessEqual(span, 150, f"{src_path.name}:{node.name} is {span} lines (>150)")
+                    if node.name.startswith(("_pass_", "_flush_", "_emit_")):
+                        fn_src = ast.get_source_segment(src, node) or ""
+                        self.assertNotIn("fetchall", fn_src, f"{src_path.name}:{node.name} must stream without fetchall()")
 
     def test_compatible_in_store_positive_evidence(self):
         con = sqlite3.connect(":memory:")
@@ -385,13 +393,267 @@ class FirewallModuleTest(unittest.TestCase):
         self.assertEqual(al[0]["hosts"], [])
 
         # #224 & #226: uses typed_common.ProofAgg in open episodes, zero resident row bodies
+        from voyager.analyzers.firewall import emit as fw_emit
+
         src = (
             inspect.getsource(fw_mod.FirewallAnalyzer._pass_scans) + "\n"
             + inspect.getsource(fw_mod.FirewallAnalyzer._pass_deny_bursts) + "\n"
             + inspect.getsource(fw_mod.FirewallAnalyzer._pass_direct_ip)
         )
         self.assertNotIn("json.loads", src)
-        self.assertIn("ProofAgg", inspect.getsource(fw_mod))
+        self.assertIn("ProofAgg", inspect.getsource(fw_emit))
+
+    # --- 9. Audit Round 1 regressions: #228 and #230-#241 ---
+
+    def test_issue_228_reachability_unified_across_alerts_and_flows(self):
+        rows = [
+            # 1) Policy allow with threat rule & risk score, NO reply/established state -> unknown/low, NO fact
+            ev("src=10.0.0.25 dst=198.51.100.40 dpt=443 proto=tcp action=allow rule=ips-exploit-detect risk_score=85", 0),
+            # 2) Policy allow with threat rule AND failed handshake REJ/S0 -> failure/medium, NO fact
+            ev(json.dumps({
+                "id.orig_h": "10.0.0.25", "id.orig_p": 51001,
+                "id.resp_h": "198.51.100.41", "id.resp_p": 443,
+                "proto": "tcp", "action": "allow", "rule": "ips-exploit-detect", "risk_score": 85, "conn_state": "REJ",
+            }), 5),
+            # 3) Alert with positive response bytes (no conn_state) -> success/high, emits connected-to fact!
+            ev("src=10.0.0.25 dst=198.51.100.42 dpt=443 proto=tcp action=alert rule=ips-c2-hit destination.bytes=512", 10),
+            # 4) Policy allow with established SF state -> success/high, emits connected-to fact!
+            ev(json.dumps({
+                "id.orig_h": "10.0.0.25", "id.orig_p": 51002,
+                "id.resp_h": "198.51.100.43", "id.resp_p": 443,
+                "proto": "tcp", "action": "allow", "rule": "ips-exploit-detect", "risk_score": 85, "conn_state": "SF",
+            }), 15),
+        ]
+        self.pull(rows)
+        fs, (_, rels) = self.mod.findings_and_facts(self.ed)
+        al = sorted((f["t0"] - T0, f["outcome"], f["severity"]) for f in fs if f["rule"] == "firewall.threat_alert")
+        self.assertEqual(al, [
+            (0.0, "unknown", "low"),
+            (5.0, "failure", "medium"),
+            (10.0, "success", "high"),
+            (15.0, "success", "high"),
+        ])
+        targets = sorted(r["target"] for r in rels if r["kind"] == "connected-to")
+        self.assertEqual(targets, ["ip:198.51.100.42", "ip:198.51.100.43"])
+
+    def test_issue_230_threat_metadata_never_drops_scans_or_deny_bursts_or_ips_rule(self):
+        rows = []
+        # 1) 10 denials on 10 distinct ports WITH blocklist rule + risk_score=50 -> BOTH alerts AND vertical port_scan!
+        for p in range(100, 110):
+            rows.append(ev(
+                f"src=10.0.0.25 dst=198.51.100.50 dpt={p} proto=tcp action=deny rule=blocklist-deny risk_score=50",
+                dt=p - 100,
+            ))
+        # 2) 10 same-port denials WITH risk_score=55 -> BOTH alerts AND deny_burst!
+        for i in range(10):
+            rows.append(ev(
+                "src=10.0.0.26 dst=198.51.100.51 dpt=443 proto=tcp action=deny rule=blocklist-c2 risk_score=55",
+                dt=100 + i * 5,
+            ))
+        # 3) 10 failed handshakes (REJ) on 10 distinct ports WITH risk_score=50 -> ALSO fires port_scan!
+        for p in range(200, 210):
+            rows.append(ev(json.dumps({
+                "id.orig_h": "10.0.0.28", "id.orig_p": 52000 + p,
+                "id.resp_h": "198.51.100.53", "id.resp_p": p,
+                "proto": "tcp", "conn_state": "REJ", "risk_score": 50,
+            }), dt=150 + (p - 200)))
+        # 4) Low-risk threat_object_type must NOT short-circuit an explicit IPS policy rule!
+        rows.append(ev(
+            "src_ip=10.0.0.27 dst=198.51.100.52 dpt=443 proto=tcp action=allow rule=ips-explicit threat_object_type=domain risk_score=10",
+            dt=200,
+        ))
+        self.pull(rows)
+        fs = self.mod.findings(self.ed)
+        self.assertEqual(len([f for f in fs if f["rule"] == "firewall.port_scan"]), 2, fs)
+        self.assertEqual(len([f for f in fs if f["rule"] == "firewall.deny_burst"]), 1, fs)
+        self.assertTrue(
+            any(f["rule"] == "firewall.threat_alert" and "10.0.0.27" in f["addresses"] for f in fs),
+            fs,
+        )
+
+    def test_issue_231_shared_flow_clock_and_client_specific_strict_dns_ownership(self):
+        from voyager.analyzers.dns import ANALYZER as dns_mod
+
+        # DNS answer at T0 with TTL=300 (valid (T0, T0+300), same-client expired (T0, T0+3900) strictly!)
+        self.pull([
+            dns_answer_row("10.0.0.25", "app.example.org", "203.0.113.70", dt=0, ttl=300),
+        ], name="p_dns", st="corp:dns")
+        # 1) Same client, native ts = T0 + 20, envelope _time = T0 + 5000 -> DNS owns it; firewall MUST NOT report!
+        # 2) Different client 10.0.0.26 at T0 + 400 (after TTL=300 expiry!) -> DNS does NOT own; firewall MUST report!
+        # 3) Same client 10.0.0.25 at exact T0 + 300 + 3600 = T0 + 3900 -> DNS does NOT own; firewall MUST report!
+        # 4) Different client 10.0.0.27 at T0 + 100 (within TTL=300!) -> DNS owns ("other"); firewall MUST NOT report!
+        self.pull([
+            ev(json.dumps({
+                "ts": T0 + 20, "id.orig_h": "10.0.0.25", "id.orig_p": 50001,
+                "id.resp_h": "203.0.113.70", "id.resp_p": 443,
+                "proto": "tcp", "conn_state": "SF", "orig_ip_bytes": 500, "resp_ip_bytes": 500,
+            }), dt=5000),
+            ev(json.dumps({
+                "ts": T0 + 400, "id.orig_h": "10.0.0.26", "id.orig_p": 50002,
+                "id.resp_h": "203.0.113.70", "id.resp_p": 443,
+                "proto": "tcp", "conn_state": "SF", "orig_ip_bytes": 500, "resp_ip_bytes": 500,
+            }), dt=400),
+            ev(json.dumps({
+                "ts": T0 + 3900, "id.orig_h": "10.0.0.25", "id.orig_p": 50003,
+                "id.resp_h": "203.0.113.70", "id.resp_p": 443,
+                "proto": "tcp", "conn_state": "SF", "orig_ip_bytes": 500, "resp_ip_bytes": 500,
+            }), dt=3900),
+            ev(json.dumps({
+                "ts": T0 + 100, "id.orig_h": "10.0.0.27", "id.orig_p": 50004,
+                "id.resp_h": "203.0.113.70", "id.resp_p": 443,
+                "proto": "tcp", "conn_state": "SF", "orig_ip_bytes": 500, "resp_ip_bytes": 500,
+            }), dt=100),
+        ], name="p_flows", st="corp:fw")
+
+        dns_fs = dns_mod.findings(self.ed)
+        fw_fs = [f for f in self.mod.findings(self.ed) if f["rule"] == "firewall.direct_ip_flow"]
+        # DNS should report 10.0.0.25 (at T0+20) and 10.0.0.27 (other, at T0+100)
+        dns_clients = {f["addresses"][0] for f in dns_fs}
+        self.assertEqual(dns_clients, {"10.0.0.25", "10.0.0.27"}, dns_fs)
+        # Firewall must report ONLY (10.0.0.26 @ T0+400) and (10.0.0.25 @ T0+3900) — zero overlap, zero gap!
+        fw_pairs = sorted((f["addresses"][0], f["t0"] - T0) for f in fw_fs)
+        self.assertEqual(fw_pairs, [("10.0.0.25", 3900.0), ("10.0.0.26", 400.0)], fw_fs)
+
+    def test_issue_232_explicit_internal_or_ingress_direction_never_outbound(self):
+        self.pull([dns_answer_row("10.0.0.99", "x.example.org", "203.0.113.1", dt=0)], name="p_dns", st="corp:dns")
+        self.pull([
+            ev("src=10.0.0.25 dst=203.0.113.80 dpt=443 proto=tcp action=allow destination.bytes=500 network.direction=internal", 10),
+            ev("src=10.0.0.25 dst=203.0.113.81 dpt=443 proto=tcp action=allow destination.bytes=500 network.direction=ingress", 15),
+            ev("src=10.0.0.25 dst=203.0.113.82 dpt=443 proto=tcp action=allow destination.bytes=500 network.direction=outbound", 20),
+            ev("src=198.51.100.9 dst=203.0.113.83 dpt=443 proto=tcp action=allow destination.bytes=500", 25),
+        ], name="p_fw", st="corp:fw")
+        fs, (_, rels) = self.mod.findings_and_facts(self.ed)
+        dip = [f for f in fs if f["rule"] == "firewall.direct_ip_flow"]
+        self.assertEqual(len(dip), 1, dip)
+        self.assertIn("203.0.113.82", dip[0]["addresses"])
+        self.assertEqual([(r["source"], r["target"]) for r in rels], [("ip:10.0.0.25", "ip:203.0.113.82")])
+
+    def test_issue_233_canonical_decimal_ports_no_service_names_or_float_truncation(self):
+        rows = []
+        # 1) 10 denials with non-numeric service names under svc= -> MUST NOT fire port_scan, MUST fire deny_burst!
+        for i in range(10):
+            rows.append(ev(
+                f"src=10.0.0.25 dst=198.51.100.60 svc=svc_label_{i} proto=tcp action=deny rule=deny-svc",
+                dt=i * 5,
+            ))
+        # 2) Horizontal sweep mixing "443" and "00443" across 10 hosts -> MUST combine into ONE port-443 sweep!
+        for h in range(1, 11):
+            pstr = "00443" if h % 2 == 0 else "443"
+            rows.append(ev(
+                f"src=10.0.0.30 dst=10.0.0.{120 + h} dpt={pstr} proto=tcp action=deny rule=deny-https",
+                dt=100 + h * 5,
+            ))
+        # 3) Float-formatted ports "80.1".."89.1" must NOT truncate to integer ports for a scan!
+        for i in range(10):
+            rows.append(ev(
+                f"src=10.0.0.31 dst=198.51.100.61 dpt={80 + i}.5 proto=tcp action=deny rule=deny-flt",
+                dt=200 + i * 5,
+            ))
+        self.pull(rows)
+        fs = self.mod.findings(self.ed)
+        scans = [f for f in fs if f["rule"] == "firewall.port_scan"]
+        self.assertEqual(len(scans), 1, scans)
+        self.assertIn("10.0.0.30", scans[0]["addresses"])
+        self.assertIn("port 443", scans[0]["title"])
+        bursts = sorted(f["addresses"][0] for f in fs if f["rule"] == "firewall.deny_burst")
+        self.assertEqual(bursts, ["10.0.0.25", "10.0.0.31"], fs)
+
+    def test_issue_234_later_disjoint_denial_burst_survives_earlier_vertical_scan(self):
+        rows = []
+        # 10 distinct ports at t=0..9 -> vertical scan [0, 9]
+        for p in range(1000, 1010):
+            rows.append(ev(
+                f"src=10.0.0.25 dst=198.51.100.70 dpt={p} proto=tcp action=deny rule=deny-all",
+                dt=p - 1000,
+            ))
+        # Then single port 443 denied every 300s from t=300 through t=9000 -> residual denial burst MUST fire!
+        for t in range(300, 9001, 300):
+            rows.append(ev(
+                "src=10.0.0.25 dst=198.51.100.70 dpt=443 proto=tcp action=deny rule=deny-all",
+                dt=t,
+            ))
+        self.pull(rows)
+        fs = self.mod.findings(self.ed)
+        self.assertEqual(len([f for f in fs if f["rule"] == "firewall.port_scan"]), 1, fs)
+        bursts = [f for f in fs if f["rule"] == "firewall.deny_burst"]
+        self.assertEqual(len(bursts), 1, fs)
+        self.assertGreaterEqual(bursts[0]["t0"], T0 + 3600)
+        self.assertGreaterEqual(bursts[0]["count"], 10)
+        self.assertEqual(bursts[0]["count"], 18)
+
+    def test_issue_235_policy_only_bytes_and_user_not_merged_into_confirmed_direct_ip(self):
+        self.pull([dns_answer_row("10.0.0.99", "x.example.org", "203.0.113.1", dt=0)], name="p_dns", st="corp:dns")
+        self.pull([
+            ev("src=10.0.0.25 dst=203.0.113.90 dpt=443 proto=tcp action=allow bytes=2000000 user=alice rule=allow-pol", 10),
+            ev("src=10.0.0.25 dst=203.0.113.90 dpt=443 proto=tcp action=allow destination.bytes=20 user=bob rule=allow-est", 11),
+        ], name="p_fw", st="corp:fw")
+        fs, (_, rels) = self.mod.findings_and_facts(self.ed)
+        dip = sorted((f["outcome"], f["severity"], f["accounts"], f["detail"]) for f in fs if f["rule"] == "firewall.direct_ip_flow")
+        self.assertEqual(len(dip), 2, dip)
+        ok = [d for d in dip if d[0] == "success"][0]
+        unk = [d for d in dip if d[0] == "unknown"][0]
+        self.assertEqual(ok[1], "medium")  # confirmed is only 20 B (< 1 MB), NOT high!
+        self.assertEqual(ok[2], ["bob"])
+        self.assertNotIn("alice", ok[3])
+        self.assertEqual(unk[1], "low")
+        self.assertEqual(unk[2], ["alice"])
+        self.assertEqual(len(rels), 1)
+
+    def test_issue_236_237_prefilter_accepts_saddr_alias_and_scales_linearly(self):
+        import time
+
+        # #236: real RawSink pull path with saddr/daddr KV, XML endpoints, and normalized id_orig_h JSON
+        self.pull([
+            ev("saddr=192.0.2.25 daddr=198.51.100.40 dpt=443 proto=tcp action=alert", 0),
+            ev("<event><saddr>192.0.2.26</saddr><daddr>198.51.100.41</daddr><dpt>443</dpt><action>alert</action></event>", 5),
+            ev(json.dumps({"id_orig_h": "192.0.2.27", "id_resp_h": "198.51.100.42", "dpt": 443, "action": "alert"}), 10),
+        ])
+        al = [f for f in self.mod.findings(self.ed) if f["rule"] == "firewall.threat_alert"]
+        self.assertEqual(len(al), 3, al)
+
+        # #237: long unbroken unrelated token must reject in linear time (not quadratic!)
+        huge = "A" * 25_000
+        t0 = time.perf_counter()
+        self.assertFalse(self.mod.may_keep(huge))
+        elapsed = time.perf_counter() - t0
+        self.assertLess(elapsed, 0.05, f"may_keep took {elapsed:.3f}s on 25 KB unbroken token (quadratic!)")
+
+    def test_issue_238_239_240_241_dns_index_lazy_scan_overflow_and_ledger(self):
+        from voyager.analyzers import typed_common
+
+        # #240: non-finite numeric text never raises in typed_common.int_or_none; uint64 sentinel never aborts pull/scan
+        self.assertIsNone(typed_common.int_or_none("inf"))
+        self.assertIsNone(typed_common.int_or_none("nan"))
+        self.assertIsNone(typed_common.int_or_none("1e400"))
+        self.pull([
+            ev("src=10.0.0.25 dst=198.51.100.91 dpt=443 proto=tcp action=alert rule=ips-big bytes=18446744073709551615", 0),
+            ev("src=10.0.0.25 dst=198.51.100.92 dpt=443 proto=tcp action=alert rule=ips-inf bytes=inf", 5),
+        ])
+        al = [f for f in self.mod.findings(self.ed) if f["rule"] == "firewall.threat_alert"]
+        self.assertEqual(len(al), 2, al)
+
+        # #241: reads_fields includes dns_type and dns_rcode, excludes unused duration_ns/duration_seconds/src_packets
+        rf = set(self.mod.reads_fields["network"])
+        self.assertIn("dns_type", rf)
+        self.assertIn("dns_rcode", rf)
+        self.assertIn("time", rf)
+        for unused in ("duration_ns", "duration_seconds", "src_packets"):
+            self.assertNotIn(unused, rf)
+
+        # #238: _pass_direct_ip must not run a per-flow SQL scan over dns_ans
+        from voyager.analyzers import firewall as fw_mod
+
+        self.assertNotIn("SELECT 1 FROM dns_ans", inspect.getsource(fw_mod.FirewallAnalyzer._pass_direct_ip))
+
+        # #239: non-qualifying repeated refused port must not call refs_and_n for non-qualifying rows
+        with mock.patch("voyager.analyzers.firewall.refs_and_n", wraps=typed_common.refs_and_n) as spy:
+            self.pull([
+                ev(f"src=10.0.0.44 dst=198.51.100.95 dpt=443 proto=tcp action=deny rule=deny-one", dt=i * 10)
+                for i in range(9)
+            ], name="p_nonqual")
+            self.mod.findings(self.ed)
+        # Only the 2 alert rows from earlier in this test should call refs_and_n (never the 9 non-qualifying denies!)
+        self.assertEqual(spy.call_count, 2, f"refs_and_n called {spy.call_count} times (expected 2 for alerts only)")
 
 
 if __name__ == "__main__":
