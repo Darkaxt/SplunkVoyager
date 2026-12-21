@@ -30,7 +30,7 @@ ERROR_CLASSES = {
 
 
 def _mem_suffix(rec):
-    """Fixed-word phase/analyzer and numeric peak RSS from a job/top-up record; never paths or values."""
+    """Fixed-word phase/analyzer and numeric peak RSS / CPU from a job/top-up record; never paths or values."""
     from voyager import memguard
     parts = []
     lp = rec.get("limit_phase")
@@ -42,7 +42,48 @@ def _mem_suffix(rec):
     peak = rec.get("peak_rss_mb")
     if type(peak) is int and peak >= 0:
         parts.append(f"peak_rss_mb {peak}")
+    cpu = rec.get("cpu_s")
+    if type(cpu) in (int, float) and cpu >= 0:
+        parts.append(f"cpu_s {int(round(cpu))}")
     return ("; " + "; ".join(parts)) if parts else ""
+
+
+def _resources_line(rec):
+    """One allowlisted Resources line (peak MB, total CPU s, top analyzer MB / s) for a job record, or ''."""
+    from voyager import memguard
+    if not isinstance(rec, dict):
+        return ""
+    parts = []
+    peak = rec.get("peak_rss_mb")
+    if type(peak) is int and peak >= 0:
+        parts.append(f"peak {peak} MB")
+    cpu = rec.get("cpu_s")
+    if type(cpu) in (int, float) and cpu >= 0:
+        parts.append(f"cpu {int(round(cpu))} s")
+    by_an = {}
+    prss = rec.get("phase_rss_mb")
+    if isinstance(prss, dict):
+        for k, v in prss.items():
+            if not isinstance(k, str) or ":" not in k or type(v) is not int or v < 0:
+                continue
+            ph, an = k.split(":", 1)
+            if ph in memguard.ALLOWED_PHASES and memguard.safe_analyzer(an):
+                cur = by_an.setdefault(an, [0, 0.0])
+                if v > cur[0]:
+                    cur[0] = v
+    pcpu = rec.get("phase_cpu_s")
+    if isinstance(pcpu, dict):
+        for k, v in pcpu.items():
+            if not isinstance(k, str) or ":" not in k or type(v) not in (int, float) or v < 0:
+                continue
+            ph, an = k.split(":", 1)
+            if ph in memguard.ALLOWED_PHASES and memguard.safe_analyzer(an):
+                cur = by_an.setdefault(an, [0, 0.0])
+                cur[1] += float(v)
+    if by_an:
+        top_an, (top_mb, top_cpu) = max(by_an.items(), key=lambda kv: (kv[1][0], kv[1][1], kv[0]))
+        parts.append(f"top analyzer {top_an} {top_mb} MB / {int(round(top_cpu))} s")
+    return ("- Resources: " + "; ".join(parts)) if parts else ""
 
 
 def _timestamp(value):
@@ -70,7 +111,7 @@ def _job_fields(record):
 def _status_fields(raw):
     """Keep only status fields; active jobs also need runner identity and manifest references for live progress."""
     keys = ("kind", "status", "started", "ended", "error_class", "created", "queued_at",
-            "peak_rss_mb", "limit_phase", "limit_analyzer")
+            "peak_rss_mb", "limit_phase", "limit_analyzer", "cpu_s", "phase_rss_mb", "phase_cpu_s")
     record = {key: raw[key] for key in keys if key in raw}
     if raw.get("status") in BUSY:
         if raw.get('kind') == 'entities':
@@ -421,8 +462,8 @@ class StatusBridge:
                         undated[status] += 1
                         continue
                     candidate = (end, path.parent.name, OUTCOME[status])
-                    if latest is None or candidate > latest:
-                        latest = candidate
+                    if latest is None or candidate > latest[:3]:
+                        latest = (*candidate, _resources_line(raw))
                     if OUTCOME[status] == "failed" and (failure is None or candidate > failure[0]):
                         failure = (candidate, error, _mem_suffix(raw))
             if rec is not None:
@@ -450,6 +491,8 @@ class StatusBridge:
             if last:
                 end = last[0].isoformat().replace("+00:00", "Z")
                 lines.append(f"- Last job: {last[2]}; end {end}")
+                if len(last) > 3 and last[3]:
+                    lines.append(last[3])
             lines.append(delivery.line(store, ps))
             lines.extend(_topup_lines(case))
             if state in ('active', 'waiting') and archive.frozen(case) is None:

@@ -113,3 +113,35 @@ def test_status_page_prints_memory_limit_phase_analyzer_and_peak_rss(tmp_path):
     dir_line2 = next(ln for ln in lines2 if ln.startswith("- Top-up directory:"))
     assert "secret" not in dir_line2
     assert "bad" not in dir_line2
+
+
+def test_guard_tracks_cpu_seconds_per_phase_and_analyzer():
+    from voyager import memguard
+    clocks = iter([10.0, 10.0, 11.5, 11.5, 14.0, 14.5])
+    with mock.patch.object(memguard, "_measure_bytes", return_value=200 * 1048576), \
+            mock.patch.object(memguard.time, "process_time", side_effect=lambda: next(clocks, 14.5)):
+        g = memguard.MemoryGuard(limit_mb=4096, poll_s=60.0)
+        with g:
+            with g.scope("modules", "dns"):
+                pass
+            with g.scope("episodes", ""):
+                pass
+    summary = g.summary()
+    assert summary["cpu_s"] >= 4.0
+    assert summary["phase_cpu_s"]["modules:dns"] == pytest.approx(1.5, abs=0.1)
+    assert summary["phase_cpu_s"]["episodes"] == pytest.approx(2.5, abs=0.1)
+
+
+def test_status_page_prints_resources_line_with_cpu_and_top_analyzer():
+    from app.services.workbench import status
+    rec = {
+        "peak_rss_mb": 812,
+        "cpu_s": 340.2,
+        "phase_rss_mb": {"modules:dns": 610, "modules:directory": 320, "C:/secret/path:bad": 9999},
+        "phase_cpu_s": {"modules:dns": 120.4, "modules:directory": 45.0, "C:/secret/path:bad": 9999.0},
+    }
+    line = status._resources_line(rec)
+    assert line == "- Resources: peak 812 MB; cpu 340 s; top analyzer dns 610 MB / 120 s"
+    assert "secret" not in line
+    assert "bad" not in line
+

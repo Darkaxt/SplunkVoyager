@@ -493,10 +493,20 @@ def _locked(args, d, ed, jd, rec, halt, locks):
     rec.save(waiting=None)
     extra_rec = {}
 
+    def _mem_fields():
+        s = guard.summary()
+        return {
+            "peak_rss_mb": s["peak_rss_mb"],
+            "phase_rss_mb": s["phase_rss_mb"],
+            "cpu_s": s["cpu_s"],
+            "phase_cpu_s": s["phase_cpu_s"],
+        }
+
     def _on_mem_limit(phase, analyzer, used_mb, limit_mb):
+        mf = _mem_fields()
+        mf["peak_rss_mb"] = max(mf["peak_rss_mb"], used_mb)
         info = {"outcome": "failed", "reason": str(memguard.MemoryLimit(phase, analyzer, used_mb, limit_mb)),
-                "limit_phase": phase, "limit_analyzer": analyzer,
-                "peak_rss_mb": max(guard.peak_mb, used_mb), "phase_rss_mb": dict(guard.peaks)}
+                "limit_phase": phase, "limit_analyzer": analyzer, **mf}
         rec.save(**info)
 
     guard = memguard.MemoryGuard(on_limit=_on_mem_limit)
@@ -521,14 +531,14 @@ def _locked(args, d, ed, jd, rec, halt, locks):
             gc.collect()
         if stop_reason := halt():
             outcome, reason, rc = ("stopped" if stop_reason == "stopped by the owner" else "archived"), stop_reason, 0
-        rec.save(outcome=outcome, reason=reason, peak_rss_mb=guard.peak_mb, phase_rss_mb=dict(guard.peaks), **extra_rec)
+        rec.save(outcome=outcome, reason=reason, **_mem_fields(), **extra_rec)
         print(f"\nTop-up {outcome}" + (f": {reason}" if reason else "") + ".")
         topup.release(locks, 0)                             # the machine's lock: another case may go on
         if outcome not in ('stopped', 'archived') and (rec.data.get('follows') or topup.revision(ed) != rec.data.get('rev0')):
             if not _local_report(d, jd, rec, guard):
-                rec.save(peak_rss_mb=guard.peak_mb, phase_rss_mb=dict(guard.peaks))
+                rec.save(**_mem_fields())
                 return rc or 1  # job failure, not a failed fetch: only the local revision remains due
-        rec.save(peak_rss_mb=guard.peak_mb, phase_rss_mb=dict(guard.peaks))
+        rec.save(**_mem_fields())
         return rc
 
 

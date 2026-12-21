@@ -239,6 +239,9 @@ class MemoryGuard:
         self.analyzer: str = ""
         self.peak_mb: int = 0
         self.peaks: dict[str, int] = {}
+        self._cpu_start: float | None = None
+        self.cpu_s: float = 0.0
+        self.phase_cpu_s: dict[str, float] = {}
         self.tripped: tuple[str, str, int, int] | None = None
         self._tripped_at: float | None = None
 
@@ -300,16 +303,20 @@ class MemoryGuard:
     def scope(self, phase: str, analyzer: str = ""):
         p = safe_phase(phase)
         a = safe_analyzer(analyzer)
+        key = self._scope_key(p, a)
         with self._lock:
             prev_p, prev_a = self.phase, self.analyzer
             self.phase, self.analyzer = p, a
         self.sample()
+        t0 = time.process_time()
         try:
             self.check()
             yield
         finally:
+            dt = max(0.0, time.process_time() - t0)
             self.sample()
             with self._lock:
+                self.phase_cpu_s[key] = self.phase_cpu_s.get(key, 0.0) + dt
                 self.phase, self.analyzer = prev_p, prev_a
 
     def _watch(self) -> None:
@@ -336,6 +343,7 @@ class MemoryGuard:
         with _ACTIVE_LOCK:
             self._prev_active = _ACTIVE
             _ACTIVE = self
+        self._cpu_start = time.process_time()
         self.sample()
         self._stop.clear()
         self._thread = threading.Thread(target=self._watch, name="voyager-memguard", daemon=True)
@@ -348,6 +356,9 @@ class MemoryGuard:
         if self._thread is not None:
             self._thread.join(timeout=1.0)
             self._thread = None
+        if self._cpu_start is not None:
+            self.cpu_s = max(self.cpu_s, time.process_time() - self._cpu_start)
+            self._cpu_start = None
         self.sample()
         with _ACTIVE_LOCK:
             if _ACTIVE is self:
@@ -356,9 +367,14 @@ class MemoryGuard:
 
     def summary(self) -> dict:
         with self._lock:
+            cpu = self.cpu_s
+            if self._cpu_start is not None:
+                cpu = max(cpu, time.process_time() - self._cpu_start)
             out: dict = {
                 "peak_rss_mb": int(self.peak_mb),
                 "phase_rss_mb": dict(self.peaks),
+                "cpu_s": round(max(0.0, cpu), 1),
+                "phase_cpu_s": {k: round(v, 1) for k, v in self.phase_cpu_s.items()},
                 "limit_mb": int(self.limit_mb),
             }
             if self.tripped is not None:

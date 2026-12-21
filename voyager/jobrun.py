@@ -464,6 +464,10 @@ class Job:
                         extra["peak_rss_mb"] = mg["peak_rss_mb"]
                     if isinstance(mg.get("phase_rss_mb"), dict):
                         extra["phase_rss_mb"] = mg["phase_rss_mb"]
+                    if isinstance(mg.get("cpu_s"), (int, float)) and not isinstance(mg.get("cpu_s"), bool):
+                        extra["cpu_s"] = mg["cpu_s"]
+                    if isinstance(mg.get("phase_cpu_s"), dict):
+                        extra["phase_cpu_s"] = mg["phase_cpu_s"]
                     if mg.get("limit_phase"):
                         extra["limit_phase"] = mg["limit_phase"]
                     if mg.get("limit_analyzer"):
@@ -478,6 +482,10 @@ class Job:
                 extra["peak_rss_mb"] = mg["peak_rss_mb"]
             if isinstance(mg.get("phase_rss_mb"), dict):
                 extra["phase_rss_mb"] = mg["phase_rss_mb"]
+            if isinstance(mg.get("cpu_s"), (int, float)) and not isinstance(mg.get("cpu_s"), bool):
+                extra["cpu_s"] = mg["cpu_s"]
+            if isinstance(mg.get("phase_cpu_s"), dict):
+                extra["phase_cpu_s"] = mg["phase_cpu_s"]
             self.say("Done.")
             self.update(status="done", step=len(d["steps"]), rc=0, ended=now(), pid=None, **extra)
             return 0
