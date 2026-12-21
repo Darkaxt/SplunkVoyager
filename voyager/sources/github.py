@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import re
 import sys
@@ -32,6 +33,7 @@ REASON_CHARS = 300                       # of GitHub's words kept with a refused
 _MARKER = re.compile(r"<!-- splunktego:([A-Za-z0-9_-]+) -->")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 PART_CHARS = 60_000                      # GitHub takes 65,536 per body; room for the continuation line
+FILE_MAX_BYTES = 700_000                 # UTF-8 bytes per repo file; base64 stays under GitHub's 1 MiB contents threshold
 CONTINUED = "<!-- splunktego:continued -->\n"
 COVERAGE_LABEL = "coverage:"             # the share of events the family reads, in V7 bands
 COVERAGE_LABELS = frozenset({f"{COVERAGE_LABEL}80-100", f"{COVERAGE_LABEL}50-79", f"{COVERAGE_LABEL}0-49"})
@@ -194,18 +196,60 @@ class GitHub:
         self._call("POST", f"/repos/{self.repo}/issues/{int(number)}/comments", json={"body": body})
 
     def put_file(self, path: str, text: str, message: str) -> str:
-        """Write one file of the repository (the contents API, one commit). Returns the commit's sha."""
+        """Write one file of the repository (the contents API, one commit). Returns the commit's sha,
+        or '' when the remote file already has the exact same content hash (upload skipped)."""
         url = f"/repos/{self.repo}/contents/{quote(path)}"
+        raw = text.encode("utf-8")
         try:
             sha = (self._call("GET", url) or {}).get("sha")
         except PostError as x:
             if x.status != 404:
                 raise
             sha = None
-        payload = {"message": message, "content": base64.b64encode(text.encode("utf-8")).decode("ascii")}
+        if sha and sha in (_git_blob_sha(raw), hashlib.sha1(raw).hexdigest()):
+            return ""
+        payload = {"message": message, "content": base64.b64encode(raw).decode("ascii")}
         if sha:
             payload["sha"] = sha
         return str(((self._call("PUT", url, json=payload) or {}).get("commit") or {}).get("sha") or "")
+
+
+def _git_blob_sha(raw: bytes) -> str:
+    return hashlib.sha1(f"blob {len(raw)}\0".encode("ascii") + raw).hexdigest()
+
+
+def split_file_parts(name: str, text: str, max_bytes: int = FILE_MAX_BYTES) -> list[tuple[str, str]]:
+    """Split a file over `max_bytes` (UTF-8) at line boundaries into numbered parts; nothing dropped."""
+    if len(text.encode("utf-8")) <= max_bytes:
+        return [(name, text)]
+    chunks, cur, cur_b = [], [], 0
+    for line in text.splitlines(keepends=True):
+        lb = len(line.encode("utf-8"))
+        if lb > max_bytes:
+            if cur:
+                chunks.append("".join(cur))
+                cur, cur_b = [], 0
+            part_chars, part_b = [], 0
+            for ch in line:
+                cb = len(ch.encode("utf-8"))
+                if part_b + cb > max_bytes and part_chars:
+                    chunks.append("".join(part_chars))
+                    part_chars, part_b = [], 0
+                part_chars.append(ch)
+                part_b += cb
+            if part_chars:
+                cur, cur_b = part_chars, part_b
+            continue
+        if cur_b + lb > max_bytes and cur:
+            chunks.append("".join(cur))
+            cur, cur_b = [], 0
+        cur.append(line)
+        cur_b += lb
+    if cur or not chunks:
+        chunks.append("".join(cur))
+    stem, dot, ext = name.rpartition(".")
+    return [(f"{stem}.part{i}.{ext}" if dot else f"{name}.part{i}", chunk)
+            for i, chunk in enumerate(chunks, 1)]
 
 
 def split_body(body: str) -> list:
@@ -541,12 +585,13 @@ def _issue_summary(short, sections):
     return short + (omitted if trimmed else "") + "\n"
 
 
-def publish_investigation(gh: GitHub, ps: str, body: str) -> tuple:
+def publish_investigation(gh: GitHub, ps: str, body: str, log=None) -> tuple:
     """Owner, 2026-12-11 & 2026-12-13: an investigation's sanitized copy is published cleanly in ONE issue
     (and as files in the repository when the token allows Contents: write) for LLM evaluation and
     self-improvement — never flooded across dozens of continuation comments.
-    Returns (the issue's concise sanitized body, the one-line note of an update)."""
+    Returns (the issue's concise sanitized body, the one-line note of an update or '' if unchanged)."""
     from voyager.sources import digest, unread
+    log = log or (lambda m: None)
     md = digest.report_markdown(body, ps)
     counts = next((line for line in body.splitlines() if unread.LINE.fullmatch(line)), None)
     heading = f"<!-- splunktego:{ps} -->\n## Investigation {ps}"
@@ -561,26 +606,43 @@ def publish_investigation(gh: GitHub, ps: str, body: str) -> tuple:
             heading += "\n\n### Module Coverage\n\n" + counts
         return heading + "\n\n" + _REPORT_UNAVAILABLE + "\n", _REPORT_UNAVAILABLE
     texts = {"incident_report.html": digest.report_html(md), "incident_report.md": md, "digest.md": body}
-    sha, files_ok = "", True
+    file_parts: list[tuple[str, str, str]] = []
     for name in REPORT_FILES:
         if texts[name]:
-            try:
-                sha = gh.put_file(f"investigations/{ps}/{name}", texts[name], f"{ps}: {name}") or sha
-            except PostError as x:
-                if x.status in (403, 404):
-                    files_ok = False
-                    sha = ""
-                    break
-                raise
-    link = {n: f"https://github.com/{gh.repo}/blob/HEAD/investigations/{ps}/{n}" for n in REPORT_FILES}
-    names = {"incident_report.html": "report (HTML, download to read)", "incident_report.md": "report",
-             "digest.md": "whole digest (sources, samples, templates)"}
-    files = ", ".join(f"[{names[n]}]({link[n]})" for n in REPORT_FILES if texts[n])
+            for part_name, part_text in split_file_parts(name, texts[name], FILE_MAX_BYTES):
+                file_parts.append((part_name, name, part_text))
+    sha, files_ok, uploaded = "", True, []
+    for part_name, _, part_text in file_parts:
+        try:
+            commit_sha = gh.put_file(f"investigations/{ps}/{part_name}", part_text, f"{ps}: {part_name}")
+            if commit_sha:
+                sha = commit_sha
+                uploaded.append(part_name)
+        except PostError as x:
+            log(f"{ps}: file upload failed ({x.category}); falling back to issue text")
+            files_ok = False
+            sha = ""
+            uploaded = []
+            break
+    base_labels = {
+        "incident_report.html": "report (HTML, download to read)",
+        "incident_report.md": "report",
+        "digest.md": "whole digest (sources, samples, templates)",
+    }
+    part_counts = {}
+    for _, base_name, _ in file_parts:
+        part_counts[base_name] = part_counts.get(base_name, 0) + 1
+    file_links = []
+    for part_name, base_name, _ in file_parts:
+        url = f"https://github.com/{gh.repo}/blob/HEAD/investigations/{ps}/{part_name}"
+        label = base_labels[base_name] if part_counts[base_name] == 1 else f"{base_labels[base_name]} ({part_name})"
+        file_links.append(f"[{label}]({url})")
+    files = ", ".join(file_links)
     intro = (
         f"Published as files in this repository{f' (commit {sha[:7]})' if sha else ''}: {files}."
         if files_ok else
         "Sanitized investigation report published directly in this issue "
-        "(token has Issues: write only; repository files skipped)."
+        "(repository file upload unavailable; fell back to issue text)."
     )
     want_sections = (
         "## What happened",
@@ -598,11 +660,13 @@ def publish_investigation(gh: GitHub, ps: str, body: str) -> tuple:
     if counts and counts not in text.splitlines():
         # Triage may be absent or trimmed to fit the issue. Reserve the line in the opening then.
         text = _issue_summary(opening + "\n\n### Module Coverage\n\n" + counts, keep or [report_text])
-    note = (
-        f"New run{f' (commit {sha[:7]})' if sha else ''}: {files}."
-        if files_ok else
-        f"Updated sanitized investigation report in issue body above ({len(text):,} chars)."
-    )
+    if files_ok:
+        note = (
+            f"Updated {', '.join(uploaded)}{f' (commit {sha[:7]})' if sha else ''}: {files}."
+            if uploaded else ""
+        )
+    else:
+        note = f"Updated sanitized investigation report in issue body above ({len(text):,} chars)."
     return text, note
 
 
@@ -655,7 +719,7 @@ def post_pending(store, gh: GitHub, pause_s: float = 10, log=None, frozen=None, 
             inv = ps.startswith(INVESTIGATION + "-")
             unavailable = False
             if inv:                                        # files, a short body, one note per run
-                short, note = publish_investigation(gh, ps, body)
+                short, note = publish_investigation(gh, ps, body, log=log)
                 unavailable = note == _REPORT_UNAVAILABLE
                 parts = [short]
             else:
@@ -678,7 +742,7 @@ def post_pending(store, gh: GitHub, pause_s: float = 10, log=None, frozen=None, 
                             if unavailable:
                                 # Keep the last readable body and files; post this run's status once.
                                 gh.comment(number, short.split("\n", 2)[2].strip())
-                            else:
+                            elif note:
                                 gh.edit_issue(number, short)
                                 gh.comment(number, note)
                             parts = parts[1:]
