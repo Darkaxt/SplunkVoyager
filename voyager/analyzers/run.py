@@ -46,7 +46,28 @@ def main(argv=None):
     out = Path(a.output) if a.output else ed
     out.mkdir(parents=True, exist_ok=True)
     progress.stage(f"Analyzer: {an.title}")
-    summary = an.analyze(an.events(ed), out, {"title": a.title or an.title, "entities_dir": str(ed), "log": log})
+    from voyager import memguard
+    from voyager.voyager_settings import env
+    stage_file = env(progress.ENV)
+    owns_guard = memguard.current() is None
+    if owns_guard:
+        guard = memguard.MemoryGuard(on_limit=lambda *_: guard.write_sidecar(stage_file))
+        guard.start()
+    else:
+        guard = memguard.current()
+    try:
+        with memguard.scope("analyze", an.name):
+            summary = an.analyze(an.events(ed), out, {"title": a.title or an.title, "entities_dir": str(ed), "log": log})
+    except memguard.MemoryLimit as exc:
+        if owns_guard:
+            guard.write_sidecar(stage_file)
+            log(f"{an.title}: stopped by {exc}")
+            raise SystemExit(137) from exc
+        raise
+    finally:
+        if owns_guard:
+            guard.stop()
+            guard.write_sidecar(stage_file)
     log(f"{an.title}: {summary}")
 
 

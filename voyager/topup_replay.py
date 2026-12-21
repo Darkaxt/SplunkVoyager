@@ -16,7 +16,7 @@ import uuid
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
-from voyager import archive, topup, topup_legacy as legacy
+from voyager import archive, memguard, topup, topup_legacy as legacy
 
 
 # ---------------------------------------------------------------------------------------------- the replay
@@ -309,7 +309,8 @@ def pull(args, top, q, out, earliest=None, latest=None, masks=None, meta=None):
                             before_submit=before_submit, attempt=top)
         print(f"         top-up for {', '.join(names)}: {len(held)} window(s) read again")
         try:
-            rc = _export(args, q, rdir, earliest, latest, sorted(held.values()), masks, files, app, ready)
+            with memguard.scope("export"):
+                rc = _export(args, q, rdir, earliest, latest, sorted(held.values()), masks, files, app, ready)
         except OSError as e:                        # a full disk: this attempt's folder goes, what was held stays
             print(f"  !! top-up export stopped ({e})", file=sys.stderr)
             return 1
@@ -331,11 +332,13 @@ def pull(args, top, q, out, earliest=None, latest=None, masks=None, meta=None):
             top.ready()
             wins = [({"n": n, "earliest": e, "latest": lt}, batches(files.file(n)))
                     for n, (e, lt) in sorted(held.items())]
-            status, why = topup_unit.topup_unit(args.case, out, meta, name, wins, still=still, pin=pin,
-                                                boundary=top.boundary, legacy=proof)
+            with memguard.scope("unit", name):
+                status, why = topup_unit.topup_unit(args.case, out, meta, name, wins, still=still, pin=pin,
+                                                    boundary=top.boundary, legacy=proof)
             said = status if why is None else f"{status}: {why}"
             rec.unit(run, name, said)
             print(f"         top-up {name}: {said}")
+            gc.collect()
         return 0
     finally:
         if archive.frozen(top.ed.parent) is None:
@@ -488,27 +491,48 @@ def run(args):
 
 def _locked(args, d, ed, jd, rec, halt, locks):
     rec.save(waiting=None)
-    try:
-        outcome, reason, rc = _attempt(args, d, ed, rec, halt)
-    except topup.Refused as e:
-        outcome, reason, rc = "refused", str(e), 2
-    except topup.Stopped as e:
-        outcome, reason, rc = ("stopped" if topup.stopped(jd) else "archived"), str(e), 0
-    except Exception as e:                              # StoreFailed and any other: failed, never a success
-        outcome, reason, rc = "failed", f"{type(e).__name__}: {e}", 1
-        gc.collect()
-    if stop_reason := halt():
-        outcome, reason, rc = ("stopped" if stop_reason == "stopped by the owner" else "archived"), stop_reason, 0
-    rec.save(outcome=outcome, reason=reason)
-    print(f"\nTop-up {outcome}" + (f": {reason}" if reason else "") + ".")
-    topup.release(locks, 0)                             # the machine's lock: another case may go on
-    if outcome not in ('stopped', 'archived') and (rec.data.get('follows') or topup.revision(ed) != rec.data.get('rev0')):
-        if not _local_report(d, jd, rec):
-            return rc or 1  # job failure, not a failed fetch: only the local revision remains due
-    return rc
+    extra_rec = {}
+
+    def _on_mem_limit(phase, analyzer, used_mb, limit_mb):
+        info = {"outcome": "failed", "reason": str(memguard.MemoryLimit(phase, analyzer, used_mb, limit_mb)),
+                "limit_phase": phase, "limit_analyzer": analyzer,
+                "peak_rss_mb": max(guard.peak_mb, used_mb), "phase_rss_mb": dict(guard.peaks)}
+        rec.save(**info)
+
+    guard = memguard.MemoryGuard(on_limit=_on_mem_limit)
+    with guard:
+        try:
+            outcome, reason, rc = _attempt(args, d, ed, rec, halt)
+        except topup.Refused as e:
+            outcome, reason, rc = "refused", str(e), 2
+        except topup.Stopped as e:
+            outcome, reason, rc = ("stopped" if topup.stopped(jd) else "archived"), str(e), 0
+        except memguard.MemoryLimit as e:
+            trip = guard.tripped
+            phase = e.phase or (trip[0] if trip else guard.phase)
+            analyzer = e.analyzer or (trip[1] if trip else guard.analyzer)
+            outcome = "failed"
+            reason = str(memguard.MemoryLimit(phase, analyzer, e.rss_mb, e.limit_mb))
+            extra_rec.update(limit_phase=phase, limit_analyzer=analyzer)
+            rc = 1
+            gc.collect()
+        except Exception as e:                              # StoreFailed and any other: failed, never a success
+            outcome, reason, rc = "failed", f"{type(e).__name__}: {e}", 1
+            gc.collect()
+        if stop_reason := halt():
+            outcome, reason, rc = ("stopped" if stop_reason == "stopped by the owner" else "archived"), stop_reason, 0
+        rec.save(outcome=outcome, reason=reason, peak_rss_mb=guard.peak_mb, phase_rss_mb=dict(guard.peaks), **extra_rec)
+        print(f"\nTop-up {outcome}" + (f": {reason}" if reason else "") + ".")
+        topup.release(locks, 0)                             # the machine's lock: another case may go on
+        if outcome not in ('stopped', 'archived') and (rec.data.get('follows') or topup.revision(ed) != rec.data.get('rev0')):
+            if not _local_report(d, jd, rec, guard):
+                rec.save(peak_rss_mb=guard.peak_mb, phase_rss_mb=dict(guard.peaks))
+                return rc or 1  # job failure, not a failed fetch: only the local revision remains due
+        rec.save(peak_rss_mb=guard.peak_mb, phase_rss_mb=dict(guard.peaks))
+        return rc
 
 
-def _local_report(d, jd, rec):
+def _local_report(d, jd, rec, guard=None):
     """A successor already running under its own attempt lock will re-report even if its fetch changes nothing.
     Never release the case lock mid-write: unwind the unpublished generation first, then exit normally."""
     from voyager import common, progress
@@ -531,10 +555,19 @@ def _local_report(d, jd, rec):
     rec.save(phase='local report', phase_started=time.time(), can_yield=True)
     token = progress.report_check.set(check)
     try:
-        _report(d)
+        with memguard.scope('local report'):
+            _report(d)
     except _Deferred:
         rec.save(deferred=True, report_result='deferred')
         print('Report deferred to the next top-up.')
+    except memguard.MemoryLimit as exc:
+        trip = guard.tripped if guard is not None else None
+        phase = exc.phase or (trip[0] if trip else 'local report')
+        analyzer = exc.analyzer or (trip[1] if trip else '')
+        err = str(memguard.MemoryLimit(phase, analyzer, exc.rss_mb, exc.limit_mb))
+        rec.save(report_result='failed', report_error=err, limit_phase=phase, limit_analyzer=analyzer)
+        print(f'Local report stopped by memory limit ({err}); the next refresh checks its revision.', file=sys.stderr)
+        return False
     except (Exception, SystemExit) as exc:
         err = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
         rec.save(report_result='failed', report_error=err)

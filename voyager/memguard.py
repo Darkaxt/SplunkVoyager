@@ -1,0 +1,385 @@
+"""Process memory safety net for analyzer, top-up, and report worker processes.
+
+Uses Python standard library only (`ctypes` on Windows, `/proc` or `resource` on POSIX) to:
+- Size a self-imposed memory ceiling from the machine's physical RAM (with a floor and cap).
+- Track peak process RSS per (phase, analyzer) scope.
+- Stop a runaway job cleanly with `MemoryLimit` (and record fixed phase/analyzer words, never
+  paths or values) before it can exhaust host memory.
+"""
+from __future__ import annotations
+
+import ctypes
+import gc
+import json
+import os
+import re
+import threading
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+LIMIT_ENV = "VOYAGER_MEMORY_LIMIT_MB"
+FLOOR_MB = 1024
+CAP_MB = 6144
+RAM_FRACTION = 0.35
+DEFAULT_POLL_S = 0.5
+HARD_GRACE_S = 10.0
+
+ALLOWED_PHASES = frozenset({
+    "init", "export", "unit", "local report",
+    "anomalies", "auth", "kerberos", "modules",
+    "model", "windows", "episodes", "render", "workbook", "analyze",
+})
+_ANALYZER_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+
+
+def safe_phase(phase: str) -> str:
+    p = str(phase or "").strip().lower()
+    return p if p in ALLOWED_PHASES else "other"
+
+
+def safe_analyzer(name: str) -> str:
+    s = str(name or "").strip()
+    return s if _ANALYZER_RE.fullmatch(s) else ""
+
+
+class MemoryLimit(MemoryError):
+    """Raised when a worker process exceeds its self-imposed memory ceiling."""
+
+    def __init__(self, phase: str = "", analyzer: str = "", rss_mb: int = 0, limit_mb: int = 0):
+        self.phase = safe_phase(phase) if phase else ""
+        self.analyzer = safe_analyzer(analyzer)
+        self.rss_mb = int(rss_mb)
+        self.limit_mb = int(limit_mb)
+        parts = []
+        if self.phase:
+            parts.append(f"phase {self.phase}")
+        if self.analyzer:
+            parts.append(f"analyzer {self.analyzer}")
+        detail = "; ".join(parts)
+        msg = f"MemoryLimit: {detail}" if detail else "MemoryLimit"
+        super().__init__(msg)
+
+
+# --------------------------------------------------------------------------- OS memory queries (stdlib only)
+if os.name == "nt":
+    class _MEMORYSTATUSEX(ctypes.Structure):
+        _fields_ = [
+            ("dwLength", ctypes.c_ulong),
+            ("dwMemoryLoad", ctypes.c_ulong),
+            ("ullTotalPhys", ctypes.c_ulonglong),
+            ("ullAvailPhys", ctypes.c_ulonglong),
+            ("ullTotalPageFile", ctypes.c_ulonglong),
+            ("ullAvailPageFile", ctypes.c_ulonglong),
+            ("ullTotalVirtual", ctypes.c_ulonglong),
+            ("ullAvailVirtual", ctypes.c_ulonglong),
+            ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+        ]
+
+    class _PROCESS_MEMORY_COUNTERS_EX(ctypes.Structure):
+        _fields_ = [
+            ("cb", ctypes.c_ulong),
+            ("PageFaultCount", ctypes.c_ulong),
+            ("PeakWorkingSetSize", ctypes.c_size_t),
+            ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t),
+            ("PeakPagefileUsage", ctypes.c_size_t),
+            ("PrivateUsage", ctypes.c_size_t),
+        ]
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+    _kernel32.GlobalMemoryStatusEx.argtypes = [ctypes.POINTER(_MEMORYSTATUSEX)]
+    _kernel32.GlobalMemoryStatusEx.restype = ctypes.c_int
+
+    _psapi = ctypes.WinDLL("psapi", use_last_error=True)
+    _psapi.GetProcessMemoryInfo.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(_PROCESS_MEMORY_COUNTERS_EX),
+        ctypes.c_ulong,
+    ]
+    _psapi.GetProcessMemoryInfo.restype = ctypes.c_int
+
+
+def total_physical_mb() -> int:
+    """Total physical RAM of this machine in MiB, or 0 if unavailable."""
+    if os.name == "nt":
+        try:
+            st = _MEMORYSTATUSEX()
+            st.dwLength = ctypes.sizeof(st)
+            if _kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                return int(st.ullTotalPhys // 1048576)
+        except OSError:
+            return 0
+        return 0
+    try:
+        pages = os.sysconf("SC_PHYS_PAGES")
+        size = os.sysconf("SC_PAGE_SIZE")
+        if pages > 0 and size > 0:
+            return int((pages * size) // 1048576)
+    except (AttributeError, ValueError, OSError):
+        pass
+    return 0
+
+
+def _measure_bytes() -> int:
+    """Current process memory footprint in bytes (max of WorkingSetSize and PrivateUsage on Windows)."""
+    if os.name == "nt":
+        try:
+            pmc = _PROCESS_MEMORY_COUNTERS_EX()
+            pmc.cb = ctypes.sizeof(pmc)
+            if _psapi.GetProcessMemoryInfo(_kernel32.GetCurrentProcess(), ctypes.byref(pmc), pmc.cb):
+                return int(max(pmc.WorkingSetSize, pmc.PrivateUsage))
+        except OSError:
+            return 0
+        return 0
+    try:
+        with open("/proc/self/statm", encoding="ascii") as fh:
+            parts = fh.read().split()
+            if len(parts) >= 2:
+                return int(parts[1]) * os.sysconf("SC_PAGE_SIZE")
+    except (OSError, ValueError):
+        pass
+    try:
+        import resource
+        return int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) * 1024
+    except Exception:
+        return 0
+
+
+def rss_mb() -> int:
+    """Current process RSS / private footprint in MiB."""
+    return int(_measure_bytes() // 1048576)
+
+
+def default_limit_mb(total_phys_mb: int | None = None) -> int:
+    """Default per-worker memory ceiling in MiB: RAM_FRACTION of physical RAM, clamped to [FLOOR_MB, CAP_MB]."""
+    raw = os.environ.get(LIMIT_ENV)
+    if raw is not None and str(raw).strip() != "":
+        try:
+            v = int(str(raw).strip())
+            return max(0, v)
+        except ValueError:
+            pass
+    phys = total_physical_mb() if total_phys_mb is None else int(total_phys_mb)
+    if phys <= 0:
+        return 2048
+    return max(FLOOR_MB, min(CAP_MB, int(phys * RAM_FRACTION)))
+
+
+def _inject_exception(tid: int, exc_type: type[BaseException]) -> bool:
+    """Best-effort asynchronous exception injection into Python thread `tid`."""
+    try:
+        res = ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(tid), ctypes.py_object(exc_type))
+        if res > 1:
+            ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(tid), None)
+            return False
+        return res == 1
+    except Exception:
+        return False
+
+
+# --------------------------------------------------------------------------- Guard & active scope
+_ACTIVE_LOCK = threading.Lock()
+_ACTIVE: MemoryGuard | None = None
+
+
+def current() -> MemoryGuard | None:
+    return _ACTIVE
+
+
+@contextmanager
+def scope(phase: str, analyzer: str = ""):
+    """Record the current phase and optional analyzer on the active MemoryGuard (no-op if none)."""
+    g = _ACTIVE
+    if g is None:
+        yield
+        return
+    with g.scope(phase, analyzer):
+        yield
+
+
+def check() -> None:
+    """Check the active MemoryGuard synchronously (no-op if none)."""
+    g = _ACTIVE
+    if g is not None:
+        g.check()
+
+
+class MemoryGuard:
+    """Per-worker memory watchdog & per-phase peak RSS tracker."""
+
+    def __init__(
+        self,
+        limit_mb: int | None = None,
+        *,
+        poll_s: float = DEFAULT_POLL_S,
+        on_limit=None,
+        inject_async: bool = True,
+        hard_grace_s: float | None = HARD_GRACE_S,
+    ):
+        self.limit_mb = default_limit_mb() if limit_mb is None else max(0, int(limit_mb))
+        self.limit_bytes = self.limit_mb * 1048576
+        self.poll_s = max(0.01, float(poll_s))
+        self.on_limit = on_limit
+        self.inject_async = bool(inject_async)
+        self.hard_grace_s = hard_grace_s
+
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._main_tid = threading.get_ident()
+        self._prev_active: MemoryGuard | None = None
+
+        self.phase: str = "init"
+        self.analyzer: str = ""
+        self.peak_mb: int = 0
+        self.peaks: dict[str, int] = {}
+        self.tripped: tuple[str, str, int, int] | None = None
+        self._tripped_at: float | None = None
+
+    def _scope_key(self, phase: str, analyzer: str) -> str:
+        return f"{phase}:{analyzer}" if analyzer else phase
+
+    def sample(self) -> int:
+        """Measure current footprint in bytes and update peak_mb and per-scope peaks."""
+        used = _measure_bytes()
+        mb = int(used // 1048576)
+        with self._lock:
+            if mb > self.peak_mb:
+                self.peak_mb = mb
+            key = self._scope_key(self.phase, self.analyzer)
+            if mb > self.peaks.get(key, 0):
+                self.peaks[key] = mb
+        return used
+
+    def _trip(self, used_mb: int) -> None:
+        with self._lock:
+            if self.tripped is not None:
+                return
+            phase, analyzer = self.phase, self.analyzer
+            self.tripped = (phase, analyzer, used_mb, self.limit_mb)
+            self._tripped_at = time.monotonic()
+        if self.on_limit is not None:
+            try:
+                self.on_limit(phase, analyzer, used_mb, self.limit_mb)
+            except Exception:
+                pass
+        if self.inject_async:
+            _inject_exception(self._main_tid, MemoryLimit)
+
+    def check(self) -> None:
+        """Raise MemoryLimit if tripped or if current usage exceeds the ceiling."""
+        with self._lock:
+            trip = self.tripped
+        if trip is not None:
+            raise MemoryLimit(*trip)
+        used = self.sample()
+        if self.limit_bytes and used > self.limit_bytes:
+            gc.collect()
+            used = self.sample()
+            if used > self.limit_bytes:
+                mb = int(used // 1048576)
+                with self._lock:
+                    phase, analyzer = self.phase, self.analyzer
+                    if self.tripped is None:
+                        self.tripped = (phase, analyzer, mb, self.limit_mb)
+                        self._tripped_at = time.monotonic()
+                if self.on_limit is not None:
+                    try:
+                        self.on_limit(phase, analyzer, mb, self.limit_mb)
+                    except Exception:
+                        pass
+                raise MemoryLimit(phase, analyzer, mb, self.limit_mb)
+
+    @contextmanager
+    def scope(self, phase: str, analyzer: str = ""):
+        p = safe_phase(phase)
+        a = safe_analyzer(analyzer)
+        with self._lock:
+            prev_p, prev_a = self.phase, self.analyzer
+            self.phase, self.analyzer = p, a
+        self.sample()
+        try:
+            self.check()
+            yield
+        finally:
+            self.sample()
+            with self._lock:
+                self.phase, self.analyzer = prev_p, prev_a
+
+    def _watch(self) -> None:
+        while not self._stop.wait(self.poll_s):
+            used = self.sample()
+            if not self.limit_bytes:
+                continue
+            with self._lock:
+                trip = self.tripped
+                tripped_at = self._tripped_at
+            if trip is not None:
+                if self.inject_async and self.hard_grace_s is not None and tripped_at is not None:
+                    if time.monotonic() - tripped_at >= self.hard_grace_s:
+                        os._exit(137)
+                continue
+            if used > self.limit_bytes:
+                gc.collect()
+                used = self.sample()
+                if used > self.limit_bytes:
+                    self._trip(int(used // 1048576))
+
+    def start(self) -> MemoryGuard:
+        global _ACTIVE
+        with _ACTIVE_LOCK:
+            self._prev_active = _ACTIVE
+            _ACTIVE = self
+        self.sample()
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._watch, name="voyager-memguard", daemon=True)
+        self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        global _ACTIVE
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+            self._thread = None
+        self.sample()
+        with _ACTIVE_LOCK:
+            if _ACTIVE is self:
+                _ACTIVE = self._prev_active
+            self._prev_active = None
+
+    def summary(self) -> dict:
+        with self._lock:
+            out: dict = {
+                "peak_rss_mb": int(self.peak_mb),
+                "phase_rss_mb": dict(self.peaks),
+                "limit_mb": int(self.limit_mb),
+            }
+            if self.tripped is not None:
+                out["limit_phase"] = self.tripped[0]
+                out["limit_analyzer"] = self.tripped[1]
+            return out
+
+    def write_sidecar(self, stage_file: str | Path | None) -> None:
+        """Write memguard.json beside VOYAGER_STAGE_FILE so jobrun.py can merge peak RSS & MemoryLimit info."""
+        if not stage_file:
+            return
+        try:
+            p = Path(stage_file).with_name("memguard.json")
+            tmp = p.with_name("memguard.json.tmp")
+            tmp.write_text(json.dumps(self.summary(), sort_keys=True), encoding="utf-8")
+            os.replace(tmp, p)
+        except OSError:
+            pass
+
+    def __enter__(self) -> MemoryGuard:
+        return self.start()
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.stop()

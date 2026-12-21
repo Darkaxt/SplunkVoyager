@@ -20,13 +20,29 @@ OUTCOME = {"done": "ok", "failed": "failed", "stopped": "stopped", "interrupted"
 KINDS = {"entities", "network", "reanalysis", "compact", "discard", "rebuild", "structure"}
 ERROR_CLASSES = {
     "OSError", "PermissionError", "FileNotFoundError", "TimeoutError", "ConnectionError",
-    "MemoryError", "CalledProcessError", "ValueError", "KeyError", "RuntimeError",
+    "MemoryError", "MemoryLimit", "CalledProcessError", "ValueError", "KeyError", "RuntimeError",
     "TypeError", "AttributeError", "IndexError", "ZeroDivisionError", "UnboundLocalError",
     "NameError", "ImportError", "AssertionError", "LookupError",
     "JSONDecodeError", "UnicodeDecodeError", "UnicodeEncodeError",
     "OperationalError", "DatabaseError", "IntegrityError", "ProgrammingError",
     "InterfaceError", "DataError", "StoreFailed", "SystemExit",
 }
+
+
+def _mem_suffix(rec):
+    """Fixed-word phase/analyzer and numeric peak RSS from a job/top-up record; never paths or values."""
+    from voyager import memguard
+    parts = []
+    lp = rec.get("limit_phase")
+    if isinstance(lp, str) and lp in memguard.ALLOWED_PHASES:
+        parts.append(f"phase {lp}")
+        la = rec.get("limit_analyzer")
+        if isinstance(la, str) and memguard.safe_analyzer(la):
+            parts.append(f"analyzer {la}")
+    peak = rec.get("peak_rss_mb")
+    if type(peak) is int and peak >= 0:
+        parts.append(f"peak_rss_mb {peak}")
+    return ("; " + "; ".join(parts)) if parts else ""
 
 
 def _timestamp(value):
@@ -53,7 +69,8 @@ def _job_fields(record):
 
 def _status_fields(raw):
     """Keep only status fields; active jobs also need runner identity and manifest references for live progress."""
-    keys = ("kind", "status", "started", "ended", "error_class", "created", "queued_at")
+    keys = ("kind", "status", "started", "ended", "error_class", "created", "queued_at",
+            "peak_rss_mb", "limit_phase", "limit_analyzer")
     record = {key: raw[key] for key in keys if key in raw}
     if raw.get("status") in BUSY:
         if raw.get('kind') == 'entities':
@@ -301,8 +318,9 @@ def _topup_lines(case):
             error = rec.get('report_error')
             err_cls = error.split(':', 1)[0].strip() if isinstance(error, str) else ''
             category = f' ({err_cls})' if result == 'failed' and err_cls in ERROR_CLASSES else ''
+            mem_info = _mem_suffix(rec)
             lines.append(f"- Top-up {name}: {outcome}; planned {planned}; fetched {fetched}; gapped {gapped}; {extra}"
-                         f"reason {','.join(sorted(reasons))}; topup_rev {rev if type(rev) is int else 'unknown'}"
+                         f"reason {','.join(sorted(reasons))}{mem_info}; topup_rev {rev if type(rev) is int else 'unknown'}"
                          f"; missing-node {missing}; legacy {legacy}; attempt local report {result}{category}; report_rev {published}")
             if name == 'origins':
                 lines.append(_origin_storage(rec))
@@ -406,7 +424,7 @@ class StatusBridge:
                     if latest is None or candidate > latest:
                         latest = candidate
                     if OUTCOME[status] == "failed" and (failure is None or candidate > failure[0]):
-                        failure = (candidate, error)
+                        failure = (candidate, error, _mem_suffix(raw))
             if rec is not None:
                 state = ("waiting" if rec.get("waiting") or rec.get("unreadable") else
                          "archiving" if archive_job in BUSY or
@@ -445,7 +463,7 @@ class StatusBridge:
                 lines.append(f"- Ended at unknown time: {total} (interrupted {undated['interrupted']}, "
                              f"stopped {undated['stopped']})")
             if failure and failure[1]:
-                lines.append(f"- Last failure class: {failure[1]}")
+                lines.append(f"- Last failure class: {failure[1]}{failure[2] if len(failure) > 2 else ''}")
         return marker, "\n".join(lines)
 
     def _send(self, gh, repo, marker, content, now):

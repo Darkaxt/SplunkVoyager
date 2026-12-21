@@ -322,7 +322,7 @@ def _modules(ed, res):
     (no event is read again). Nothing changes in res when none is installed. Each module's result is checked whole
     before any of it is merged; one that fails or does not have the shapes is failed coverage (its reason names no
     plugin text), never a clean negative and never a stop of the report."""
-    from voyager import analyzers
+    from voyager import analyzers, memguard
     from voyager.analyzers.incident import coverage
     facts, n = [], 0
     for name, a in sorted(analyzers.installed().items()):   # #56: a module rejected at discovery is unavailable
@@ -331,7 +331,10 @@ def _modules(ed, res):
     hit_of = {h["ref"]: i for i, h in enumerate(res.get("hits") or ()) if h.get("ref")}
     for a in analyzers.modules():
         try:
-            steps, fs, cov = _module_result(a, ed, hit_of)
+            with memguard.scope("modules", a.name):
+                steps, fs, cov = _module_result(a, ed, hit_of)
+        except memguard.MemoryLimit:
+            raise
         except Exception as exc:                         # noqa: BLE001 - surfaced as failed coverage
             print(f"analyzer {a.name}: its results could not be used ({type(exc).__name__}: {exc})", file=sys.stderr)
             res["coverage"][a.name] = coverage.make(a.name, failed=1, reason=f"its results could not be used "
@@ -355,21 +358,23 @@ def prepare(ed, res=None, log=None, *, auth_handoff=None, memo=None):
     the window contents read (ent, ent_bin, pt, pt_bin, kind, kind_fam, anom_*) cannot change; both are read
     once into it and copied from it after. Every other stage is read afresh each time."""
     import copy
+    from voyager import memguard
     from voyager.analyzers.anomalies import detect
     from voyager.analyzers.incident import network, window
     ed = Path(ed)
     plog = _make_plog(log)
     t1 = time.perf_counter()
     plog.emit("Stage 1/7: scanning anomalies & timeline series...", stage="Incident report: anomalies & timeline")
-    if res is None and memo is not None:
-        if "detect" not in memo:
-            memo["detect"] = detect.analyse(ed)
-        res = copy.deepcopy(memo["detect"])
-    res = dict(res or detect.analyse(ed))
-    if auth_handoff is not None:
-        from voyager.sources import digest_inputs
-        auth_handoff['detections'] = digest_inputs.projection(res)
-    net_f = network.findings(ed.parent)
+    with memguard.scope("anomalies"):
+        if res is None and memo is not None:
+            if "detect" not in memo:
+                memo["detect"] = detect.analyse(ed)
+            res = copy.deepcopy(memo["detect"])
+        res = dict(res or detect.analyse(ed))
+        if auth_handoff is not None:
+            from voyager.sources import digest_inputs
+            auth_handoff['detections'] = digest_inputs.projection(res)
+        net_f = network.findings(ed.parent)
     res["findings"] = list(res["findings"]) + net_f      # K3: the network analysis runs
     plog.emit(f"Stage 1/7 done in {plog.elapsed(t1)}: {len(res['findings']):,} findings "
               f"({len(net_f):,} from network runs), {len(res.get('hits') or []):,} matched hits, "
@@ -384,17 +389,21 @@ def prepare(ed, res=None, log=None, *, auth_handoff=None, memo=None):
     t2 = time.perf_counter()
     plog.emit("Stage 2/7: loading authentication & logon events...", stage="Incident report: reading auth events")
     seeds = _seed_values(ed)
-    logon_steps, logon_cov, auth_facts, logon_data = _prepare_auth(ed, seeds, plog, t2, auth_handoff)
+    with memguard.scope("auth"):
+        logon_steps, logon_cov, auth_facts, logon_data = _prepare_auth(ed, seeds, plog, t2, auth_handoff)
     for i, f in enumerate(logon_steps):
         f["id"] = f"l{i + 1}"
         res["findings"].append(f)
     from voyager.analyzers.incident import kerberos as _kerb
     try:
-        ka = _kerb.analyze_kerberos(ed)
+        with memguard.scope("kerberos"):
+            ka = _kerb.analyze_kerberos(ed)
         res["kerberos_analysis"] = ka
         for i, f in enumerate(_kerb.findings_as_steps(ka)):
             f["id"] = f"k{i + 1}"
             res["findings"].append(f)
+    except memguard.MemoryLimit:
+        raise
     except Exception as exc:                             # noqa: BLE001 - surface explicit failure, never silent zero
         ka = _kerb.failed_result(exc)
         res["kerberos_analysis"] = ka
@@ -412,7 +421,8 @@ def prepare(ed, res=None, log=None, *, auth_handoff=None, memo=None):
 
     t3 = time.perf_counter()
     plog.emit("Stage 3/7: building attack model & extracting credentials...", stage="Incident report: model & credentials")
-    model = build(res, seeds)
+    with memguard.scope("model"):
+        model = build(res, seeds)
     from voyager import cred_seeds
     model["cred_seeds"] = cred_seeds.credential_values(ed)                   # Y2, Y3
     # each searched password as the report names it: a key entity episodes match by its value or label
@@ -426,30 +436,32 @@ def prepare(ed, res=None, log=None, *, auth_handoff=None, memo=None):
     plog.emit(f"Stage 4/7: querying window drivers & event kinds across {len(win_specs):,} window(s)...",
               stage="Incident report: window drivers", done=0, total=len(win_specs))
     ckey = ("contents", tuple(win_specs), frozenset(seeds))
-    if memo is not None and ckey in memo:
-        res["windows"] = copy.deepcopy(memo[ckey])
-    else:
-        res["windows"] = window.contents(
-            ed, win_specs, seeds,
+    with memguard.scope("windows"):
+        if memo is not None and ckey in memo:
+            res["windows"] = copy.deepcopy(memo[ckey])
+        else:
+            res["windows"] = window.contents(
+                ed, win_specs, seeds,
+                on_progress=lambda done, total: plog.pulse(
+                    "Incident report: window drivers",
+                    f"Stage 4/7: window drivers {done}/{total} ({plog.elapsed(t4)})...",
+                    done=done, total=total,
+                ),
+            )
+            if memo is not None:
+                memo[ckey] = copy.deepcopy(res["windows"])
+        res["kinds"] = window.kinds(
+            ed, win_specs,
             on_progress=lambda done, total: plog.pulse(
-                "Incident report: window drivers",
-                f"Stage 4/7: window drivers {done}/{total} ({plog.elapsed(t4)})...",
+                "Incident report: window event kinds",
+                f"Stage 4/7: window event kinds {done}/{total} ({plog.elapsed(t4)})...",
                 done=done, total=total,
             ),
-        )
-        if memo is not None:
-            memo[ckey] = copy.deepcopy(res["windows"])
-    res["kinds"] = window.kinds(
-        ed, win_specs,
-        on_progress=lambda done, total: plog.pulse(
-            "Incident report: window event kinds",
-            f"Stage 4/7: window event kinds {done}/{total} ({plog.elapsed(t4)})...",
-            done=done, total=total,
-        ),
-    )                                                                          # Z2
+        )                                                                          # Z2
     from voyager.analyzers.incident import episodes
     # named, so the finished window count is not left standing while the episodes are built
     plog.emit("Stage 4/7: building episodes...", stage="Incident report: episodes")
-    model["episodes"] = episodes.build(res, model, seeds)                      # spec R5, R6: one episode model
+    with memguard.scope("episodes"):
+        model["episodes"] = episodes.build(res, model, seeds)                      # spec R5, R6: one episode model
     plog.emit(f"Stage 4/7 done in {plog.elapsed(t4)}: {len(model['episodes']['all']):,} episodes built")
     return res, model, wins, auth_facts

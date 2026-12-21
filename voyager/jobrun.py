@@ -457,12 +457,29 @@ class Job:
                     self.update(status="stopped", ended=now(), pid=None)
                     return 0
                 if rc != 0:
+                    mg = optional(self.dir / "memguard.json")
+                    err_cls = "MemoryLimit" if (mg.get("limit_phase") or rc == 137) else None
+                    extra = {}
+                    if isinstance(mg.get("peak_rss_mb"), int):
+                        extra["peak_rss_mb"] = mg["peak_rss_mb"]
+                    if isinstance(mg.get("phase_rss_mb"), dict):
+                        extra["phase_rss_mb"] = mg["phase_rss_mb"]
+                    if mg.get("limit_phase"):
+                        extra["limit_phase"] = mg["limit_phase"]
+                    if mg.get("limit_analyzer"):
+                        extra["limit_analyzer"] = mg["limit_analyzer"]
                     self.say(f"Step '{st['name']}' failed (exit {rc}).")
                     self.update(status="failed", rc=rc, ended=now(), pid=None,
-                                error=f"step '{st['name']}' failed (exit {rc})", error_class=None)
+                                error=f"step '{st['name']}' failed (exit {rc})", error_class=err_cls, **extra)
                     return rc
+            mg = optional(self.dir / "memguard.json")
+            extra = {}
+            if isinstance(mg.get("peak_rss_mb"), int):
+                extra["peak_rss_mb"] = mg["peak_rss_mb"]
+            if isinstance(mg.get("phase_rss_mb"), dict):
+                extra["phase_rss_mb"] = mg["phase_rss_mb"]
             self.say("Done.")
-            self.update(status="done", step=len(d["steps"]), rc=0, ended=now(), pid=None)
+            self.update(status="done", step=len(d["steps"]), rc=0, ended=now(), pid=None, **extra)
             return 0
         finally:
             if held_awake:

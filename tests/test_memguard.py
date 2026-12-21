@@ -1,0 +1,118 @@
+"""Tests for process memory safety net (voyager/memguard.py), top-up/report MemoryLimit handling,
+and status page reporting of phase, analyzer, and peak RSS."""
+import json
+import sqlite3
+import sys
+import time
+from pathlib import Path
+from unittest import mock
+
+import pytest
+
+
+def test_default_limit_scales_from_ram_with_floor_and_cap():
+    from voyager import memguard
+    assert memguard.default_limit_mb(total_phys_mb=2048) == 1024        # floor
+    assert memguard.default_limit_mb(total_phys_mb=8192) == int(8192 * 0.35)
+    assert memguard.default_limit_mb(total_phys_mb=16384) == int(16384 * 0.35)
+    assert memguard.default_limit_mb(total_phys_mb=65536) == 6144       # cap
+
+
+def test_guard_tracks_phase_analyzer_and_peak_rss():
+    from voyager import memguard
+    samples = iter([100 * 1048576, 150 * 1048576, 220 * 1048576, 180 * 1048576])
+    with mock.patch.object(memguard, "_measure_bytes", side_effect=lambda: next(samples, 180 * 1048576)):
+        g = memguard.MemoryGuard(limit_mb=4096, poll_s=60.0)
+        with g:
+            with g.scope("unit", "directory"):
+                g.sample()
+            with g.scope("local report", ""):
+                g.sample()
+    assert g.peak_mb >= 220
+    assert g.peaks.get("unit:directory", 0) >= 150
+    assert g.peaks.get("local report", 0) >= 180
+
+
+def test_guard_raises_memory_limit_with_phase_and_analyzer():
+    from voyager import memguard
+    with mock.patch.object(memguard, "_measure_bytes", return_value=512 * 1048576):
+        g = memguard.MemoryGuard(limit_mb=256, poll_s=60.0)
+        with g:
+            with pytest.raises(memguard.MemoryLimit) as exc_info:
+                with g.scope("modules", "dns"):
+                    g.check()
+    exc = exc_info.value
+    assert exc.phase == "modules"
+    assert exc.analyzer == "dns"
+    assert exc.limit_mb == 256
+    assert "MemoryLimit" in str(exc)
+    assert "dns" in str(exc)
+
+
+def test_guard_watchdog_trips_and_calls_on_limit():
+    from voyager import memguard
+    seen = []
+    high = [False]
+    with mock.patch.object(memguard, "_measure_bytes", side_effect=lambda: (600 if high[0] else 64) * 1048576):
+        g = memguard.MemoryGuard(
+            limit_mb=256,
+            poll_s=0.02,
+            inject_async=False,
+            on_limit=lambda p, a, used, lim: seen.append((p, a, used, lim)),
+        )
+        with g:
+            with g.scope("unit", "app_audit"):
+                high[0] = True
+                deadline = time.monotonic() + 2.0
+                while not seen and time.monotonic() < deadline:
+                    time.sleep(0.02)
+            with pytest.raises(memguard.MemoryLimit) as exc_info:
+                g.check()
+    assert seen and seen[0][:2] == ("unit", "app_audit")
+    assert exc_info.value.phase == "unit"
+    assert exc_info.value.analyzer == "app_audit"
+
+
+def test_status_page_prints_memory_limit_phase_analyzer_and_peak_rss(tmp_path):
+    from app.services.workbench import status
+    from voyager import topup
+    case = tmp_path / "case1"
+    ed = case / "entities"
+    ed.mkdir(parents=True)
+    # Create minimal mapper.db with topup_rev
+    con = sqlite3.connect(str(ed / "mapper.db"))
+    topup.bump(con)
+    con.commit()
+    con.close()
+    jid = "entities-20261221-120000"
+    rec = topup.Record(topup.home(case, jid) / topup.RECORD)
+    rec.save(
+        job=jid,
+        queued=1700000000.0,
+        started=1700000001.0,
+        admitted=True,
+        rev0=0,
+        names=["directory"],
+        sel={"directory": 1},
+        plan={"groups/g01/raw/p0": 1},
+        modules={"groups/g01/raw/p0": ["directory"]},
+        pulls={"groups/g01/raw/p0": {"exported": True, "missing_node": False, "legacy": False, "units": {}}},
+        outcome="failed",
+        reason="MemoryLimit: phase unit; analyzer directory",
+        limit_phase="unit",
+        limit_analyzer="directory",
+        peak_rss_mb=3456,
+        phase_rss_mb={"export": 512, "unit:directory": 3456},
+    )
+    lines = status._topup_lines(case)
+    dir_line = next(ln for ln in lines if ln.startswith("- Top-up directory:"))
+    assert "reason MemoryLimit" in dir_line
+    assert "phase unit" in dir_line
+    assert "analyzer directory" in dir_line
+    assert "peak_rss_mb 3456" in dir_line
+    # Ensure arbitrary path-like values in limit_phase/limit_analyzer are never leaked
+    rec.save(limit_phase="C:/secret/path", limit_analyzer="../bad")
+    lines2 = status._topup_lines(case)
+    dir_line2 = next(ln for ln in lines2 if ln.startswith("- Top-up directory:"))
+    assert "secret" not in dir_line2
+    assert "bad" not in dir_line2
