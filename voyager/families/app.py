@@ -8,9 +8,9 @@ from functools import lru_cache
 from ipaddress import ip_address
 
 from voyager.families.app_audit_readers import (
-    _EVENT_WORD, _FAILED, _LEVEL, _LEVELS, _SHORT, _TIME, _USER_UID,
+    _EVENT_WORD, _FAILED, _LEVEL, _LEVELS, _TIME, _USER_UID,
     _action_audit, _bool_val, _ecs_app_audit, _file_audit, _json_record_change,
-    _keep_audit, _norm_outcome, _obj, _op_audit, _record_change, _resolve_outcome,
+    _keep_audit, _obj, _op_audit, _record_change, _resolve_outcome,
     _semi_audit, _str_val, _valid_ip, norm_level,
 )
 from voyager.families.base import SKIP, Family, clean, decoded_records, unwrap
