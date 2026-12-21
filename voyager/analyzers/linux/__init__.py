@@ -20,7 +20,7 @@ import json
 import posixpath
 import re
 from bisect import bisect_left, bisect_right
-from collections import Counter, OrderedDict, defaultdict
+from collections import OrderedDict, defaultdict
 
 from voyager import common, pivot_graph
 from voyager.analyzers.base import Analyzer, record_text
@@ -685,41 +685,6 @@ class Linux(Analyzer):
         return True
 
     # ------------------------------------------------------------------ findings
-    def _dedup_observations(self, entities_dir):
-        """Deduplicate plain and decoded copies of each kept observation while preserving distinct occurrences
-        and collecting every copy's proof refs."""
-        audit_by_key = {}
-        other_by_key = {}
-        for o in self.observations(entities_dir):
-            b = o["body"]
-            if o["kind"] == "audit_group":
-                # Stable audit key: (idx, st, host, audit_when, serial) -> one finding regardless of encoding copies
-                gk = (b["idx"], b["st"], (b.get("host") or "").lower(), str(b["key"][2]), int(b["key"][3]))
-                refs = {(e, rf) for e, rf in (b.get("parts") or ())}
-                refs.add((o["eid"].hex(), o["ref"].hex() if o["ref"] else ""))
-                cur = audit_by_key.get(gk)
-                if cur is None:
-                    audit_by_key[gk] = {"o": o, "refs": refs}
-                else:
-                    cur["refs"].update(refs)
-                    # Prefer a complete EOE/JSON copy over an incomplete duplicate copy of the same audit key
-                    if cur["o"]["body"].get("incomplete") and not b.get("incomplete"):
-                        cur["o"] = o
-            else:
-                ok = (o["kind"], b["idx"], b["st"], b["rec"], b.get("t", o["t"]))
-                g = other_by_key.setdefault(ok, {"o": o, "events": Counter(), "refs": set()})
-                g["events"][o["eid"]] += 1
-                g["refs"].add((o["eid"].hex(), o["ref"].hex() if o["ref"] else ""))
-
-        audits = [dict(g["o"], refs=tuple(sorted(g["refs"]))) for g in audit_by_key.values()]
-        others = []
-        for g in other_by_key.values():
-            base_o = dict(g["o"], refs=tuple(sorted(g["refs"])))
-            others += [dict(base_o, occ=k) for k in range(max(g["events"].values()))]
-        audits.sort(key=lambda o: (o["body"]["t"], o["body"]["host"], o["body"]["key"][3], o["body"]["rec"]))
-        others.sort(key=lambda o: (o["body"]["t"], o["kind"], o["body"]["rec"], o["occ"]))
-        return audits, others
-
     @staticmethod
     def _actor_compatible(s_auid, s_user, e_auid, e_user):
         """Return True iff a session record actor (s_auid, s_user) is compatible with an audit event actor."""
@@ -964,42 +929,8 @@ class Linux(Analyzer):
         return None
 
     def findings(self, entities_dir):
-        audits, others = self._dedup_observations(entities_dir)
-        sess_ix = self._build_session_index(others)
-        out = []
-        for o in audits:
-            out.extend(self._audit_findings(o, sess_ix))
-        exec_groups = defaultdict(list)
-        priv_groups = defaultdict(list)
-        for o in others:
-            b = o["body"]
-            if o["kind"] == "exec_cmd":
-                # Collapse only true repeats; keep every distinct command and SSH client port separate.
-                gk = (b["idx"], b["st"], (b.get("host") or "").lower(), b["kind"],
-                      (b.get("user") or "").lower(), b.get("src_ip") or "", b.get("src_port"),
-                      b.get("command") or "")
-                exec_groups[gk].append(o)
-            elif o["kind"] == "priv_change":
-                # Collapse only true repeats; preserve every command + session (tty/cwd/tsid) association.
-                if b["kind"] == "sudo":
-                    gk = (b["idx"], b["st"], (b.get("host") or "").lower(), "sudo",
-                          (b.get("actor") or "").lower(), (b.get("target_user") or "").lower(),
-                          b.get("outcome") or "", b.get("command") or "",
-                          b.get("tty") or "", b.get("cwd") or "", b.get("tsid") or "")
-                else:
-                    gk = (b["idx"], b["st"], (b.get("host") or "").lower(), b["kind"],
-                          (b.get("actor") or "").lower(), b.get("actor_uid"),
-                          (b.get("target_user") or "").lower(), b.get("target_uid"),
-                          b.get("outcome") or "")
-                priv_groups[gk].append(o)
-        for grp in exec_groups.values():
-            out.append(self._exec_cmd_finding(grp))
-        for grp in priv_groups.values():
-            f = self._priv_finding(grp)
-            if f is not None:
-                out.append(f)
-        out.sort(key=lambda f: (f["t0"], f["rule"], f["title"]))
-        return out
+        from voyager.analyzers.linux._spool import run_findings
+        return run_findings(self, entities_dir)
 
     @staticmethod
     def _proof_group(what, idx, st, t0, t1, refs, count=None):
@@ -1170,14 +1101,8 @@ class Linux(Analyzer):
 
         return results
 
-    def _exec_cmd_finding(self, grp):
-        o = grp[0]
-        b = o["body"]
+    def _exec_cmd_finding_agg(self, b, t0, t1, cnt, refs):
         host = b.get("host") or "unknown host"
-        t0 = min(x["body"]["t"] for x in grp)
-        t1 = max(x["body"]["t"] for x in grp)
-        refs = tuple(sorted({ref for x in grp for ref in x["refs"]}))
-        cnt = len(grp)
         user = b["user"]
         hosts = [host] if b.get("host") else []
         addrs = [b["src_ip"]] if b.get("src_ip") else []
@@ -1205,14 +1130,8 @@ class Linux(Analyzer):
             "detail": detail, "idx": b["idx"], "st": b["st"], "proof": proof,
         }
 
-    def _priv_finding(self, grp):
-        o = grp[0]
-        b = o["body"]
+    def _priv_finding_agg(self, b, t0, t1, cnt, refs):
         host = b.get("host") or "unknown host"
-        t0 = min(x["body"]["t"] for x in grp)
-        t1 = max(x["body"]["t"] for x in grp)
-        refs = tuple(sorted({ref for x in grp for ref in x["refs"]}))
-        cnt = len(grp)
         hosts = [host] if b.get("host") else []
         proof = [self._proof_group(f"Unix {b['kind']} records", b["idx"], b["st"], t0, t1, refs, count=cnt)]
         if b["kind"] == "sudo" and b.get("outcome") in ("requested", "failed") and (

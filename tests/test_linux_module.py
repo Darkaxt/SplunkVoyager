@@ -1468,6 +1468,46 @@ class LinuxModuleTests(_LinuxCase):
                 self.assertEqual(pivot_graph.redact(r1), r1)
                 self.assertEqual(cr.collect(r1), [])
 
+    def test_streaming_spool_bounds_peak_memory(self):
+        """Spooling observations to temp SQLite and streaming per session/group keeps peak Python memory bounded."""
+        import sqlite3
+        import tracemalloc
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            con = sqlite3.connect(str(p / "mapper.db"))
+            try:
+                self.mod.open(con)
+                rows = []
+                for i in range(3000):
+                    eid = (i + 1).to_bytes(12, "big")
+                    ref = (i + 100001).to_bytes(12, "big")
+                    rows.append((
+                        "linux", "audit_group", "r1", T0 + i, eid, ref, "plain", "alice",
+                        None, None, None, 0,
+                        json.dumps({
+                            "key": ["os", "corp:audit", f"{T0 + i:.3f}", i + 1],
+                            "action": "stat", "host": "srv0.corp", "t": T0 + i, "outcome": "success",
+                            "actor": {"auid": 1000, "uid": 1000, "euid": 1000, "login_user": "alice"},
+                            "process": {"exe": "/usr/bin/stat", "pid": 2000 + i, "ppid": 1000, "cwd": "/tmp"},
+                            "session": {"id": 100, "tty": "pts0"}, "parts": [],
+                            "idx": "os", "st": "corp:audit", "rec": f"ag{i}",
+                        }, sort_keys=True),
+                    ))
+                con.executemany(
+                    "INSERT INTO an_obs (analyzer, kind, run, t, eid, ref, view, principal, session, request, object, cites, body) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", rows,
+                )
+                con.commit()
+            finally:
+                con.close()
+            tracemalloc.start()
+            out = self.mod.findings(p)
+            _, peak = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
+            self.assertEqual(out, [])
+            self.assertLess(peak, 3 * 1024 * 1024, f"peak {peak} bytes")
+
 
 if __name__ == "__main__":
     unittest.main()
