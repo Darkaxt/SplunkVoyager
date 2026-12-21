@@ -29,6 +29,7 @@ _NON_COMMAND_RULES = frozenset({
     "app_audit.change", "app_audit.authz_deny", "app_audit.error_burst",
     "directory.bind_anomaly", "directory.recon", "directory.object_change",
     "mail.exfil", "mail.spoofing", "mail.fanout", "mail.relay_failure",
+    "firewall.threat_alert", "firewall.port_scan", "firewall.deny_burst", "firewall.direct_ip_flow",
 })
 
 

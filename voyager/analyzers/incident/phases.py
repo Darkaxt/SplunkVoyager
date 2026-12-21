@@ -110,6 +110,9 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
               # module 9, mail: outbound external exfiltration, spoofing, phishing fan-out and relay failures
               "mail.exfil": "exfil", "mail.spoofing": "probing",
               "mail.fanout": "probing", "mail.relay_failure": "follow",
+              # module 10, firewall: IPS/threat alerts, port/host scans, deny bursts and direct-IP flows
+              "firewall.threat_alert": "network", "firewall.port_scan": "probing",
+              "firewall.deny_burst": "follow", "firewall.direct_ip_flow": "follow",
               # K3: a network analysis run's payloads by category and stage, and its credentials in URLs
               "net.probing": "probing", "net.access": "access", "net.execution": "execution",
               "net.creds": "credentials"}

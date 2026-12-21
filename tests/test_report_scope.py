@@ -307,7 +307,9 @@ class ScopedRegeneration(unittest.TestCase):
         self.assertEqual(self.background(), ["case-context", "case-password", "case-unknown", "case-window"])
 
     def test_the_legacy_and_explicit_facts_and_their_span(self):
-        self.assertEqual(VERSION, 117)
+        self.assertEqual(VERSION, 118)
+        self.assertEqual(SCOPE[118]["families"], {"network"})
+        self.assertEqual((SCOPE[118]["rebuild"], SCOPE[118]["analyzer"]), (True, "firewall"))
         self.assertEqual(SCOPE[117]["families"], {"mail"})
         self.assertEqual((SCOPE[117]["rebuild"], SCOPE[117]["analyzer"]), (True, "mail"))
         self.assertEqual(SCOPE[116]["families"], {"directory"})
@@ -1205,7 +1207,7 @@ class AppAuditAndDirectoryTopUpScope(unittest.TestCase):
         from app.services.workbench import topups
         from voyager import topup
 
-        for ver, name in ((115, "app_audit"), (116, "directory"), (117, "mail")):
+        for ver, name in ((115, "app_audit"), (116, "directory"), (117, "mail"), (118, "firewall")):
             s = incident.REPORT_SCOPE[ver]
             self.assertTrue(report_scope.valid(s), (ver, s))
             self.assertEqual((s.get("rebuild"), s.get("analyzer")), (True, name))
@@ -1251,6 +1253,27 @@ class AppAuditAndDirectoryTopUpScope(unittest.TestCase):
         self.assertEqual(topup.plan(c_app_done / "entities", ["app_audit"]), {})
         self.assertEqual(topup.plan(c_dir_done / "entities", ["directory"]), {})
 
+        # Compatible pre-module firewall case vs DNS-only network case vs measured firewall case
+        c_fw = self._pre_module_case(
+            "fw-old", fam="network",
+            fields=json.dumps({"src_ip": "10.0.0.5", "dest_ip": "198.51.100.10", "action": "deny", "dest_port": "443"}),
+        )
+        c_fw_done = self._pre_module_case(
+            "fw-done", fam="network",
+            fields=json.dumps({"src_ip": "10.0.0.5", "dest_ip": "198.51.100.10", "action": "deny", "dest_port": "443"}),
+            measured_for=("firewall",),
+        )
+        c_dns_only = self._pre_module_case(
+            "dns-only", fam="network",
+            fields=json.dumps({"src_ip": "10.0.0.5", "dest_ip": "10.0.0.53", "dns_type": "A", "domain": "example.org"}),
+        )
+        self.assertEqual(topup.applicability(c_fw, "firewall"), (True, True))
+        self.assertTrue(topup.plan(c_fw / "entities", ["firewall"]))
+        self.assertEqual(topup.applicability(c_fw_done, "firewall"), (True, False))
+        self.assertEqual(topup.plan(c_fw_done / "entities", ["firewall"]), {})
+        self.assertEqual(topup.applicability(c_dns_only, "firewall"), (False, False))
+        self.assertEqual(topup.applicability(c_mail, "firewall"), (False, False))
+
         self.assertEqual(topup.applicability(c_mail, "app_audit"), (False, False))
         self.assertEqual(topup.applicability(c_mail, "directory"), (False, False))
         self.assertEqual(topup.applicability(c_mail, "mail"), (True, True))
@@ -1263,11 +1286,11 @@ class AppAuditAndDirectoryTopUpScope(unittest.TestCase):
         self.assertEqual(topup.applicability(c_dir_sync, "directory"), (False, False))
 
         # No destructive rebuild is ever flagged for typed top-up modules
-        for c in (c_app, c_unread_ecs, c_dir, c_mail):
-            report_scope.flag_rebuild(c, 117, incident.REPORT_SCOPE)
+        for c in (c_app, c_unread_ecs, c_dir, c_mail, c_fw):
+            report_scope.flag_rebuild(c, 118, incident.REPORT_SCOPE)
             self.assertEqual(report_scope.rebuilds(c), {}, c.name)
             # Without stored an_obs inputs yet, local regeneration must NOT run for nothing
-            self.assertTrue(report_scope.skips(c, 114, 117, incident.REPORT_SCOPE), c.name)
+            self.assertTrue(report_scope.skips(c, 114, 118, incident.REPORT_SCOPE), c.name)
 
         # Once stored an_obs rows exist (e.g. after top-up or fresh pull), regeneration applies
         with closing(sqlite3.connect(c_dir / "entities" / "mapper.db")) as con, con:
@@ -1275,13 +1298,19 @@ class AppAuditAndDirectoryTopUpScope(unittest.TestCase):
                 "INSERT INTO an_obs VALUES ('directory','dir_search','groups/g1/raw/p1',1,X'01',X'02','raw',NULL,NULL,NULL,NULL,0,'{}')"
             )
         (c_dir / "entities" / report_scope.MARKER).unlink(missing_ok=True)
-        self.assertFalse(report_scope.skips(c_dir, 114, 117, incident.REPORT_SCOPE))
+        self.assertFalse(report_scope.skips(c_dir, 114, 118, incident.REPORT_SCOPE))
         with closing(sqlite3.connect(c_mail / "entities" / "mapper.db")) as con, con:
             con.execute(
                 "INSERT INTO an_obs VALUES ('mail','mail_delivery','groups/g1/raw/p1',1,X'01',X'02','raw',NULL,NULL,NULL,NULL,0,'{}')"
             )
         (c_mail / "entities" / report_scope.MARKER).unlink(missing_ok=True)
-        self.assertFalse(report_scope.skips(c_mail, 116, 117, incident.REPORT_SCOPE))
+        self.assertFalse(report_scope.skips(c_mail, 116, 118, incident.REPORT_SCOPE))
+        with closing(sqlite3.connect(c_fw / "entities" / "mapper.db")) as con, con:
+            con.execute(
+                "INSERT INTO an_obs VALUES ('firewall','fw_alert','groups/g1/raw/p1',1,X'01',X'02','raw',NULL,NULL,NULL,NULL,0,'{}')"
+            )
+        (c_fw / "entities" / report_scope.MARKER).unlink(missing_ok=True)
+        self.assertFalse(report_scope.skips(c_fw, 117, 118, incident.REPORT_SCOPE))
 
     def test_r2_issue_216_topup_state_skips_measured_and_caches_compatibility(self):
         from app.services.workbench import topups
