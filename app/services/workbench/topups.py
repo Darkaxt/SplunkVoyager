@@ -1,7 +1,7 @@
 """Auto top-up, the app's side (round 4): one computed state per typed module, and the queueing of an attempt.
 
 Nothing here decides what a top-up reads or admits it: the store says what is left (voyager.topup), and the runner
-admits its attempt at dispatch (voyager.topup_replay). The page reads topup_state(), which writes nothing. One
+admits its attempt at dispatch (voyager.topup_replay). The page reads topup_state(), which writes nothing except persisting a file-stat-keyed compatibility cache on a miss (never on archived cases). One
 successor may wait for a finished fetch to yield its unpublished report. Only one attempt may read or publish
 at a time. An attempt that was refused, failed, was stopped by the owner, or died
 three times without the store moving latches its module until Resume is admitted, except for one recovery of the old progress rename bug."""
@@ -78,7 +78,8 @@ def topup_state(d, *, reporting=None):
     """[{state, version, module, analyzer, reason, left, reasons, job, progress}] per typed module a top-up
     concerns (D6): "waiting" or "fetching" (its live attempt), "paused" (latched), "eligible" (the next trigger
     queues it), "ineligible" (why it cannot), "unknown" (why it cannot be known), "gaps" (nothing left to fetch, but
-    the store holds pulls it could not update or records it could not read). Reads only; writes nothing."""
+    the store holds pulls it could not update or records it could not read). Reads only, except persisting
+    entities/compat_mark.json on a compatibility cache miss (never on archived cases)."""
     from voyager import archive, topup
     from . import entities as _entities
     d = Path(d)
