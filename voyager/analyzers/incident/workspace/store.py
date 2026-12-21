@@ -168,9 +168,26 @@ def save(ed, res, model, report_html=None, title=None, log=None, *, auth_project
     ]
     orig_ep_keys = [list(e.get("key_entities") or []) for e in raw_snap.get("episodes") or []]
     orig_src_keys = [list(s.get("key_entities") or []) for s in raw_snap.get("sources_graph") or []]
+    assess_for_creds = {"by_ref": {c["ref"]: c for c in ((raw_snap.get("assessment") or {}).get("credentials") or [])}}
+    creds_clear = creds_payload(model, res, assessment=assess_for_creds)
     t_save = time.perf_counter()
     plog.emit("Workspace: masking & saving snapshot to mapper.db...", stage="Incident report: saving workspace")
-    snap = cred_seeds.mask_data(raw_snap, lambda s: hide(cmask(mask(s))))
+    mask_fn = lambda s: hide(cmask(mask(s)))
+    # Keys that may share references with res/model are copied; the large snapshot-owned trees (episodes, entities,
+    # relations, etc.) are masked in place to avoid doubling snapshot peak RAM.
+    shared_keys = frozenset({
+        "explicit_accounts", "coverage", "kerberos_analysis", "http_analysis",
+        "windows_analysis", "command_evidence", "behaviour",
+    })
+    snap = {}
+    for k in list(raw_snap):
+        v = raw_snap.pop(k)
+        nk = mask_fn(k) if isinstance(k, str) else k
+        if k in shared_keys:
+            snap[nk] = cred_seeds.mask_data(v, mask_fn)
+        else:
+            snap[nk] = cred_seeds.mask_data_in_place(v, mask_fn)
+    del raw_snap
     # Keep explicitly mapped key entities (including auto-mapped passwords) as their real string on the canvas
     snap["keys"] = orig_keys
     if snap.get("kpis"):
@@ -192,9 +209,6 @@ def save(ed, res, model, report_html=None, title=None, log=None, *, auth_project
     snap["written"] = time.time()
     gen = uuid.uuid4().hex
     snap["generation"] = gen
-    assess_for_creds = {"by_ref": {c["ref"]: c for c in ((raw_snap.get("assessment") or {}).get("credentials") or [])}}
-    creds_clear = creds_payload(model, res, assessment=assess_for_creds)
-    del raw_snap
     render = report_html if callable(report_html) else (lambda: report_html)
     body = render()
 

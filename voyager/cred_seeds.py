@@ -353,6 +353,32 @@ def mask_data(obj, mask):
     return obj
 
 
+def mask_data_in_place(obj, mask):
+    """Mask every string of a JSON-like structure (keys too) in place, avoiding deep copies of large structures."""
+    if isinstance(obj, str):
+        return mask(obj)
+    if isinstance(obj, list):
+        for i, x in enumerate(obj):
+            obj[i] = mask(x) if isinstance(x, str) else mask_data_in_place(x, mask)
+        return obj
+    if isinstance(obj, tuple):
+        return tuple(mask_data_in_place(x, mask) for x in obj)
+    if isinstance(obj, dict):
+        changed = []
+        for k, v in obj.items():
+            nv = mask(v) if isinstance(v, str) else mask_data_in_place(v, mask)
+            nk = mask(k) if isinstance(k, str) else mask_data_in_place(k, mask)
+            if nk != k:
+                changed.append((k, nk, nv))
+            elif nv is not v:
+                obj[k] = nv
+        for k, nk, nv in changed:
+            del obj[k]
+            obj[nk] = nv
+        return obj
+    return obj
+
+
 def prune(ed):
     """Remove stale or invalid auto-added seeds (and their stored runs/folders) right after a current report
     writes credentials_found.json, so stale seeds vanish immediately without waiting for a second page open.

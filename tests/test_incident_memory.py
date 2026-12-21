@@ -54,3 +54,21 @@ def test_streaming_doc_and_outside_match_monolithic(tmp_path):
         assert store._value(con, "report_html") == pages.body_of(html_stream)
     finally:
         con.close()
+
+
+def test_mask_data_in_place_matches_mask_data():
+    import copy
+    from voyager import cred_seeds
+    src = {
+        "a": "SECRET123 here",
+        "SECRET123_key": ["x", {"inner": ("SECRET123", 42, None)}],
+        "episodes": [{"events": [[1, "h", "raw SECRET123", "sum", {"k": "SECRET123"}]]}],
+    }
+    mask = lambda s: s.replace("SECRET123", "K1")
+    expected = cred_seeds.mask_data(copy.deepcopy(src), mask)
+    ep_list = src["episodes"]
+    result = cred_seeds.mask_data_in_place(src, mask)
+    assert result == expected
+    assert result is src
+    assert result["episodes"] is ep_list
+
