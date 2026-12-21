@@ -973,14 +973,20 @@ class Release1852DigestReviewFixesTest(unittest.TestCase):
             "",
         ])
 
-        for fail_files in (True, False):
-            short, _ = github.publish_investigation(FakeGH(fail_files=fail_files), "inv-0123456789", sample_digest)
-            i_what = short.find("### What happened")
-            i_triage = short.find("### Workspace Triage & Compromise Assessment")
-            i_creds = short.find("### Credentials found")
-            self.assertGreater(i_what, 0)
-            self.assertGreater(i_triage, i_what, "What happened must appear before Workspace Triage")
-            self.assertGreater(i_creds, i_triage)
+        short_fb, _ = github.publish_investigation(FakeGH(fail_files=True), "inv-0123456789", sample_digest)
+        i_what = short_fb.find("### What happened")
+        i_triage = short_fb.find("### Workspace Triage & Compromise Assessment")
+        i_creds = short_fb.find("### Credentials found")
+        self.assertGreater(i_what, 0)
+        self.assertGreater(i_triage, i_what, "What happened must appear before Workspace Triage")
+        self.assertGreater(i_creds, i_triage)
+
+        short_files, _ = github.publish_investigation(FakeGH(fail_files=False), "inv-0123456789", sample_digest)
+        self.assertIn("### What happened", short_files)
+        self.assertIn("investigations/inv-0123456789/incident_report.html", short_files)
+        self.assertNotIn("### Workspace Triage & Compromise Assessment", short_files)
+        self.assertNotIn("### Credentials found", short_files)
+        self.assertNotIn("### Timeline and episodes", short_files)
 
     def test_blast_radius_does_not_repeat_chain_only_reason(self):
         from unittest import mock

@@ -358,7 +358,7 @@ def test_fallback_marks_summary_and_retries_full_files_when_upload_recovers(tmp_
         assert st.get_meta(f"delivery:sent:{ps}") == "report"
         assert f"investigations/{ps}/digest.md" in mock_github.STATE["files"]
         assert f"investigations/{ps}/incident_report.html" in issue["body"]
-        assert len(issue["comments"]) == 1
+        assert len(issue["comments"]) == 0
     finally:
         st.close()
 
@@ -402,5 +402,92 @@ def test_many_file_parts_uses_bounded_manifest_link_without_overflow(tmp_path, g
         assert len(issue["comments"]) == 1
         assert len(issue["comments"][0]) <= github.PART_CHARS
         assert "manifest.md" in issue["comments"][0]
+    finally:
+        st.close()
+
+
+def test_existing_issue_fallback_then_files_recovery_posts_one_comment(tmp_path, gh_server):
+    """Audit #202 (A7): existing issue + changed digest + upload failure -> retry succeeds must post 0 -> 1 -> 1 comments."""
+    st = open_sources(tmp_path)
+    try:
+        ps = st.pseudonym("investigation", "case-a7-mode")
+        body1 = _sample_digest(ps, "**Key figures**: 1 high-severity episode.")
+        _queue_investigation(st, ps, body1, "h-a7-1")
+
+        gh = _make_gh(gh_server)
+        assert github.post_pending(st, gh, pause_s=0) == {"posted": 1, "failed": 0}
+        issue = next(iter(mock_github.STATE["issues"].values()))
+        assert len(issue["comments"]) == 0
+
+        # Changed digest with upload failure -> fallback body + 1 comment.
+        body2 = _sample_digest(ps, "**Key figures**: 2 high-severity episodes.")
+        _queue_investigation(st, ps, body2, "h-a7-2")
+        mock_github.STATE["fail_contents"] = 500
+        assert github.post_pending(st, gh, pause_s=0) == {"posted": 0, "failed": 1}
+        assert len(issue["comments"]) == 1
+        assert "2 high-severity episodes." in issue["body"]
+
+        # Retry succeeds -> files uploaded, body PATCHed to files mode, NO second comment.
+        mock_github.STATE["fail_contents"] = None
+        assert github.post_pending(st, gh, pause_s=0) == {"posted": 1, "failed": 0}
+        assert f"investigations/{ps}/incident_report.html" in issue["body"]
+        assert len(issue["comments"]) == 1
+    finally:
+        st.close()
+
+
+def test_unchanged_unavailable_notice_not_repeated(tmp_path, gh_server):
+    """Audit #202 (A7): unchanged 'report unavailable' notice must not spam duplicate comments."""
+    st = open_sources(tmp_path)
+    try:
+        ps = st.pseudonym("investigation", "case-unavail")
+        body1 = _sample_digest(ps, "**Key figures**: 1 high-severity episode.")
+        _queue_investigation(st, ps, body1, "h-unavail-1")
+
+        gh = _make_gh(gh_server)
+        assert github.post_pending(st, gh, pause_s=0) == {"posted": 1, "failed": 0}
+        issue = next(iter(mock_github.STATE["issues"].values()))
+        assert len(issue["comments"]) == 0
+
+        unavail = "\n".join([
+            f"<!-- splunktego:{ps} -->",
+            f"## Investigation {ps}",
+            "",
+            "Digest builder: app commit abcdef1; report version 15.",
+            "",
+        ])
+        _queue_investigation(st, ps, unavail, "h-unavail-2")
+        assert github.post_pending(st, gh, pause_s=0) == {"posted": 1, "failed": 0}
+        assert len(issue["comments"]) == 1
+
+        _queue_investigation(st, ps, unavail, "h-unavail-3")
+        assert github.post_pending(st, gh, pause_s=0) == {"posted": 1, "failed": 0}
+        assert len(issue["comments"]) == 1
+    finally:
+        st.close()
+
+
+def test_files_mode_issue_body_is_short_what_happened_and_links_only(tmp_path, gh_server):
+    """Owner request: files-mode issue body has heading, version, counts, What happened, and links only."""
+    st = open_sources(tmp_path)
+    try:
+        ps = st.pseudonym("investigation", "case-short-body")
+        cov_line = "- Unread: actions 2; old-limit 0; invalid-encoding 2; error 0; not-read 0; lacking 0"
+        body = _sample_digest(ps, "**Key figures**: 1 high-severity episode.") + cov_line + "\n"
+        _queue_investigation(st, ps, body, "h-short-1")
+
+        gh = _make_gh(gh_server)
+        assert github.post_pending(st, gh, pause_s=0) == {"posted": 1, "failed": 0}
+        issue = next(iter(mock_github.STATE["issues"].values()))
+        ibody = issue["body"]
+        assert f"## Investigation {ps}" in ibody
+        assert "Digest builder: app commit abcdef1; report version 15." in ibody
+        assert cov_line in ibody
+        assert "### What happened" in ibody
+        assert f"investigations/{ps}/incident_report.html" in ibody
+        assert "### Workspace Triage & Compromise Assessment" not in ibody
+        assert "### Credentials found" not in ibody
+        assert "### Timeline and episodes" not in ibody
+        assert len(ibody) < github.PART_CHARS // 2
     finally:
         st.close()
