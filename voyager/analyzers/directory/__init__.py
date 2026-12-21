@@ -51,7 +51,7 @@ _OBJECT_MUTATION_OPS = frozenset({
 _COMPATIBLE_DIR_ACTIONS = _LDAP_BIND_OPS | _LDAP_CHANGE_OPS | {"SRCH"} | _OBJECT_MUTATION_OPS
 _SIMPLE_METHODS = frozenset({"128", "simple"})
 _TLS_WORDS = frozenset({"tls", "ssl", "ldaps", "starttls"})
-_SUB_ORDER = {"open": 0, "conn": 1, "bind": 2, "srch": 2, "srch_1644": 2, "ldap": 2, "result": 3, "unbind": 4, "closed": 4}
+_NO_OP_ORD = 10**12
 
 # Direct credential/password attributes: always high-risk regardless of search scope
 _SECRET_RECON_RE = re.compile(
@@ -131,6 +131,23 @@ def _is_tls(transport: str) -> bool:
     return (transport or "").strip().lower() in _TLS_WORDS
 
 
+def _op_ord(op: str) -> int:
+    s = (op or "").strip()
+    return int(s) if s.isascii() and s.isdecimal() else _NO_OP_ORD
+
+
+def _detail_parts(slots: list[tuple[str, str, str]]) -> tuple[str, list[tuple[str, str]]]:
+    parts: list[tuple[str, str]] = []
+    for styp, prefix, val in slots:
+        if val:
+            if parts:
+                parts.append(("text", "; "))
+            if prefix:
+                parts.append(("text", prefix))
+            parts.append((styp, val))
+    return "".join(t for _, t in parts), parts
+
+
 def _proof(what: str, items: list[dict]) -> list[dict]:
     by_src: dict[str, list[dict]] = {}
     for item in items:
@@ -188,7 +205,8 @@ class _GraphSink:
 
 
 class _ConnState:
-    """O(1) connection-lifetime state for one (idx, st, host, conn) stream (#199, #207)."""
+    """O(1) connection-lifetime state for one (idx, st, host, conn) stream (#199, #207).
+    Pending operations live on disk in temp SQLite table `pending_op`, never in memory."""
 
     def __init__(self):
         self.reset()
@@ -200,7 +218,7 @@ class _ConnState:
         self.conn_refs: list[tuple[str, str]] = []
         self.bound_dn = ""
         self.bind_refs: list[tuple[str, str]] = []
-        self.pending: dict[str, dict] = {}
+        self.bind_gen = 0
         self.last_t: float | None = None
 
     def invalidate_auth(self):
@@ -230,15 +248,54 @@ def _classify_recon(b: dict, entries: int | None, elapsed: float | None) -> tupl
     return None, ""
 
 
+def _can_merge_srch(p1: dict, p2: dict) -> bool:
+    """True when two SRCH observations on the same (conn, op) are complementary split fragments (#214)."""
+    if p1["sub"] != "srch" or p2["sub"] != "srch":
+        return False
+    b1, b2 = p1["body"], p2["body"]
+    if b1["base"] and b2["base"] and b1["base"] != b2["base"]:
+        return False
+    if b1["filter"] and b2["filter"] and b1["filter"] != b2["filter"]:
+        return False
+    has_query_1 = bool(b1["base"] or b1["filter"] or b1["scope"])
+    has_query_2 = bool(b2["base"] or b2["filter"] or b2["scope"])
+    has_attr_1 = bool(b1["attrs"])
+    has_attr_2 = bool(b2["attrs"])
+    return (has_query_1 and not has_attr_1 and has_attr_2) or (has_query_2 and not has_attr_2 and has_attr_1)
+
+
+def _merge_srch(p1: dict, p2: dict) -> dict:
+    """Merge complementary SRCH fragments in either order, preserving both witnesses (#214)."""
+    b1, b2 = p1["body"], p2["body"]
+    merged = dict(b1)
+    for k in ("base", "scope", "filter", "dn", "client_ip", "entries", "elapsed", "result"):
+        if not merged.get(k) and b2.get(k):
+            merged[k] = b2[k]
+    if b2["attrs"]:
+        if not merged["attrs"]:
+            merged["attrs"] = b2["attrs"]
+        elif b2["attrs"] not in merged["attrs"]:
+            merged["attrs"] = f"{merged['attrs']} {b2['attrs']}"
+    merged["t"] = min(b1["t"], b2["t"])
+    refs = list(dict.fromkeys([tuple(x) for x in p1["refs"]] + [tuple(x) for x in p2["refs"]]))
+    wrefs = list(dict.fromkeys([tuple(x) for x in p1["witness_refs"]] + [tuple(x) for x in p2["witness_refs"]]))
+    return {
+        "sub": "srch", "body": merged, "refs": refs, "witness_refs": wrefs,
+        "max_n": max(p1["max_n"], p2["max_n"]),
+        "client_ip": p1["client_ip"] or p2["client_ip"],
+        "actor_dn": p1["actor_dn"] or p2["actor_dn"],
+    }
+
+
 def _record_failed_bind(db: sqlite3.Connection, b: dict, cip: str, rc: str, refs, extra_refs, max_n: int) -> None:
-    """Spool a terminal failed bind to SQLite (never unbounded Python RAM) when a client IP or DN exists (#206, #207)."""
+    """Spool a terminal failed bind to SQLite when a client IP or DN exists (#206, #207)."""
     grp_ip = cip.lower()
     grp_dn = (b["dn"] or "").lower()
     if not grp_ip and not grp_dn:
         return
     row = (
         b["idx"], b["st"], b["host"], grp_ip, grp_dn, b["t"], b["rec"], rc,
-        json.dumps(b, sort_keys=True), json.dumps(list(refs)), json.dumps(list(extra_refs)),
+        json.dumps(b, sort_keys=True), json.dumps([list(x) for x in refs]), json.dumps([list(x) for x in extra_refs]),
     )
     for _ in range(max_n):
         db.execute(
@@ -249,66 +306,72 @@ def _record_failed_bind(db: sqlite3.Connection, b: dict, cip: str, rc: str, refs
 
 
 def _emit_bind_outcome(db: sqlite3.Connection, sink: _GraphSink, state: _ConnState, p: dict,
-                       res_body: dict | None, res_refs: tuple[tuple[str, str], ...]) -> None:
-    """Resolve one BIND request against its unique in-lifetime RESULT (or None if missing) (#199, #205)."""
+                       res_body: dict | None, res_refs) -> None:
+    """Resolve one BIND request against its unique in-lifetime RESULT (or None) (#199, #205)."""
     b = p["body"]
     cip = p["client_ip"]
-    witness = tuple(p["witness_refs"]) + tuple(res_refs)
+    witness = [tuple(x) for x in p["witness_refs"]] + [tuple(x) for x in res_refs]
     rc = res_body["result"] if res_body else ""
     dn = b["dn"]
     is_anon = b["anonymous"] == "true" and not dn
+    current_gen = p.get("bind_gen") == state.bind_gen
 
     if rc == "14":
-        # Non-terminal SASL bind-in-progress negotiation: neither authenticated nor failed (#205)
-        state.invalidate_auth()
+        if current_gen:
+            state.invalidate_auth()
         return
 
     if rc == "0":
         if dn:
-            # Assign identity at RESULT completion time with bind+result witnesses (#199)
-            state.bound_dn = dn
-            state.bind_refs = list(p["refs"]) + list(res_refs)
+            # Only establish identity if no newer BIND superseded this bind generation (#199)
+            if current_gen:
+                state.bound_dn = dn
+                state.bind_refs = [tuple(x) for x in p["refs"]] + [tuple(x) for x in res_refs]
             if b["method"].lower() in _SIMPLE_METHODS and not (p["tls"] or state.tls):
                 _emit_simple_bind(sink, p, cip, witness)
         elif is_anon:
-            state.invalidate_auth()
+            if current_gen:
+                state.invalidate_auth()
             _emit_anonymous_bind(sink, p, cip, "0", "success", witness)
-        else:
+        elif current_gen:
             state.invalidate_auth()
         return
 
     if rc:
-        # Terminal bind failure: keep identity cleared and spool to disk for rolling-window grouping
-        state.invalidate_auth()
+        if current_gen:
+            state.invalidate_auth()
         _record_failed_bind(db, b, cip, rc, p["refs"], witness, p["max_n"])
         return
 
-    # No RESULT in lifetime
-    state.invalidate_auth()
+    if current_gen:
+        state.invalidate_auth()
     if is_anon:
         _emit_anonymous_bind(sink, p, cip, "", "unknown", witness)
 
 
 def _emit_anonymous_bind(sink: _GraphSink, p: dict, cip: str, rc: str, outcome: str, witness) -> None:
     b = p["body"]
-    parts = [x for x in (
-        f"from {cip}" if cip else "",
-        f"conn {b['conn']}" if b["conn"] else "",
-        f"result {rc}" if rc else "no RESULT record",
-    ) if x]
+    tparts = [("text", "Anonymous LDAP bind")]
+    if cip:
+        tparts += [("text", " from "), ("ip", cip)]
+    title = "".join(t for _, t in tparts)
+    detail, dparts = _detail_parts([
+        ("ip", "from ", cip),
+        ("text", "conn ", b["conn"]),
+        ("text", "result " if rc else "", rc or "no RESULT record"),
+    ])
     for _ in range(p["max_n"]):
         item = {"body": b, "refs": p["refs"], "extra_refs": witness}
         sink.add_finding({
             "rule": "directory.bind_anomaly",
             "severity": "medium" if outcome == "success" else "low",
-            "outcome": outcome,
-            "title": "Anonymous LDAP bind" + (f" from {cip}" if cip else ""),
+            "outcome": outcome, "title": title, "title_parts": tparts,
             "t0": b["t"], "t1": b["t"], "count": 1,
             "accounts": [], "addresses": [cip] if cip else [],
             "hosts": [b["host"]] if b["host"] else [],
             "idx": b["idx"], "st": b["st"],
             "criterion": "an explicitly anonymous LDAP bind (empty bind DN)",
-            "detail": "; ".join(parts),
+            "detail": detail, "detail_parts": dparts,
             "proof": _proof("anonymous LDAP bind records", [item]),
         })
 
@@ -317,32 +380,36 @@ def _emit_simple_bind(sink: _GraphSink, p: dict, cip: str, witness) -> None:
     """Report named simple authentication without inferring cleartext when transport is unknown (#205)."""
     b = p["body"]
     dn = b["dn"]
-    parts = [x for x in (
-        f"method {b['method']}",
-        "transport protection unknown",
-        f"from {cip}" if cip else "",
-        f"conn {b['conn']}" if b["conn"] else "",
-    ) if x]
+    tparts = [("text", "Simple LDAP bind for "), ("object", dn)]
+    if cip:
+        tparts += [("text", " from "), ("ip", cip)]
+    tparts.append(("text", " (transport protection unknown)"))
+    title = "".join(t for _, t in tparts)
+    detail, dparts = _detail_parts([
+        ("text", "method ", b["method"]),
+        ("text", "", "transport protection unknown"),
+        ("ip", "from ", cip),
+        ("text", "conn ", b["conn"]),
+    ])
     for _ in range(p["max_n"]):
         item = {"body": b, "refs": p["refs"], "extra_refs": witness}
         sink.add_finding({
             "rule": "directory.bind_anomaly",
-            "severity": "low",
-            "outcome": "success",
-            "title": f"Simple LDAP bind for {dn}" + (f" from {cip}" if cip else "") + " (transport protection unknown)",
+            "severity": "low", "outcome": "success",
+            "title": title, "title_parts": tparts,
             "t0": b["t"], "t1": b["t"], "count": 1,
             "accounts": [dn], "addresses": [cip] if cip else [],
             "hosts": [b["host"]] if b["host"] else [],
             "idx": b["idx"], "st": b["st"],
             "criterion": "a named simple LDAP bind with unknown transport protection",
-            "detail": "; ".join(parts),
+            "detail": detail, "detail_parts": dparts,
             "values": {"object": [dn]},
             "proof": _proof("simple LDAP bind records", [item]),
         })
 
 
 def _emit_search(sink: _GraphSink, p: dict, res_body: dict | None, res_refs, *, is_1644: bool) -> None:
-    """Emit a directory.recon finding and (only on confirmed success) a searched fact (#200)."""
+    """Emit a directory.recon finding and (only on affirmative completion) a searched fact (#200)."""
     b = p["body"]
     cip = p["client_ip"]
     actor_dn = p["actor_dn"]
@@ -357,7 +424,12 @@ def _emit_search(sink: _GraphSink, p: dict, res_body: dict | None, res_refs, *, 
         return
 
     if is_1644:
-        outcome = "failure" if (rc and rc != "0") else "success"
+        if rc:
+            outcome = "success" if rc == "0" else "failure"
+        elif entries is not None or elapsed is not None:
+            outcome = "success"
+        else:
+            outcome = "unknown"
     elif res_body is not None:
         outcome = "success" if rc == "0" else ("failure" if rc else "unknown")
     else:
@@ -366,45 +438,50 @@ def _emit_search(sink: _GraphSink, p: dict, res_body: dict | None, res_refs, *, 
     if outcome != "success":
         sev = "low"
 
+    who_typ = "account" if actor_dn else ("ip" if cip else "text")
     who = actor_dn or cip or "an unknown client"
     base = b["base"]
-    if outcome == "success":
-        title = f"{who} ran directory reconnaissance" + (f" under {base}" if base else "")
-    elif outcome == "failure":
-        title = f"{who} failed directory reconnaissance query" + (f" under {base}" if base else "")
-    else:
-        title = f"{who} sent directory reconnaissance query" + (f" under {base}" if base else "") + " (outcome unknown)"
+    verb = (" ran directory reconnaissance" if outcome == "success"
+            else " failed directory reconnaissance query" if outcome == "failure"
+            else " sent directory reconnaissance query")
+    tparts = [(who_typ, who), ("text", verb)]
+    if base:
+        tparts += [("text", " under "), ("object", base)]
+    if outcome == "unknown":
+        tparts.append(("text", " (outcome unknown)"))
+    title = "".join(t for _, t in tparts)
 
-    parts = [x for x in (
-        reason,
-        f"base {base}" if base else "",
-        f"scope {b['scope']}" if b["scope"] else "",
-        f"filter {b['filter']}" if b["filter"] else "",
-        f"attrs {b['attrs']}" if b["attrs"] else "",
-        f"entries {entries}" if entries is not None else "",
-        f"elapsed {elapsed_s}" if elapsed_s else "",
-        f"from {cip}" if cip else "",
-        f"result {rc}" if rc else "",
-    ) if x]
+    detail, dparts = _detail_parts([
+        ("text", "", reason),
+        ("object", "base ", base),
+        ("text", "scope ", b["scope"]),
+        ("filter", "filter ", b["filter"]),
+        ("attr", "attrs ", b["attrs"]),
+        ("text", "entries ", str(entries) if entries is not None else ""),
+        ("text", "elapsed ", elapsed_s),
+        ("ip", "from ", cip),
+        ("text", "result ", rc),
+    ])
     values = {}
     if base:
         values["object"] = [base]
     if b["filter"]:
         values["filter"] = [b["filter"]]
-    extra = tuple(p["witness_refs"]) + tuple(res_refs)
+    extra = [tuple(x) for x in p["witness_refs"]] + [tuple(x) for x in res_refs]
     hosts = [h for h in dict.fromkeys((b["host"], b["server"])) if h]
 
     for _ in range(p["max_n"]):
         item = {"body": b, "refs": p["refs"], "extra_refs": extra}
         sink.add_finding({
             "rule": "directory.recon",
-            "severity": sev, "outcome": outcome, "title": title,
+            "severity": sev, "outcome": outcome,
+            "title": title, "title_parts": tparts,
             "t0": b["t"], "t1": b["t"], "count": 1,
             "accounts": [actor_dn] if actor_dn else [],
             "addresses": [cip] if cip else [],
             "hosts": hosts, "idx": b["idx"], "st": b["st"],
             "criterion": "sensitive credential/delegation/ACL directory query or broad subtree sweep",
-            "detail": "; ".join(parts), "values": values,
+            "detail": detail, "detail_parts": dparts, "values": values,
             "proof": _proof("directory reconnaissance search records", [item]),
         })
         if outcome == "success" and base:
@@ -436,26 +513,32 @@ def _emit_object_change(sink: _GraphSink, p: dict, res_body: dict | None, res_re
     sev = ("high" if privileged else "medium") if outcome == "success" else "low"
 
     if is_ldap:
+        who_typ = "account" if actor_dn else ("ip" if cip else "text")
         who = actor_dn or cip or "an unknown client"
-        if outcome == "success":
-            title = f"{who} ran LDAP {op_label}" + (f" on {target_dn}" if target_dn else "")
-        elif outcome == "failure":
-            title = f"{who} failed LDAP {op_label}" + (f" on {target_dn}" if target_dn else "")
-        else:
-            title = f"{who} attempted LDAP {op_label}" + (f" on {target_dn}" if target_dn else "") + " (outcome unknown)"
+        verb = f" ran LDAP {op_label}" if outcome == "success" else (
+            f" failed LDAP {op_label}" if outcome == "failure" else f" attempted LDAP {op_label}"
+        )
+        tparts = [(who_typ, who), ("text", verb)]
+        if target_dn:
+            tparts += [("text", " on "), ("object", target_dn)]
+        if outcome == "unknown":
+            tparts.append(("text", " (outcome unknown)"))
     else:
-        title = f"Directory {op_label}" + (f": {target_dn}" if target_dn else "")
+        tparts = [("text", f"Directory {op_label}")]
+        if target_dn:
+            tparts += [("text", ": "), ("object", target_dn)]
+    title = "".join(t for _, t in tparts)
 
-    parts = [x for x in (
-        f"operation {op_label}",
-        f"dn {target_dn}" if target_dn else "",
-        f"object class {b['object_class']}" if b["object_class"] else "",
-        f"account {b['account']}" if b["account"] else "",
-        f"sid {b['sid']}" if b["sid"] else "",
-        f"from {cip}" if cip else "",
-        f"server {b['server']}" if b["server"] else "",
-        f"result {rc}" if rc else "",
-    ) if x]
+    detail, dparts = _detail_parts([
+        ("text", "operation ", op_label),
+        ("object", "dn ", target_dn),
+        ("text", "object class ", b["object_class"]),
+        ("account", "account ", b["account"]),
+        ("sid", "sid ", b["sid"]),
+        ("ip", "from ", cip),
+        ("host", "server ", b["server"]),
+        ("text", "result ", rc),
+    ])
     values = {}
     if target_dn:
         values["object"] = [target_dn]
@@ -463,18 +546,19 @@ def _emit_object_change(sink: _GraphSink, p: dict, res_body: dict | None, res_re
         values["sid"] = [b["sid"]]
     accounts = [a for a in dict.fromkeys((actor_dn, b["account"])) if a]
     hosts = [h for h in dict.fromkeys((b["host"], b["server"])) if h]
-    extra = tuple(p["witness_refs"]) + tuple(res_refs)
+    extra = [tuple(x) for x in p["witness_refs"]] + [tuple(x) for x in res_refs]
 
     for _ in range(p["max_n"]):
         item = {"body": b, "refs": p["refs"], "extra_refs": extra}
         sink.add_finding({
             "rule": "directory.object_change",
-            "severity": sev, "outcome": outcome, "title": title,
+            "severity": sev, "outcome": outcome,
+            "title": title, "title_parts": tparts,
             "t0": b["t"], "t1": b["t"], "count": 1,
             "accounts": accounts, "addresses": [cip] if cip else [],
             "hosts": hosts, "idx": b["idx"], "st": b["st"],
             "criterion": "an LDAP directory write operation or directory object change record",
-            "detail": "; ".join(parts), "values": values,
+            "detail": detail, "detail_parts": dparts, "values": values,
             "proof": _proof("directory object change records", [item]),
         })
         if outcome == "success" and is_ldap and actor_dn and target_dn:
@@ -490,11 +574,43 @@ def _flush_one(db: sqlite3.Connection, sink: _GraphSink, state: _ConnState, p: d
         _emit_object_change(sink, p, None, (), is_ldap=True)
 
 
-def _flush_pending(db: sqlite3.Connection, sink: _GraphSink, state: _ConnState) -> None:
-    """Resolve any pending operations left without a RESULT when a connection lifetime closes."""
-    for p in state.pending.values():
-        _flush_one(db, sink, state, p)
-    state.pending.clear()
+def _pend_get(db: sqlite3.Connection, op: str) -> dict | None:
+    row = db.execute("SELECT payload FROM pending_op WHERE op = ?", (op,)).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def _pend_pop(db: sqlite3.Connection, op: str) -> dict | None:
+    p = _pend_get(db, op)
+    if p is not None:
+        db.execute("DELETE FROM pending_op WHERE op = ?", (op,))
+    return p
+
+
+def _pend_put(db: sqlite3.Connection, op: str, p: dict) -> None:
+    db.execute(
+        "INSERT OR REPLACE INTO pending_op(op, sub, t, payload) VALUES (?,?,?,?)",
+        (op, p["sub"], p["body"]["t"], json.dumps(p, sort_keys=True)),
+    )
+
+
+def _expire_pending(db: sqlite3.Connection, sink: _GraphSink, state: _ConnState, now_t: float) -> None:
+    """Expire and flush pending operations older than RESULT_MATCH_GAP on disk per request (#207)."""
+    cutoff = now_t - RESULT_MATCH_GAP
+    rows = db.execute("SELECT op, payload FROM pending_op WHERE t < ? ORDER BY t, op", (cutoff,)).fetchall()
+    if not rows:
+        return
+    db.execute("DELETE FROM pending_op WHERE t < ?", (cutoff,))
+    for _, payload_s in rows:
+        _flush_one(db, sink, state, json.loads(payload_s))
+
+
+def _flush_all_pending(db: sqlite3.Connection, sink: _GraphSink, state: _ConnState) -> None:
+    rows = db.execute("SELECT payload FROM pending_op ORDER BY t, op").fetchall()
+    if not rows:
+        return
+    db.execute("DELETE FROM pending_op")
+    for (payload_s,) in rows:
+        _flush_one(db, sink, state, json.loads(payload_s))
 
 
 def _bind_burst_finding(ep: list[dict], *, privileged_single: bool = False) -> dict:
@@ -504,27 +620,41 @@ def _bind_burst_finding(ep: list[dict], *, privileged_single: bool = False) -> d
     dns = sorted({x["body"]["dn"] for x in ep if x["body"]["dn"]})
     hosts = sorted({x["body"]["host"] for x in ep if x["body"]["host"]})
     codes = list(dict.fromkeys(x["result"] for x in ep if x["result"]))
+    who_typ = "object" if len(dns) == 1 else ("ip" if ips else "text")
     who = dns[0] if len(dns) == 1 else (ips[0] if ips else "an unknown client")
     if privileged_single and n == 1:
-        title = f"Failed LDAP bind for privileged DN {who}"
+        tparts = [("text", "Failed LDAP bind for privileged DN "), (who_typ, who)]
         criterion = "a failed LDAP bind targeting a privileged directory DN"
     else:
-        title = f"Failed LDAP binds for {who} ({n}x)"
+        tparts = [("text", "Failed LDAP binds for "), (who_typ, who), ("text", f" ({n}x)")]
         criterion = f"at least {BIND_BURST_MIN} failed LDAP binds within a {int(BIND_BURST_GAP)} s rolling window"
+    title = "".join(t for _, t in tparts)
     privileged = any(_PRIVILEGED_BIND_RE.search(d) for d in dns)
     sev = "high" if (n >= 5 or privileged) else "medium"
-    parts = [x for x in (
-        f"bind DNs {', '.join(dns)}" if dns else "",
-        f"from {', '.join(ips)}" if ips else "",
-        f"result codes {', '.join(codes)}" if codes else "",
-    ) if x]
+    dparts: list[tuple[str, str]] = []
+    if dns:
+        dparts.append(("text", "bind DNs "))
+        for i, d in enumerate(dns):
+            if i:
+                dparts.append(("text", ", "))
+            dparts.append(("object", d))
+    if ips:
+        if dparts:
+            dparts.append(("text", "; "))
+        dparts += [("text", "from "), ("text", ", ".join(ips))]
+    if codes:
+        if dparts:
+            dparts.append(("text", "; "))
+        dparts += [("text", "result codes "), ("text", ", ".join(codes))]
+    detail = "".join(t for _, t in dparts)
     return {
         "rule": "directory.bind_anomaly",
-        "severity": sev, "outcome": "failure", "title": title,
+        "severity": sev, "outcome": "failure",
+        "title": title, "title_parts": tparts,
         "t0": first["t"], "t1": last["t"], "count": n,
         "accounts": dns, "addresses": ips, "hosts": hosts,
         "idx": first["idx"], "st": first["st"],
-        "criterion": criterion, "detail": "; ".join(parts),
+        "criterion": criterion, "detail": detail, "detail_parts": dparts,
         "values": {"object": dns} if dns else {},
         "proof": _proof("failed LDAP bind records", ep),
     }
@@ -625,14 +755,16 @@ class DirectoryAnalyzer(Analyzer):
     def _build_db(self, db: sqlite3.Connection, entities_dir) -> None:
         """Spool deduplicated observations into an indexed temp SQLite database."""
         db.executescript(
-            "CREATE TABLE grp(k TEXT PRIMARY KEY, kind TEXT, sub TEXT, sub_ord INTEGER, idx TEXT, st TEXT, "
-            "host TEXT, conn TEXT, op TEXT, t REAL, rec TEXT, seq INTEGER, body TEXT);"
+            "CREATE TABLE grp(k TEXT PRIMARY KEY, kind TEXT, sub TEXT, phase_ord INTEGER, op_ord INTEGER, "
+            "req_ord INTEGER, idx TEXT, st TEXT, host TEXT, conn TEXT, op TEXT, t REAL, rec TEXT, seq INTEGER, body TEXT);"
             "CREATE TABLE evt(k TEXT, eid BLOB, n INTEGER NOT NULL, PRIMARY KEY (k, eid));"
             "CREATE TABLE prf(k TEXT, eid TEXT, ref TEXT, PRIMARY KEY (k, eid, ref));"
+            "CREATE TABLE pending_op(op TEXT PRIMARY KEY, sub TEXT, t REAL, payload TEXT);"
             "CREATE TABLE failed_bind(id INTEGER PRIMARY KEY AUTOINCREMENT, idx TEXT, st TEXT, host TEXT, "
             "grp_ip TEXT, grp_dn TEXT, t REAL, rec TEXT, result TEXT, body TEXT, refs TEXT, extra_refs TEXT);"
-            "CREATE INDEX idx_stream ON grp(idx, st, host, conn, t, sub_ord, seq);"
+            "CREATE INDEX idx_stream ON grp(idx, st, host, conn, t, phase_ord, op_ord, req_ord, seq);"
             "CREATE INDEX idx_monitor ON grp(kind, sub, idx, st, host, t, rec);"
+            "CREATE INDEX idx_pend_t ON pending_op(t);"
             "CREATE INDEX idx_fb ON failed_bind(idx, st, host, grp_ip, grp_dn, t, rec);"
         )
         seq = 0
@@ -641,13 +773,21 @@ class DirectoryAnalyzer(Analyzer):
             okind, b = o["kind"], o["body"]
             sub = b["sub"]
             cstate = b.get("conn_state") or ""
-            ord_key = cstate if (sub == "conn" and cstate in ("open", "closed")) else sub
-            sub_ord = _SUB_ORDER.get(ord_key, 2)
+            if sub == "conn" and cstate == "open":
+                phase_ord, op_o, req_ord = 0, -1, 0
+            elif sub == "conn" and cstate == "closed" or sub == "unbind":
+                phase_ord, op_o, req_ord = 4, _NO_OP_ORD, 0
+            elif sub == "conn":
+                phase_ord, op_o, req_ord = 1, -1, 0
+            else:
+                phase_ord = 2
+                op_o = _op_ord(b["op"])
+                req_ord = 1 if sub == "result" else 0
             k = f"{okind}\x1f{b['idx']}\x1f{b['st']}\x1f{b['host']}\x1f{b['rec']}\x1f{b['t']}"
             db.execute(
-                "INSERT OR IGNORE INTO grp(k, kind, sub, sub_ord, idx, st, host, conn, op, t, rec, seq, body) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (k, okind, sub, sub_ord, b["idx"], b["st"], b["host"], b["conn"], b["op"], b["t"],
+                "INSERT OR IGNORE INTO grp(k, kind, sub, phase_ord, op_ord, req_ord, idx, st, host, conn, op, t, "
+                "rec, seq, body) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (k, okind, sub, phase_ord, op_o, req_ord, b["idx"], b["st"], b["host"], b["conn"], b["op"], b["t"],
                  b["rec"], seq, json.dumps(b, sort_keys=True)),
             )
             db.execute(
@@ -660,52 +800,55 @@ class DirectoryAnalyzer(Analyzer):
             )
 
     @staticmethod
-    def _refs_and_n(db: sqlite3.Connection, k: str) -> tuple[tuple[tuple[str, str], ...], int]:
-        refs = tuple(db.execute("SELECT eid, ref FROM prf WHERE k = ? ORDER BY eid, ref", (k,)).fetchall())
+    def _refs_and_n(db: sqlite3.Connection, k: str) -> tuple[list[tuple[str, str]], int]:
+        refs = [tuple(r) for r in db.execute("SELECT eid, ref FROM prf WHERE k = ? ORDER BY eid, ref", (k,)).fetchall()]
         max_n = db.execute("SELECT max(n) FROM evt WHERE k = ?", (k,)).fetchone()[0] or 1
         return refs, max_n
 
     def _pass_connections(self, db: sqlite3.Connection, sink: _GraphSink) -> None:
-        """Stream LDAP connection lifecycles one (idx, st, host, conn) at a time in O(1) memory (#199, #207, #211)."""
+        """Stream LDAP connection lifecycles one (idx, st, host, conn) at a time with disk-backed pending ops (#199, #207)."""
         cur_conn = None
         state = _ConnState()
         for k, sub, body_s in db.execute(
-            "SELECT k, sub, body FROM grp WHERE sub != 'monitor' ORDER BY idx, st, host, conn, t, sub_ord, seq"
+            "SELECT k, sub, body FROM grp WHERE sub != 'monitor' "
+            "ORDER BY idx, st, host, conn, t, phase_ord, op_ord, req_ord, seq"
         ):
             b = json.loads(body_s)
             refs, max_n = self._refs_and_n(db, k)
             ckey = (b["idx"], b["st"], b["host"], b["conn"])
             if ckey != cur_conn:
-                _flush_pending(db, sink, state)
+                _flush_all_pending(db, sink, state)
                 state.reset()
                 cur_conn = ckey
             elif state.last_t is not None and (b["t"] - state.last_t) > RESULT_MATCH_GAP:
-                _flush_pending(db, sink, state)
+                _flush_all_pending(db, sink, state)
                 state.reset()
+            else:
+                _expire_pending(db, sink, state, b["t"])
             state.last_t = b["t"]
             self._step_connection(db, sink, state, sub, b, refs, max_n)
-        _flush_pending(db, sink, state)
+        _flush_all_pending(db, sink, state)
 
     @staticmethod
     def _step_connection(db: sqlite3.Connection, sink: _GraphSink, state: _ConnState, sub: str,
                          b: dict, refs, max_n: int) -> None:
         if sub == "srch_1644":
             p = {"sub": "srch_1644", "body": b, "refs": refs, "max_n": max_n,
-                 "client_ip": b["client_ip"] or state.client_ip, "actor_dn": b["dn"], "witness_refs": ()}
+                 "client_ip": b["client_ip"] or state.client_ip, "actor_dn": b["dn"], "witness_refs": []}
             _emit_search(sink, p, None, (), is_1644=True)
             return
 
         if sub == "conn":
             cstate = b.get("conn_state") or ""
             if cstate == "open":
-                _flush_pending(db, sink, state)
+                _flush_all_pending(db, sink, state)
                 state.reset()
                 state.client_ip, state.server_ip = b["client_ip"], b["server_ip"]
                 state.tls = _is_tls(b["transport"])
                 state.conn_refs = list(refs)
                 state.last_t = b["t"]
             elif cstate == "closed":
-                _flush_pending(db, sink, state)
+                _flush_all_pending(db, sink, state)
                 state.reset()
             else:
                 if b["client_ip"] and not state.client_ip:
@@ -716,13 +859,13 @@ class DirectoryAnalyzer(Analyzer):
             return
 
         if sub == "unbind":
-            _flush_pending(db, sink, state)
+            _flush_all_pending(db, sink, state)
             state.reset()
             return
 
         op = b["op"]
         if sub == "result":
-            p = state.pending.pop(op, None) if op else None
+            p = _pend_pop(db, op) if op else None
             if p is not None:
                 if p["sub"] == "bind":
                     _emit_bind_outcome(db, sink, state, p, b, refs)
@@ -732,19 +875,20 @@ class DirectoryAnalyzer(Analyzer):
                     _emit_object_change(sink, p, b, refs, is_ldap=True)
             elif b["result"] == "49":
                 cip = b["client_ip"] or state.client_ip
-                _record_failed_bind(db, b, cip, b["result"], refs, tuple(state.conn_refs), max_n)
+                _record_failed_bind(db, b, cip, b["result"], refs, list(state.conn_refs), max_n)
             return
 
         if sub == "bind":
+            state.bind_gen += 1
             state.invalidate_auth()
-            p = {"sub": "bind", "body": b, "refs": refs, "max_n": max_n,
+            p = {"sub": "bind", "body": b, "refs": refs, "max_n": max_n, "bind_gen": state.bind_gen,
                  "client_ip": b["client_ip"] or state.client_ip,
                  "tls": state.tls or _is_tls(b["transport"]),
                  "witness_refs": list(state.conn_refs)}
             if op:
-                if prev := state.pending.pop(op, None):
+                if prev := _pend_pop(db, op):
                     _flush_one(db, sink, state, prev)
-                state.pending[op] = p
+                _pend_put(db, op, p)
             else:
                 _emit_bind_outcome(db, sink, state, p, None, ())
             return
@@ -755,9 +899,14 @@ class DirectoryAnalyzer(Analyzer):
         p = {"sub": sub, "body": b, "refs": refs, "max_n": max_n,
              "client_ip": b["client_ip"] or state.client_ip, "actor_dn": actor_dn, "witness_refs": witness}
         if op:
-            if prev := state.pending.pop(op, None):
+            prev = _pend_get(db, op)
+            if prev is not None and _can_merge_srch(prev, p):
+                _pend_put(db, op, _merge_srch(prev, p))
+                return
+            if prev is not None:
+                _pend_pop(db, op)
                 _flush_one(db, sink, state, prev)
-            state.pending[op] = p
+            _pend_put(db, op, p)
         elif sub == "srch":
             _emit_search(sink, p, None, (), is_1644=False)
         else:
@@ -771,33 +920,33 @@ class DirectoryAnalyzer(Analyzer):
             b = json.loads(body_s)
             refs, max_n = self._refs_and_n(db, k)
             p = {"sub": "monitor", "body": b, "refs": refs, "max_n": max_n,
-                 "client_ip": b["client_ip"], "actor_dn": "", "witness_refs": ()}
+                 "client_ip": b["client_ip"], "actor_dn": "", "witness_refs": []}
             _emit_object_change(sink, p, None, (), is_ldap=False)
 
     @staticmethod
     def _pass_failed_binds(db: sqlite3.Connection, sink: _GraphSink) -> None:
-        """Stream spooled failed binds by (idx, st, host, client_ip, dn) with exact 3600s rolling window (#206, #207)."""
+        """Stream spooled failed binds in O(N) amortized time with exact 3600s rolling window (#206, #207)."""
         if not sink.want_findings:
             return
         cur_key = None
-        win: deque[dict] = deque()
+        win: deque[float] = deque()
+        unpromoted: deque[dict] = deque()
         active: list[dict] = []
-        emitted_ids: set[int] = set()
-        priv_seen: list[dict] = []
+        priv_unpromoted: list[dict] = []
 
         def _flush_group():
-            nonlocal active, priv_seen
+            nonlocal active, priv_unpromoted
             if active:
                 sink.add_finding(_bind_burst_finding(active))
                 active = []
-            for item in priv_seen:
-                if item["id"] not in emitted_ids:
+            for item in priv_unpromoted:
+                if not item["promoted"]:
                     sink.add_finding(_bind_burst_finding([item], privileged_single=True))
             win.clear()
-            emitted_ids.clear()
-            priv_seen = []
+            unpromoted.clear()
+            priv_unpromoted = []
 
-        for rid, idx, st, host, grp_ip, grp_dn, t, rec, rc, body_s, refs_s, extra_s in db.execute(
+        for _, idx, st, host, grp_ip, grp_dn, t, rec, rc, body_s, refs_s, extra_s in db.execute(
             "SELECT id, idx, st, host, grp_ip, grp_dn, t, rec, result, body, refs, extra_refs "
             "FROM failed_bind ORDER BY idx, st, host, grp_ip, grp_dn, t, rec, id"
         ):
@@ -806,23 +955,26 @@ class DirectoryAnalyzer(Analyzer):
                 _flush_group()
                 cur_key = gkey
             item = {
-                "id": rid, "body": json.loads(body_s), "client_ip": grp_ip, "result": rc,
+                "body": json.loads(body_s), "client_ip": grp_ip, "result": rc, "promoted": False,
                 "refs": [tuple(x) for x in json.loads(refs_s)],
                 "extra_refs": [tuple(x) for x in json.loads(extra_s)],
             }
             if grp_dn and _PRIVILEGED_BIND_RE.search(grp_dn):
-                priv_seen.append(item)
+                priv_unpromoted.append(item)
             if active and (t - active[-1]["body"]["t"]) > BIND_BURST_GAP:
                 sink.add_finding(_bind_burst_finding(active))
                 active = []
-            while win and (t - win[0]["body"]["t"]) > BIND_BURST_GAP:
+            while win and (t - win[0]) > BIND_BURST_GAP:
                 win.popleft()
-            win.append(item)
+            while unpromoted and (t - unpromoted[0]["body"]["t"]) > BIND_BURST_GAP:
+                unpromoted.popleft()
+            win.append(t)
+            unpromoted.append(item)
             if len(win) >= BIND_BURST_MIN:
-                for w_item in win:
-                    if w_item["id"] not in emitted_ids:
-                        emitted_ids.add(w_item["id"])
-                        active.append(w_item)
+                while unpromoted:
+                    u = unpromoted.popleft()
+                    u["promoted"] = True
+                    active.append(u)
         _flush_group()
 
     def _scan(self, entities_dir, *, want_findings: bool, want_facts: bool):

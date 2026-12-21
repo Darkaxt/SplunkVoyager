@@ -387,6 +387,94 @@ class DirectoryModuleTests(_DirectoryCase):
         self.assertEqual(len(steps), 1, steps)
         self.assertEqual(steps[0]["count"], 3)
 
+    def test_r2_issue_199_same_timestamp_rebind_invalidates_prior_identity(self):
+        # Exact auditor evidence: bind A (t=1), RESULT 0 for A (t=1), rebind B missing result (t=1),
+        # later confirmed MOD (t=5) -> MUST NOT attribute MOD to A!
+        rows = [
+            ev("[2026-12-21T10:00:00Z] conn=200 fd=12 ACCEPT from IP=198.51.100.90:40000 to IP=192.0.2.10:636", 0),
+            ev('[2026-12-21T10:00:01Z] conn=200 op=0 BIND dn="uid=alice,dc=example,dc=org" method=128', 1),
+            ev("[2026-12-21T10:00:01Z] conn=200 op=0 RESULT err=0 tag=97 nentries=0 etime=0.001", 1),
+            ev('[2026-12-21T10:00:01Z] conn=200 op=1 BIND dn="uid=bob,dc=example,dc=org" method=128', 1),
+            ev('[2026-12-21T10:00:05Z] conn=200 op=2 MOD dn="cn=Domain Admins,ou=Groups,dc=example,dc=org"', 5),
+            ev("[2026-12-21T10:00:05Z] conn=200 op=2 RESULT err=0 tag=103 nentries=0 etime=0.002", 5),
+        ]
+        self.pull(rows)
+        fs = [f for f in self.mod.findings(self.ed) if f["rule"] == "directory.object_change"]
+        self.assertEqual(len(fs), 1, fs)
+        self.assertNotIn("uid=alice,dc=example,dc=org", fs[0]["accounts"])
+        _, rels = self.mod.facts(self.ed)
+        self.assertEqual([r for r in rels if r["kind"] == "modified"], [], rels)
+
+    def test_r2_issue_200_1644_without_completion_evidence_stays_unknown(self):
+        # Synthetic 1644 with client/base/filter but NO result, duration, or entry count -> unknown, no searched edge!
+        bare_1644 = (
+            'EventCode=1644 Computer=dc01.example.org Data[Client]=203.0.113.40:51523 '
+            'Data[StartingNode]="DC=example,DC=org" Data[SearchScope]=2 '
+            'Data[Filter]="(&(objectCategory=person)(servicePrincipalName=*))"'
+        )
+        self.pull([ev(bare_1644, 0)])
+        fs = self.mod.findings(self.ed)
+        self.assertEqual(len(fs), 1, fs)
+        self.assertEqual(fs[0]["outcome"], "unknown")
+        self.assertEqual(fs[0]["severity"], "low")
+        self.assertNotIn("ran directory reconnaissance", fs[0]["title"].lower())
+        _, rels = self.mod.facts(self.ed)
+        self.assertEqual([r for r in rels if r["kind"] == "searched"], [], rels)
+
+    def test_r2_issue_214_split_srch_fragments_merge_in_either_order(self):
+        # Order A: base/filter then attr continuation then RESULT 150 entries
+        # Order B: attr continuation then base/filter then RESULT 150 entries
+        rows = [
+            ev("[2026-12-21T10:00:00Z] conn=210 fd=12 ACCEPT from IP=198.51.100.91:40000 to IP=192.0.2.10:636", 0),
+            ev('[2026-12-21T10:00:01Z] conn=210 op=0 BIND dn="uid=alice,dc=example,dc=org" method=128', 1),
+            ev("[2026-12-21T10:00:01Z] conn=210 op=0 RESULT err=0 tag=97 nentries=0 etime=0.001", 1),
+            # Order A (op=1)
+            ev('[2026-12-21T10:00:05Z] conn=210 op=1 SRCH base="dc=example,dc=org" scope=2 filter="(objectClass=*)"', 5),
+            ev("[2026-12-21T10:00:05Z] conn=210 op=1 SRCH attr=uid mail displayName", 5),
+            ev("[2026-12-21T10:00:05Z] conn=210 op=1 RESULT err=0 tag=101 nentries=150 etime=0.100", 5),
+            # Order B (op=2, reversed fragment order)
+            ev("[2026-12-21T10:00:10Z] conn=210 op=2 SRCH attr=servicePrincipalName", 10),
+            ev('[2026-12-21T10:00:10Z] conn=210 op=2 SRCH base="ou=People,dc=example,dc=org" scope=2 filter="(objectClass=*)"', 10),
+            ev("[2026-12-21T10:00:10Z] conn=210 op=2 RESULT err=0 tag=101 nentries=150 etime=0.120", 10),
+        ]
+        self.pull(rows)
+        fs = [f for f in self.mod.findings(self.ed) if f["rule"] == "directory.recon"]
+        self.assertEqual(len(fs), 2, fs)
+        for f in fs:
+            self.assertEqual(f["outcome"], "success")
+            self.assertIn("base ", f["detail"])
+            self.assertIn("attrs ", f["detail"])
+            # Both SRCH fragments + RESULT + conn/bind witnesses preserved
+            self.assertGreaterEqual(len(f["proof"][0]["records"]), 3)
+        _, rels = self.mod.facts(self.ed)
+        targets = sorted(r["target"] for r in rels if r["kind"] == "searched")
+        self.assertEqual(targets, ["object:dc=example,dc=org", "object:ou=People,dc=example,dc=org"])
+
+    def test_r2_issue_207_disk_pending_expiry_and_no_memory_pending_dict(self):
+        # Single long-lived connection with 5 missing-result ops >3600s before a final op -> expired on disk per request!
+        rows = [
+            ev("[2026-12-21T10:00:00Z] conn=220 fd=12 ACCEPT from IP=198.51.100.92:40000 to IP=192.0.2.10:636", 0),
+        ]
+        for i in range(5):
+            rows.append(ev(
+                f'[2026-12-21T10:00:0{i+1}Z] conn=220 op={i} MOD dn="uid=u{i},ou=People,dc=example,dc=org"', i + 1
+            ))
+        # Later event on the same connection after >3600s (kept alive by intermediate heartbeat/ops every 1000s)
+        for step in (1000, 2000, 3000, 4000):
+            rows.append(ev(
+                f'[2026-12-21T11:00:00Z] conn=220 op={step} SRCH base="ou=People,dc=example,dc=org" scope=2 filter="(uid=x)"',
+                step,
+            ))
+        # A late RESULT for op=0 at t=4000 (3999s after op=0 > 3600s) must NOT match expired op=0!
+        rows.append(ev("[2026-12-21T11:06:40Z] conn=220 op=0 RESULT err=0 tag=103 nentries=0 etime=0.001", 4000))
+        self.pull(rows)
+        fs = [f for f in self.mod.findings(self.ed) if f["rule"] == "directory.object_change"]
+        self.assertEqual(len(fs), 5)
+        self.assertTrue(all(f["outcome"] == "unknown" for f in fs), fs)
+        # Confirm _ConnState does not keep an in-memory pending dict
+        from voyager.analyzers import directory as dir_mod
+        self.assertFalse(hasattr(dir_mod._ConnState(), "pending"))
+
 
 if __name__ == "__main__":
     unittest.main()
