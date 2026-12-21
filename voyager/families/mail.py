@@ -52,8 +52,6 @@ class Mail(Family):
         r'"sm"\s*:\s*\{[^}]*"(?:qid|msgid|mailer|dsn)"',
     )
     version = 2
-    analyzer_status = "not_yet"
-    analyzer_note = "planned mail transport module (delivery correlation, exfiltration, spoofing)"
     fields = COLUMNS
     identity_fields = ("sender", "recipient", "client_ip", "client_host", "server_ip", "server_host")
     aliases = {

@@ -57,17 +57,11 @@ class LedgerTest(unittest.TestCase):
         by_name = {row["name"]: row for row in snap["families"]}
         self.assertEqual(set(by_name), {f.name for f in families.FAMILIES})
 
-        for name in ("http", "windows", "network", "unix", "app", "directory"):
+        for name in ("http", "windows", "network", "unix", "app", "directory", "mail"):
             self.assertTrue(by_name[name]["analyzed"], name)
             self.assertEqual(by_name[name]["status"], "analyzed", name)
             self.assertEqual(by_name[name]["analyzer_status"], "required", name)
             self.assertTrue(by_name[name]["analyzers"], name)
-
-        for name in ("mail",):
-            self.assertFalse(by_name[name]["analyzed"], name)
-            self.assertEqual(by_name[name]["status"], "parsed, no analyzer", name)
-            self.assertEqual(by_name[name]["analyzer_status"], "not_yet", name)
-            self.assertTrue(by_name[name]["analyzer_note"], name)
 
         self.assertTrue(snap["inline_parsers"])
         self.assertTrue(snap["signature"])
@@ -158,7 +152,7 @@ class ShapesLabelAndBeaconTest(unittest.TestCase):
         return ps, eid
 
     def test_analyzer_labels_set_and_synced_by_signature(self):
-        # Analyzed family (http, directory) -> analyzer:yes; parsed-no-analyzer (mail) and unsupported -> analyzer:none
+        # All registered families (http, directory, mail) -> analyzer:yes; unsupported -> analyzer:none
         ps_http, _ = self._queue("src_http", {"family": {"name": "http", "version": 5}})
         ps_dir, _ = self._queue("src_dir", {"family": {"name": "directory", "version": 2}})
         ps_mail, _ = self._queue("src_mail", {"family": {"name": "mail", "version": 2}})
@@ -170,7 +164,7 @@ class ShapesLabelAndBeaconTest(unittest.TestCase):
         self.assertEqual(sorted(mock_github.STATE["issues"][self.st.issue_of(ps_dir)]["labels"]),
                          ["analyzer:yes", "family:directory"])
         self.assertEqual(sorted(mock_github.STATE["issues"][self.st.issue_of(ps_mail)]["labels"]),
-                         ["analyzer:none", "family:mail"])
+                         ["analyzer:yes", "family:mail"])
         self.assertEqual(sorted(mock_github.STATE["issues"][self.st.issue_of(ps_unk)]["labels"]),
                          ["analyzer:none", "unsupported"])
 
@@ -191,7 +185,7 @@ class ShapesLabelAndBeaconTest(unittest.TestCase):
         self.assertFalse(res1["skipped"])
         self.assertFalse(github.analyzer_labels_need_sync(self.st))
         self.assertEqual(sorted(mock_github.STATE["issues"][n_mail]["labels"]),
-                         ["analyzer:none", "family:mail", "hand-label"])
+                         ["analyzer:yes", "family:mail", "hand-label"])
         self.assertEqual(mock_github.STATE["issues"][n_inv]["labels"], ["investigation"])
 
         # Second sync with unchanged signature makes zero GitHub requests
@@ -223,8 +217,8 @@ class ShapesLabelAndBeaconTest(unittest.TestCase):
         self._queue("s_none", {"family": {"name": None, "scores": []}, "families": {"app": {"events": 10}}})
 
         body = beacon.render(beacon.snapshot(self.st, self.data))
-        self.assertIn("Analyzer coverage: 3 of 4 family-matched source(s) have a compatible analyzer.", body)
-        self.assertIn("Parsed, no analyzer yet: 1 source(s) (mail 1).", body)
+        self.assertIn("Analyzer coverage: 4 of 4 family-matched source(s) have a compatible analyzer.", body)
+        self.assertIn("Parsed, no analyzer yet: 0 sources.", body)
         self.assertNotIn(secret_src, body)
 
     def test_a1_sync_strict_source_identity_no_redirects_owned_labels_only_and_404_preserves_bindings(self):
@@ -266,7 +260,7 @@ class ShapesLabelAndBeaconTest(unittest.TestCase):
         self.assertEqual(mock_github.STATE["issues"][n_ix]["labels"], ["index-tag"])
         self.assertEqual(
             sorted(mock_github.STATE["issues"][n_ok]["labels"]),
-            ["analyzer:needs-review", "analyzer:none", "coverage:50-79", "family:http"],
+            ["analyzer:needs-review", "analyzer:yes", "coverage:50-79", "family:http"],
         )
         self.assertEqual(mock_github.STATE["issues"][n_target]["labels"], ["untouched"])
         self.assertEqual(res["failed"], 1)  # redirect counted as failure
@@ -348,16 +342,16 @@ class ShapesLabelAndBeaconTest(unittest.TestCase):
 
         ps_mail = self.st.pseudonym("sourcetype", "flip_mail")
         n_mail = mock_github.add_issue(f"Source {ps_mail}", f"<!-- splunktego:{ps_mail} -->\nm")
-        mock_github.STATE["issues"][n_mail]["labels"] = ["family:mail", "analyzer:yes"]
+        mock_github.STATE["issues"][n_mail]["labels"] = ["family:mail", "analyzer:none"]
         self.st.queue(ps_mail, "sourcetype", "x", "hm", "pending", "",
                       {"family": {"name": "mail", "version": 2}}, "saved")
         self.st.set_status(self.st.outbox()[0]["id"], "posted", issue=n_mail)
 
-        # Previous state had mail=True and http=True; now mail=False while http stayed True ->
+        # Previous state had mail=False and http=True; now mail=True while http stayed True ->
         # sync must ONLY touch mail issues, zero GETs for http!
         from voyager.families import ledger
         prev = {f.name: ledger.is_analyzed(f.name) for f in families.FAMILIES}
-        prev["mail"] = True
+        prev["mail"] = False
         self.st.set_meta("analyzer_labels_state", json.dumps(prev, sort_keys=True))
 
         mock_github.STATE["requests"].clear()
@@ -365,7 +359,7 @@ class ShapesLabelAndBeaconTest(unittest.TestCase):
         self.assertEqual(res["synced"], 1)
         paths = [r["path"] for r in mock_github.STATE["requests"]]
         self.assertFalse(any(f"/issues/{n_http}" in p for p in paths), f"unchanged family http was queried: {paths}")
-        self.assertEqual(sorted(mock_github.STATE["issues"][n_mail]["labels"]), ["analyzer:none", "family:mail"])
+        self.assertEqual(sorted(mock_github.STATE["issues"][n_mail]["labels"]), ["analyzer:yes", "family:mail"])
 
     def test_a3_unregistered_family_name_never_emitted_in_beacon_or_family_label(self):
         # A3 (#145): unregistered stored family names must never leak into beacon metrics/text or GitHub family labels.
@@ -395,9 +389,10 @@ class ShapesLabelAndBeaconTest(unittest.TestCase):
         self.assertNotIn("domain", net["fields_unused"])
         self.assertIn("domain", net["fields_unknown_usage"])
 
-        # Families with zero analyzers (mail) honestly have complete usage and all fields unused.
+        # Mail is now analyzed with complete field declarations (unused non-transport columns accurately listed).
         self.assertTrue(by_name["mail"]["field_usage_complete"])
-        self.assertIn("subject", by_name["mail"]["fields_unused"])
+        self.assertIn("custom_data", by_name["mail"]["fields_unused"])
+        self.assertNotIn("subject", by_name["mail"]["fields_unused"])
         self.assertEqual(by_name["mail"]["fields_unknown_usage"], ())
         # Directory is now analyzed with complete field declarations covering all its fields.
         self.assertTrue(by_name["directory"]["field_usage_complete"])

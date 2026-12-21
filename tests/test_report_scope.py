@@ -307,7 +307,9 @@ class ScopedRegeneration(unittest.TestCase):
         self.assertEqual(self.background(), ["case-context", "case-password", "case-unknown", "case-window"])
 
     def test_the_legacy_and_explicit_facts_and_their_span(self):
-        self.assertEqual(VERSION, 116)
+        self.assertEqual(VERSION, 117)
+        self.assertEqual(SCOPE[117]["families"], {"mail"})
+        self.assertEqual((SCOPE[117]["rebuild"], SCOPE[117]["analyzer"]), (True, "mail"))
         self.assertEqual(SCOPE[116]["families"], {"directory"})
         self.assertEqual((SCOPE[116]["rebuild"], SCOPE[116]["analyzer"]), (True, "directory"))
         self.assertEqual(SCOPE[115]["families"], {"app"})
@@ -1203,7 +1205,7 @@ class AppAuditAndDirectoryTopUpScope(unittest.TestCase):
         from app.services.workbench import topups
         from voyager import topup
 
-        for ver, name in ((115, "app_audit"), (116, "directory")):
+        for ver, name in ((115, "app_audit"), (116, "directory"), (117, "mail")):
             s = incident.REPORT_SCOPE[ver]
             self.assertTrue(report_scope.valid(s), (ver, s))
             self.assertEqual((s.get("rebuild"), s.get("analyzer")), (True, name))
@@ -1251,15 +1253,21 @@ class AppAuditAndDirectoryTopUpScope(unittest.TestCase):
 
         self.assertEqual(topup.applicability(c_mail, "app_audit"), (False, False))
         self.assertEqual(topup.applicability(c_mail, "directory"), (False, False))
+        self.assertEqual(topup.applicability(c_mail, "mail"), (True, True))
+        self.assertTrue(topup.plan(c_mail / "entities", ["mail"]))
+        self.assertEqual(topup.applicability(c_dir, "mail"), (False, False))
+        c_mail_done = self._pre_module_case("mail-done", fam="mail", action="SEND", measured_for=("mail",))
+        self.assertEqual(topup.applicability(c_mail_done, "mail"), (True, False))
+        self.assertEqual(topup.plan(c_mail_done / "entities", ["mail"]), {})
         self.assertEqual(topup.applicability(c_unread_other, "app_audit"), (False, False))
         self.assertEqual(topup.applicability(c_dir_sync, "directory"), (False, False))
 
         # No destructive rebuild is ever flagged for typed top-up modules
-        for c in (c_app, c_unread_ecs, c_dir):
-            report_scope.flag_rebuild(c, 116, incident.REPORT_SCOPE)
+        for c in (c_app, c_unread_ecs, c_dir, c_mail):
+            report_scope.flag_rebuild(c, 117, incident.REPORT_SCOPE)
             self.assertEqual(report_scope.rebuilds(c), {}, c.name)
             # Without stored an_obs inputs yet, local regeneration must NOT run for nothing
-            self.assertTrue(report_scope.skips(c, 114, 116, incident.REPORT_SCOPE), c.name)
+            self.assertTrue(report_scope.skips(c, 114, 117, incident.REPORT_SCOPE), c.name)
 
         # Once stored an_obs rows exist (e.g. after top-up or fresh pull), regeneration applies
         with closing(sqlite3.connect(c_dir / "entities" / "mapper.db")) as con, con:
@@ -1267,7 +1275,13 @@ class AppAuditAndDirectoryTopUpScope(unittest.TestCase):
                 "INSERT INTO an_obs VALUES ('directory','dir_search','groups/g1/raw/p1',1,X'01',X'02','raw',NULL,NULL,NULL,NULL,0,'{}')"
             )
         (c_dir / "entities" / report_scope.MARKER).unlink(missing_ok=True)
-        self.assertFalse(report_scope.skips(c_dir, 114, 116, incident.REPORT_SCOPE))
+        self.assertFalse(report_scope.skips(c_dir, 114, 117, incident.REPORT_SCOPE))
+        with closing(sqlite3.connect(c_mail / "entities" / "mapper.db")) as con, con:
+            con.execute(
+                "INSERT INTO an_obs VALUES ('mail','mail_delivery','groups/g1/raw/p1',1,X'01',X'02','raw',NULL,NULL,NULL,NULL,0,'{}')"
+            )
+        (c_mail / "entities" / report_scope.MARKER).unlink(missing_ok=True)
+        self.assertFalse(report_scope.skips(c_mail, 116, 117, incident.REPORT_SCOPE))
 
     def test_r2_issue_216_topup_state_skips_measured_and_caches_compatibility(self):
         from app.services.workbench import topups

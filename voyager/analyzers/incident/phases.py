@@ -107,6 +107,9 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
               # module 8, directory: LDAP bind anomalies, directory reconnaissance and object changes
               "directory.bind_anomaly": "guessing", "directory.recon": "probing",
               "directory.object_change": "account",
+              # module 9, mail: outbound external exfiltration, spoofing, phishing fan-out and relay failures
+              "mail.exfil": "exfil", "mail.spoofing": "probing",
+              "mail.fanout": "probing", "mail.relay_failure": "follow",
               # K3: a network analysis run's payloads by category and stage, and its credentials in URLs
               "net.probing": "probing", "net.access": "access", "net.execution": "execution",
               "net.creds": "credentials"}
@@ -167,6 +170,8 @@ def phase_of(f):
         return "linux_persist"
     if f["rule"] in _CLOUD_ENTRY_RULES:
         return "valid" if str(f.get("outcome") or "").strip().lower() == "success" else "follow"
+    if f["rule"] == "mail.exfil":
+        return "exfil" if str(f.get("outcome") or "").strip().lower() == "success" else "follow"
     return RULE_PHASE.get(f["rule"], "follow")
 
 
