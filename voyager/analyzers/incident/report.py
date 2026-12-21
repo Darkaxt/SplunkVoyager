@@ -260,7 +260,6 @@ def _table(res, model, ep, html_out):
 def report_blocks(title, res, model, secret=None, examples=True, html_out=False):
     """The whole report as blocks (doc): the four levels, then the evidence tables, scope and limits; the HTML gets
     the drawn timeline, the filters and every event behind each episode."""
-    from voyager.analyzers.incident import doc
     ep = episodes_of(res, model)
     B = [("h", 1, title, None)]
     B += _forest(res, model, ep)

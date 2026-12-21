@@ -1,6 +1,5 @@
 """Tests for incident report streaming/memory fixes: byte-for-byte output equality and bounded allocation."""
 import sqlite3
-from pathlib import Path
 
 from voyager.analyzers.incident import doc, pages
 from voyager.analyzers.incident.workspace import store

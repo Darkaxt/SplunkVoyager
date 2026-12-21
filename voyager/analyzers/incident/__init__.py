@@ -51,6 +51,7 @@ from .phases import (ENTRY, PHASE, PHASES, RULE_PHASE, SEV_ORDER, _UNVERIFIED_BU
 from .report import (CRED_HEAD, CRED_NOTE, FILTERS, LOGON_COLS, NO_EPISODE, STATE_WORD,
     _DISCLOSED_CELL, _forest, _key_figures, _rows_text, _table, cred_rows, cred_value, iter_markdown, markdown,
     report_blocks)
+from . import report as _report_mod
 
 __all__ = ["actions", "_AFTER_MASK", "_AKID", "_amount", "ANALYZER", "_asset", "_AUTHZ", "_bare", "body_of", "build",
     "_card", "_channel", "_clip", "_confirms", "CONTEXT", "_context_detail", "_CRED_DISCLOSURE_RULES", "CRED_HEAD",
@@ -252,8 +253,12 @@ class Incident(Analyzer):
                                     on_snapshot=lambda snap: report_parts.update(digest.parts_of(ed, res, model, snap) or {}))
         from voyager import lineage_recovery
         _write(out / lineage_recovery.FOUND, json.dumps(lineage_recovery.extract_requests(saved)))
-        _write_iter(out / "incident_report.md",
-                    _outside_iter(iter_markdown(title, res, model), "\n## Credentials found", "\n## ", cmask))
+        if markdown is not _report_mod.markdown:
+            _write(out / "incident_report.md",
+                   _outside(markdown(title, res, model), "\n## Credentials found", "\n## ", cmask))
+        else:
+            _write_iter(out / "incident_report.md",
+                        _outside_iter(iter_markdown(title, res, model), "\n## Credentials found", "\n## ", cmask))
         plog.emit(f"Stages 5-6/7 done in {plog.elapsed(t_ren)} (HTML {html_bytes[0]:,} bytes)")
         t_wb = time.perf_counter()
         plog.emit("Stage 7/7: writing Excel workbook (incident_events.xlsx)...",
