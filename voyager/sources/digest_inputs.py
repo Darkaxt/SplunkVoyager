@@ -1,6 +1,4 @@
 """Local inputs for the digest's detection section. Never copy raw events into a report cache."""
-import copy
-import functools
 import json
 import re
 from collections import Counter
@@ -140,20 +138,12 @@ def _render_pub_parts(parts, ph_of):
 
 
 def _publish_view(res, model):
-    """Non-mutating copy of (res, model) with module step titles/details pseudonymised at their typed slots
-    prior to incident.markdown rendering (#196). Preserves internal episode/step object identity (`is`)."""
-    has_slots = any(
-        isinstance(f, dict) and (f.get("title_parts") or f.get("detail_parts"))
-        for f in (res.get("findings") or ())
-    ) or any(
-        isinstance(s, dict) and isinstance(s.get("f"), dict)
-        and (s["f"].get("title_parts") or s["f"].get("detail_parts"))
-        for s in (model.get("steps") or ())
-    )
-    if not has_slots:
-        return res, model, {}
+    """Non-recursive projection of (res, model) for publication (#196, #218, #219).
 
-    pub_res, pub_model = copy.deepcopy((res, model))
+    Builds plain new dicts/lists over the fields publication reads without deepcopy or graph recursion,
+    rewriting typed dynamic slots before rendering and preserving episode identity (`lk['to'] is e`)
+    and local evidence untouched.
+    """
     counters = Counter()
     seen = {}
 
@@ -164,39 +154,109 @@ def _publish_view(res, model):
             seen[k] = "{" + f"{typ.upper()}_{counters[typ]}" + "}"
         return seen[k]
 
-    done_f = set()
+    f_proj = {}
     title_map = {}
 
-    def rewrite_f(f):
-        if not isinstance(f, dict) or id(f) in done_f:
-            return
-        done_f.add(id(f))
+    def proj_f(f):
+        if not isinstance(f, dict):
+            return f
+        fid = id(f)
+        if fid in f_proj:
+            return f_proj[fid]
+        if not (f.get("title_parts") or f.get("detail_parts")):
+            f_proj[fid] = f
+            return f
+        nf = dict(f)
         if f.get("title_parts"):
             old_t = f.get("title")
             new_t = _render_pub_parts(f["title_parts"], ph_of)
             if old_t and new_t != old_t:
                 title_map[old_t] = new_t
-            f["title"] = new_t
+            nf["title"] = new_t
         if f.get("detail_parts"):
-            f["detail"] = _render_pub_parts(f["detail_parts"], ph_of)
+            nf["detail"] = _render_pub_parts(f["detail_parts"], ph_of)
+        f_proj[fid] = nf
+        return nf
 
-    for f in pub_res.get("findings") or ():
-        rewrite_f(f)
-    for s in pub_model.get("steps") or ():
-        if isinstance(s, dict):
-            rewrite_f(s.get("f"))
-    eps = pub_model.get("episodes")
+    s_proj = {}
+
+    def proj_s(s):
+        if not isinstance(s, dict):
+            return s
+        sid = id(s)
+        if sid in s_proj:
+            return s_proj[sid]
+        orig_f = s.get("f")
+        nf = proj_f(orig_f)
+        ns = s if nf is orig_f else {**s, "f": nf}
+        s_proj[sid] = ns
+        return ns
+
+    pub_findings = [proj_f(f) for f in (res.get("findings") or ())]
+    pub_steps = [proj_s(s) for s in (model.get("steps") or ())]
+    pub_res = {**res, "findings": pub_findings}
+
+    eps = model.get("episodes")
     if isinstance(eps, dict):
-        for e in eps.get("all") or ():
-            if isinstance(e, dict):
-                if isinstance(e.get("obj"), dict):
-                    rewrite_f(e["obj"].get("f"))
-                for x in (e.get("inside") or ()) + (e.get("same") or ()):
-                    if isinstance(x, dict):
-                        rewrite_f(x.get("f"))
-                if e.get("what") in title_map:
-                    e["what"] = title_map[e["what"]]
-    return pub_res, pub_model, title_map
+        all_eps = list(eps.get("all") or ())
+        ep_proj = {}
+        # Pass 1: project every episode into a plain dict and project its steps/nested detections
+        for e in all_eps:
+            if not isinstance(e, dict):
+                continue
+            ne = {k: v for k, v in e.items() if k not in ("obj", "inside", "same", "link", "also", "led", "corr")}
+            orig_obj = e.get("obj")
+            if isinstance(orig_obj, dict) and "f" in orig_obj:
+                ne["obj"] = proj_s(orig_obj)
+            else:
+                ne["obj"] = orig_obj
+            if "inside" in e:
+                ne["inside"] = [proj_s(x) for x in (e["inside"] or ())]
+            if "same" in e:
+                ne["same"] = [proj_s(x) for x in (e["same"] or ())]
+            if e.get("kind") == "detection":
+                obj_f = ne["obj"].get("f") if isinstance(ne.get("obj"), dict) else None
+                if isinstance(obj_f, dict) and obj_f.get("title_parts"):
+                    ne["what"] = obj_f["title"]
+                elif e.get("what") in title_map:
+                    ne["what"] = title_map[e["what"]]
+            elif e.get("what") in title_map:
+                ne["what"] = title_map[e["what"]]
+            ep_proj[id(e)] = ne
+
+        # Pass 2: re-wire inter-episode references in flat O(N) loops (zero recursion, preserves `is`)
+        for e in all_eps:
+            if not isinstance(e, dict):
+                continue
+            ne = ep_proj[id(e)]
+            lk = e.get("link")
+            ne["link"] = ({**lk, "to": ep_proj.get(id(lk["to"]), lk["to"])} if isinstance(lk, dict) else lk)
+            ne["also"] = [
+                {**a, "to": ep_proj.get(id(a["to"]), a["to"])} if isinstance(a, dict) else a
+                for a in (e.get("also") or ())
+            ]
+            ne["led"] = [ep_proj.get(id(x), x) for x in (e.get("led") or ())]
+            ne["corr"] = [
+                (ep_proj.get(id(x), x), via) for x, via in (e.get("corr") or ())
+            ]
+
+        def _map_ep(x):
+            return ep_proj.get(id(x), x) if isinstance(x, dict) else x
+
+        pub_eps = dict(eps)
+        for k in ("all", "chain", "unlinked", "baseline", "threads"):
+            if isinstance(eps.get(k), list):
+                pub_eps[k] = [_map_ep(x) for x in eps[k]]
+        for k in ("groups", "unrelated"):
+            if isinstance(eps.get(k), list):
+                pub_eps[k] = [[_map_ep(x) for x in g] if isinstance(g, list) else g for g in eps[k]]
+        if isinstance(eps.get("start"), dict):
+            pub_eps["start"] = _map_ep(eps["start"])
+    else:
+        pub_eps = eps
+
+    pub_model = {**model, "steps": pub_steps, "episodes": pub_eps}
+    return pub_res, pub_model, pub_eps
 
 
 def incident_parts(ed, res, model, snap, base, snap_err=""):
@@ -206,9 +266,17 @@ def incident_parts(ed, res, model, snap, base, snap_err=""):
     from voyager.analyzers import incident
     from voyager.sources import digest
     from voyager.sources.shape import STOPWORDS
-    # L5 + #196: each credential value as a placeholder and each typed dynamic module slot pseudonymised
-    # before Markdown rendering, without mutating local res/model or globally replacing counts/prose.
-    pub_res, pub_model, title_map = _publish_view(res, model)
+    # L5 + #196: project the public view with every typed dynamic slot pseudonymised and regenerate the
+    # opening "What happened" paragraph from those sanitized episode titles (never reusing local res["what_happened"]
+    # and never mutating local res/model).
+    from voyager.analyzers.incident.workspace.narrative import what_happened_narrative
+    pub_res, pub_model, pub_eps = _publish_view(res, model)
+    pub_res.pop("what_happened", None)
+    if snap is not None:
+        try:
+            pub_res["what_happened"] = what_happened_narrative(pub_res, pub_model, snap, pub_eps)
+        except Exception as exc:                         # noqa: BLE001 - summary class only, never raw values
+            pub_res["what_happened"] = f"(summary paragraph unavailable: {type(exc).__name__} in what_happened_narrative)"
     secrets = {}
     md = incident.markdown("Incident report", pub_res, pub_model,
                            secret=lambda r: secrets.setdefault(r["value"], f"SECRET_{len(secrets) + 1}"),
@@ -217,12 +285,6 @@ def incident_parts(ed, res, model, snap, base, snap_err=""):
         ed, pub_res, pub_model, secrets, snap=snap, base=base, seed_keys=pub_model.get("keys") or (),
         allow_snapshot=False,
     )
-    if title_map and ws_lines:
-        ordered_titles = sorted(title_map, key=len, reverse=True)
-        ws_lines = [
-            functools.reduce(lambda acc, old: acc.replace(old, title_map[old]), ordered_titles, ln)
-            for ln in ws_lines
-        ]
     # the story paragraph is the report's own (the snapshot sets it); only a failed snapshot is said here
     narrative = snap_err if snap is None else ""
     hosts = {h for s in model["steps"] for h in s["hosts"]} | ws_hosts

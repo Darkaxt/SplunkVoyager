@@ -563,6 +563,169 @@ class AppAuditModuleTests(_AppAuditCase):
         fs = [f for f in self.mod.findings(self.ed) if f["rule"] == "app_audit.error_burst"]
         self.assertEqual(len(fs), 3, fs)
 
+    def test_r3_issue_196_linked_pair_masks_what_happened_across_all_outputs(self):
+        from unittest import mock
+        from voyager.analyzers.incident import workspace as ws_mod
+        from voyager.sources import digest, digest_inputs, github
+
+        num_res = "84729103"
+        short_res = "qx"
+        custom_act = "zephyrvendor.config.update"
+        r1 = {
+            "@timestamp": "2026-12-21T09:05:00Z",
+            "event": {"kind": "event", "category": ["configuration"], "action": custom_act, "outcome": "success"},
+            "user": {"name": "alice@example.net"},
+            "source": {"ip": "198.51.100.40"},
+            "service": {"name": "corp.admin"},
+            "resource": {"name": num_res},
+        }
+        r2 = {
+            "@timestamp": "2026-12-21T09:06:00Z",
+            "event": {"kind": "event", "category": ["configuration"], "action": "policy.update", "outcome": "success"},
+            "user": {"name": "alice@example.net"},
+            "source": {"ip": "198.51.100.40"},
+            "service": {"name": "corp.policy"},
+            "resource": {"name": short_res},
+        }
+        # Two different sources sharing IP 198.51.100.40 -> forms a linked pair in What happened!
+        self.pull([ev(r1, 300, st="corp:app1")], folder="a1", st="corp:app1")
+        self.pull([ev(r2, 360, st="corp:app2")], folder="a2", st="corp:app2")
+        (self.ed / "case.json").write_text(
+            json.dumps({"seeds": [{"value": "alice@example.net", "slug": "k"}]}),
+            encoding="utf-8",
+        )
+        local_md = self.report_md(seed="alice@example.net")
+        for v in (num_res, short_res, custom_act):
+            self.assertIn(v, local_md)
+
+        res, model, _, _ = incident.prepare(self.ed)
+        snap = ws_mod.snapshot(res, model, ed=self.ed)
+        # Confirm local res['what_happened'] has the linked story with real names before publication
+        self.assertIn(num_res, res.get("what_happened", ""))
+        parts = digest_inputs.parts_of(self.ed, res, model, snap)
+        self.assertIsNotNone(parts)
+        # Local res['what_happened'] must remain untouched after parts_of
+        self.assertIn(num_res, res.get("what_happened", ""))
+        parts["generation"] = "gen-r3-linked"
+
+        with mock.patch.object(digest_inputs, "published_parts", return_value=(parts, "none")):
+            body = digest.build(
+                self.ed, lambda k, n: f"{'ix' if k == 'index' else 'st'}-{abs(hash(n)) % 99999:05d}",
+                "inv-0123456789",
+                report={"file": (incident.REPORT_VERSION, True, None), "commit": "abcdef1"},
+            )
+        pub_md = digest.report_markdown(body, "inv-0123456789")
+        pub_html = digest.report_html(pub_md)
+
+        class _OkFilesGH:
+            repo = "owner/shapes"
+
+            def put_file(self, *a, **kw):
+                return "0" * 40
+
+        class _FailFilesGH:
+            repo = "owner/shapes"
+
+            def put_file(self, *a, **kw):
+                raise github.PostError("auth")
+
+        short_body = github.publish_investigation(_OkFilesGH(), "inv-0123456789", body)[0]
+        fallback_body = github.publish_investigation(_FailFilesGH(), "inv-0123456789", body)[0]
+
+        for label, text in (
+            ("digest", body), ("md", pub_md), ("html", pub_html),
+            ("short_issue", short_body), ("fallback_issue", fallback_body),
+        ):
+            self.assertNotIn(num_res, text, f"8-digit resource leaked in {label}")
+            self.assertNotIn(custom_act, text.lower(), f"custom action leaked in {label}")
+            self.assertNotRegex(text, rf"(?<![A-Za-z0-9]){short_res}(?![A-Za-z0-9])", f"2-letter resource leaked in {label}")
+
+    def test_r3_issue_218_shared_hit_inside_step_no_typeerror(self):
+        from voyager.analyzers.incident import episodes as ep_mod
+        from voyager.sources import digest_inputs
+
+        f1 = {
+            "id": "m1", "cat": "app_audit", "module": "app_audit", "sev": "high",
+            "rule": "app_audit.change", "idx": "main", "st": "corp:app1", "source": "main · corp:app1",
+            "value": "", "t0": T0, "t1": T0, "count": 1, "hits": [0],
+            "accounts": ["alice@example.net"], "addresses": ["198.51.100.40"], "hosts": ["app01.example.net"],
+            "related": [], "detections": [], "time_kind": "point", "criterion": "audit",
+            "title": "alice@example.net ran custom.op on 99887766",
+            "title_parts": [("account", "alice@example.net"), ("text", " ran "), ("action", "custom.op"),
+                            ("text", " on "), ("resource", "99887766")],
+            "detail": "object 99887766", "detail_parts": [("text", "object "), ("resource", "99887766")],
+        }
+        f2 = {
+            **f1, "id": "m2", "rule": "app_audit.authz_deny",
+            "title": "alice@example.net denied custom.op2 on qz",
+            "title_parts": [("account", "alice@example.net"), ("text", " denied "), ("action", "custom.op2"),
+                            ("text", " on "), ("resource", "qz")],
+            "detail": "object qz", "detail_parts": [("text", "object "), ("resource", "qz")],
+        }
+        res = {"findings": [f1, f2], "hits": [{"t": T0, "raw": "x", "host": "app01.example.net"}],
+               "windows": {}, "series": {}, "period": (T0, T0 + 60), "logons": {"rows": []}}
+        s1 = {"f": f1, "phase": "account", "hosts": ["app01.example.net"], "ents": {("account", "alice@example.net"): "alice@example.net"},
+              "patterns": [], "events": [], "hits": [0]}
+        s2 = {**s1, "f": f2, "phase": "probing"}
+        model = {"steps": [s1, s2], "context": [], "keys": ["alice@example.net"], "creds": [], "cred_labels": {}}
+        model["episodes"] = ep_mod.build(res, model)
+        # Confirm episodes.build nested s2 inside e1['inside'] with no 'same' key
+        self.assertTrue(any(e.get("inside") and "same" not in e for e in model["episodes"]["all"]))
+        pub_res, pub_model, _ = digest_inputs._publish_view(res, model)
+        self.assertNotIn("99887766", pub_res["findings"][0]["title"])
+        self.assertNotIn("qz", pub_res["findings"][1]["title"])
+        # Nested inside step must also be projected
+        e0 = pub_model["episodes"]["all"][0]
+        self.assertNotIn("qz", e0["inside"][0]["f"]["title"])
+        # Original local steps remain unchanged
+        self.assertIn("99887766", f1["title"])
+        self.assertIn("qz", f2["title"])
+
+    def test_r3_issue_219_320_alternating_updates_no_recursion_error(self):
+        from datetime import datetime, timezone
+        from unittest import mock
+        from voyager.analyzers.incident import workspace as ws_mod
+        from voyager.sources import digest, digest_inputs
+
+        batch1, batch2 = [], []
+        for i in range(320):
+            dt = i * 65
+            ts_iso = datetime.fromtimestamp(T0 + dt, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            rec = {
+                "@timestamp": ts_iso,
+                "event": {"kind": "event", "category": ["configuration"],
+                          "action": "customact.update", "outcome": "success"},
+                "user": {"name": "alice@example.net"},
+                "source": {"ip": "198.51.100.40"},
+                "service": {"name": f"corp.svc{i % 2}"},
+                "resource": {"name": f"9000{i:04d}"},
+            }
+            if i % 2 == 0:
+                batch1.append(ev(rec, dt, st="corp:alt1"))
+            else:
+                batch2.append(ev(rec, dt, st="corp:alt2"))
+        self.pull(batch1, folder="alt1", st="corp:alt1")
+        self.pull(batch2, folder="alt2", st="corp:alt2")
+        (self.ed / "case.json").write_text(
+            json.dumps({"seeds": [{"value": "alice@example.net", "slug": "k"}]}),
+            encoding="utf-8",
+        )
+        res, model, _, _ = incident.prepare(self.ed)
+        snap = ws_mod.snapshot(res, model, ed=self.ed)
+        parts = digest_inputs.parts_of(self.ed, res, model, snap)
+        self.assertIsNotNone(parts, "parts_of failed (likely RecursionError on 320-link chain)")
+        parts["generation"] = "gen-r3-320"
+        with mock.patch.object(digest_inputs, "published_parts", return_value=(parts, "none")):
+            body = digest.build(
+                self.ed, lambda k, n: f"{'ix' if k == 'index' else 'st'}-{abs(hash(n)) % 99999:05d}",
+                "inv-0123456789",
+                report={"file": (incident.REPORT_VERSION, True, None), "commit": "abcdef1"},
+            )
+        self.assertIsNotNone(body)
+        self.assertNotIn("90000000", body)
+        self.assertNotIn("90000319", body)
+        self.assertNotIn("customact.update", body.lower())
+
 
 if __name__ == "__main__":
     unittest.main()
