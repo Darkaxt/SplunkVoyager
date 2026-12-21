@@ -483,10 +483,12 @@ class StatusBridge:
         self._records = records
         return cases
 
-    def _render(self, store, update_line, cases):
+    def _render(self, store, update_line, cases, watchdog_line=""):
         # The store's installation-specific pseudonym key distinguishes different installs in the same repository.
         marker = store.pseudonym("status", "installation")
         lines = [f"<!-- splunktego:{marker} -->", f"# {TITLE}", update_line, self._storage]
+        if watchdog_line:
+            lines.append(watchdog_line)
         from voyager.sources import delivery
         lines.append(delivery.pending(store))
         lines.append('Beacon: ' + delivery.progress('beacon'))
@@ -584,10 +586,11 @@ class StatusBridge:
                     updater._lock.release()
             # apply() holds the check lock throughout installation; expose only its live boolean.
             update_line = _update_line(settings, {**self._update, "applying": updater.status.get("applying")})
+            watchdog_line = _watchdog_line()
             cases = self._cases()
             # Progress is sampled on a state change or the hourly tick, not on every counter increment.
-            event = (update_line, {slug: (state, tuple(a[:4] for a in active), last, failure, undated)
-                                   for slug, (state, active, last, failure, undated, _) in cases.items()})
+            event = (update_line, watchdog_line, {slug: (state, tuple(a[:4] for a in active), last, failure, undated)
+                                                  for slug, (state, active, last, failure, undated, _) in cases.items()})
             if event == self._event and now < self._refresh_at:
                 return None
             if gh is None:
@@ -604,7 +607,7 @@ class StatusBridge:
                 self._refresh_at = now + INTERVAL
             store = open_sources(d)
             try:
-                marker, content = self._render(store, update_line, cases)
+                marker, content = self._render(store, update_line, cases, watchdog_line)
             finally:
                 store.close()
             digest = _hash(content)
@@ -623,6 +626,11 @@ class StatusBridge:
         while not stop.is_set():
             self.tick()
             stop.wait(30)
+
+
+def _watchdog_line():
+    from voyager import watchdog
+    return watchdog.status_line()
 
 
 def _update_line(settings, s):

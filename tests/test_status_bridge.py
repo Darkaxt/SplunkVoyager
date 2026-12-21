@@ -629,3 +629,48 @@ def test_topup_failed_reason_and_report_error_name_exception_class(offline, monk
     bridge.tick(gh=gh, now=1797508800)
     assert "attempt local report failed (OperationalError)" in gh.body
     assert "database is locked" not in gh.body
+
+
+def test_status_watchdog_line_fixed_words_only(tmp_path, monkeypatch):
+    from app.services.workbench.status import StatusBridge, shutil
+
+    monkeypatch.setattr(shutil, "disk_usage", lambda _: SimpleNamespace(free=512 * 1048576))
+    monkeypatch.setattr(core, "INV_ROOT", tmp_path / "investigations")
+    monkeypatch.setattr(voyager_settings, "SETTINGS_PATH", tmp_path / "settings.json")
+    voyager_settings.save({"source_repo": "owner/shapes", "posting_enabled": True, "update_interval": 15})
+    monkeypatch.setattr(updater, "running_version", lambda: {"sha": "abcdef123456"})
+    monkeypatch.setattr(updater, "status", {"checked": "2026-12-21T20:00:00+00:00"})
+
+    gh = Issues()
+    bridge = StatusBridge()
+    bridge.tick(gh=gh, now=1797883200)
+    assert "Watchdog:" not in gh.body
+
+    state_file = tmp_path / "watchdog_state.json"
+    state_file.write_text(json.dumps({
+        "reason": "memory",
+        "at": "2026-12-21T20:05:00+00:00",
+        "count": 2,
+        "message": "secret path C:/private/example.com",
+    }), encoding="utf-8")
+    bridge.tick(gh=gh, now=1797883210)
+    assert "Watchdog: last restart memory; at 2026-12-21T20:05:00Z; count 2" in gh.body
+    assert "secret path" not in gh.body and "example.com" not in gh.body
+
+    state_file.write_text(json.dumps({
+        "reason": "unresponsive",
+        "at": "2026-12-21T20:15:00Z",
+        "count": 3,
+    }), encoding="utf-8")
+    bridge.tick(gh=gh, now=1797883220)
+    assert "Watchdog: last restart unresponsive; at 2026-12-21T20:15:00Z; count 3" in gh.body
+
+    state_file.write_text(json.dumps({
+        "reason": "custom secret error",
+        "at": "2026-12-21T20:20:00Z",
+        "count": 4,
+    }), encoding="utf-8")
+    bridge.tick(gh=gh, now=1797883230)
+    assert "Watchdog:" not in gh.body
+    assert "custom secret error" not in gh.body
+

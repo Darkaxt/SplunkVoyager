@@ -176,15 +176,9 @@ def confirm_when_ready():
             time.sleep(0.5)
 
 
-def supervise(argv):
-    """
-    Runs the server as a child process and restarts it when it asks to (after an update), so the console
-    stays with one process. If the server dies right after an update, the update is rolled back.
-    """
-    import subprocess
+def _check_and_apply_update(log):
     from voyager import updater
     from voyager import voyager_settings
-    log = lambda m: print(f"[updater] {m}", flush=True)
     s = voyager_settings.load()
     if s.get("auto_update") == "apply" and updater.is_checkout():
         log("checking GitHub for a new version...")
@@ -192,19 +186,40 @@ def supervise(argv):
             updater.apply(log)
         elif updater.status["blocked"] or updater.status["error"]:
             log(updater.status["blocked"] or updater.status["error"])
+
+
+def supervise(argv):
+    """
+    Runs the server as a child process and restarts it when it asks to (after an update) or when
+    the watchdog detects sustained excess RSS or unresponsiveness, so the console stays with one
+    process. If the server dies right after an update, the update is rolled back.
+    """
+    import subprocess
+    from voyager import updater, watchdog
+    log = lambda m: print(f"[updater] {m}", flush=True)
+    _check_and_apply_update(log)
     env = dict(os.environ, VOYAGER_CHILD="1")
     args = [a for a in argv if a != "--wipe"]      # already done here, once
+    backoff = watchdog.RestartBackoff()
+    probe_host = _probe_host()
     while True:
         started = time.time()
         p = subprocess.Popen([sys.executable, os.path.abspath(__file__)] + args, env=env)
-        while True:
-            try:
-                rc = p.wait()
-                break
-            except KeyboardInterrupt:
-                continue            # Ctrl+C reaches the server too; wait for it to finish
+        rc, reason = watchdog.wait_or_trip(p, host=probe_host, port=PORT)
         if "--no-browser" not in args:
             args.append("--no-browser")     # don't open a new tab on every restart
+        if reason is not None:
+            print(f"[watchdog] restarting server: {reason}", flush=True)
+            watchdog.record_restart(reason)
+            delay = backoff.next_delay()
+            if delay > 0:
+                print(f"[watchdog] repeated restart; waiting {int(delay)}s before relaunch", flush=True)
+                try:
+                    watchdog.sleep_interruptible(delay)
+                except KeyboardInterrupt:
+                    return 0
+            _check_and_apply_update(log)
+            continue
         if rc == updater.RESTART_CODE:
             log("restarting with the new version")
             continue
