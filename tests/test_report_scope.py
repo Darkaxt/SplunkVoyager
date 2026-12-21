@@ -1268,3 +1268,31 @@ class AppAuditAndDirectoryTopUpScope(unittest.TestCase):
             )
         (c_dir / "entities" / report_scope.MARKER).unlink(missing_ok=True)
         self.assertFalse(report_scope.skips(c_dir, 114, 116, incident.REPORT_SCOPE))
+
+    def test_r2_issue_216_topup_state_skips_measured_and_caches_compatibility(self):
+        from app.services.workbench import topups
+        from voyager import topup
+        from voyager.analyzers.app_audit import ANALYZER as app_audit_mod
+
+        # 1) Fully measured app case: topup_state must short-circuit via cheap window/gap check with ZERO
+        #    compatible_in_store calls!
+        c_done = self._pre_module_case(
+            "app-measured-r2", fam="app", action="config.update",
+            fields=json.dumps({"action": "config.update", "user": "alice@example.net", "outcome": "success"}),
+            measured_for=("app_audit",),
+        )
+        with mock.patch.object(app_audit_mod, "compatible_in_store", wraps=app_audit_mod.compatible_in_store) as spy:
+            st = topups.topup_state(c_done)
+        self.assertEqual([s for s in st if s["analyzer"] == "app_audit"], [])
+        self.assertEqual(spy.call_count, 0, f"measured case called compatible_in_store {spy.call_count} times")
+
+        # 2) Unmeasured app case: repeated applicability checks on unchanged store reuse cached result (only 1 call)
+        c_old = self._pre_module_case(
+            "app-unmeasured-r2", fam="app", action="config.update",
+            fields=json.dumps({"action": "config.update", "user": "alice@example.net", "outcome": "success"}),
+        )
+        with mock.patch.object(app_audit_mod, "compatible_in_store", wraps=app_audit_mod.compatible_in_store) as spy:
+            self.assertEqual(topup.applicability(c_old, "app_audit"), (True, True))
+            self.assertEqual(topup.applicability(c_old, "app_audit"), (True, True))
+            self.assertEqual(topup.applicability(c_old, "app_audit"), (True, True))
+        self.assertEqual(spy.call_count, 1, f"expected 1 cached compatible_in_store call, got {spy.call_count}")

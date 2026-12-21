@@ -87,10 +87,10 @@ def topup_state(d, *, reporting=None):
         return []
     out, attempts = [], _attempts(d)
     for name, (v, scope) in sorted(_typed().items()):
-        # A fully measured Actions store with no gaps has no status to show. Check
-        # the small ledgers before reading every kind to establish applicability.
+        # A fully measured module with no gaps has no status to show. Check the small
+        # window/gap ledgers before reading kind/sample rows to establish applicability (#216).
         unread = {}
-        left = topup.left(ed, [name], unread_by_view=unread) if name == 'actions' else None
+        left = topup.left(ed, [name], unread_by_view=unread)
         if left is not None and not any(left.values()) and not any(
                 name in rec.get('names', ()) and _live(home, rec) for home, rec in attempts):
             continue

@@ -34,6 +34,8 @@ MARKER = "report_check.json"
 REBUILDS = "rebuild_check.json"
 # entities/: the rebuild need was checked at this version against this evidence (no table read until it changes)
 REBUILD_MARK = "rebuild_mark.json"
+# entities/: cached analyzer compatibility check keyed to store state + selection + parser versions (#216)
+COMPAT_MARK = "compat_mark.json"
 _FACTS = {"families", "network", "unread", "legacy", "explicit", "account_use", "launch_proof", "scenario_keys", "commands",
           "linked_wording"}
 _KEYS = _FACTS | {"rebuild", "module", "analyzer", "evidence", "stored_inputs"}
@@ -68,7 +70,7 @@ def _evidence(d, scope):
     """Whether the case's records positively hold one of the scope's "evidence" actions (the kinds the families
     read: family, event type, and a word their fields hold) or compatible store evidence for a typed analyzer:
     True or False; None when it cannot be known. A scope without "evidence" and without a compatible_in_store
-    hook asks for none (True). An external search for a module needs True (#152, #201)."""
+    hook asks for none (True). An external search for a module needs True (#152, #201, #216)."""
     want = scope.get("evidence")
     a = _typed(scope.get("analyzer"))
     has_hook = a is not None and hasattr(a, "compatible_in_store")
@@ -77,6 +79,20 @@ def _evidence(d, scope):
     db = _mapper(d)
     if db is None:
         return None
+    if not want and has_hook:
+        fp = state(d)
+        sel = int(getattr(a, "selection_version", 1))
+        cache_path = Path(d) / "entities" / COMPAT_MARK
+        try:
+            cache = common.read_json(cache_path, {})
+        except ValueError:
+            cache = {}
+        if isinstance(cache, dict):
+            hit = cache.get(a.name)
+            if isinstance(hit, dict) and hit.get("state") == fp and hit.get("sel") == sel and isinstance(hit.get("ok"), bool):
+                return hit["ok"]
+        else:
+            cache = {}
     try:
         con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=1.0)
         try:
@@ -88,11 +104,14 @@ def _evidence(d, scope):
                             if qualified(word, _fields(fields)):        # the analyzer's own test (A3, #152)
                                 return True
                 return False
-            return bool(a.compatible_in_store(con))
+            ok = bool(a.compatible_in_store(con))
         finally:
             con.close()
     except sqlite3.Error:
         return None
+    cache[a.name] = {"state": fp, "sel": sel, "ok": ok}
+    _write_unfrozen(d, [(cache_path, cache)])
+    return ok
 
 
 def _fields(text):
