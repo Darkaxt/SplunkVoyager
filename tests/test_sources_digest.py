@@ -1447,6 +1447,8 @@ class PublishedReportDigestTest(unittest.TestCase):
             stream_copy(src, ed)
             jd = case / "jobs" / "entities-20261221-202500"
             jd.mkdir(parents=True)
+            from voyager import updater
+            cur_build = updater.running_version().get("sha") or ""
             (jd / "job.json").write_text(json.dumps({
                 "kind": "entities",
                 "status": "failed",
@@ -1455,6 +1457,7 @@ class PublishedReportDigestTest(unittest.TestCase):
                 "limit_phase": "analyze",
                 "limit_analyzer": "incident",
                 "peak_rss_mb": 6168,
+                "meta": {"build": cur_build} if cur_build else {},
                 "step": 0,
                 "steps": [{"name": "Incident report",
                            "argv": ["python", "-m", "voyager.analyzers.run", "incident", str(case)]}],
@@ -1484,11 +1487,13 @@ class PublishedReportDigestTest(unittest.TestCase):
             jid = "entities-20261221-202600"
             jd = case / "jobs" / jid
             jd.mkdir(parents=True)
+            from voyager import updater
+            cur_build = updater.running_version().get("sha") or ""
             (jd / "job.json").write_text(json.dumps({
                 "kind": "entities",
                 "status": "done",
                 "ended": "2026-12-21T20:26:00Z",
-                "meta": {"topup": True},
+                "meta": {"topup": True, **({"build": cur_build} if cur_build else {})},
                 "steps": [{"name": "Top-up", "argv": ["python", "-m", "voyager.topup_replay"]}],
             }), encoding="utf-8")
             rec = topup.Record(topup.home(case, jid) / topup.RECORD)

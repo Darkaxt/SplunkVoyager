@@ -897,12 +897,15 @@ class StorageCompactTest(unittest.TestCase):
         self.assertEqual(pv["unknown_count"], 1)
         self.assertEqual(pv["recommended_seeds"], ["alice"])
 
+        from voyager import updater
+        cur_build = updater.running_version().get("sha") or ""
+        build_meta = {"build": cur_build} if cur_build else {}
         # Seed 1 failed auto report job for current REPORT_VERSION -> refresh_report MUST still allow retry #2!
         j1 = inv / "jobs" / "rep-1"
         j1.mkdir(parents=True)
         (j1 / "job.json").write_text(json.dumps({
             "id": "rep-1", "kind": "report", "status": "failed", "error": "transient error",
-            "meta": {"report": incident.REPORT_VERSION},
+            "meta": {"report": incident.REPORT_VERSION, **build_meta},
         }), encoding="utf-8")
 
         spawned = []
@@ -914,7 +917,7 @@ class StorageCompactTest(unittest.TestCase):
         # Mark attempt #2 failed as well -> bounded auto retry limit (2) reached: no infinite retry loop!
         (inv / "jobs" / jid2 / "job.json").write_text(json.dumps({
             "id": jid2, "kind": "report", "status": "failed", "error": "still failing",
-            "meta": {"report": incident.REPORT_VERSION},
+            "meta": {"report": incident.REPORT_VERSION, **build_meta},
         }), encoding="utf-8")
         with mock.patch.object(wb.jobs, "_spawn", side_effect=lambda jd: spawned.append(Path(jd).name)):
             jid3 = wb.refresh_report("case-rec", include_creds=False)

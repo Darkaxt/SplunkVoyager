@@ -49,13 +49,19 @@ def safe_err_class(raw_cls, limit_phase=None, rc=None) -> str:
     return "error"
 
 
+def _running_build() -> str:
+    from voyager import updater
+    return (updater.running_version().get("sha") or "").strip()
+
+
 def report_failure(ed: Path, base) -> str | None:
-    """Allowlisted failure class if the investigation's last report attempt failed for the same base/revision,
-    reading the same job records as status.py plus any recorded guarded digest-fallback failure."""
+    """Allowlisted failure class if the investigation's last report attempt failed for the same base/revision
+    on the current build, reading the same job records as status.py plus any recorded guarded digest-fallback failure."""
     from voyager import topup
     ed = Path(ed)
     case = ed.parent if ed.name == "entities" else ed
     cur_rev = topup.revision(ed)
+    cur_build = _running_build()
     latest = None  # ((end_dt, id_str), outcome, err_cls)
 
     def consider(key, outcome, err_cls=None):
@@ -94,13 +100,15 @@ def report_failure(ed: Path, base) -> str | None:
                 if rr == "published":
                     consider(key, "ok")
                 elif rr == "failed":
-                    err = safe_err_class(trec.get("report_error") or raw.get("error_class"),
-                                         trec.get("limit_phase") or raw.get("limit_phase"), raw.get("rc"))
-                    consider(key, "failed", err)
+                    if not cur_build or meta.get("build") == cur_build:
+                        err = safe_err_class(trec.get("report_error") or raw.get("error_class"),
+                                             trec.get("limit_phase") or raw.get("limit_phase"), raw.get("rc"))
+                        consider(key, "failed", err)
                 elif status in ("failed", "interrupted") and isinstance(trec, dict) and trec.get("phase") == "local report":
-                    err = safe_err_class(raw.get("error_class") or trec.get("reason"),
-                                         raw.get("limit_phase") or trec.get("limit_phase"), raw.get("rc"))
-                    consider(key, "failed", err)
+                    if not cur_build or meta.get("build") == cur_build:
+                        err = safe_err_class(raw.get("error_class") or trec.get("reason"),
+                                             raw.get("limit_phase") or trec.get("limit_phase"), raw.get("rc"))
+                        consider(key, "failed", err)
                 elif status == "done" and isinstance(trec, dict) and trec.get("outcome") in ("ok", "partial"):
                     consider(key, "data")
                 continue
@@ -114,7 +122,7 @@ def report_failure(ed: Path, base) -> str | None:
                     failed_report = (len(steps) <= 1 or bool(meta.get("report"))
                                      or (isinstance(step_idx, int) and 0 <= step_idx < len(steps)
                                          and _is_report_step(steps[step_idx])))
-                    if failed_report:
+                    if failed_report and (not cur_build or meta.get("build") == cur_build):
                         err = safe_err_class(raw.get("error_class"), raw.get("limit_phase"), raw.get("rc"))
                         consider(key, "failed", err)
             elif status == "done" and raw.get("kind") in ("entities", "network", "rebuild"):
@@ -126,7 +134,8 @@ def report_failure(ed: Path, base) -> str | None:
             df = json.loads(fpath.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             df = None
-        if isinstance(df, dict) and df.get("base") == base and df.get("rev") == cur_rev:
+        if (isinstance(df, dict) and df.get("base") == base and df.get("rev") == cur_rev
+                and (not cur_build or df.get("build") == cur_build)):
             dend = _parse_ts(df.get("ended"))
             if dend is not None:
                 err = safe_err_class(df.get("error_class"), df.get("limit_phase"))
@@ -137,16 +146,19 @@ def report_failure(ed: Path, base) -> str | None:
     return None
 
 
-def record_failure(ed: Path, base, error_class: str, mg: dict | None = None) -> None:
+def record_failure(ed: Path, base, error_class: str, mg: dict | None = None, *, build: str | None = None) -> None:
     from voyager import memguard, topup
     ed = Path(ed)
     mg = mg if isinstance(mg, dict) else {}
+    cur_build = _running_build() if build is None else (build or "").strip()
     rec = {
         "base": base,
         "rev": topup.revision(ed),
         "ended": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
         "error_class": safe_err_class(error_class, mg.get("limit_phase")),
     }
+    if cur_build:
+        rec["build"] = cur_build
     lp = mg.get("limit_phase")
     if isinstance(lp, str) and lp in memguard.ALLOWED_PHASES:
         rec["limit_phase"] = lp
@@ -194,6 +206,7 @@ def run_child(ed: Path, base) -> tuple[dict | None, str | None]:
     """Run fallback incident analysis in a memguard-protected child process so a ceiling breach never kills
     the app server process and is recorded cleanly."""
     ed = Path(ed)
+    build = _running_build()
     root = Path(__file__).resolve().parents[2]
     with tempfile.TemporaryDirectory(prefix="sv-digest-") as tmp:
         td = Path(tmp)
@@ -214,7 +227,7 @@ def run_child(ed: Path, base) -> tuple[dict | None, str | None]:
             rc = proc.returncode
         except OSError as exc:
             err_cls = safe_err_class(type(exc).__name__)
-            record_failure(ed, base, err_cls)
+            record_failure(ed, base, err_cls, build=build)
             return None, err_cls
         mg = {}
         mg_path = stage_file.with_name("memguard.json")
@@ -237,7 +250,7 @@ def run_child(ed: Path, base) -> tuple[dict | None, str | None]:
             except (OSError, ValueError):
                 raw_err = None
         err_cls = safe_err_class(raw_err, mg.get("limit_phase"), rc)
-        record_failure(ed, base, err_cls, mg)
+        record_failure(ed, base, err_cls, mg, build=build)
         return None, err_cls
 
 
