@@ -231,6 +231,7 @@ def scan_temp_db(prefix: str, runner, *, want_findings: bool, want_facts: bool):
     sink = GraphSink(want_findings=want_findings, want_facts=want_facts)
     with tempfile.TemporaryDirectory(prefix=prefix) as tmpdir:
         db = sqlite3.connect(str(Path(tmpdir) / "work.db"))
+        db.execute("PRAGMA temp_store = FILE")
         try:
             runner(db, sink)
         finally:
