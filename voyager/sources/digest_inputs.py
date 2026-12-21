@@ -1,4 +1,5 @@
 """Local inputs for the digest's detection section. Never copy raw events into a report cache."""
+import functools
 import json
 import re
 from collections import Counter
@@ -117,6 +118,123 @@ def case_base(con, res) -> float | None:
     return min(starts) if starts else None
 
 
+def _render_pub_parts(parts, ph_of):
+    """Render structured [(slot_type, text), ...] into published prose with every dynamic typed slot
+    pseudonymised BEFORE rendering (handles numeric, 2-letter, and custom action values without touching
+    counts or prose) (#196)."""
+    out = []
+    for slot, text in parts:
+        if not text:
+            continue
+        if slot == "text":
+            out.append(text)
+        elif slot in ("ip", "host"):
+            out.append(text)
+        elif slot == "account":
+            low = text.strip().lower()
+            out.append(ph_of("account", low) if (len(low) < 2 or low.isdigit()) else text)
+        else:
+            out.append(ph_of(slot, text.strip().lower()))
+    return "".join(out)
+
+
+def _publish_view(res, model):
+    """Non-mutating copy of (res, model) with module step titles/details pseudonymised at their typed slots
+    prior to incident.markdown rendering (#196). Local res/model stay intact."""
+    counters = Counter()
+    seen = {}
+
+    def ph_of(typ, low):
+        k = (typ, low)
+        if k not in seen:
+            counters[typ] += 1
+            seen[k] = "{" + f"{typ.upper()}_{counters[typ]}" + "}"
+        return seen[k]
+
+    f_map = {}
+    title_map = {}
+
+    def clone_f(f):
+        if not isinstance(f, dict):
+            return f
+        fid = id(f)
+        if fid in f_map:
+            return f_map[fid]
+        if not (f.get("title_parts") or f.get("detail_parts")):
+            f_map[fid] = f
+            return f
+        cf = dict(f)
+        if f.get("title_parts"):
+            new_t = _render_pub_parts(f["title_parts"], ph_of)
+            if f.get("title") and new_t != f["title"]:
+                title_map[f["title"]] = new_t
+            cf["title"] = new_t
+        if f.get("detail_parts"):
+            cf["detail"] = _render_pub_parts(f["detail_parts"], ph_of)
+        f_map[fid] = cf
+        return cf
+
+    s_map = {}
+
+    def clone_s(s):
+        if not isinstance(s, dict):
+            return s
+        sid = id(s)
+        if sid in s_map:
+            return s_map[sid]
+        nf = clone_f(s.get("f"))
+        if nf is s.get("f"):
+            s_map[sid] = s
+            return s
+        cs = {**s, "f": nf}
+        s_map[sid] = cs
+        return cs
+
+    pub_findings = [clone_f(f) for f in (res.get("findings") or ())]
+    pub_steps = [clone_s(s) for s in (model.get("steps") or ())]
+    pub_res = {**res, "findings": pub_findings}
+
+    def clone_ep(e):
+        if not isinstance(e, dict):
+            return e
+        ne = dict(e)
+        if isinstance(e.get("obj"), dict) and "f" in e["obj"]:
+            ne["obj"] = clone_s(e["obj"])
+        if e.get("inside"):
+            ne["inside"] = [clone_s(x) for x in e["inside"]]
+        if e.get("same"):
+            ne["same"] = [clone_s(x) for x in e["same"]]
+        if e.get("what") in title_map:
+            ne["what"] = title_map[e["what"]]
+        return ne
+
+    eps = model.get("episodes")
+    if isinstance(eps, dict):
+        ep_map = {}
+
+        def _ep(e):
+            if not isinstance(e, dict):
+                return e
+            eid = id(e)
+            if eid not in ep_map:
+                ep_map[eid] = clone_ep(e)
+            return ep_map[eid]
+
+        pub_eps = dict(eps)
+        for k in ("all", "scenario", "unlinked", "baseline"):
+            if isinstance(eps.get(k), list):
+                pub_eps[k] = [_ep(e) for e in eps[k]]
+        if isinstance(eps.get("groups"), list):
+            pub_eps["groups"] = [[_ep(e) for e in g] if isinstance(g, list) else g for g in eps["groups"]]
+        if isinstance(eps.get("start"), dict):
+            pub_eps["start"] = _ep(eps["start"])
+    else:
+        pub_eps = eps
+
+    pub_model = {**model, "steps": pub_steps, "episodes": pub_eps}
+    return pub_res, pub_model, title_map
+
+
 def incident_parts(ed, res, model, snap, base, snap_err=""):
     """What the digest's report section reads of one analysis (its res, model and snapshot), JSON-ready: the
     report's lines with every credential as its placeholder, and the values the section masks. The report job keeps
@@ -124,16 +242,23 @@ def incident_parts(ed, res, model, snap, base, snap_err=""):
     from voyager.analyzers import incident
     from voyager.sources import digest
     from voyager.sources.shape import STOPWORDS
-    # L5: each credential value as a placeholder (the same one wherever the value appears), never the value;
-    # its verdict and shape stay in its row
+    # L5 + #196: each credential value as a placeholder and each typed dynamic module slot pseudonymised
+    # before Markdown rendering, without mutating local res/model or globally replacing counts/prose.
+    pub_res, pub_model, title_map = _publish_view(res, model)
     secrets = {}
-    md = incident.markdown("Incident report", res, model,
+    md = incident.markdown("Incident report", pub_res, pub_model,
                            secret=lambda r: secrets.setdefault(r["value"], f"SECRET_{len(secrets) + 1}"),
                            examples=False)              # Z2: a raw example's own times and values stay out
     ws_lines, ws_hosts, ws_accounts, ws_extra = digest._workspace_triage(
-        ed, res, model, secrets, snap=snap, base=base, seed_keys=model.get("keys") or (),
+        ed, pub_res, pub_model, secrets, snap=snap, base=base, seed_keys=pub_model.get("keys") or (),
         allow_snapshot=False,
     )
+    if title_map and ws_lines:
+        ordered_titles = sorted(title_map, key=len, reverse=True)
+        ws_lines = [
+            functools.reduce(lambda acc, old: acc.replace(old, title_map[old]), ordered_titles, ln)
+            for ln in ws_lines
+        ]
     # the story paragraph is the report's own (the snapshot sets it); only a failed snapshot is said here
     narrative = snap_err if snap is None else ""
     hosts = {h for s in model["steps"] for h in s["hosts"]} | ws_hosts

@@ -227,6 +227,25 @@ def _values(raw):
     return out
 
 
+def _parts(raw, label):
+    """Optional structured [(slot_type, text), ...] parts of a finding title/detail for slot pseudonymisation (#196)."""
+    if raw is None:
+        return []
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError(f"a finding's {label} is not a sequence")
+    out = []
+    for item in raw:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            raise ValueError(f"a finding's {label} entry is not a (type, text) pair")
+        slot, text = item
+        if not isinstance(slot, str) or not slot.isascii() or not slot.replace("_", "").isalnum():
+            raise ValueError(f"a finding's {label} slot type is malformed")
+        if not isinstance(text, str):
+            raise ValueError(f"a finding's {label} text is not a string")
+        out.append((slot.lower(), text))
+    return out
+
+
 def module_step(a, f, hit_of=None):
     """One module finding as an incident step (the dict network.findings and the Kerberos steps give, which the
     episode model, attribution, report and exports read). A module finding: rule, title, severity (high, medium,
@@ -270,10 +289,16 @@ def module_step(a, f, hit_of=None):
             "addresses"), "hosts": _texts(f.get("hosts"), "hosts"), "related": proof, "detections": [],
             "time_kind": tk, "module": a.name}
     vals = _values(f.get("values"))
+    tparts = _parts(f.get("title_parts"), "title_parts")
+    dparts = _parts(f.get("detail_parts"), "detail_parts")
     if outcome is not None:
         step["outcome"] = outcome
     if vals:
         step["values"] = vals
+    if tparts:
+        step["title_parts"] = tparts
+    if dparts:
+        step["detail_parts"] = dparts
     return step
 
 

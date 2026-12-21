@@ -459,6 +459,110 @@ class AppAuditModuleTests(_AppAuditCase):
         self.assertLessEqual(app_path.stat().st_size, 56959, "voyager/families/app.py exceeds size ratchet")
         self.assertEqual(families.get("app").version, 25)
 
+    def test_r2_issue_196_numeric_short_resource_and_custom_action_pseudonymised(self):
+        from unittest import mock
+        from voyager.analyzers.incident import workspace as ws_mod
+        from voyager.sources import digest, digest_inputs, github
+
+        num_res = "84729103"
+        short_res = "qx"
+        custom_act = "zephyrvendor.config.update"
+        r1 = {
+            "@timestamp": "2026-12-21T09:05:00Z",
+            "event": {"kind": "event", "category": ["configuration"], "action": custom_act, "outcome": "success"},
+            "user": {"name": "alice@example.net"},
+            "source": {"ip": "198.51.100.40"},
+            "service": {"name": "corp.admin"},
+            "resource": {"name": num_res},
+        }
+        r2 = {
+            "@timestamp": "2026-12-21T09:06:00Z",
+            "event": {"kind": "event", "category": ["configuration"], "action": "policy.update", "outcome": "success"},
+            "user": {"name": "alice@example.net"},
+            "source": {"ip": "198.51.100.40"},
+            "service": {"name": "corp.admin"},
+            "resource": {"name": short_res},
+        }
+        self.pull([ev(r1, 300), ev(r2, 360)])
+        (self.ed / "case.json").write_text(
+            json.dumps({"seeds": [{"value": "alice@example.net", "slug": "k"}]}),
+            encoding="utf-8",
+        )
+        local_md = self.report_md(seed="alice@example.net")
+        for v in (num_res, short_res, custom_act):
+            self.assertIn(v, local_md)
+
+        res, model, _, _ = incident.prepare(self.ed)
+        snap = ws_mod.snapshot(res, model, ed=self.ed)
+        parts = digest_inputs.parts_of(self.ed, res, model, snap)
+        self.assertIsNotNone(parts)
+        parts["generation"] = "gen-r2"
+
+        with mock.patch.object(digest_inputs, "published_parts", return_value=(parts, "none")):
+            body = digest.build(
+                self.ed, lambda k, n: f"{'ix' if k == 'index' else 'st'}-r20001", "inv-0123456789",
+                report={"file": (incident.REPORT_VERSION, True, None), "commit": "abcdef1"},
+            )
+        pub_md = digest.report_markdown(body, "inv-0123456789")
+        pub_html = digest.report_html(pub_md)
+
+        class _FailFilesGH:
+            repo = "owner/shapes"
+
+            def put_file(self, *a, **kw):
+                raise github.PostError("auth")
+
+        fb = github.publish_investigation(_FailFilesGH(), "inv-0123456789", body)
+        fallback_body = fb[0]
+        for label, text in (("digest", body), ("md", pub_md), ("html", pub_html), ("fallback", fallback_body)):
+            self.assertNotIn(num_res, text, f"8-digit resource leaked in {label}")
+            self.assertNotIn(custom_act, text.lower(), f"custom action leaked in {label}")
+            self.assertNotRegex(text, rf"(?<![A-Za-z0-9]){short_res}(?![A-Za-z0-9])", f"2-letter resource leaked in {label}")
+        self.assertIn("{RESOURCE_", pub_md)
+        self.assertIn("{ACTION_", pub_md)
+        # Counts and ordinary prose must stay intact
+        self.assertIn("2 episodes", pub_md)
+
+    def test_r2_issue_204_prefilter_admits_quoted_otel_pino_and_numeric_syslog_severity(self):
+        # 1) Quoted severityNumber "17" (OTel ERROR) — no word cue in body
+        q_otel = [
+            ev({
+                "timeUnixNano": str(int((T0 + i) * 1e9)),
+                "severityNumber": "17",
+                "body": f"upstream timeout #{i}",
+                "traceId": f"0123456789abcdef0123456789abcde{i}",
+                "resource": {"service.name": "corp.qotel"},
+            }, i)
+            for i in range(5)
+        ]
+        # 2) Quoted level "50" (Pino ERROR) — no word cue in msg
+        q_pino = [
+            ev({
+                "time": int((T0 + 20 + i) * 1000),
+                "pid": 1234,
+                "hostname": "app01.example.net",
+                "name": "corp.qpino",
+                "level": "50",
+                "msg": f"upstream timeout #{i}",
+            }, 20 + i)
+            for i in range(5)
+        ]
+        # 3) Numeric severity 3 (RFC 5424 syslog ERROR) — no word cue in message
+        n_sys = [
+            ev({
+                "timestamp": f"2026-12-21T09:01:{i:02d}Z",
+                "logger": "corp.nsys",
+                "severity": 3,
+                "message": f"upstream timeout #{i}",
+            }, 60 + i)
+            for i in range(5)
+        ]
+        for label, batch in (("q_otel", q_otel), ("q_pino", q_pino), ("n_sys", n_sys)):
+            self.assertTrue(self.mod.may_keep(batch[0]["_raw"]), f"may_keep rejected {label}")
+        self.pull(q_otel + q_pino + n_sys)
+        fs = [f for f in self.mod.findings(self.ed) if f["rule"] == "app_audit.error_burst"]
+        self.assertEqual(len(fs), 3, fs)
+
 
 if __name__ == "__main__":
     unittest.main()

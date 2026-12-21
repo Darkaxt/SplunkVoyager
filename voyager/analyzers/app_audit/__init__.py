@@ -24,7 +24,7 @@ from voyager.analyzers.base import Analyzer
 from voyager.analyzers.base import record_key as _record
 from voyager.analyzers.incident import evidence as ev_mask
 
-# Strict inline prefilter (order-independent, multiline-safe superset over plain + shared decoded views)
+# Strict inline prefilter (order-independent, multiline-safe superset matching App norm_level)
 SHAPE = (
     r'"event"\s*:'
     r'|"object_id"\s*:'
@@ -34,7 +34,8 @@ SHAPE = (
     r'|permission\s+denied|access\s+denied|\bforbidden\b|\bunauthorized\b|not\s+authorized'
     r'|insufficient\s+(?:privilege|permission)'
     r'|\b(?:ERROR[1-4]?|CRITICAL|FATAL[1-4]?|SEVERE|ERR|FTL|CRIT|EMERG(?:ENCY)?|ALERT|PANIC|WARN(?:ING|[1-4])?)\b'
-    r'|"(?:level|severityNumber|severity_number)"\s*:\s*(?:40|50|60|1[3-9]|2[0-4])\b'
+    r'|["\']?(?:level|severityNumber|severity_number)["\']?\s*[=:]\s*["\']?(?:40|50|60|1[3-9]|2[0-4])["\']?\b'
+    r'|["\']?severity["\']?\s*[=:]\s*["\']?[0-4]["\']?\b'
 )
 
 # Narrow unread_hint: explicit application audit record envelopes only (never bare "error" prose)
@@ -400,36 +401,42 @@ class AppAudit(Analyzer):
     @staticmethod
     def _change_finding(o: dict) -> dict:
         b = o["body"]
+        who_typ = "account" if b["user"] else ("ip" if b["client_ip"] else "text")
         who = b["user"] or b["client_ip"] or "an unknown actor"
         action = b["action"] or "change"
         obj = b["object"]
         out = b["outcome"]
-        if out == "success":
-            if action.startswith("changed "):
-                title = f"{who} {action}"
-            else:
-                title = f"{who} ran {action}" + (f" on {obj}" if obj else "")
-        elif out == "failure":
-            title = f"{who} failed {action}" + (f" on {obj}" if obj else "")
+        if out == "success" and action.startswith("changed "):
+            tparts = [(who_typ, who), ("text", " changed "), ("resource", obj or action[len("changed "):].strip())]
         else:
-            title = f"{who} attempted {action}" + (f" on {obj}" if obj else "") + f" (outcome {out})"
+            verb = " ran " if out == "success" else (" failed " if out == "failure" else " attempted ")
+            tparts = [(who_typ, who), ("text", verb), ("action", action)]
+            if obj:
+                tparts += [("text", " on "), ("resource", obj)]
+            if out not in ("success", "failure"):
+                tparts.append(("text", f" (outcome {out})"))
+        title = "".join(t for _, t in tparts)
 
-        if out == "success":
-            sev = "high" if _is_high_risk_change(action, obj) else "medium"
-        else:
-            sev = "low"
+        sev = ("high" if _is_high_risk_change(action, obj) else "medium") if out == "success" else "low"
 
-        parts = [x for x in (
-            f"component {b['component']}" if b["component"] else "",
-            f"target {b['target_account']}" if b["target_account"] else "",
-            f"role {b['role']}" if b["role"] else "",
-            f"object {obj}" if obj else "",
-            f"from {b['client_ip']}" if b["client_ip"] else "",
-            f"url {b['url']}" if b["url"] else "",
-            f"error {b['error']}" if b["error"] else "",
-        ) if x]
+        dslots = [
+            ("component", "component ", b["component"]),
+            ("account", "target ", b["target_account"]),
+            ("role", "role ", b["role"]),
+            ("resource", "object ", obj),
+            ("ip", "from ", b["client_ip"]),
+            ("url", "url ", b["url"]),
+            ("error", "error ", b["error"]),
+        ]
+        dparts = []
+        for styp, prefix, val in dslots:
+            if val:
+                if dparts:
+                    dparts.append(("text", "; "))
+                dparts += [("text", prefix), (styp, val)]
+        detail = "".join(t for _, t in dparts)
         accounts = [a for a in dict.fromkeys((b["user"], b["target_account"])) if a]
-        values = {}
+        values = {"action": [action]}
         if obj:
             values["resource"] = [obj]
         if b["component"]:
@@ -443,6 +450,7 @@ class AppAudit(Analyzer):
             "severity": sev,
             "outcome": out,
             "title": title,
+            "title_parts": tparts,
             "t0": b["t"],
             "t1": b["t"],
             "count": 1,
@@ -452,7 +460,8 @@ class AppAudit(Analyzer):
             "idx": b["idx"],
             "st": b["st"],
             "criterion": "an application configuration, policy, permission, record, or bulk-export audit event",
-            "detail": "; ".join(parts),
+            "detail": detail,
+            "detail_parts": dparts,
             "values": values,
             "proof": _proof("application change audit records", [o]),
         }
@@ -460,16 +469,20 @@ class AppAudit(Analyzer):
     @staticmethod
     def _authz_episode_finding(ep: list[dict]) -> dict:
         first, last = ep[0]["body"], ep[-1]["body"]
+        who_typ = "account" if first["user"] else ("ip" if first["client_ip"] else "text")
         who = first["user"] or first["client_ip"] or "an unknown actor"
+        comp_typ = "component" if first["component"] else "text"
         comp = first["component"] or first["st"] or "application"
         n = len(ep)
         actions = list(dict.fromkeys(x["body"]["action"] for x in ep if x["body"]["action"]))
         if n == 1 and actions:
-            title = f"{who} denied authorization for {actions[0]} in {comp}"
+            tparts = [(who_typ, who), ("text", " denied authorization for "), ("action", actions[0]),
+                      ("text", " in "), (comp_typ, comp)]
         elif n == 1:
-            title = f"{who} denied authorization in {comp}"
+            tparts = [(who_typ, who), ("text", " denied authorization in "), (comp_typ, comp)]
         else:
-            title = f"{who} denied authorization in {comp} ({n}x)"
+            tparts = [(who_typ, who), ("text", " denied authorization in "), (comp_typ, comp), ("text", f" ({n}x)")]
+        title = "".join(t for _, t in tparts)
 
         privileged = any(_is_high_risk_change(x["body"]["action"], x["body"]["object"]) for x in ep)
         sev = "high" if (n >= 3 or privileged) else "medium"
@@ -477,15 +490,27 @@ class AppAudit(Analyzer):
         hosts = sorted({x["body"]["host"] for x in ep if x["body"]["host"]})
         accounts = sorted({x["body"]["user"] for x in ep if x["body"]["user"]})
         errors = list(dict.fromkeys(x["body"]["error"] for x in ep if x["body"]["error"]))
-        parts = [x for x in (
-            f"component {comp}",
-            f"actions {', '.join(actions)}" if actions else "",
-            f"from {', '.join(ips)}" if ips else "",
-            f"errors {', '.join(errors)}" if errors else "",
-        ) if x]
+        dparts = [("text", "component "), (comp_typ, comp)]
+        if actions:
+            dparts.append(("text", "; actions "))
+            for i, act in enumerate(actions):
+                if i:
+                    dparts.append(("text", ", "))
+                dparts.append(("action", act))
+        if ips:
+            dparts += [("text", "; from "), ("text", ", ".join(ips))]
+        if errors:
+            dparts.append(("text", "; errors "))
+            for i, er in enumerate(errors):
+                if i:
+                    dparts.append(("text", ", "))
+                dparts.append(("error", er))
+        detail = "".join(t for _, t in dparts)
         values = {}
         if first["component"]:
             values["component"] = [first["component"]]
+        if actions:
+            values["action"] = actions
         objs = list(dict.fromkeys(x["body"]["object"] for x in ep if x["body"]["object"]))
         if objs:
             values["resource"] = objs
@@ -494,6 +519,7 @@ class AppAudit(Analyzer):
             "severity": sev,
             "outcome": "failure",
             "title": title,
+            "title_parts": tparts,
             "t0": first["t"],
             "t1": last["t"],
             "count": n,
@@ -503,7 +529,8 @@ class AppAudit(Analyzer):
             "idx": first["idx"],
             "st": first["st"],
             "criterion": "explicit application authorization or permission denial records",
-            "detail": "; ".join(parts),
+            "detail": detail,
+            "detail_parts": dparts,
             "values": values,
             "proof": _proof("application authorization denial records", ep),
         }
@@ -511,28 +538,37 @@ class AppAudit(Analyzer):
     @staticmethod
     def _error_burst_finding(ep: list[dict]) -> dict:
         first, last = ep[0]["body"], ep[-1]["body"]
+        comp_typ = "component" if first["component"] else "text"
         comp = first["component"] or first["st"] or "application"
         n = len(ep)
         has_fatal = any(x["body"]["level"] in _FATAL_LEVELS for x in ep)
         sev = "high" if has_fatal else "medium"
-        title = f"Error burst in {comp} ({n} error events)"
+        tparts = [("text", "Error burst in "), (comp_typ, comp), ("text", f" ({n} error events)")]
+        title = "".join(t for _, t in tparts)
         errors = list(dict.fromkeys(x["body"]["error"] for x in ep if x["body"]["error"]))
         accounts = sorted({x["body"]["user"] for x in ep if x["body"]["user"]})
         ips = sorted({x["body"]["client_ip"] for x in ep if x["body"]["client_ip"]})
         hosts = sorted({x["body"]["host"] for x in ep if x["body"]["host"]})
         levels = sorted({x["body"]["level"] for x in ep if x["body"]["level"]})
-        parts = [x for x in (
-            f"component {comp}",
-            f"levels {', '.join(levels)}" if levels else "",
-            f"exceptions {', '.join(errors)}" if errors else "",
-            f"from {', '.join(ips)}" if ips else "",
-        ) if x]
+        dparts = [("text", "component "), (comp_typ, comp)]
+        if levels:
+            dparts += [("text", "; levels "), ("text", ", ".join(levels))]
+        if errors:
+            dparts.append(("text", "; exceptions "))
+            for i, er in enumerate(errors):
+                if i:
+                    dparts.append(("text", ", "))
+                dparts.append(("error", er))
+        if ips:
+            dparts += [("text", "; from "), ("text", ", ".join(ips))]
+        detail = "".join(t for _, t in dparts)
         values = {"component": [first["component"]]} if first["component"] else {}
         return {
             "rule": "app_audit.error_burst",
             "severity": sev,
             "outcome": "failure",
             "title": title,
+            "title_parts": tparts,
             "t0": first["t"],
             "t1": last["t"],
             "count": n,
@@ -542,7 +578,8 @@ class AppAudit(Analyzer):
             "idx": first["idx"],
             "st": first["st"],
             "criterion": f"at least {ERROR_BURST_MIN} application error events within {int(ERROR_BURST_GAP)} s",
-            "detail": "; ".join(parts),
+            "detail": detail,
+            "detail_parts": dparts,
             "values": values,
             "proof": _proof("application error burst records", ep),
         }
