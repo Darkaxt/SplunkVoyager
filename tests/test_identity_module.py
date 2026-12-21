@@ -604,6 +604,41 @@ class RecordKeyTest(_Case):
                 self.assertEqual([t for t in self.titles() if t.startswith("MFA")],
                                  ["MFA accepted for alice@example.net after 1 denied attempt"])
 
+    def test_streaming_spool_bounds_peak_memory(self):
+        """Spooling observations to temp SQLite and streaming by group keeps peak Python memory bounded."""
+        import sqlite3
+        import tracemalloc
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            con = sqlite3.connect(str(p / "mapper.db"))
+            try:
+                self.identity.open(con)
+                rows = []
+                for i in range(3000):
+                    eid = (i + 1).to_bytes(12, "big")
+                    ref = (i + 100001).to_bytes(12, "big")
+                    rows.append((
+                        "identity", "session_use", "r1", T0 + i, eid, ref, "plain", f"u{i % 10}", f"s{i % 10}",
+                        None, None, 0,
+                        json.dumps({"step": "use", "action": "app.user.access", "classified_by": "eventType",
+                                    "outcome": "success", "client": "192.0.2.10", "user": f"u{i % 10}",
+                                    "idx": "app", "st": "corp:idp", "rec": f"u{i}"}, sort_keys=True),
+                    ))
+                con.executemany(
+                    "INSERT INTO an_obs (analyzer, kind, run, t, eid, ref, view, principal, session, request, object, cites, body) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", rows,
+                )
+                con.commit()
+            finally:
+                con.close()
+            tracemalloc.start()
+            out = self.identity.findings(p)
+            _, peak = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
+            self.assertEqual(out, [])
+            self.assertLess(peak, 2 * 1024 * 1024, f"peak {peak} bytes")
+
 
 if __name__ == "__main__":
     unittest.main()
