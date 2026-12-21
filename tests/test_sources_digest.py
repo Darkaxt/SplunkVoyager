@@ -400,8 +400,12 @@ class PostTest(unittest.TestCase):
         self.assertEqual(issue["comments"], [])
         self.assertLess(len(issue["body"]), 65536)
         self.assertTrue(issue["body"].startswith(f"<!-- splunktego:{ps} -->\n## Investigation {ps}\n"))
+        m = re.search(rf"https://github\.com/owner/shapes/blob/([0-9a-f]{{40}})/investigations/{re.escape(ps)}/incident_report\.html", issue["body"])
+        self.assertIsNotNone(m)
+        commit = m.group(1)
         for f in ("incident_report.html", "incident_report.md", "digest.md"):
-            self.assertIn(f"https://github.com/owner/shapes/blob/HEAD/investigations/{ps}/{f}", issue["body"])
+            self.assertIn(f"https://github.com/owner/shapes/blob/{commit}/investigations/{ps}/{f}", issue["body"])
+        self.assertNotIn("/blob/HEAD/", issue["body"])
         self.assertIn("How it started", issue["body"])                               # the summary reads in place
         self.assertNotIn("line 3 ", issue["body"])
 
@@ -425,13 +429,14 @@ class PostTest(unittest.TestCase):
         mock_github.STATE["fail_contents"] = 403
         self.st.queue(ps, "investigation", self.digest_body(ps), "h6", "pending", "", {}, "investigation")
         gh = github.GitHub("owner/shapes", TOKEN, base=self.base, sleep=lambda s: None)
-        self.assertEqual(github.post_pending(self.st, gh, pause_s=0)["posted"], 1)
+        res = github.post_pending(self.st, gh, pause_s=0)
+        self.assertEqual((res["posted"], res["failed"]), (0, 1))
         self.assertEqual(mock_github.STATE["files"], {})
         (issue,) = mock_github.STATE["issues"].values()
         self.assertEqual(issue["comments"], [])
         self.assertLess(len(issue["body"]), 65536)
         self.assertIn("How it started", issue["body"])
-        self.assertIn("Issues: write only", issue["body"])
+        self.assertIn("repository file upload unavailable", issue["body"])
         self.assertNotIn("line 3 ", issue["body"])
 
     def test_investigation_issue_keeps_validated_provenance(self):
@@ -445,7 +450,8 @@ class PostTest(unittest.TestCase):
             report = self.digest_body(ps, n=1).replace(
                 "\n### Sources", "\n" + "\n".join(facts) + "\nDigest builder: corp-private-note.\n\n### Sources")
             self.st.queue(ps, "investigation", report, "h-provenance", "pending", "", {}, "investigation")
-            self.assertEqual(github.post_pending(self.st, gh, pause_s=0)["posted"], 1)
+            res = github.post_pending(self.st, gh, pause_s=0)
+            self.assertEqual((res["posted"], res["failed"]), (1, 0) if status is None else (0, 1))
             body = mock_github.STATE["issues"][self.st.issue_of(ps)]["body"]
             for line in facts:
                 self.assertIn(line, body.splitlines())
@@ -460,7 +466,8 @@ class PostTest(unittest.TestCase):
                   "E1 opened with a new audit source. " + "audit details " * 4400 + "\n\n"
                   "#### Timeline and episodes\n\nE1 — new source.\n")
         self.st.queue(ps, "investigation", report, "h-long", "pending", "", {}, "investigation")
-        self.assertEqual(github.post_pending(self.st, gh, pause_s=0)["posted"], 1)
+        res = github.post_pending(self.st, gh, pause_s=0)
+        self.assertEqual((res["posted"], res["failed"]), (0, 1))
         issue = mock_github.STATE["issues"][self.st.issue_of(ps)]
         old = issue["body"]
         self.assertIn("E1 opened with a new audit source", old)
