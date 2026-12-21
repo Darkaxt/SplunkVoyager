@@ -250,6 +250,32 @@ class ScopedRegeneration(unittest.TestCase):
             case.write_text(json.dumps({"seeds": seeds}), encoding="utf-8")
         return d
 
+    def told(self, d, *groups):
+        """The saved model of the case's last report: linked groups of episodes, each (kind, what, detections)."""
+        snap = {"episodes": [{"id": f"E{g}{i}", "key": f"k{g}{i}", "group": g, "kind": kind, "what": what,
+                              "detections": dets, "key_entities": []}
+                             for g, eps in enumerate(groups) for i, (kind, what, dets) in enumerate(eps)]
+                + [{"id": "U1", "key": "u1", "group": None, "kind": "change", "what": "a change", "detections": [],
+                    "key_entities": []}]}
+        self.sql(d, "CREATE TABLE ws_snapshot (k TEXT PRIMARY KEY, v TEXT)",
+                 ("INSERT INTO ws_snapshot VALUES ('snapshot', ?)", (json.dumps(snap),)))
+        return d
+
+    def test_linked_wording_scope_rewrites_only_reports_whose_linked_groups_read_otherwise(self):
+        """v113: a linked group's changes are told without their source, repeats once with their count, a rhythm once
+        with its occurrences: only a report whose saved linked groups hold a change, or the same step twice, is written
+        again; a change outside every linked group is not told there."""
+        sqli = ("detection", "SQL injection", ["SQL injection"])
+        self.told(make_case(self.root, "case-plain", ["windows"], stored=112),
+                  [sqli, ("detection", "Command injection", ["Command injection"])])
+        self.told(make_case(self.root, "case-none", ["windows"], stored=112))
+        self.told(make_case(self.root, "case-change", ["windows"], stored=112),
+                  [sqli, ("change", "first events of alice.example in this source", [])])
+        self.told(make_case(self.root, "case-repeat", ["windows"], stored=112), [sqli, sqli])
+        make_case(self.root, "case-unknown", ["windows"], stored=112)          # no saved model: unknown
+        self.version(113, {113: SCOPE[113]})
+        self.assertEqual(self.background(), ["case-change", "case-repeat", "case-unknown"])
+
     def test_scenario_keys_scope_rewrites_only_reports_whose_linked_groups_it_retells(self):
         """v101: a password seed is a key entity of its chain, and a chain no key entity takes part in is context:
         only a report whose linked groups could be told otherwise is written again; wording never makes it due."""
@@ -266,7 +292,7 @@ class ScopedRegeneration(unittest.TestCase):
         self.assertEqual(self.background(), ["case-context", "case-password", "case-unknown", "case-window"])
 
     def test_the_legacy_and_explicit_facts_and_their_span(self):
-        self.assertEqual(VERSION, 112)
+        self.assertEqual(VERSION, 113)
         self.assertEqual(SCOPE[112], SCOPE[111])
         self.assertEqual(SCOPE[111], SCOPE[110])
         self.assertEqual(SCOPE[110], SCOPE[109])

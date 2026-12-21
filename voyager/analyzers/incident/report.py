@@ -137,7 +137,7 @@ def _forest(res, model, ep):
     if not ep["all"]:
         B.append(("p", NO_EPISODE))
     elif ep["groups"]:
-        B.append(("ol", [_line(e, ctx_note=ep_ctx.get(e["n"], "")) for e in ep["groups"][0]]))
+        B.append(("ol", _group_lines(ep["groups"][0], ep_ctx)))
     elif not ep.get("keys"):                    # #122: an investigation without key entities keeps its words
         B.append(("p", "No two episodes share an entity: no scenario links them. Every episode is listed below and "
                        "in the episode table, by time."))
@@ -152,7 +152,7 @@ def _forest(res, model, ep):
               ("p", "Episodes linked to each other through a shared entity, but not to the scenario above; each group "
                     "in time order.")]
         B.append(("ul", [(f"{g[0]['n']} to {g[-1]['n']} ({_plural(len(g), 'episode')})",
-                          [("ol", [_line(e, ctx_note=ep_ctx.get(e["n"], "")) for e in g])])
+                          [("ol", _group_lines(g, ep_ctx))])
                          for g in ep["groups"][1:]]))
     if ep.get("unrelated"):                     # R2, R5: linked activity no key entity takes part in, once
         B += [("h", 3, "Unrelated activity", None),
@@ -171,6 +171,33 @@ def _forest(res, model, ep):
                                      f"{when(e['t'])} to {when(e['t1'])})"], [], {"data-ep": e["n"]})
                            for e in ep["baseline"]])], False))
     return B
+
+
+def _group_lines(g, ep_ctx):
+    """A linked group's episodes, one line each, in order; a recurring rhythm (changes of one source telling the same
+    change, with the same detections in them) once, at its first occurrence, with how often it recurs, from when to
+    when, and its episodes (each in the table and the cards)."""
+    from voyager.analyzers.incident import episodes
+
+    def sig(e):
+        return (e["source"], mask(e["what"]), tuple(sorted({s["f"]["title"] for s in episodes.steps_of(e)
+                                                            if s is not e["obj"]})))
+    same = {}
+    for e in g:
+        if e["kind"] == "change":
+            same.setdefault(sig(e), []).append(e)
+    out = []
+    for e in g:
+        rhythm = same.get(sig(e)) if e["kind"] == "change" else None
+        if rhythm and len(rhythm) > 1:
+            if rhythm[0] is not e:
+                continue
+            tail = (f"; recurs {len(rhythm)} times, from {when(rhythm[0]['t'])} to {when(rhythm[-1]['t'])} "
+                    f"({', '.join(o['n'] for o in rhythm)})")
+            out.append(_line(e, tail=tail, ctx_note=ep_ctx.get(e["n"], "")))
+        else:
+            out.append(_line(e, ctx_note=ep_ctx.get(e["n"], "")))
+    return out
 
 
 def _unrelated_line(g):

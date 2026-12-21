@@ -89,8 +89,8 @@ class OpeningChronologyTest(unittest.TestCase):
     def test_a_group_of_changes_is_named_by_its_changes_not_by_a_detection_inside_one(self):
         first = self.opening(narrative())
         self.assertNotIn("activity is Large response", first)
-        self.assertIn("a change in web · access", first)
-        self.assertIn("Large response inside", first)
+        self.assertIn("a change, with Large response inside", first)
+        self.assertNotIn("web · access", first)             # the sentence names what happened; the table its source
 
     def test_windows_that_overlap_are_told_as_concurrent_and_later_ones_in_order(self):
         eps = [change("E10", T, "timeline.new", KEY), change("E11", T + 1800, "timeline.volume", "",
@@ -103,8 +103,9 @@ class OpeningChronologyTest(unittest.TestCase):
         link(eps[1], eps[0])
         self.assertIn("(overlapping windows, linked by 192.0.2.10)", self.opening(narrative(eps=eps)))
         eps = [change("E11", T + 1800, "timeline.volume", "", source="dc · win"), change("E10", T, "timeline.new", KEY)]
+        eps[0]["what"], eps[1]["what"] = "a volume spike in this source", "first events of alice.example in this source"
         first = self.opening(narrative(eps=eps))
-        self.assertLess(first.index("a change in web · access"), first.index("a change in dc · win"))
+        self.assertLess(first.index("first events of alice.example"), first.index("a volume spike"))
         first = self.opening(narrative())
         self.assertIn("->", first)
         self.assertNotIn("at the same time", first)
@@ -127,12 +128,29 @@ class OpeningChronologyTest(unittest.TestCase):
         self.assertIn("2 changes", fig)
         self.assertIn("(2 changes, 0 standalone detections); 1 detection inside a change's window", fig)
 
-    def test_a_change_told_in_its_source_names_the_source_once(self):
+    def test_a_change_is_told_without_its_source(self):
         a = change("E10", T, "timeline.new", KEY)
         a["what"] = "first events of alice.example in this source"
         first = self.opening(narrative(eps=[a, change("E50", T + 7200, "timeline.volume", "")]))
-        self.assertIn("first events of alice.example in web · access", first)
+        self.assertIn("first events of alice.example -> a change", first)
         self.assertNotIn("in this source", first)
+        self.assertNotIn("web · access", first)
+        b = change("E11", T + 7200, "timeline.new", KEY, source="dc · win", inside=[large_response()])
+        b["what"] = a["what"]                               # the same change in two sources: each names its own
+        first = self.opening(narrative(eps=[a, b]))
+        self.assertIn("first events of alice.example in web · access -> first events of alice.example in dc · win, "
+                      "with Large response inside", first)
+
+    def test_repeated_identical_steps_are_told_once_with_their_count(self):
+        eps = [detection(f"E{i}", T + i * 7200) for i in (1, 2, 3)]
+        eps.append(change("E9", T + 9 * 7200, "timeline.busy", KEY))
+        eps[-1]["what"] = "a busy window of alice.example in this source"
+        first = self.opening(narrative(eps=eps))
+        self.assertIn("SQL injection request (3 times) -> a busy window of alice.example", first)
+        self.assertEqual(first.count("SQL injection request"), 1)
+        b = detection("E4", T + 2 * 7200 + 10)              # overlapping the second: told together, counted
+        first = self.opening(narrative(eps=eps[:3] + [b]))
+        self.assertIn("SQL injection request (2 times) (overlapping windows)", first)
 
 
 def linked(eps):
@@ -224,6 +242,26 @@ class SequenceWordingTest(unittest.TestCase):
         self.assertIn("SQL injection request, Mailbox rule created -> Large response (", said)
         b["t"], b["t1"] = T, T + 60                          # identical windows
         self.assertNotIn("->", text(report._unrelated_line([a, b])[0]))
+
+    def test_a_recurring_rhythm_is_one_line_with_its_occurrences(self):
+        from voyager.analyzers.incident import report
+        logon = detection("E6", T)
+        spikes = [change(n, T + d * 86400, "timeline.volume", KEY, inside=[large_response()])
+                  for n, d in (("E9", 1), ("E20", 2), ("E21", 3))]
+        g = linked([logon] + spikes)
+        for e in g:
+            e["obj"]["f"].update({"count": 1, "criterion": "a change", "cat": "timeline"})
+            e["obj"].setdefault("hosts", [])
+            e["obj"].setdefault("hits", set())
+        for s in spikes:
+            s["what"] = "a spike of the events of alice.example in this source"
+            link(s, logon)
+        items = [text(x[0]) for x in report._group_lines(g, {})]
+        self.assertEqual(len(items), 2)                     # the detection, and the rhythm once
+        self.assertTrue(items[1].startswith("E9 "), items[1])
+        self.assertIn("recurs 3 times, from 2026-09-22", items[1])
+        self.assertIn("to 2026-09-24", items[1])
+        self.assertIn("(E9, E20, E21)", items[1])
 
     def test_a_window_after_another_follows_it(self):
         first, second, cell, card = self.told(*self.pair(T + 7200, T + 9000))

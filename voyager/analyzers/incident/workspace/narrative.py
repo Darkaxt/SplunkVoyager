@@ -1,16 +1,18 @@
 """The report's "What happened" paragraph."""
 
 
-def _told(e, mask, steps_of):
-    """One episode as the opening names it: a change by what changed and in which source, with any detection folded
-    into its window told as inside it; a detection by its title."""
+def _told(e, mask, steps_of, source=False):
+    """One episode as the opening names it: a change by what changed (its source only with `source`: the scenario
+    lines and the table say where), with any detection folded into its window told as inside it; a detection by its
+    title."""
     titles = list(dict.fromkeys(t for t in (str((st.get("f") or {}).get("title") or "").strip() for st in steps_of(e))
                                 if t))
     if e.get("kind") == "change":
-        what = mask(e.get("what") or "a change")
-        src = e.get("source")                   # the source named once: "in this source" becomes its name
-        told = (what.replace("in this source", f"in {src}") if "in this source" in what else f"{what} in {src}") \
-            if src else what
+        what, src = mask(e.get("what") or "a change"), e.get("source")
+        if source and src:
+            told = what.replace("in this source", f"in {src}") if "in this source" in what else f"{what} in {src}"
+        else:
+            told = what.replace(" in this source", "")
         return told + (f", with {' and '.join(titles)} inside its window" if titles else "")
     return ", ".join(titles) or mask(e.get("what") or "")
 
@@ -21,6 +23,21 @@ def _chronology(scen, mask, steps_of, in_time_order):
     windows, linked by the entity they share (an overlap is no proof the events were simultaneous), and "->" only
     where the windows told so far end before the next starts."""
     told = {id(e): _told(e, mask, steps_of) for e in scen}
+    def what(e):
+        return mask(e.get("what") or "a change").replace(" in this source", "")
+    where = {}                                  # the same change told of different sources: each names its source
+    for e in scen:
+        if e.get("kind") == "change":
+            where.setdefault(what(e), set()).add(e.get("source"))
+    for e in scen:
+        if e.get("kind") == "change" and len(where[what(e)]) > 1:
+            told[id(e)] = _told(e, mask, steps_of, source=True)
+
+    def counted(texts):                         # identical steps told once, with how many there are
+        n = {}
+        for t in texts:
+            n[t] = n.get(t, 0) + 1
+        return [t + (f" ({c} times)" if c > 1 else "") for t, c in n.items()]
     out = []
     for g in ([(e, told[id(e)]) for e in run] for run in in_time_order([e for e in scen if told[id(e)]])):
         if len(g) == 1:
@@ -30,9 +47,15 @@ def _chronology(scen, mask, steps_of, in_time_order):
         via = dict.fromkeys(mask(lk["to"]["ents"][lk["via"][0]]) for e, _ in g
                             for lk in ([e["link"]] if e.get("link") else []) + list(e.get("also") or ())
                             if id(lk["to"]) in ids)
-        out.append(" and ".join(told for _, told in g)
+        out.append(" and ".join(counted(t for _, t in g))
                    + (f" (overlapping windows, linked by {' and '.join(via)})" if via else " (overlapping windows)"))
-    return " -> ".join(out)
+    runs = []                                   # the same step again and again, in sequence: once, with its count
+    for s in out:
+        if runs and runs[-1][0] == s:
+            runs[-1][1] += 1
+        else:
+            runs.append([s, 1])
+    return " -> ".join(s + (f" ({n} times)" if n > 1 else "") for s, n in runs)
 
 
 def what_happened_narrative(res, model, snap, ep=None):

@@ -34,7 +34,8 @@ MARKER = "report_check.json"
 REBUILDS = "rebuild_check.json"
 # entities/: the rebuild need was checked at this version against this evidence (no table read until it changes)
 REBUILD_MARK = "rebuild_mark.json"
-_FACTS = {"families", "network", "unread", "legacy", "explicit", "account_use", "launch_proof", "scenario_keys", "commands"}
+_FACTS = {"families", "network", "unread", "legacy", "explicit", "account_use", "launch_proof", "scenario_keys", "commands",
+          "linked_wording"}
 _KEYS = _FACTS | {"rebuild", "module", "analyzer", "evidence"}
 
 
@@ -47,12 +48,13 @@ def valid(scope):
         and isinstance(scope.get("families", set()), (set, frozenset, list, tuple)) \
         and all(isinstance(f, str) and families.get(f) for f in scope.get("families", ())) \
         and all(isinstance(scope.get(k, False), bool) for k in ("network", "unread", "legacy", "explicit", "account_use", "launch_proof",
-                                                                "scenario_keys", "commands", "rebuild")) \
+                                                                "scenario_keys", "commands", "linked_wording",
+                                                                "rebuild")) \
         and isinstance(scope.get("module", ""), str) and isinstance(scope.get("analyzer", ""), str) \
         and _evidence_ok(scope.get("evidence", {})) \
         and bool(scope.get("families") or scope.get("network") or scope.get("unread") or scope.get("legacy")
                  or scope.get("explicit") or scope.get("launch_proof") or scope.get("account_use")
-                 or scope.get("scenario_keys") or scope.get("commands"))
+                 or scope.get("scenario_keys") or scope.get("commands") or scope.get("linked_wording"))
 
 
 def _evidence_ok(ev):
@@ -122,6 +124,8 @@ def span(stored, current, table):
             out["account_use"] = True
         if scope.get("scenario_keys"):
             out["scenario_keys"] = True
+        if scope.get("linked_wording"):
+            out["linked_wording"] = True
     return out
 
 
@@ -279,6 +283,33 @@ def _scenario_keys(d):
         if (groups or change) and cred_seeds.credential_values(ed):
             return True
         return len(groups) > 1 and not all(any(g) for g in groups.values())
+    except Exception:           # unknown: refreshed locally, never more
+        return None
+
+
+def _linked_wording(d):
+    """Whether the case's last report tells its linked groups in other words now that a change is told without its
+    source, the same step in sequence once with its count, and a recurring rhythm once with its occurrences: a linked
+    group holds a change, or the same step (kind, what, detections) twice. Read from the saved model (the workspace
+    snapshot), never analysing again: True, False, or None when it cannot be read."""
+    if _mapper(d) is None:
+        return False
+    try:
+        from voyager.analyzers.incident.workspace import store
+        snap = store.read(Path(d) / "entities", timeout=1.0)
+        if snap is None:
+            return None
+        seen = set()
+        for e in snap.get("episodes") or ():
+            if e.get("group") is None:
+                continue
+            if e.get("kind") == "change":
+                return True
+            step = (e["group"], e.get("kind"), e.get("what"), tuple(e.get("detections") or ()))
+            if step in seen:
+                return True
+            seen.add(step)
+        return False
     except Exception:           # unknown: refreshed locally, never more
         return None
 
@@ -499,6 +530,8 @@ def skips(d, stored, current, table):
         if scope.get("explicit") and _explicit(d) is not False:
             return False
         if scope.get("scenario_keys") and _scenario_keys(d) is not False:
+            return False
+        if scope.get("linked_wording") and _linked_wording(d) is not False:
             return False
         # an archived case is read as usual, never marked
         _write_unfrozen(d, [(mark_path, {"checked": current, "from": stored, "state": fp})])

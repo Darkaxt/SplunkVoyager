@@ -340,3 +340,19 @@ arbitrary launch.
   - `no process-launch coverage for this host and time in the collected data`
   - `incomplete process launch history` (saved rows from before v97: "command evidence needs a rebuild of this investigation", shown with these words)
   - `the collected data for this time could not all be read`
+
+### Telling linked groups (v101, v113; SV Incident)
+
+- Key entities in a chain come from `episodes.KeyEntities`, the one matcher. A searched password (credential seed)
+  is a key entity: matched by its whole value (a detection's credential rows) or by its label (a change's value, as
+  detect names it), and `keyed_by` shows its label ("password of jdoe (K1)"), never the value. A password change
+  window holds that password's credential rows (`_window_credentials`, `model["cred_labels"]` from collect).
+- Linked groups a key entity takes part in rank before those it doesn't; a keyless group is context. The opening
+  then names the key entity taking part, never "appears independent of" it.
+- The opening (`narrative._chronology`) tells a change by what changed, naming its source only when the same change
+  comes from two sources; the same step in sequence, or among overlapping windows, once with "(N times)".
+- `report._group_lines` tells a recurring rhythm (changes of one source with the same what and the same detections
+  inside) once, at its first occurrence, with "recurs N times, from <first> to <last> (E.., E..)"; every episode
+  keeps its own table row and card.
+- Scopes read the saved workspace snapshot, never analysing again: `scenario_keys` (v101) and `linked_wording`
+  (v113: a linked group holding a change or the same step twice).
