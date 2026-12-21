@@ -523,16 +523,21 @@ class MailModuleTest(unittest.TestCase):
             incident.prepare(self.ed)
         self.assertEqual(spy.call_count, 1, f"_build_db called {spy.call_count} times in one report")
 
-        src_path = Path(inspect.getsourcefile(mail_mod))
-        src = src_path.read_text(encoding="utf-8")
-        tree = ast.parse(src)
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                span = node.end_lineno - node.lineno + 1
-                self.assertLessEqual(span, 150, f"{node.name} is {span} lines (>150)")
-                if node.name.startswith(("_pass_", "_flush_", "_emit_")):
-                    fn_src = ast.get_source_segment(src, node) or ""
-                    self.assertNotIn("fetchall", fn_src, f"{node.name} must stream cursor without fetchall()")
+        pkg_dir = Path(inspect.getsourcefile(mail_mod)).parent
+        for src_path in sorted(pkg_dir.glob("*.py")):
+            raw_bytes = src_path.read_bytes()
+            src = raw_bytes.decode("utf-8")
+            lines = src.splitlines()
+            self.assertLessEqual(len(lines), 1000, f"{src_path.name} is {len(lines)} lines (>1000)")
+            self.assertLessEqual(len(raw_bytes), 48 * 1024, f"{src_path.name} is {len(raw_bytes)} B (>48 KiB)")
+            tree = ast.parse(src)
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    span = node.end_lineno - node.lineno + 1
+                    self.assertLessEqual(span, 150, f"{src_path.name}:{node.name} is {span} lines (>150)")
+                    if node.name.startswith(("_pass_", "_flush_", "_emit_")):
+                        fn_src = ast.get_source_segment(src, node) or ""
+                        self.assertNotIn("fetchall", fn_src, f"{src_path.name}:{node.name} must stream without fetchall()")
 
     def test_compatible_in_store_positive_evidence(self):
         con = sqlite3.connect(":memory:")
@@ -703,24 +708,39 @@ class MailModuleTest(unittest.TestCase):
         # A8: "250 2.0.0 OK accepted by 10.4.1.2000" must NOT trigger relay_failure
         # A9: 6 MB + 2.5 MB + 2.5 MB = 11 MB in 10 min -> BOTH single 6 MB finding AND 11 MB rolling burst!
         rows = [
-            ev(csv_row(event="SEND", message_id="<a9_1@corp.example>",
+            ev(csv_row(event="RECEIVE", message_id="<a9_1@corp.example>",
                        network_message_id="bbbbbbbb-aaaa-4bbb-8ccc-000000000001",
                        total_bytes="6000000", recipient="e1@ext.example.net",
                        client_host="ws01.corp.example", server_host="hub01.corp.example",
-                       recipient_status="250 2.0.0 OK accepted by 10.4.1.2000",
                        direction="Originating"), 0, host="logmail01.corp.example"),
-            ev(csv_row(event="SEND", message_id="<a9_2@corp.example>",
+            ev(csv_row(event="SEND", message_id="<a9_1@corp.example>",
+                       network_message_id="bbbbbbbb-aaaa-4bbb-8ccc-000000000001",
+                       total_bytes="6000000", recipient="e1@ext.example.net",
+                       client_host="hub01.corp.example", server_host="mx.ext.example.net",
+                       recipient_status="250 2.0.0 OK accepted by 10.4.1.2000",
+                       direction="Originating"), 1, host="logmail01.corp.example"),
+            ev(csv_row(event="RECEIVE", message_id="<a9_2@corp.example>",
                        network_message_id="bbbbbbbb-aaaa-4bbb-8ccc-000000000002",
                        total_bytes="2500000", recipient="e2@ext.example.net",
                        client_host="ws01.corp.example", server_host="hub01.corp.example",
-                       recipient_status="250 2.0.0 OK accepted by 10.4.1.2000",
                        direction="Originating"), 120, host="logmail01.corp.example"),
-            ev(csv_row(event="SEND", message_id="<a9_3@corp.example>",
+            ev(csv_row(event="SEND", message_id="<a9_2@corp.example>",
+                       network_message_id="bbbbbbbb-aaaa-4bbb-8ccc-000000000002",
+                       total_bytes="2500000", recipient="e2@ext.example.net",
+                       client_host="hub01.corp.example", server_host="mx.ext.example.net",
+                       recipient_status="250 2.0.0 OK accepted by 10.4.1.2000",
+                       direction="Originating"), 121, host="logmail01.corp.example"),
+            ev(csv_row(event="RECEIVE", message_id="<a9_3@corp.example>",
                        network_message_id="bbbbbbbb-aaaa-4bbb-8ccc-000000000003",
                        total_bytes="2500000", recipient="e3@ext.example.net",
                        client_host="ws01.corp.example", server_host="hub01.corp.example",
-                       recipient_status="250 2.0.0 OK accepted by 10.4.1.2000",
                        direction="Originating"), 240, host="logmail01.corp.example"),
+            ev(csv_row(event="SEND", message_id="<a9_3@corp.example>",
+                       network_message_id="bbbbbbbb-aaaa-4bbb-8ccc-000000000003",
+                       total_bytes="2500000", recipient="e3@ext.example.net",
+                       client_host="hub01.corp.example", server_host="mx.ext.example.net",
+                       recipient_status="250 2.0.0 OK accepted by 10.4.1.2000",
+                       direction="Originating"), 241, host="logmail01.corp.example"),
         ]
         # 6 more 250 OK with dotted IP 10.4.1.2000 -> must NOT trigger relay_failure (A8)
         for i in range(6):
@@ -751,6 +771,154 @@ class MailModuleTest(unittest.TestCase):
         )
         self.assertIn("ProofAgg", src)
         self.assertNotIn('"body": json.loads', src)
+
+    # --- 8. Audit Round 3 regressions: #227, #221/#225 remainders, A16-A20 ---
+
+    def test_r2_issue_221_server_host_on_send_never_poisons_org_domains(self):
+        # Exact probe: 1 KB SEND with server_host mx1.external.example.net, then directionless 6.3 MB gateway row
+        rows = [
+            ev(csv_row(
+                event="SEND", message_id="<small1@corp.example>",
+                network_message_id="cccccccc-aaaa-4bbb-8ccc-000000000001",
+                total_bytes="1024", sender="alice@corp.example", return_path="alice@corp.example",
+                recipient="partner@external.example.net", server_host="mx1.external.example.net",
+                direction="Originating",
+            ), 0, host="relay01"),
+            ev(csv_row(
+                event="SEND", message_id="<gw1@external.example.net>",
+                network_message_id="cccccccc-aaaa-4bbb-8ccc-000000000002",
+                total_bytes="6300000", sender="partner@external.example.net",
+                return_path="partner@external.example.net",
+                recipient="bob@sister.example.com", server_host="gw01",
+                direction="",
+            ), 10, host="relay01"),
+        ]
+        self.pull(rows)
+        fs, (_, rels) = self.mod.findings_and_facts(self.ed)
+        ex = [f for f in fs if f["rule"] == "mail.exfil"]
+        self.assertEqual(len(ex), 1, ex)
+        self.assertEqual(ex[0]["outcome"], "unknown")
+        self.assertEqual(ex[0]["severity"], "low")
+        self.assertEqual(phases.phase_of(ex[0]), "follow")
+        self.assertNotIn("sent large external email", ex[0]["title"])
+        self.assertEqual(rels, [])
+
+    def test_r2_issue_225_client_host_only_from_submission_never_send_or_deliver(self):
+        # Exact probe: two unrelated senders, each RECEIVE (own workstation) + SEND (mail01.corp.example), host "mail01"
+        rows = [
+            ev(csv_row(
+                event="RECEIVE", message_id="<u1@corp.example>",
+                network_message_id="dddddddd-aaaa-4bbb-8ccc-000000000001",
+                total_bytes="6200000", sender="alice@corp.example", return_path="alice@corp.example",
+                recipient="drop1@ext.example.net", client_host="ws01.corp.example",
+                server_host="mail01.corp.example", direction="Originating",
+            ), 0, host="mail01"),
+            ev(csv_row(
+                event="SEND", message_id="<u1@corp.example>",
+                network_message_id="dddddddd-aaaa-4bbb-8ccc-000000000001",
+                total_bytes="6200000", sender="alice@corp.example", return_path="alice@corp.example",
+                recipient="drop1@ext.example.net", client_host="mail01.corp.example",
+                server_host="mx.ext.example.net", direction="Originating",
+            ), 1, host="mail01"),
+            ev(csv_row(
+                event="RECEIVE", message_id="<u2@corp.example>",
+                network_message_id="dddddddd-aaaa-4bbb-8ccc-000000000002",
+                total_bytes="6200000", sender="bob@corp.example", return_path="bob@corp.example",
+                recipient="drop2@ext.example.net", client_host="ws02.corp.example",
+                server_host="mail01.corp.example", direction="Originating",
+            ), 10, host="mail01"),
+            ev(csv_row(
+                event="SEND", message_id="<u2@corp.example>",
+                network_message_id="dddddddd-aaaa-4bbb-8ccc-000000000002",
+                total_bytes="6200000", sender="bob@corp.example", return_path="bob@corp.example",
+                recipient="drop2@ext.example.net", client_host="mail01.corp.example",
+                server_host="mx.ext.example.net", direction="Originating",
+            ), 11, host="mail01"),
+        ]
+        self.pull(rows)
+        ex = sorted((f["accounts"][0], f["hosts"]) for f in self.mod.findings(self.ed) if f["rule"] == "mail.exfil")
+        self.assertEqual(ex, [
+            ("alice@corp.example", ["ws01.corp.example"]),
+            ("bob@corp.example", ["ws02.corp.example"]),
+        ])
+
+    def test_r2_a16_a17_a18_a19_a20_same_second_burst_dedup_fanout_criteria_and_sets(self):
+        # A16: SEND 250 and FAIL 550 for the same recipient in the same second -> unconfirmed (unknown, low, no fact)
+        nid_tie = "eeeeeeee-aaaa-4bbb-8ccc-000000000001"
+        rows = [
+            ev(csv_row(event="SEND", message_id="<tie@corp.example>", network_message_id=nid_tie,
+                       total_bytes="6100000", sender="tie@corp.example", return_path="tie@corp.example",
+                       recipient="rcpt@ext.example.net", recipient_status="250 2.0.0 OK",
+                       direction="Originating"), 0),
+            ev(csv_row(event="FAIL", message_id="<tie@corp.example>", network_message_id=nid_tie,
+                       total_bytes="6100000", sender="tie@corp.example", return_path="tie@corp.example",
+                       recipient="rcpt@ext.example.net", recipient_status="550 5.7.1 Rejected",
+                       direction="Originating"), 0),
+        ]
+        # A17: 6+6+6 MB all already single findings -> 3 singles ONLY, NO 4th burst repeating them!
+        for i in range(3):
+            rows.append(ev(csv_row(
+                event="SEND", message_id=f"<big{i}@corp.example>",
+                network_message_id=f"eeeeeeee-aaaa-4bbb-8ccc-00000000001{i}",
+                total_bytes="6000000", sender="big@corp.example", return_path="big@corp.example",
+                recipient=f"b{i}@ext.example.net", direction="Originating",
+            ), 100 + i * 60))
+        # A18: Fan-out with 55 reported recipients and 1 named delivered recipient -> states confirmed count
+        rows.append(ev(csv_row(
+            event="SEND", message_id="<fan55@corp.example>",
+            network_message_id="eeeeeeee-aaaa-4bbb-8ccc-000000000020",
+            sender="fan@corp.example", return_path="fan@corp.example",
+            recipient="one@corp.example", recipient_count="55", direction="Originating",
+        ), 300))
+        # A19a: direction-unknown exfil criterion; A19b: recipientless spoofing mismatch criterion
+        rows.append(ev(csv_row(
+            event="SEND", message_id="<unkdir@alpha.example.org>",
+            network_message_id="eeeeeeee-aaaa-4bbb-8ccc-000000000021",
+            total_bytes="6500000", sender="u@alpha.example.org", return_path="u@alpha.example.org",
+            recipient="v@beta.example.net", direction="Undefined", server_host="relay01",
+        ), 400, host="relay01"))
+        rows.append(ev(
+            'tail subject",ceo@corp.example,bad@other.example.net,,Incoming,t1,203.0.113.9,198.51.100.20,,Email,'
+            'eeeeeeee-aaaa-4bbb-8ccc-000000000022,9.99.9999.999',
+            410,
+        ))
+        self.pull(rows)
+        fs, (_, rels) = self.mod.findings_and_facts(self.ed)
+
+        # A16 check
+        tie = [f for f in fs if f["rule"] == "mail.exfil" and f["accounts"] == ["tie@corp.example"]]
+        self.assertEqual(len(tie), 1, tie)
+        self.assertEqual((tie[0]["outcome"], tie[0]["severity"]), ("unknown", "low"))
+        self.assertFalse(any(r["source"] == "email:tie@corp.example" for r in rels), rels)
+
+        # A17 check: exactly 3 single findings, zero burst repeating them
+        big = [f for f in fs if f["rule"] == "mail.exfil" and f["accounts"] == ["big@corp.example"]]
+        self.assertEqual(len(big), 3, big)
+        self.assertTrue(all(f["count"] == 1 for f in big), big)
+
+        # A18 check
+        fan = [f for f in fs if f["rule"] == "mail.fanout" and f["accounts"] == ["fan@corp.example"]]
+        self.assertEqual(len(fan), 1, fan)
+        self.assertIn("1 confirmed", fan[0]["title"])
+        self.assertIn("confirmed recipients 1", fan[0]["detail"])
+
+        # A19 check
+        unk = [f for f in fs if f["rule"] == "mail.exfil" and f["accounts"] == ["u@alpha.example.org"]]
+        self.assertEqual(len(unk), 1, unk)
+        self.assertNotIn("outbound external", unk[0]["criterion"])
+        self.assertIn("unknown direction", unk[0]["criterion"])
+        tail_sp = [f for f in fs if f["rule"] == "mail.spoofing" and f["t0"] == T0 + 410]
+        self.assertEqual(len(tail_sp), 1, tail_sp)
+        self.assertNotIn("impersonates a recipient", tail_sp[0]["criterion"])
+
+        # A20 check: _ExfilBurstAgg and _FailBurstAgg use O(1) sets alongside lists
+        from voyager.analyzers.mail import emit as mail_emit
+
+        agg = mail_emit._ExfilBurstAgg("main", "corp:mail", "s@corp.example")
+        self.assertTrue(hasattr(agg, "_rcpts_seen") and isinstance(agg._rcpts_seen, set))
+        self.assertTrue(hasattr(agg, "_hosts_seen") and isinstance(agg._hosts_seen, set))
+        fagg = mail_emit._FailBurstAgg("main", "corp:mail")
+        self.assertTrue(hasattr(fagg, "_hosts_seen") and isinstance(fagg._hosts_seen, set))
 
 
 if __name__ == "__main__":
