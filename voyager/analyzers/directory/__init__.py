@@ -14,18 +14,29 @@ Pinned public reuse:
 """
 from __future__ import annotations
 
-import ipaddress
 import json
-import math
 import re
 import sqlite3
-import tempfile
 from collections import deque
-from pathlib import Path
 
 from voyager.analyzers.base import Analyzer
 from voyager.analyzers.base import record_key as _record
-from voyager.analyzers.incident import evidence as ev_mask
+from voyager.analyzers.typed_common import (
+    DEDUP_TABLES_SQL,
+    GraphSink as _GraphSink,
+    TypedScanMixin,
+    detail_parts as _detail_parts,
+    float_or_none as _float_or_none,
+    int_or_none as _int_or_none,
+    ip as _ip,
+    is_decimal_code as _is_decimal_code,
+    is_valid_number as _is_valid_number,
+    mask as _mask,
+    proof as _shared_proof,
+    record_obs_refs,
+    refs_and_n as _refs_and_n,
+    scan_temp_db,
+)
 
 # Strict inline prefilter (case-insensitive superset over plain + shared decoded views)
 SHAPE = (
@@ -97,51 +108,6 @@ SWEEP_ENTRIES_WILDCARD = 20
 SWEEP_ELAPSED_MS_WILDCARD = 500.0
 
 
-def _mask(v) -> str:
-    s = str(v or "").strip()
-    return ev_mask.mask(s) if s else ""
-
-
-def _ip(v) -> str:
-    try:
-        return ipaddress.ip_address(str(v or "").strip()).compressed
-    except ValueError:
-        return ""
-
-
-def _int_or_none(v) -> int | None:
-    s = str(v or "").strip()
-    if not s:
-        return None
-    try:
-        return int(s)
-    except ValueError:
-        try:
-            return int(float(s))
-        except ValueError:
-            return None
-
-
-def _float_or_none(v) -> float | None:
-    s = str(v or "").strip()
-    if not s:
-        return None
-    try:
-        return float(s)
-    except ValueError:
-        return None
-
-
-def _is_valid_number(v: str) -> bool:
-    n = _float_or_none(v)
-    return n is not None and math.isfinite(n)
-
-
-def _is_decimal_code(v: str) -> bool:
-    s = (v or "").strip()
-    return bool(s) and s.isascii() and s.isdecimal()
-
-
 def _is_tls(transport: str) -> bool:
     return (transport or "").strip().lower() in _TLS_WORDS
 
@@ -151,72 +117,8 @@ def _op_ord(op: str) -> int:
     return int(s) if s.isascii() and s.isdecimal() else _NO_OP_ORD
 
 
-def _detail_parts(slots: list[tuple[str, str, str]]) -> tuple[str, list[tuple[str, str]]]:
-    parts: list[tuple[str, str]] = []
-    for styp, prefix, val in slots:
-        if val:
-            if parts:
-                parts.append(("text", "; "))
-            if prefix:
-                parts.append(("text", prefix))
-            parts.append((styp, val))
-    return "".join(t for _, t in parts), parts
-
-
 def _proof(what: str, items: list[dict]) -> list[dict]:
-    by_src: dict[str, list[dict]] = {}
-    for item in items:
-        b = item["body"]
-        src = f"{b['idx']} · {b['st']}" if b["idx"] and b["st"] else (b["st"] or "directory")
-        by_src.setdefault(src, []).append(item)
-    out = []
-    for src, group in sorted(by_src.items()):
-        ts = [g["body"]["t"] for g in group if g["body"]["t"] is not None]
-        recs, seen = [], set()
-        for g in group:
-            for pair in tuple(g["refs"]) + tuple(g.get("extra_refs") or ()):
-                key = (pair[0], pair[1])
-                if key not in seen:
-                    seen.add(key)
-                    recs.append({"eid": key[0], "ref": key[1]})
-        out.append({
-            "what": what, "source": src, "count": len(group),
-            "t0": min(ts) if ts else None, "t1": max(ts) if ts else None, "records": recs,
-        })
-    return out
-
-
-class _GraphSink:
-    """Collects findings and confirmed graph facts for one streaming correlation pass."""
-
-    def __init__(self, *, want_findings: bool, want_facts: bool):
-        self.want_findings = want_findings
-        self.want_facts = want_facts
-        self.findings: list[dict] = []
-        self.ents: dict[str, dict] = {}
-        self.rels: dict[tuple[str, str, str], dict] = {}
-
-    def add_finding(self, f: dict) -> None:
-        if self.want_findings:
-            self.findings.append(f)
-
-    def add_rel(self, src_kind: str, src_val: str, tgt_kind: str, tgt_val: str, kind: str,
-                t: float | None, evidence: str) -> None:
-        if not self.want_facts or not src_val or not tgt_val:
-            return
-        sid, tid = f"{src_kind}:{src_val}", f"{tgt_kind}:{tgt_val}"
-        self.ents.setdefault(sid, {"kind": src_kind, "id": sid, "attributes": {"name": src_val}})
-        self.ents.setdefault(tid, {"kind": tgt_kind, "id": tid, "attributes": {"name": tgt_val}})
-        k = (sid, tid, kind)
-        r = self.rels.get(k)
-        if r is None:
-            self.rels[k] = {"source": sid, "target": tid, "kind": kind, "first": t, "last": t,
-                            "count": 1, "evidence": evidence}
-        else:
-            r["count"] += 1
-            if t is not None:
-                r["first"] = t if r["first"] is None or t < r["first"] else r["first"]
-                r["last"] = t if r["last"] is None or t > r["last"] else r["last"]
+    return _shared_proof(what, items, default_src="directory")
 
 
 class _ConnState:
@@ -690,7 +592,7 @@ def _bind_burst_finding(ep: list[dict], *, privileged_single: bool = False) -> d
     }
 
 
-class DirectoryAnalyzer(Analyzer):
+class DirectoryAnalyzer(TypedScanMixin, Analyzer):
     name = "directory"
     title = "Directory & LDAP Activity"
     description = "LDAP bind anomalies, sensitive or broad directory reconnaissance, and directory object changes"
@@ -787,8 +689,7 @@ class DirectoryAnalyzer(Analyzer):
         db.executescript(
             "CREATE TABLE grp(k TEXT PRIMARY KEY, kind TEXT, sub TEXT, phase_ord INTEGER, op_ord INTEGER, "
             "req_ord INTEGER, idx TEXT, st TEXT, host TEXT, conn TEXT, op TEXT, t REAL, rec TEXT, seq INTEGER, body TEXT);"
-            "CREATE TABLE evt(k TEXT, eid BLOB, n INTEGER NOT NULL, PRIMARY KEY (k, eid));"
-            "CREATE TABLE prf(k TEXT, eid TEXT, ref TEXT, PRIMARY KEY (k, eid, ref));"
+            + DEDUP_TABLES_SQL +
             "CREATE TABLE pending_op(op TEXT PRIMARY KEY, sub TEXT, t REAL, payload TEXT);"
             "CREATE TABLE failed_bind(id INTEGER PRIMARY KEY AUTOINCREMENT, idx TEXT, st TEXT, host TEXT, "
             "grp_ip TEXT, grp_dn TEXT, t REAL, rec TEXT, result TEXT, body TEXT, refs TEXT, extra_refs TEXT);"
@@ -820,20 +721,11 @@ class DirectoryAnalyzer(Analyzer):
                 (k, okind, sub, phase_ord, op_o, req_ord, b["idx"], b["st"], b["host"], b["conn"], b["op"], b["t"],
                  b["rec"], seq, json.dumps(b, sort_keys=True)),
             )
-            db.execute(
-                "INSERT INTO evt(k, eid, n) VALUES (?,?,1) ON CONFLICT(k, eid) DO UPDATE SET n = n + 1",
-                (k, o["eid"]),
-            )
-            db.execute(
-                "INSERT OR IGNORE INTO prf(k, eid, ref) VALUES (?,?,?)",
-                (k, o["eid"].hex(), o["ref"].hex() if o["ref"] else ""),
-            )
+            record_obs_refs(db, k, o["eid"], o["ref"])
 
     @staticmethod
     def _refs_and_n(db: sqlite3.Connection, k: str) -> tuple[list[tuple[str, str]], int]:
-        refs = [tuple(r) for r in db.execute("SELECT eid, ref FROM prf WHERE k = ? ORDER BY eid, ref", (k,)).fetchall()]
-        max_n = db.execute("SELECT max(n) FROM evt WHERE k = ?", (k,)).fetchone()[0] or 1
-        return refs, max_n
+        return _refs_and_n(db, k)
 
     def _pass_connections(self, db: sqlite3.Connection, sink: _GraphSink) -> None:
         """Stream LDAP connection lifecycles one (idx, st, host, conn) at a time with disk-backed pending ops (#199, #207)."""
@@ -1008,28 +900,12 @@ class DirectoryAnalyzer(Analyzer):
         _flush_group()
 
     def _scan(self, entities_dir, *, want_findings: bool, want_facts: bool):
-        sink = _GraphSink(want_findings=want_findings, want_facts=want_facts)
-        with tempfile.TemporaryDirectory(prefix="sv-directory-") as tmpdir:
-            db = sqlite3.connect(str(Path(tmpdir) / "dir.db"))
-            try:
-                self._build_db(db, entities_dir)
-                self._pass_connections(db, sink)
-                self._pass_monitor_changes(db, sink)
-                self._pass_failed_binds(db, sink)
-            finally:
-                db.close()
-        sink.findings.sort(key=lambda f: (f["t0"] is None, f["t0"] or 0.0, f["rule"], f["title"]))
-        return sink.findings, (list(sink.ents.values()), list(sink.rels.values()))
-
-    def findings_and_facts(self, entities_dir):
-        """Single-pass report interface: builds the temp SQLite DB once per report (#207)."""
-        return self._scan(entities_dir, want_findings=True, want_facts=True)
-
-    def findings(self, entities_dir):
-        return self._scan(entities_dir, want_findings=True, want_facts=False)[0]
-
-    def facts(self, entities_dir):
-        return self._scan(entities_dir, want_findings=False, want_facts=True)[1]
+        def _run(db: sqlite3.Connection, sink: _GraphSink):
+            self._build_db(db, entities_dir)
+            self._pass_connections(db, sink)
+            self._pass_monitor_changes(db, sink)
+            self._pass_failed_binds(db, sink)
+        return scan_temp_db("sv-directory-", _run, want_findings=want_findings, want_facts=want_facts)
 
 
 ANALYZER = DirectoryAnalyzer()

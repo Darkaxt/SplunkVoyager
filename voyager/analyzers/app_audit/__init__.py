@@ -13,7 +13,6 @@ Pinned public reuse:
 """
 from __future__ import annotations
 
-import ipaddress
 import json
 import re
 import sqlite3
@@ -22,7 +21,14 @@ from pathlib import Path
 
 from voyager.analyzers.base import Analyzer
 from voyager.analyzers.base import record_key as _record
-from voyager.analyzers.incident import evidence as ev_mask
+from voyager.analyzers.typed_common import (
+    DEDUP_TABLES_SQL,
+    ip as _ip,
+    mask as _mask,
+    proof as _shared_proof,
+    record_obs_refs,
+    refs_and_n,
+)
 
 # Strict inline prefilter (order-independent, multiline-safe superset matching App norm_level)
 SHAPE = (
@@ -102,18 +108,6 @@ ERROR_BURST_GAP = 300.0
 ERROR_BURST_MIN = 5
 
 
-def _mask(v) -> str:
-    s = str(v or "").strip()
-    return ev_mask.mask(s) if s else ""
-
-
-def _ip(v) -> str:
-    try:
-        return ipaddress.ip_address(str(v or "").strip()).compressed
-    except ValueError:
-        return ""
-
-
 def _tokens(action: str) -> set[str]:
     return {t for t in re.split(r"[^a-z0-9]+", (action or "").lower()) if t}
 
@@ -152,31 +146,7 @@ def _is_positive_grant(action: str) -> bool:
 
 
 def _proof(what: str, items: list[dict]) -> list[dict]:
-    by_src: dict[str, list[dict]] = {}
-    for item in items:
-        b = item["body"]
-        src = f"{b['idx']} · {b['st']}" if b["idx"] and b["st"] else (b["st"] or "app_audit")
-        by_src.setdefault(src, []).append(item)
-    out = []
-    for src, group in sorted(by_src.items()):
-        ts = [g["body"]["t"] for g in group if g["body"]["t"] is not None]
-        recs = []
-        seen = set()
-        for g in group:
-            for eid_hex, ref_hex in g["refs"]:
-                key = (eid_hex, ref_hex)
-                if key not in seen:
-                    seen.add(key)
-                    recs.append({"eid": eid_hex, "ref": ref_hex})
-        out.append({
-            "what": what,
-            "source": src,
-            "count": len(group),
-            "t0": min(ts) if ts else None,
-            "t1": max(ts) if ts else None,
-            "records": recs,
-        })
-    return out
+    return _shared_proof(what, items, default_src="app_audit")
 
 
 class AppAudit(Analyzer):
@@ -361,8 +331,7 @@ class AppAudit(Analyzer):
                 db.executescript(
                     "CREATE TABLE grp(k TEXT PRIMARY KEY, kind TEXT, idx TEXT, st TEXT, comp TEXT, "
                     "actor TEXT, t REAL, rec TEXT, body TEXT);"
-                    "CREATE TABLE evt(k TEXT, eid BLOB, n INTEGER NOT NULL, PRIMARY KEY (k, eid));"
-                    "CREATE TABLE prf(k TEXT, eid TEXT, ref TEXT, PRIMARY KEY (k, eid, ref));"
+                    + DEDUP_TABLES_SQL +
                     "CREATE INDEX grp_ord_actor ON grp(kind, idx, st, comp, actor, t, rec);"
                     "CREATE INDEX grp_ord_comp ON grp(kind, idx, st, comp, t, rec);"
                 )
@@ -377,24 +346,14 @@ class AppAudit(Analyzer):
                         "VALUES (?,?,?,?,?,?,?,?,?)",
                         (k, okind, b["idx"], b["st"], comp, actor, b["t"], b["rec"], json.dumps(b, sort_keys=True)),
                     )
-                    db.execute(
-                        "INSERT INTO evt(k, eid, n) VALUES (?,?,1) ON CONFLICT(k, eid) DO UPDATE SET n = n + 1",
-                        (k, o["eid"]),
-                    )
-                    db.execute(
-                        "INSERT OR IGNORE INTO prf(k, eid, ref) VALUES (?,?,?)",
-                        (k, o["eid"].hex(), o["ref"].hex() if o["ref"] else ""),
-                    )
+                    record_obs_refs(db, k, o["eid"], o["ref"])
                 order_cols = "kind, idx, st, comp, actor, t, rec" if by_actor else "kind, idx, st, comp, t, rec"
                 cur = db.execute(f"SELECT k, kind, body FROM grp ORDER BY {order_cols}")
                 for k, okind, body_s in cur:
-                    max_n = db.execute("SELECT max(n) FROM evt WHERE k = ?", (k,)).fetchone()[0] or 1
-                    refs = tuple(db.execute(
-                        "SELECT eid, ref FROM prf WHERE k = ? ORDER BY eid, ref", (k,)
-                    ).fetchall())
+                    refs, max_n = refs_and_n(db, k)
                     body = json.loads(body_s)
                     for _ in range(max_n):
-                        yield {"kind": okind, "body": body, "refs": refs}
+                        yield {"kind": okind, "body": body, "refs": tuple(refs)}
             finally:
                 db.close()
 
