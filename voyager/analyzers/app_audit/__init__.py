@@ -24,25 +24,25 @@ from voyager.analyzers.base import Analyzer
 from voyager.analyzers.base import record_key as _record
 from voyager.analyzers.incident import evidence as ev_mask
 
-# Strict inline prefilter (case-insensitive superset over plain + shared decoded views)
+# Strict inline prefilter (order-independent, multiline-safe superset over plain + shared decoded views)
 SHAPE = (
-    r'"event"\s*:\s*\{[^}]*"action"\s*:'
-    r'|"object_id"\s*:.*"change"\s*:'
+    r'"event"\s*:'
+    r'|"object_id"\s*:'
     r'|\btablename\s*=\s*"|\bOPERATION_TYPE\s*=\s*"'
     r'|\baction\s+"[^"]+"|;[^;\r\n]+;'
     r'|\\\\'
     r'|permission\s+denied|access\s+denied|\bforbidden\b|\bunauthorized\b|not\s+authorized'
     r'|insufficient\s+(?:privilege|permission)'
-    r'|\b(?:ERROR|CRITICAL|FATAL|SEVERE|ERR|FTL|CRIT|EMERG|EMERGENCY|ALERT|PANIC)\b'
-    r'|"(?:level|severityNumber|severity_number)"\s*:\s*(?:50|60|1[7-9]|2[0-4])\b'
+    r'|\b(?:ERROR[1-4]?|CRITICAL|FATAL[1-4]?|SEVERE|ERR|FTL|CRIT|EMERG(?:ENCY)?|ALERT|PANIC|WARN(?:ING|[1-4])?)\b'
+    r'|"(?:level|severityNumber|severity_number)"\s*:\s*(?:40|50|60|1[3-9]|2[0-4])\b'
 )
 
 # Narrow unread_hint: explicit application audit record envelopes only (never bare "error" prose)
 OWN = (
-    r'"event"\s*:\s*\{[^}]*"action"\s*:\s*"'
+    r'"event"\s*:'
     r'|\btablename="[^"]+".*\bfieldname="|\bfieldname="[^"]+".*\btablename="'
     r'|\bOPERATION_TYPE="'
-    r'|"object_id"\s*:.*"change"\s*:'
+    r'|"object_id"\s*:'
 )
 
 # Fields exclusively owned by earlier App-family modules (identity M1, secrets M3, cloud M5)
@@ -75,13 +75,8 @@ _OUTCOME_MAP = {
     "unknown": "unknown", "other": "unknown",
 }
 
-# Declarative action classification sets
+# Declarative positive action classification sets (never infer mutations from a read blacklist)
 _EXPORT_TOKENS = frozenset({"export", "dump", "backup", "extract"})
-_READ_ONLY_TOKENS = frozenset({
-    "read", "get", "list", "view", "select", "describe", "search", "query", "lookup",
-    "fetch", "check", "status", "health", "ping", "heartbeat", "connect", "logon", "logoff",
-    "login", "logout", "signin", "signout", "authenticate", "authentication",
-})
 _HIGH_RISK_CHANGE_TOKENS = frozenset({
     "config", "configuration", "policy", "setting", "settings", "role", "permission",
     "privilege", "grant", "assign", "revoke", "admin", "account", "user", "group",
@@ -91,7 +86,7 @@ _HIGH_RISK_CHANGE_TOKENS = frozenset({
 _MUTATION_TOKENS = frozenset({
     "create", "add", "insert", "update", "modify", "change", "changed", "edit", "set",
     "put", "patch", "write", "delete", "remove", "drop", "alter", "rename", "grant",
-    "assign", "revoke", "enable", "disable", "reset", "rotate", "export", "dump", "backup",
+    "assign", "revoke", "enable", "disable", "reset", "rotate",
 })
 _POSITIVE_GRANT_ACTIONS = frozenset({
     "role.assign", "role.grant", "permission.grant", "permission.assign",
@@ -126,11 +121,22 @@ def _is_export(action: str) -> bool:
     return bool(_tokens(action) & _EXPORT_TOKENS)
 
 
-def _is_routine_read(action: str) -> bool:
-    toks = _tokens(action)
-    if not toks or (toks & _EXPORT_TOKENS) or (toks & _MUTATION_TOKENS):
-        return False
-    return bool(toks & _READ_ONLY_TOKENS)
+def _is_committed_change_format(action: str) -> bool:
+    """Formats whose parser only admits committed changes (_record_change, _json_record_change)."""
+    return action.startswith("changed ") or action == "record change"
+
+
+def _is_mutation(action: str) -> bool:
+    return _is_committed_change_format(action) or bool(_tokens(action) & _MUTATION_TOKENS)
+
+
+def _change_kind(action: str) -> str:
+    """Positive classification: 'mutation', 'export', or '' (ordinary non-mutating traffic skipped)."""
+    if _is_mutation(action):
+        return "mutation"
+    if _is_export(action):
+        return "export"
+    return ""
 
 
 def _is_high_risk_change(action: str, obj: str) -> bool:
@@ -203,8 +209,8 @@ class AppAudit(Analyzer):
         return False
 
     @staticmethod
-    def _classify(f: dict) -> tuple[str | None, str]:
-        """Return (observation_kind, resolved_outcome) or (None, '') when not kept by app_audit."""
+    def _classify(f: dict) -> tuple[str | None, str, str]:
+        """Return (observation_kind, resolved_outcome, change_kind) or (None, '', '') when not kept."""
         action = str(f.get("action") or "").strip()
         level = str(f.get("level") or "").strip().upper()
         err = str(f.get("error") or "").strip()
@@ -213,28 +219,28 @@ class AppAudit(Analyzer):
         has_deny = bool(_AUTHZ_DENY_RE.search(deny_text))
 
         if action:
-            raw_out = str(f.get("outcome") or "").strip().lower()
-            if raw_out in _OUTCOME_MAP:
-                outcome = _OUTCOME_MAP[raw_out]
+            raw_out = _OUTCOME_MAP.get(str(f.get("outcome") or "").strip().lower(), "")
+            # Explicit denial evidence takes precedence unless the record explicitly affirms success
+            if has_deny and raw_out != "success":
+                return "app_authz_deny", "failure", "deny"
+            ckind = _change_kind(action)
+            if not ckind:
+                return None, "", ""
+            if raw_out:
+                outcome = raw_out
             elif err:
                 outcome = "failure"
-            elif (action.startswith("changed ") or action == "record change"
-                  or bool(_tokens(action) & _MUTATION_TOKENS)):
+            elif _is_committed_change_format(action):
                 outcome = "success"
             else:
                 outcome = "unknown"
-
-            if outcome == "failure" and has_deny:
-                return "app_authz_deny", "failure"
-            if _is_routine_read(action):
-                return None, ""
-            return "app_change", outcome
+            return "app_change", outcome, ckind
 
         if level in _DENY_LOG_LEVELS and has_deny and (f.get("user") or f.get("client_ip")):
-            return "app_authz_deny", "failure"
+            return "app_authz_deny", "failure", "deny"
         if level in _ERROR_LEVELS:
-            return "app_error_burst", "failure"
-        return None, ""
+            return "app_error_burst", "failure", "error"
+        return None, "", ""
 
     def wants(self, r):
         if not super().wants(r):
@@ -242,14 +248,56 @@ class AppAudit(Analyzer):
         f = r["fields"]
         if self._owned_elsewhere(f, r.get("raw") or ""):
             return False
-        kind, _ = self._classify(f)
+        kind, _, _ = self._classify(f)
         return kind is not None
+
+    def compatible_in_store(self, con) -> bool:
+        """Positive evidence check in mapper.db for scoped additive top-up (#201): True iff the store holds
+        already-parsed app kinds or unread sample records that App v25 reads and app_audit wants."""
+        from voyager.analyzers.base import reading
+        have = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        has_samples = "sample_ev" in have
+        if "kind_fam" in have:
+            q = ("SELECT kf.action, kf.fields, s.raw FROM kind_fam kf "
+                 "LEFT JOIN kind k ON k.run=kf.run AND k.tag=kf.tag AND k.sig=kf.sig "
+                 "LEFT JOIN sample_ev s ON s.id=k.ev WHERE kf.fam='app'"
+                 if has_samples and "kind" in have else
+                 "SELECT action, fields, NULL FROM kind_fam WHERE fam='app'")
+            for act, fields_s, raw in con.execute(q):
+                if raw:
+                    r = reading({"_raw": raw, "_time": 1700000000})
+                    if r and r["family"] == "app" and self.wants(r):
+                        return True
+                try:
+                    f = json.loads(fields_s or "{}")
+                except ValueError:
+                    f = {}
+                if isinstance(f, dict) and f:
+                    if not self._owned_elsewhere(f, raw or "") and self._classify(f)[0] is not None:
+                        return True
+                elif act:
+                    synth = {"action": act} if act.upper() not in _ERROR_LEVELS else {"level": act}
+                    if self._classify(synth)[0] is not None:
+                        return True
+        if has_samples and "kind" in have:
+            q_unread = (
+                "SELECT s.raw FROM kind k JOIN sample_ev s ON s.id=k.ev "
+                "WHERE NOT EXISTS (SELECT 1 FROM kind_fam kf WHERE kf.run=k.run AND kf.tag=k.tag AND kf.sig=k.sig)"
+                if "kind_fam" in have else
+                "SELECT s.raw FROM kind k JOIN sample_ev s ON s.id=k.ev"
+            )
+            for (raw,) in con.execute(q_unread):
+                if raw and self.may_keep(raw):
+                    r = reading({"_raw": raw, "_time": 1700000000})
+                    if r and r["family"] == "app" and self.wants(r):
+                        return True
+        return False
 
     def observe(self, con, run, r):
         f = r["fields"]
         if self._owned_elsewhere(f, r.get("raw") or ""):
             return False
-        kind, outcome = self._classify(f)
+        kind, outcome, ckind = self._classify(f)
         if kind is None:
             return False
         if r["t"] is None:
@@ -288,6 +336,7 @@ class AppAudit(Analyzer):
             "host": _mask(r.get("host")),
             "rec": _record(r),
             "action": action,
+            "change_kind": ckind,
             "component": comp,
             "user": user,
             "target_account": target,
@@ -380,6 +429,15 @@ class AppAudit(Analyzer):
             f"error {b['error']}" if b["error"] else "",
         ) if x]
         accounts = [a for a in dict.fromkeys((b["user"], b["target_account"])) if a]
+        values = {}
+        if obj:
+            values["resource"] = [obj]
+        if b["component"]:
+            values["component"] = [b["component"]]
+        if b["role"]:
+            values["role"] = [b["role"]]
+        if b["url"]:
+            values["url"] = [b["url"]]
         return {
             "rule": "app_audit.change",
             "severity": sev,
@@ -395,6 +453,7 @@ class AppAudit(Analyzer):
             "st": b["st"],
             "criterion": "an application configuration, policy, permission, record, or bulk-export audit event",
             "detail": "; ".join(parts),
+            "values": values,
             "proof": _proof("application change audit records", [o]),
         }
 
@@ -424,6 +483,12 @@ class AppAudit(Analyzer):
             f"from {', '.join(ips)}" if ips else "",
             f"errors {', '.join(errors)}" if errors else "",
         ) if x]
+        values = {}
+        if first["component"]:
+            values["component"] = [first["component"]]
+        objs = list(dict.fromkeys(x["body"]["object"] for x in ep if x["body"]["object"]))
+        if objs:
+            values["resource"] = objs
         return {
             "rule": "app_audit.authz_deny",
             "severity": sev,
@@ -439,6 +504,7 @@ class AppAudit(Analyzer):
             "st": first["st"],
             "criterion": "explicit application authorization or permission denial records",
             "detail": "; ".join(parts),
+            "values": values,
             "proof": _proof("application authorization denial records", ep),
         }
 
@@ -461,6 +527,7 @@ class AppAudit(Analyzer):
             f"exceptions {', '.join(errors)}" if errors else "",
             f"from {', '.join(ips)}" if ips else "",
         ) if x]
+        values = {"component": [first["component"]]} if first["component"] else {}
         return {
             "rule": "app_audit.error_burst",
             "severity": sev,
@@ -476,6 +543,7 @@ class AppAudit(Analyzer):
             "st": first["st"],
             "criterion": f"at least {ERROR_BURST_MIN} application error events within {int(ERROR_BURST_GAP)} s",
             "detail": "; ".join(parts),
+            "values": values,
             "proof": _proof("application error burst records", ep),
         }
 
@@ -542,7 +610,8 @@ class AppAudit(Analyzer):
 
         for o in self._iter_dedup(entities_dir, kind="app_change"):
             b = o["body"]
-            if b["outcome"] != "success" or not b["user"]:
+            ckind = b.get("change_kind") or _change_kind(b.get("action") or "")
+            if b["outcome"] != "success" or ckind != "mutation" or not b["user"]:
                 continue
             actor_id = _ent("account", b["user"])
             if b["object"]:

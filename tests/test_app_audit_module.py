@@ -317,6 +317,148 @@ class AppAuditModuleTests(_AppAuditCase):
         self.assertNotIn("probable entry point", md.lower())
         self.assertNotIn("commands ran", md.lower().split("not established")[0])
 
+    def test_issue_196_opaque_resource_pseudonymised_in_digest_report_and_fallback(self):
+        from unittest import mock
+        from voyager.analyzers.incident import workspace as ws_mod
+        from voyager.sources import digest, digest_inputs, github
+
+        marker = "quorumpayrollledger"
+        comp_marker = "quorumadminsvc"
+        rec = {
+            "@timestamp": "2026-12-21T09:05:00Z",
+            "event": {"kind": "event", "category": ["configuration"], "action": "config.update", "outcome": "success"},
+            "user": {"name": "alice@example.net"},
+            "source": {"ip": "198.51.100.40"},
+            "service": {"name": comp_marker},
+            "resource": {"name": marker},
+        }
+        self.pull([ev(rec, 300)])
+        (self.ed / "case.json").write_text(
+            json.dumps({"seeds": [{"value": "alice@example.net", "slug": "k"}]}),
+            encoding="utf-8",
+        )
+        # Local report preserves real resource name
+        local_md = self.report_md(seed="alice@example.net")
+        self.assertIn(marker, local_md)
+
+        # Published pipeline: RawSink -> incident.prepare -> snapshot -> parts_of -> published_parts
+        res, model, _, _ = incident.prepare(self.ed)
+        snap = ws_mod.snapshot(res, model, ed=self.ed)
+        parts = digest_inputs.parts_of(self.ed, res, model, snap)
+        self.assertIsNotNone(parts)
+        parts["generation"] = "gen-test"
+
+        def fake_ps(kind, name):
+            return f"{'ix' if kind == 'index' else 'st'}-test0001"
+
+        with mock.patch.object(digest_inputs, "published_parts", return_value=(parts, "none")):
+            body = digest.build(
+                self.ed, fake_ps, "inv-0123456789",
+                report={"file": (incident.REPORT_VERSION, True, None), "commit": "abcdef1"},
+            )
+        self.assertIsNotNone(body)
+        pub_md = digest.report_markdown(body, "inv-0123456789")
+        pub_html = digest.report_html(pub_md)
+
+        class _FailFilesGH:
+            repo = "owner/shapes"
+
+            def put_file(self, *a, **kw):
+                raise github.PostError("auth")
+
+        fallback_body, _ = github.publish_investigation(_FailFilesGH(), "inv-0123456789", body)
+        for label, text in (
+            ("digest.build", body),
+            ("report_markdown", pub_md),
+            ("report_html", pub_html),
+            ("fallback_issue", fallback_body),
+        ):
+            self.assertNotIn(marker, text.lower(), f"opaque resource leaked in {label}")
+            self.assertNotIn(comp_marker, text.lower(), f"opaque component leaked in {label}")
+        self.assertIn("RESOURCE_", pub_md)
+
+    def test_issue_197_operation_without_outcome_is_unknown_and_denial_prose_overrides(self):
+        # _op_audit with OPERATION_TYPE="UPDATE" supplies NO outcome -> must stay unknown with no modified edge
+        op_upd = (
+            'OPERATION_TYPE="UPDATE" OPERATION_USER="alice@example.net" '
+            'OPERATION_TIMESTAMP="2026-12-21T09:10:00Z" TABLE_NAME="billing_rules" RECORD_KEY="42"'
+        )
+        # Action with explicit denial prose but no explicit outcome="failure" -> must become app_authz_deny
+        semi_deny = "2026-12-21T09:11:00Z 198.51.100.41 /api/admin bob@example.net portal;policy.update;permission denied for tenant"
+        self.pull([ev(op_upd, 600), ev(semi_deny, 660)])
+        fs = self.mod.findings(self.ed)
+        self.assertEqual(len(fs), 2, fs)
+        upd = next(f for f in fs if f["rule"] == "app_audit.change")
+        den = next(f for f in fs if f["rule"] == "app_audit.authz_deny")
+        self.assertEqual(upd["outcome"], "unknown")
+        self.assertEqual(upd["severity"], "low")
+        self.assertEqual(den["outcome"], "failure")
+        _, rels = self.mod.facts(self.ed)
+        self.assertEqual([r for r in rels if r["kind"] == "modified"], [], rels)
+
+    def test_issue_198_successful_download_skipped_and_export_has_no_modified_edge(self):
+        dl = {
+            "@timestamp": "2026-12-21T09:15:00Z",
+            "event": {"kind": "event", "category": ["file"], "action": "download", "outcome": "success"},
+            "user": {"name": "alice@example.net"},
+            "source": {"ip": "198.51.100.42"},
+            "service": {"name": "corp.files"},
+            "resource": {"name": "quarterly-summary"},
+        }
+        exp = {
+            "@timestamp": "2026-12-21T09:16:00Z",
+            "event": {"kind": "event", "category": ["database"], "action": "bulk.export", "outcome": "success"},
+            "user": {"name": "alice@example.net"},
+            "source": {"ip": "198.51.100.42"},
+            "service": {"name": "corp.reports"},
+            "resource": {"name": "customer-directory"},
+        }
+        self.pull([ev(dl, 900), ev(exp, 960)])
+        fs = self.mod.findings(self.ed)
+        self.assertEqual(len(fs), 1, fs)
+        self.assertEqual(fs[0]["rule"], "app_audit.change")
+        self.assertEqual(fs[0]["outcome"], "success")
+        self.assertEqual(fs[0]["severity"], "high")
+        self.assertIn("bulk.export", fs[0]["title"])
+        _, rels = self.mod.facts(self.ed)
+        self.assertEqual([r for r in rels if r["kind"] == "modified"], [], rels)
+
+    def test_issue_204_prefilter_admits_reversed_multiline_json_and_otel_error2(self):
+        # 1) Multiline JSON change envelope where "change" precedes "object_id" (all 3 views!)
+        multi_rev = json.dumps({
+            "change": {"role": "admin"},
+            "record": {"name": "policy-a"},
+            "request_id": "11111111-2222-3333-4444-555555555555",
+            "object_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            "_time": T0 + 10,
+            "user": "alice@example.net",
+            "message": "updated role",
+        }, indent=2)
+        # 2) 5 OTel JSON records with severityText="ERROR2" (no bare ERROR word boundary)
+        otel_errs = [
+            ev({
+                "timeUnixNano": str(int((T0 + 20 + i) * 1e9)),
+                "severityText": "ERROR2",
+                "body": f"upstream timeout #{i}",
+                "traceId": f"0123456789abcdef0123456789abcde{i}",
+                "resource": {"service.name": "corp.otel"},
+            }, 20 + i)
+            for i in range(5)
+        ]
+        self.pull([ev(multi_rev, 10, form=f) for f in FORMS] + otel_errs)
+        fs = self.mod.findings(self.ed)
+        rules = [f["rule"] for f in fs]
+        self.assertIn("app_audit.change", rules, fs)
+        self.assertIn("app_audit.error_burst", rules, fs)
+        chg = next(f for f in fs if f["rule"] == "app_audit.change")
+        self.assertEqual(len(chg["proof"][0]["records"]), 3)
+
+    def test_issue_210_app_family_size_ratchet(self):
+        from voyager import families
+        app_path = Path(__file__).resolve().parents[1] / "voyager" / "families" / "app.py"
+        self.assertLessEqual(app_path.stat().st_size, 56959, "voyager/families/app.py exceeds size ratchet")
+        self.assertEqual(families.get("app").version, 25)
+
 
 if __name__ == "__main__":
     unittest.main()
