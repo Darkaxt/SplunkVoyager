@@ -299,7 +299,8 @@ def _topup_lines(case):
             if result not in ('published', 'deferred', 'failed'):
                 result = 'unknown'
             error = rec.get('report_error')
-            category = f' ({error})' if result == 'failed' and isinstance(error, str) and error in ERROR_CLASSES else ''
+            err_cls = error.split(':', 1)[0].strip() if isinstance(error, str) else ''
+            category = f' ({err_cls})' if result == 'failed' and err_cls in ERROR_CLASSES else ''
             lines.append(f"- Top-up {name}: {outcome}; planned {planned}; fetched {fetched}; gapped {gapped}; {extra}"
                          f"reason {','.join(sorted(reasons))}; topup_rev {rev if type(rev) is int else 'unknown'}"
                          f"; missing-node {missing}; legacy {legacy}; attempt local report {result}{category}; report_rev {published}")

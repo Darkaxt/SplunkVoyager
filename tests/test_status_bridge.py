@@ -625,3 +625,7 @@ def test_topup_failed_reason_and_report_error_name_exception_class(offline, monk
     assert "reason StoreFailed;" in gh.body
     assert "attempt local report failed (TypeError)" in gh.body
     assert "disk full" not in gh.body
+    rec.save(report_error="OperationalError: database is locked")
+    bridge.tick(gh=gh, now=1797508800)
+    assert "attempt local report failed (OperationalError)" in gh.body
+    assert "database is locked" not in gh.body
