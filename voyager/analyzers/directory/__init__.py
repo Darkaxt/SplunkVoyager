@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import math
 import re
 import sqlite3
 import tempfile
@@ -50,6 +51,10 @@ _OBJECT_MUTATION_OPS = frozenset({
 })
 _COMPATIBLE_DIR_ACTIONS = _LDAP_BIND_OPS | _LDAP_CHANGE_OPS | {"SRCH"} | _OBJECT_MUTATION_OPS
 _SIMPLE_METHODS = frozenset({"128", "simple"})
+_VALID_METHODS = frozenset({
+    "128", "simple", "sasl", "external", "gssapi", "plain", "digest-md5", "cram-md5", "ntlm", "kerberos",
+})
+_VALID_SCOPES = frozenset({"0", "1", "2", "base", "one", "onelevel", "sub", "subtree"})
 _TLS_WORDS = frozenset({"tls", "ssl", "ldaps", "starttls"})
 _NO_OP_ORD = 10**12
 
@@ -125,6 +130,16 @@ def _float_or_none(v) -> float | None:
         return float(s)
     except ValueError:
         return None
+
+
+def _is_valid_number(v: str) -> bool:
+    n = _float_or_none(v)
+    return n is not None and math.isfinite(n)
+
+
+def _is_decimal_code(v: str) -> bool:
+    s = (v or "").strip()
+    return bool(s) and s.isascii() and s.isdecimal()
 
 
 def _is_tls(transport: str) -> bool:
@@ -357,8 +372,8 @@ def _emit_anonymous_bind(sink: _GraphSink, p: dict, cip: str, rc: str, outcome: 
     title = "".join(t for _, t in tparts)
     detail, dparts = _detail_parts([
         ("ip", "from ", cip),
-        ("text", "conn ", b["conn"]),
-        ("text", "result " if rc else "", rc or "no RESULT record"),
+        ("conn", "conn ", b["conn"]),
+        ("text" if (not rc or _is_decimal_code(rc)) else "result", "result " if rc else "", rc or "no RESULT record"),
     ])
     for _ in range(p["max_n"]):
         item = {"body": b, "refs": p["refs"], "extra_refs": witness}
@@ -385,11 +400,12 @@ def _emit_simple_bind(sink: _GraphSink, p: dict, cip: str, witness) -> None:
         tparts += [("text", " from "), ("ip", cip)]
     tparts.append(("text", " (transport protection unknown)"))
     title = "".join(t for _, t in tparts)
+    meth = b["method"]
     detail, dparts = _detail_parts([
-        ("text", "method ", b["method"]),
+        ("text" if meth.strip().lower() in _VALID_METHODS else "method", "method ", meth),
         ("text", "", "transport protection unknown"),
         ("ip", "from ", cip),
-        ("text", "conn ", b["conn"]),
+        ("conn", "conn ", b["conn"]),
     ])
     for _ in range(p["max_n"]):
         item = {"body": b, "refs": p["refs"], "extra_refs": witness}
@@ -451,16 +467,20 @@ def _emit_search(sink: _GraphSink, p: dict, res_body: dict | None, res_refs, *, 
         tparts.append(("text", " (outcome unknown)"))
     title = "".join(t for _, t in tparts)
 
+    scope_val = b["scope"]
+    scope_slot = "text" if scope_val.strip().lower() in _VALID_SCOPES else "scope"
+    elapsed_slot = "text" if _is_valid_number(elapsed_s) else "elapsed"
+    res_slot = "text" if _is_decimal_code(rc) else "result"
     detail, dparts = _detail_parts([
         ("text", "", reason),
         ("object", "base ", base),
-        ("text", "scope ", b["scope"]),
+        (scope_slot, "scope ", scope_val),
         ("filter", "filter ", b["filter"]),
         ("attr", "attrs ", b["attrs"]),
         ("text", "entries ", str(entries) if entries is not None else ""),
-        ("text", "elapsed ", elapsed_s),
+        (elapsed_slot, "elapsed ", elapsed_s),
         ("ip", "from ", cip),
-        ("text", "result ", rc),
+        (res_slot, "result ", rc),
     ])
     values = {}
     if base:
@@ -529,15 +549,16 @@ def _emit_object_change(sink: _GraphSink, p: dict, res_body: dict | None, res_re
             tparts += [("text", ": "), ("object", target_dn)]
     title = "".join(t for _, t in tparts)
 
+    res_slot = "text" if _is_decimal_code(rc) else "result"
     detail, dparts = _detail_parts([
         ("text", "operation ", op_label),
         ("object", "dn ", target_dn),
-        ("text", "object class ", b["object_class"]),
+        ("object_class", "object class ", b["object_class"]),
         ("account", "account ", b["account"]),
         ("sid", "sid ", b["sid"]),
         ("ip", "from ", cip),
         ("host", "server ", b["server"]),
-        ("text", "result ", rc),
+        (res_slot, "result ", rc),
     ])
     values = {}
     if target_dn:
@@ -594,23 +615,24 @@ def _pend_put(db: sqlite3.Connection, op: str, p: dict) -> None:
 
 
 def _expire_pending(db: sqlite3.Connection, sink: _GraphSink, state: _ConnState, now_t: float) -> None:
-    """Expire and flush pending operations older than RESULT_MATCH_GAP on disk per request (#207)."""
+    """Stream expired pending operations older than RESULT_MATCH_GAP through _flush_one, then delete range (#207)."""
     cutoff = now_t - RESULT_MATCH_GAP
-    rows = db.execute("SELECT op, payload FROM pending_op WHERE t < ? ORDER BY t, op", (cutoff,)).fetchall()
-    if not rows:
-        return
-    db.execute("DELETE FROM pending_op WHERE t < ?", (cutoff,))
-    for _, payload_s in rows:
+    drained = 0
+    for (payload_s,) in db.execute("SELECT payload FROM pending_op WHERE t < ? ORDER BY t, op", (cutoff,)):
         _flush_one(db, sink, state, json.loads(payload_s))
+        drained += 1
+    if drained:
+        db.execute("DELETE FROM pending_op WHERE t < ?", (cutoff,))
 
 
 def _flush_all_pending(db: sqlite3.Connection, sink: _GraphSink, state: _ConnState) -> None:
-    rows = db.execute("SELECT payload FROM pending_op ORDER BY t, op").fetchall()
-    if not rows:
-        return
-    db.execute("DELETE FROM pending_op")
-    for (payload_s,) in rows:
+    """Stream all pending operations in (t, op) order through _flush_one, then clear table (#207)."""
+    drained = 0
+    for (payload_s,) in db.execute("SELECT payload FROM pending_op ORDER BY t, op"):
         _flush_one(db, sink, state, json.loads(payload_s))
+        drained += 1
+    if drained:
+        db.execute("DELETE FROM pending_op")
 
 
 def _bind_burst_finding(ep: list[dict], *, privileged_single: bool = False) -> dict:
@@ -641,11 +663,19 @@ def _bind_burst_finding(ep: list[dict], *, privileged_single: bool = False) -> d
     if ips:
         if dparts:
             dparts.append(("text", "; "))
-        dparts += [("text", "from "), ("text", ", ".join(ips))]
+        dparts.append(("text", "from "))
+        for i, ip_s in enumerate(ips):
+            if i:
+                dparts.append(("text", ", "))
+            dparts.append(("ip", ip_s))
     if codes:
         if dparts:
             dparts.append(("text", "; "))
-        dparts += [("text", "result codes "), ("text", ", ".join(codes))]
+        dparts.append(("text", "result codes "))
+        for i, code_s in enumerate(codes):
+            if i:
+                dparts.append(("text", ", "))
+            dparts.append(("text" if _is_decimal_code(code_s) else "result", code_s))
     detail = "".join(t for _, t in dparts)
     return {
         "rule": "directory.bind_anomaly",
@@ -764,7 +794,7 @@ class DirectoryAnalyzer(Analyzer):
             "grp_ip TEXT, grp_dn TEXT, t REAL, rec TEXT, result TEXT, body TEXT, refs TEXT, extra_refs TEXT);"
             "CREATE INDEX idx_stream ON grp(idx, st, host, conn, t, phase_ord, op_ord, req_ord, seq);"
             "CREATE INDEX idx_monitor ON grp(kind, sub, idx, st, host, t, rec);"
-            "CREATE INDEX idx_pend_t ON pending_op(t);"
+            "CREATE INDEX idx_pend_t ON pending_op(t, op);"
             "CREATE INDEX idx_fb ON failed_bind(idx, st, host, grp_ip, grp_dn, t, rec);"
         )
         seq = 0

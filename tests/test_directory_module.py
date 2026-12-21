@@ -475,6 +475,73 @@ class DirectoryModuleTests(_DirectoryCase):
         from voyager.analyzers import directory as dir_mod
         self.assertFalse(hasattr(dir_mod._ConnState(), "pending"))
 
+    def test_r3_issue_217_directory_typed_slots_mask_class_conn_scope_elapsed(self):
+        from unittest import mock
+        from voyager.analyzers.incident import workspace as ws_mod
+        from voyager.sources import digest, digest_inputs
+
+        conn_id = "91827364"
+        obj_cls = "CustomOrgSecretAssetClass"
+        opaque_scope = "opaqueCustomScopeToken"
+        opaque_elapsed = "opaqueElapsedMarker"
+        rows = [
+            # 1) Anonymous bind with 8-digit conn ID
+            ev(f"[2026-12-21T10:00:00Z] conn={conn_id} fd=12 ACCEPT from IP=198.51.100.95:40000 to IP=192.0.2.10:389", 0),
+            ev(f'[2026-12-21T10:00:01Z] conn={conn_id} op=0 BIND dn="" method=128', 1),
+            ev(f"[2026-12-21T10:00:01Z] conn={conn_id} op=0 RESULT err=0 tag=97 nentries=0 etime=0.001", 1),
+            # 2) AD 1644 with opaque scope and opaque elapsed strings + valid entries count
+            ev(
+                f'EventCode=1644 Computer=dc01.example.org Data[Client]=203.0.113.55:51523 '
+                f'Data[StartingNode]="DC=example,DC=org" Data[SearchScope]={opaque_scope} '
+                f'Data[Filter]="(servicePrincipalName=*)" Data[EntriesReturned]=15 '
+                f'Data[SearchTimeInMilliseconds]={opaque_elapsed}',
+                10,
+            ),
+            # 3) AD object change with custom object class
+            ev(
+                "admonEventType=Update\n"
+                "distinguishedName=CN=Vault Item,OU=Assets,DC=example,DC=org\n"
+                "sAMAccountName=alice\n"
+                f"objectCategory=CN={obj_cls},CN=Schema,CN=Configuration,DC=example,DC=org\n"
+                "dcName=dc01.example.org",
+                20,
+            ),
+        ]
+        self.pull(rows)
+        (self.ed / "case.json").write_text(
+            json.dumps({"seeds": [{"value": "alice", "slug": "k"}]}),
+            encoding="utf-8",
+        )
+        local_md = self.report_md(seed="alice")
+        for v in (conn_id, obj_cls, opaque_scope, opaque_elapsed):
+            self.assertIn(v, local_md)
+
+        res, model, _, _ = incident.prepare(self.ed)
+        snap = ws_mod.snapshot(res, model, ed=self.ed)
+        parts = digest_inputs.parts_of(self.ed, res, model, snap)
+        self.assertIsNotNone(parts)
+        parts["generation"] = "gen-r3-dir"
+        with mock.patch.object(digest_inputs, "published_parts", return_value=(parts, "none")):
+            body = digest.build(
+                self.ed, lambda k, n: f"{'ix' if k == 'index' else 'st'}-dir001", "inv-0123456789",
+                report={"file": (incident.REPORT_VERSION, True, None), "commit": "abcdef1"},
+            )
+        pub_md = digest.report_markdown(body, "inv-0123456789")
+        pub_html = digest.report_html(pub_md)
+        for label, text in (("digest", body), ("md", pub_md), ("html", pub_html)):
+            self.assertNotIn(conn_id, text, f"8-digit conn ID leaked in {label}")
+            self.assertNotIn(obj_cls, text, f"custom object class leaked in {label}")
+            self.assertNotIn(opaque_scope, text, f"opaque scope leaked in {label}")
+            self.assertNotIn(opaque_elapsed, text, f"opaque elapsed leaked in {label}")
+
+    def test_r3_issue_207_pending_flush_streams_cursor_no_fetchall(self):
+        import inspect
+        from voyager.analyzers import directory as dir_mod
+        src = inspect.getsource(dir_mod._expire_pending) + "\n" + inspect.getsource(dir_mod._flush_all_pending)
+        self.assertNotIn("fetchall", src, "pending flush must stream cursor rather than fetchall()")
+        build_src = inspect.getsource(dir_mod.DirectoryAnalyzer._build_db)
+        self.assertIn("pending_op(t, op)", build_src)
+
 
 if __name__ == "__main__":
     unittest.main()
