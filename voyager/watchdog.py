@@ -30,7 +30,8 @@ PROBE_TIMEOUT_S = 5.0
 MEMORY_CONSECUTIVE = 4
 UNRESPONSIVE_WINDOW_S = 600.0
 UNRESPONSIVE_FAILURES = max(1, int(UNRESPONSIVE_WINDOW_S // POLL_INTERVAL_S))
-RAPID_WINDOW_S = 300.0
+INTERRUPT_GRACE_S = 30.0
+RAPID_WINDOW_S = 1800.0
 BACKOFF_BASE_S = 5.0
 BACKOFF_MAX_S = 300.0
 STATE_FILENAME = "watchdog_state.json"
@@ -85,12 +86,14 @@ def _server_process(pid: int) -> psutil.Process | None:
 
 
 def process_rss_mb(pid: int) -> int | None:
-    """Own RSS of the server process in MiB (never summing children), or None if unavailable."""
+    """Own memory footprint of the server process in MiB (max of RSS and private bytes, never children)."""
     proc = _server_process(pid)
     if proc is None:
         return None
     try:
-        return int(proc.memory_info().rss // 1048576)
+        info = proc.memory_info()
+        used = max(int(info.rss), int(getattr(info, "private", 0) or 0))
+        return int(used // 1048576)
     except psutil.Error:
         return None
 
@@ -156,6 +159,17 @@ def terminate_server_only(proc_handle, *, grace_s: float = 5.0) -> None:
             pass
 
 
+def _finish_terminate(terminate_fn, proc_handle) -> bool:
+    """Run `terminate_fn(proc_handle)` to completion even if Ctrl+C arrives mid-call."""
+    got_interrupt = False
+    while True:
+        try:
+            terminate_fn(proc_handle)
+            return got_interrupt
+        except KeyboardInterrupt:
+            got_interrupt = True
+
+
 def wait_or_trip(
     proc_handle,
     *,
@@ -165,58 +179,75 @@ def wait_or_trip(
     probe_timeout_s: float = PROBE_TIMEOUT_S,
     memory_consecutive: int = MEMORY_CONSECUTIVE,
     unresponsive_failures: int = UNRESPONSIVE_FAILURES,
+    interrupt_grace_s: float = INTERRUPT_GRACE_S,
     rss_fn=process_rss_mb,
     probe_fn=probe_health,
     terminate_fn=terminate_server_only,
     monotonic_fn=time.monotonic,
 ) -> tuple[int | None, str | None]:
-    """Wait for `proc_handle` while watching its own RSS and `/api/health` liveness.
+    """Wait for `proc_handle` while watching its own memory and `/api/health` liveness.
 
     Returns `(returncode, reason)` where `reason` is `'memory'`, `'unresponsive'`, or `None`
-    when the child exited on its own.
+    when the child exited on its own or was closed after Ctrl+C.
     """
     mem_hits = 0
     ever_answered = False
     probe_fails = 0
     interrupted = False
+    interrupt_deadline: float | None = None
     next_wait = max(0.0, float(poll_interval_s))
 
     while True:
         try:
-            rc = proc_handle.wait(timeout=next_wait)
-            return rc, None
-        except KeyboardInterrupt:
-            # Ctrl+C reaches the server too; stop tripping and wait for it to finish cleanly.
-            interrupted = True
-            next_wait = max(0.5, float(poll_interval_s))
-            continue
-        except subprocess.TimeoutExpired:
             if interrupted:
-                continue
+                remaining = max(0.0, (interrupt_deadline or 0.0) - monotonic_fn())
+                if remaining <= 0.0:
+                    print("[watchdog] closing unresponsive server after Ctrl+C", flush=True)
+                    _finish_terminate(terminate_fn, proc_handle)
+                    return 0, None
+                try:
+                    proc_handle.wait(timeout=min(1.0, remaining))
+                    return 0, None
+                except subprocess.TimeoutExpired:
+                    continue
 
-        t0 = monotonic_fn()
-        limit_mb = memory_limit_mb()
-        if limit_mb > 0:
-            rss = rss_fn(proc_handle.pid)
-            if rss is not None and rss > limit_mb:
-                mem_hits += 1
-                if mem_hits >= memory_consecutive:
-                    terminate_fn(proc_handle)
-                    return proc_handle.returncode, "memory"
+            try:
+                rc = proc_handle.wait(timeout=next_wait)
+                return rc, None
+            except subprocess.TimeoutExpired:
+                pass
+
+            t0 = monotonic_fn()
+            limit_mb = memory_limit_mb()
+            if limit_mb > 0:
+                rss = rss_fn(proc_handle.pid)
+                if rss is not None and rss > limit_mb:
+                    mem_hits += 1
+                    if mem_hits >= memory_consecutive:
+                        got_int = _finish_terminate(terminate_fn, proc_handle)
+                        return (0, None) if got_int else (proc_handle.returncode, "memory")
+                else:
+                    mem_hits = 0
+
+            if probe_fn(host, port, probe_timeout_s):
+                ever_answered = True
+                probe_fails = 0
+            elif ever_answered:
+                probe_fails += 1
+                if probe_fails >= unresponsive_failures:
+                    got_int = _finish_terminate(terminate_fn, proc_handle)
+                    return (0, None) if got_int else (proc_handle.returncode, "unresponsive")
+
+            elapsed = max(0.0, monotonic_fn() - t0)
+            next_wait = max(0.0, float(poll_interval_s) - elapsed)
+        except KeyboardInterrupt:
+            if not interrupted:
+                interrupted = True
+                interrupt_deadline = monotonic_fn() + max(0.0, float(interrupt_grace_s))
             else:
-                mem_hits = 0
-
-        if probe_fn(host, port, probe_timeout_s):
-            ever_answered = True
-            probe_fails = 0
-        elif ever_answered:
-            probe_fails += 1
-            if probe_fails >= unresponsive_failures:
-                terminate_fn(proc_handle)
-                return proc_handle.returncode, "unresponsive"
-
-        elapsed = max(0.0, monotonic_fn() - t0)
-        next_wait = max(0.0, float(poll_interval_s) - elapsed)
+                print("[watchdog] closing server after second Ctrl+C", flush=True)
+                _finish_terminate(terminate_fn, proc_handle)
+                return 0, None
 
 
 class RestartBackoff:

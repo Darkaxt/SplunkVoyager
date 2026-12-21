@@ -235,6 +235,152 @@ def test_restart_backoff_grows_and_resets_after_quiet_period():
     assert backoff.next_delay() == 0.0
 
 
+def test_backoff_applies_to_consecutive_unresponsive_trips():
+    from voyager import watchdog
+
+    assert watchdog.RAPID_WINDOW_S > watchdog.UNRESPONSIVE_WINDOW_S
+    now = [1000.0]
+    backoff = watchdog.RestartBackoff(monotonic_fn=lambda: now[0])
+    assert backoff.next_delay() == 0.0
+    # Second unresponsive trip happens ~11 minutes later (> 600s unresponsive window)
+    now[0] += watchdog.UNRESPONSIVE_WINDOW_S + 60.0
+    assert backoff.next_delay() == watchdog.BACKOFF_BASE_S
+    # Third unresponsive trip ~11 minutes after the second
+    now[0] += watchdog.UNRESPONSIVE_WINDOW_S + 60.0
+    assert backoff.next_delay() == watchdog.BACKOFF_BASE_S * 2
+    # Quiet period longer than RAPID_WINDOW_S resets backoff
+    now[0] += watchdog.RAPID_WINDOW_S + 1.0
+    assert backoff.next_delay() == 0.0
+
+
+def test_process_rss_mb_uses_larger_of_rss_and_private_bytes(monkeypatch):
+    from voyager import watchdog
+
+    fake_proc = SimpleNamespace(
+        memory_info=lambda: SimpleNamespace(rss=100 * 1048576, private=512 * 1048576),
+    )
+    monkeypatch.setattr(watchdog, "_server_process", lambda _pid: fake_proc)
+    assert watchdog.process_rss_mb(1234) == 512
+
+    posix_proc = SimpleNamespace(
+        memory_info=lambda: SimpleNamespace(rss=250 * 1048576),
+    )
+    monkeypatch.setattr(watchdog, "_server_process", lambda _pid: posix_proc)
+    assert watchdog.process_rss_mb(1234) == 250
+
+
+def test_ctrl_c_on_hung_server_closes_after_grace_without_relaunch(monkeypatch, capsys):
+    from voyager import watchdog
+
+    monkeypatch.setenv(memguard.LIMIT_ENV, "0")
+    now = [0.0]
+    wait_calls = {"n": 0}
+
+    def fake_wait(timeout=None):
+        wait_calls["n"] += 1
+        if wait_calls["n"] == 1:
+            raise KeyboardInterrupt
+        now[0] += max(0.0, float(timeout or 0.0))
+        raise subprocess.TimeoutExpired("p", timeout)
+
+    proc = SimpleNamespace(pid=4242, poll=lambda: None, returncode=1, wait=fake_wait)
+    terminated = []
+    rc, reason = watchdog.wait_or_trip(
+        proc,
+        host="127.0.0.1",
+        port=0,
+        poll_interval_s=5.0,
+        interrupt_grace_s=30.0,
+        rss_fn=lambda _pid: 10,
+        probe_fn=lambda _h, _p, _t: True,
+        terminate_fn=lambda p: terminated.append(p.pid),
+        monotonic_fn=lambda: now[0],
+    )
+    assert reason is None
+    assert rc == 0
+    assert terminated == [4242]
+    assert now[0] >= 30.0
+    out = capsys.readouterr().out.lower()
+    assert "closing" in out
+
+
+def test_second_ctrl_c_closes_hung_server_immediately(monkeypatch, capsys):
+    from voyager import watchdog
+
+    monkeypatch.setenv(memguard.LIMIT_ENV, "0")
+    now = [0.0]
+    wait_calls = {"n": 0}
+
+    def fake_wait(timeout=None):
+        wait_calls["n"] += 1
+        if wait_calls["n"] in (1, 2):
+            raise KeyboardInterrupt
+        raise subprocess.TimeoutExpired("p", timeout)
+
+    proc = SimpleNamespace(pid=4343, poll=lambda: None, returncode=1, wait=fake_wait)
+    terminated = []
+    rc, reason = watchdog.wait_or_trip(
+        proc,
+        host="127.0.0.1",
+        port=0,
+        poll_interval_s=5.0,
+        interrupt_grace_s=30.0,
+        rss_fn=lambda _pid: 10,
+        probe_fn=lambda _h, _p, _t: True,
+        terminate_fn=lambda p: terminated.append(p.pid),
+        monotonic_fn=lambda: now[0],
+    )
+    assert reason is None
+    assert rc == 0
+    assert terminated == [4343]
+    assert now[0] == 0.0
+    out = capsys.readouterr().out.lower()
+    assert "closing" in out
+
+
+def test_ctrl_c_during_probe_and_terminate_does_not_escape(monkeypatch, capsys):
+    from voyager import watchdog
+
+    monkeypatch.setenv(memguard.LIMIT_ENV, "0")
+    now = [0.0]
+    wait_calls = {"n": 0}
+
+    def fake_wait(timeout=None):
+        wait_calls["n"] += 1
+        if wait_calls["n"] > 1:
+            now[0] += max(0.0, float(timeout or 0.0))
+        raise subprocess.TimeoutExpired("p", timeout)
+
+    def interrupting_probe(_h, _p, _t):
+        raise KeyboardInterrupt
+
+    term_calls = {"n": 0}
+
+    def flaky_terminate(p):
+        term_calls["n"] += 1
+        if term_calls["n"] == 1:
+            raise KeyboardInterrupt
+
+    proc = SimpleNamespace(pid=4444, poll=lambda: None, returncode=1, wait=fake_wait)
+    rc, reason = watchdog.wait_or_trip(
+        proc,
+        host="127.0.0.1",
+        port=0,
+        poll_interval_s=0.0,
+        interrupt_grace_s=30.0,
+        rss_fn=lambda _pid: 10,
+        probe_fn=interrupting_probe,
+        terminate_fn=flaky_terminate,
+        monotonic_fn=lambda: now[0],
+    )
+    assert reason is None
+    assert rc == 0
+    assert term_calls["n"] == 2
+    assert now[0] >= 30.0
+    out = capsys.readouterr().out.lower()
+    assert "closing" in out
+
+
 def test_supervise_watchdog_restart_updates_no_rollback_and_backs_off(tmp_path, monkeypatch, capsys):
     import run as run_mod
     from voyager import watchdog
