@@ -64,15 +64,15 @@ from voyager.analyzers.typed_common import (
     scan_temp_db,
 )
 
-# Order-independent, multiline-safe prefilter (A10: any non-alnum key separator + unquoted/quoted sm.*)
+# Order-independent, multiline-safe prefilter (mail-specific cues only — never bare event_id or total_bytes)
 SHAPE = (
     r",(?:" + "|".join(sorted(_COMPATIBLE_EVENTS)) + r"),"
-    r'|["\']?\b(?:event[^a-z0-9]?id|sender[^a-z0-9]?address|recipient[^a-z0-9]?address|'
+    r'|["\']?\b(?:sender[^a-z0-9]?address|recipient[^a-z0-9]?address|'
     r'message[^a-z0-9]?id|network[^a-z0-9]?message[^a-z0-9]?id|return[^a-z0-9]?path|'
-    r'message[^a-z0-9]?subject|recipient[^a-z0-9]?status|total[^a-z0-9]?bytes|'
+    r'message[^a-z0-9]?subject|recipient[^a-z0-9]?status|'
     r'recipient[^a-z0-9]?count|directionality)["\']?\s*[=:]'
     r"|,(?:Incoming|Originating|Outgoing|Undefined),"
-    r'|["\']sm["\']\s*:'
+    r'|["\']sm["\']\s*:\s*\{'
     r'|["\']?\bsm\.(?:qid|msgid|mailer|dsn|from|to|stat|sizeBytes|nrcpts)["\']?\s*[=:]'
     r"|,[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12},\d+(?:\.\d+){3}\s*$"
 )

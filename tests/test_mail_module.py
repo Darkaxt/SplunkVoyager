@@ -1077,5 +1077,29 @@ class MailModuleTest(unittest.TestCase):
         )
 
 
+    def test_prefilter_ignores_windows_event_id_and_generic_bytes(self):
+        # Mail prefilter must NOT wake on Winlogbeat Windows logon events ("event_id": 4624/4768/4769/4776)
+        # or generic total_bytes / scalar "sm" keys, while still admitting every real mail transport shape.
+        non_mail = (
+            '{"winlog":{"event_id":4624,"computer_name":"dc.example.net","event_data":{"TargetUserName":"alice"}}}',
+            '{"winlog":{"event_id":4768,"event_data":{"TargetUserName":"alice","ServiceName":"krbtgt"}}}',
+            '{"winlog":{"event_id":4769,"event_data":{"TargetUserName":"alice@example.net","ServiceName":"files.example.net"}}}',
+            '{"winlog":{"event_id":4776,"event_data":{"TargetUserName":"alice","Status":"0xc000006a"}}}',
+            'event_id=4624 total_bytes=12345 sm="small"',
+        )
+        for raw in non_mail:
+            with self.subTest(raw=raw[:50]):
+                self.assertFalse(self.mod.may_keep(raw), f"mail.may_keep wrongly matched non-mail event: {raw}")
+        valid_mail = (
+            csv_row(event="SEND"),
+            '{"event-id":"SEND","sender-address":"alice@corp.example","recipient-address":"bob@example.net"}',
+            '{"sm":{"qid":"q1","from":"alice@corp.example","to":["bob@example.net"],"dsn":"2.0.0"}}',
+            'sm.qid=q1 sm.from=alice@corp.example sm.to=bob@example.net sm.dsn=2.0.0',
+        )
+        for raw in valid_mail:
+            with self.subTest(raw=raw[:50]):
+                self.assertTrue(self.mod.may_keep(raw), f"mail.may_keep dropped valid mail event: {raw}")
+
+
 if __name__ == "__main__":
     unittest.main()
