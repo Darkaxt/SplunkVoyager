@@ -14,7 +14,7 @@ from pathlib import Path
 from voyager.analyzers.base import Analyzer, consumes_error
 
 HERE = Path(__file__).resolve().parent
-NOT_PLUGINS = {"base", "facts", "run"}
+NOT_PLUGINS = {"base", "facts", "run", "typed_common"}
 # what a parser sees of an event whose sourcetype is not on the field_sourcetypes allowlist (P5)
 META = ("_raw", "_time", "host", "index", "source", "sourcetype")
 
