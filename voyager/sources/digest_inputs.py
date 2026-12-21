@@ -189,6 +189,46 @@ def incident_parts(ed, res, model, snap, base, snap_err=""):
         elif val_b.lower() not in common:
             hosts.add(val_b)
 
+    # #196: typed dynamic values from module findings and facts (opaque resource names, components, objects,
+    # DNs, roles, etc.) must be pseudonymised across digest.build, report_markdown, report_html and fallback.
+    def _add_typed_value(typ_v, raw_v):
+        s_v = str(raw_v or "").strip()
+        if not s_v:
+            return
+        low_v = s_v.lower()
+        t_v = str(typ_v or "").strip().lower() or "value"
+        if t_v == "account":
+            if low_v not in common:
+                accounts.add(low_v)
+        elif t_v == "host":
+            if low_v not in common:
+                hosts.add(s_v)
+        elif low_v not in common:
+            firm.setdefault(low_v, t_v)
+
+    for src_steps in (res.get("findings") or (), (s.get("f") for s in model.get("steps") or ())):
+        for st_f in src_steps:
+            if not isinstance(st_f, dict):
+                continue
+            for a_v in st_f.get("accounts") or ():
+                _add_typed_value("account", a_v)
+            for h_v in st_f.get("hosts") or ():
+                _add_typed_value("host", h_v)
+            for typ_v, vals_v in (st_f.get("values") or {}).items():
+                for v_i in vals_v or ():
+                    _add_typed_value(typ_v, v_i)
+
+    for es_m, _ in res.get("module_facts") or ():
+        for ent_m in es_m or ():
+            if not isinstance(ent_m, dict):
+                continue
+            kind_m = str(ent_m.get("kind") or "").strip().lower()
+            name_m = str((ent_m.get("attributes") or {}).get("name") or "").strip()
+            if not name_m and ":" in str(ent_m.get("id") or ""):
+                name_m = str(ent_m["id"]).partition(":")[2].strip()
+            if name_m:
+                _add_typed_value(kind_m, name_m)
+
     # Incident report opens with `What happened` (narrative + Key figures + scenario); Workspace Triage sits BELOW!
     md_lines = md.splitlines()[1:]
     if narrative:

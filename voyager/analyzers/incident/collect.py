@@ -211,6 +211,22 @@ def _proof(v):
             for g in v]
 
 
+def _values(raw):
+    """Optional typed dynamic values {type: [value, ...]} a module finding interpolated into prose (#196)."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("a finding's values is not a mapping")
+    out = {}
+    for k, vs in raw.items():
+        if not isinstance(k, str) or not k.isascii() or not k.replace("_", "").isalnum():
+            raise ValueError("a finding's values type is malformed")
+        vals = _texts(vs, f"values.{k}")
+        if vals:
+            out[k.lower()] = vals
+    return out
+
+
 def module_step(a, f, hit_of=None):
     """One module finding as an incident step (the dict network.findings and the Kerberos steps give, which the
     episode model, attribution, report and exports read). A module finding: rule, title, severity (high, medium,
@@ -253,16 +269,22 @@ def module_step(a, f, hit_of=None):
             "hits": hits, "accounts": _texts(f.get("accounts"), "accounts"), "addresses": _texts(f.get("addresses"),
             "addresses"), "hosts": _texts(f.get("hosts"), "hosts"), "related": proof, "detections": [],
             "time_kind": tk, "module": a.name}
+    vals = _values(f.get("values"))
     if outcome is not None:
         step["outcome"] = outcome
+    if vals:
+        step["values"] = vals
     return step
 
 
 def _module_result(a, ed, hit_of=None):
     """(steps, facts, coverage) of one module, every part checked before any reaches the report."""
     from voyager.analyzers import facts as fx
-    steps = [module_step(a, f, hit_of) for f in a.findings(ed)]
-    got = a.facts(ed)
+    if hasattr(a, "findings_and_facts"):
+        raw_findings, got = a.findings_and_facts(ed)
+    else:
+        raw_findings, got = a.findings(ed), a.facts(ed)
+    steps = [module_step(a, f, hit_of) for f in raw_findings]
     if not isinstance(got, (tuple, list)) or len(got) != 2:
         raise ValueError("facts are not (entities, relations)")
     es, rs = list(got[0]), list(got[1])
