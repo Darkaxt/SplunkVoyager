@@ -534,6 +534,8 @@ class RouteTest(unittest.TestCase):
         (d / "investigation.json").write_text(json.dumps({"slug": "fresh", "name": "Fresh"}))
         r = self.client().get("/api/inv/fresh/workspace")
         self.assertEqual((r.status_code, r.get_json()["jobs_running"]), (404, 0))
+        from app.services.workbench import problems
+        self.assertIn("workspace missing", problems.status_line(d))
 
     def test_the_live_report_is_served_with_its_style(self):
         got = self.client().get("/api/inv/case/workspace/report").get_json()
@@ -578,6 +580,62 @@ class RouteTest(unittest.TestCase):
         line = problems.status_line(self.wb.core.INV_ROOT / "case")
         self.assertIn("wait 2s", line)
         self.assertNotIn("alice", line)
+
+    def test_legacy_workspace_opens_during_unrelated_store_writes(self):
+        from contextlib import closing
+        from unittest.mock import patch
+        from voyager.analyzers.incident.workspace import store
+
+        d = self.wb.core.INV_ROOT / "legacy"
+        ed = d / "entities"
+        ed.mkdir(parents=True)
+        (d / "investigation.json").write_text(json.dumps({"slug": "legacy", "name": "Legacy"}))
+        snap = workspace.read(self.wb.core.INV_ROOT / "case" / "entities")
+        generation = snap.pop("generation")
+        with closing(store._connect(ed, create=True)) as con:
+            with con:
+                store._put_value(con, "snapshot", snap)
+                con.execute("CREATE TABLE unrelated(n INTEGER)")
+
+            def write():
+                with con:
+                    con.execute("INSERT INTO unrelated VALUES (1)")
+
+            read = workspace.read
+
+            def during_read(path):
+                result = read(path)
+                write()
+                return result
+
+            c = self.client()
+            base = "/api/inv/legacy/workspace"
+            tag = c.get(base + "?view=live", buffered=True).headers["ETag"]
+            with self.subTest("snapshot"), patch.object(workspace, "read", during_read):
+                r = c.get(base + "?view=live", buffered=True)
+                self.assertEqual(r.status_code, 200)
+                self.assertTrue(json.loads(r.data.splitlines()[-1])["done"])
+                tag = r.headers["ETag"]
+            with self.subTest("details"):
+                write()
+                r = c.get(base + "/report?creds=1", headers={"If-Match": tag})
+                self.assertEqual(r.status_code, 200)
+                self.assertEqual(r.get_json(), {"creds": []})
+                poll = c.get(base + "?view=live", headers={"If-None-Match": tag}, buffered=True)
+                self.assertEqual(poll.status_code, 304)
+            with con:
+                snap["generation"] = generation
+                store._put_value(con, "snapshot", snap)
+                con.execute("INSERT INTO ws_snapshot VALUES ('generation', ?)", (generation,))
+            self.assertEqual(c.get(base + "/report?creds=1", headers={"If-Match": tag}).status_code, 412)
+
+    def test_closing_live_workspace_does_not_report_a_failed_or_stuck_read(self):
+        from app.services.workbench import problems
+        r = self.client().get("/api/inv/case/workspace?view=live", buffered=False)
+        self.assertEqual(r.status_code, 200)
+        r.close()
+        line = problems.status_line(self.wb.core.INV_ROOT / "case")
+        self.assertIn("workspace cancelled", line)
 
     def test_the_workspace_page_has_its_three_panes(self):
         r = self.client().get("/investigations/case/workspace")

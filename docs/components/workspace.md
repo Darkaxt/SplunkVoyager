@@ -53,7 +53,9 @@ completion line from the same snapshot. The graph uses `relations`, not the epis
 remain in the normal JSON API and export. The browser only installs a complete view after the
 separate Credentials found request matches its ETag. A changed report invalidates that attempt;
 a truncated stream offers Retry. The conditional poll checks running jobs after opening, returning
-`X-Workspace-Jobs` on a 304. A changed legacy tag always replaces the view, even at equal row counts.
+`X-Workspace-Jobs` on a 304. Legacy views track the saved row rather than unrelated writes to the
+same database. Their write time and marks distinguish content changes from metadata-only updates.
+The two-minute timeout restarts on each received chunk; closing a stream is not a read failure.
 
 The status line separates server time from the last successful visible view, in whole seconds:
 `shell` to the first request, `wait` to headers on the successful attempt, `receive` for the stream

@@ -82,6 +82,7 @@
   }
 
   function yieldToView() {
+    if (document.hidden) return;
     return window.scheduler?.yield ? window.scheduler.yield() : new Promise(resolve => setTimeout(resolve, 0));
   }
 
@@ -106,7 +107,7 @@
 
   // Keep the live snapshot private until every batch and its matching details have arrived.
   // The read-only overview uses complete fields from the first line, never partial episode totals.
-  async function readView(response, first, times) {
+  async function readView(response, first, times, resetTimeout) {
     const reader = response.body.getReader();
     const decoder = new TextDecoder("utf-8", { fatal: true });
     let pending = "", snap, total, complete = false;
@@ -114,6 +115,7 @@
     for (;;) {
       const chunk = await reader.read();
       if (chunk.done) break;
+      resetTimeout();
       pending += decoder.decode(chunk.value, { stream: true });
       let start = 0, end;
       while ((end = pending.indexOf("\n", start)) >= 0) {
@@ -139,7 +141,7 @@
           complete = true;
         } else throw Error("Incomplete workspace");
         if (first && total) loading("Loading episodes…", `${snap.episodes.length.toLocaleString()} of ${total.toLocaleString()}`, snap.episodes.length, total);
-        if (performance.now() - lastYield > 16) {
+        if (!document.hidden && performance.now() - lastYield > 16) {
           await yieldToView();
           lastYield = performance.now();
         }
@@ -160,7 +162,13 @@
     const first = !S.snap;
     const url = "/api/inv/" + encodeURIComponent(SLUG) + "/workspace";
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 120000);
+    // Bound a stalled request, not the total duration of a progressing stream.
+    let timer;
+    function resetTimeout() {
+      clearTimeout(timer);
+      timer = setTimeout(() => ctrl.abort(), 120000);
+    }
+    resetTimeout();
     const started = performance.now();
     if (shellTime === undefined) shellTime = started;
     const times = { shell: shellTime, parse: 0 };
@@ -176,6 +184,7 @@
       }
       const headers = wsEtag ? { "If-None-Match": wsEtag } : {};
       const r = await fetch(url + "?view=live", { cache: "no-store", headers, signal: ctrl.signal });
+      resetTimeout();
       const received = performance.now();
       times.wait = received - started;
       if (r.status === 304 && S.snap) {
@@ -211,12 +220,13 @@
       reason = "parse";
       const tag = r.headers.get("ETag");
       if (!tag) throw Error("Missing workspace tag");
-      const snap = await readView(r, first, times);
+      const snap = await readView(r, first, times, resetTimeout);
       const details = performance.now();
       times.receive = Math.max(0, details - received - times.parse);
       step = "fetch";
       reason = "network";
       if (first) loading("Loading credential details…");
+      resetTimeout();
       const cr = await fetch(url + "/report?creds=1", {
         cache: "no-store", headers: { "If-Match": tag }, signal: ctrl.signal,
       });
@@ -241,9 +251,9 @@
       reason = "render";
       const render = performance.now();
       times.details = render - details;
-      // Equal row counts cannot identify a legacy publication. A changed tag always
-      // installs the whole view unless both snapshots carry the same generation.
-      if (!first && snap.generation && snapshotDataSig(snap, creds) === S.lastDataSig) {
+      // Legacy publications have a write time but no generation. Counts alone
+      // cannot identify the very oldest snapshots that have neither stamp.
+      if (!first && (snap.generation || snap.written) && snapshotDataSig(snap, creds) === S.lastDataSig) {
         S.snap.keepalive = snap.keepalive;
         S.snap.keepalive_url = snap.keepalive_url;
         finishLoading();

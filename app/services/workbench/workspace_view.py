@@ -16,7 +16,10 @@ def lines(snap, case_dir):
         size = 128
         for start in range(0, len(episodes), size):
             yield encode(episodes[start:start + size]) + "\n"
-    except (Exception, GeneratorExit):
+    except GeneratorExit:
+        problems.record(case_dir, "workspace", "cancelled", step="serialize")
+        raise
+    except Exception:
         problems.record(case_dir, "workspace", "failed", "error", "serialize")
         raise
     problems.record(case_dir, "workspace", "ok", step="read")

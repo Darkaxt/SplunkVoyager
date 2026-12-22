@@ -438,14 +438,19 @@ def report_file_info(ed, *, with_reason=False):
         return ([None, False, None], False, None) if with_reason else ([None, False, None], False)
 
 
-def report_generation(ed):
-    """Fetch only the published workspace generation key, not its report, evidence, or credentials."""
+def report_generation(ed, *, live=False):
+    """Published generation key. Only the live view can use a legacy snapshot row as its cache stamp."""
     con = _connect_ro(ed, timeout=0.1)
     if con is None:
         return None
     try:
         if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ws_snapshot'").fetchone():
             row = con.execute("SELECT v FROM ws_snapshot WHERE k='generation'").fetchone()
+            if live and not (row and row[0]):
+                # A legacy save replaces the snapshot row. Its indexed rowid, unlike the file
+                # timestamp, stays put during unrelated writes and needs no snapshot decode.
+                stamp = con.execute("SELECT rowid FROM ws_snapshot WHERE k='snapshot'").fetchone()
+                return f"legacy:{stamp[0]}" if stamp else None
             return row[0] if row else None
         return None
     finally:

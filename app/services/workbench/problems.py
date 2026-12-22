@@ -8,7 +8,7 @@ from pathlib import Path
 
 FILENAME = "problems.json"
 KINDS = frozenset({"workspace", "pdf"})
-STATES = frozenset({"running", "ok", "failed", "missing"})
+STATES = frozenset({"running", "ok", "failed", "missing", "cancelled"})
 REASONS = frozenset({
     "timeout", "network", "http_4xx", "http_5xx", "parse", "render",
     "locked", "changed", "corrupt", "missing", "browser", "error",
@@ -97,7 +97,7 @@ def record(case_dir, kind, state, reason=None, step=None, *, now=None, duration_
     return _write(case_path, data)
 
 
-def _format_part(entry, *, allow_missing=False):
+def _format_part(entry):
     if not isinstance(entry, dict):
         return "unknown", None
     state = entry.get("state")
@@ -111,8 +111,8 @@ def _format_part(entry, *, allow_missing=False):
     dur_s = f" {int(dur)}s" if isinstance(dur, int) and not isinstance(dur, bool) and dur >= 0 else ""
     if state == "ok":
         return f"ok{dur_s}", ts
-    if allow_missing and state == "missing":
-        return "missing", ts
+    if state in ("missing", "cancelled"):
+        return state, ts
     if state == "failed":
         reason = entry.get("reason")
         word = reason if reason in REASONS else "error"
@@ -142,8 +142,8 @@ def record_view(case_dir, timings):
 def status_line(case_dir):
     """One sanitized status-bridge line per active case."""
     data = _read(case_dir)
-    ws_text, ws_ts = _format_part(data.get("workspace"), allow_missing=False)
-    pdf_text, pdf_ts = _format_part(data.get("pdf"), allow_missing=True)
+    ws_text, ws_ts = _format_part(data.get("workspace"))
+    pdf_text, pdf_ts = _format_part(data.get("pdf"))
     times = [t for t in (ws_ts, pdf_ts) if t is not None]
     last = _utc(max(times)) if times else "unknown"
     line = f"- Problems: workspace {ws_text}; pdf {pdf_text}; last {last}"

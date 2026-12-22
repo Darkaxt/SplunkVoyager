@@ -793,14 +793,14 @@ def _stat_wal_into(h, p):
 
 
 def workspace_etag(slug, *, live=False):
-    """Poll the published generation, not every unrelated pull's WAL writes. Legacy stores use file stats."""
+    """Poll the published generation, not every unrelated pull's WAL writes. Only the classic API needs legacy file stats."""
     import sqlite3
     from voyager.analyzers.incident.workspace.store import report_generation
     d = _core.inv_dir(slug)
     ed = d / "entities"
     h = hashlib.sha1(_BOOT.encode())
     try:
-        generation = report_generation(ed)
+        generation = report_generation(ed, live=live)
     except (OSError, sqlite3.Error):
         generation = None
     if generation:
