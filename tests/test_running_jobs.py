@@ -70,10 +70,21 @@ class RunningJobsTest(unittest.TestCase):
         self.assertEqual((row["title"], row["step_name"]), ("Search 1 value", "Search"))
         self.assertNotIn("Ex4mple", json.dumps(row))
 
+    def test_a_typed_search_is_never_quoted_and_plain_titles_stay(self):
+        for jid, kind in (("n", "network"), ("r", "reanalysis")):
+            self.job(self.root / "one", jid, "running", kind=kind, title='index=web "Ex4mple!Pass"')
+        self.job(self.root / "two", "x", "running", title="Extend 2 search value(s) backwards to -30d",
+                 meta={"values": ["a1", "b2"]})
+        self.assertEqual([r["title"] for r in running.RunningJobs(self.root)()],
+                         ["Network search", "Network analysis", "Extend 2 search value(s) backwards to -30d"])
+
     def test_one_odd_record_never_hides_the_others(self):
         self.job(self.root / "one", "a", "running")
         self.job(self.root / "two", "odd", "running", steps="x")
-        self.assertEqual(sorted(r["name"] for r in running.RunningJobs(self.root)()), ["Case one", "Case two"])
+        self.job(self.root / "two", "number", "running", meta={"values": 7}, started=12)
+        self.job(self.root / "two", "gone", "running", steps="x", pid=1)
+        self.assertEqual(sorted(r["name"] for r in running.RunningJobs(self.root)()),
+                         ["Case one", "Case two", "Case two"])
 
     def test_a_fault_of_the_list_never_lets_the_laptop_sleep(self):
         self.job(self.root / "one", "b", "running")

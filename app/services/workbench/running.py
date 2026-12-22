@@ -5,6 +5,8 @@ from . import jobs as _jobs
 from .core import _read
 
 LIVE = ("running", "waiting", "queued")
+# their own titles quote the search as it was typed, which may hold a password (#316)
+KIND_TITLES = {"network": "Network search", "reanalysis": "Network analysis"}
 
 
 class RunningJobs:
@@ -44,17 +46,18 @@ class RunningJobs:
                 seen[path] = known
                 if not known[1]:
                     continue
-                try:
-                    job = _jobs.job_status(case, path.parent.name, tail=0, record=known[2])
-                except Exception:                   # one odd record never hides the other jobs: listed bare (#315)
-                    job = {"status": known[2]["status"], "title": "Job with an unreadable record"}
-                if job["status"] not in LIVE:       # its runner is gone
-                    continue
                 if name is None:
                     name = "Sources" if profiler else (_read(case / "investigation.json", {}) or {}).get("name") or case.name
-                rows.append(self._row(job, name, profiler))
+                raw, jid = known[2], path.parent.name
+                try:
+                    job = _jobs.job_status(case, jid, tail=0, record=raw)
+                    row = self._row(job, name, profiler) if job["status"] in LIVE else None     # None: its runner is gone
+                except Exception:                   # one odd record never hides the other jobs: listed bare (#315)
+                    row = self._row({"status": raw["status"], "title": "Job with an unreadable record"}, name, profiler)                         if _jobs._shown_alive(raw.get("pid"), jid, raw.get("pid_ctime")) else None
+                if row is not None:
+                    rows.append(row)
         self._seen = seen
-        rows.sort(key=lambda r: (LIVE.index(r["status"]), r["started"] or "", r["name"]))
+        rows.sort(key=lambda r: (LIVE.index(r["status"]), r["started"], r["name"]))
         return rows
 
     @staticmethod
@@ -64,12 +67,15 @@ class RunningJobs:
         stage, progress = job.get("stage") or {}, job.get("progress") or {}
         title, step_name = str(job.get("title") or job.get("kind") or "Job"), str(steps[at]) if steps else ""
         values = (job.get("meta") or {}).get("values")
-        if values:                                  # both name what is searched, a leaked password too (#316)
-            title = "Search 1 value" if len(values) == 1 else f"Search {len(values):,} values"
+        if job.get("kind") in KIND_TITLES:
+            title = KIND_TITLES[job["kind"]]
+        elif values:                                # both name what is searched, a leaked password too (#316)
+            if title.startswith("Map ") or any(str(v) in title for v in values):
+                title = "Search 1 value" if len(values) == 1 else f"Search {len(values):,} values"
             step_name = "Search" if step_name.startswith("Search") else step_name
         counted = stage if stage.get("total") else progress
         return {"profiler": profiler, "name": str(name), "title": title,
-                "status": job["status"], "started": job.get("started") or job.get("created"),
+                "status": job["status"], "started": str(job.get("started") or job.get("created") or ""),
                 "step": at + 1 if steps else 0, "steps": len(steps), "step_name": step_name,
                 "stage": str(stage.get("stage") or ""), "done": counted.get("done"), "total": counted.get("total"),
                 "reason": str(job.get("waiting_reason") or "")}
