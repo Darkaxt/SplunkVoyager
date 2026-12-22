@@ -141,12 +141,13 @@ class Attempt:
     dispatch check of a pull's app (`check(app)`: a reason refuses), the stop reason (`halt()`) and how the
     modules still wanted for a pull are found again right before its export (`rederive(run, names)`)."""
 
-    def __init__(self, ed, jid, names, plan, record, check, halt, rederive=None, guard=None):
+    def __init__(self, ed, jid, names, plan, record, check, halt, rederive=None, guard=None, release_global=None):
         self.ed, self.names, self.plan, self.record = Path(ed), list(names), plan, record
         self.attempt = f"{jid}-{uuid.uuid4().hex[:8]}"
         self.check, self.halt = check, halt
         self.rederive = rederive or self._rederive
         self.guard = guard or (lambda: None)
+        self.release_global = release_global or (lambda: None)
         self.seen = set()
 
     def ready(self):
@@ -331,6 +332,7 @@ def pull(args, top, q, out, earliest=None, latest=None, masks=None, meta=None):
         from voyager import common, workslot
         inv = top.ed.parent
         inv_name = (common.read_json(inv / "investigation.json", {}) or {}).get("name") or inv.name
+        top.release_global()
         try:
             with workslot.heavy_slot(
                 inv.parent, kind="topup", priority="background",
@@ -388,7 +390,7 @@ def _guard(d, ed):
         raise topup.Refused("a discard-and-search-again run has not finished yet")
 
 
-def _admit(args, d, ed, names, rec, halt):
+def _admit(args, d, ed, names, rec, halt, release_global=None):
     _guard(d, ed)
     argv = _argv(args)
     why = topup.check_instance(d, argv)
@@ -407,7 +409,7 @@ def _admit(args, d, ed, names, rec, halt):
     if not pl:
         return None
     att = Attempt(ed, args.job, keep, pl, rec, check=lambda app: topup.check_instance(d, argv, app),
-                  halt=halt, guard=lambda: _guard(d, ed))
+                  halt=halt, guard=lambda: _guard(d, ed), release_global=release_global)
     rec.save(attempt=att.attempt, phase='export', phase_started=time.time())
     return att
 
@@ -438,7 +440,7 @@ def group(args, gid):
     return 0
 
 
-def _attempt(args, d, ed, rec, halt):
+def _attempt(args, d, ed, rec, halt, release_global=None):
     """Admission, then the case's group searches, under the locks; the outcome and the exit code."""
     from voyager import pivot_graph as pg
     names = [n.strip() for n in (args.analyzers or "").split(",") if n.strip()]
@@ -450,7 +452,7 @@ def _attempt(args, d, ed, rec, halt):
     if names == ["origins"]:
         from voyager import origin_process
         return origin_process.run(args, ed, rec, halt)
-    att = _admit(args, d, ed, names, rec, halt)
+    att = _admit(args, d, ed, names, rec, halt, release_global=release_global)
     if att is None:
         print("Nothing to read again.")
         return "ok", "nothing to read", 0
@@ -526,7 +528,7 @@ def _locked(args, d, ed, jd, rec, halt, locks):
     guard = memguard.MemoryGuard(on_limit=_on_mem_limit)
     with guard:
         try:
-            outcome, reason, rc = _attempt(args, d, ed, rec, halt)
+            outcome, reason, rc = _attempt(args, d, ed, rec, halt, release_global=lambda: topup.release(locks, 0))
         except topup.Refused as e:
             outcome, reason, rc = "refused", str(e), 2
         except topup.Stopped as e:

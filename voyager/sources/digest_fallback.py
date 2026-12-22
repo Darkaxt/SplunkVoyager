@@ -12,6 +12,7 @@ from voyager.sources import delivery
 from voyager.sources.digest_inputs import incident_parts
 
 FAILURE_FILE = "digest_report_failure.json"
+LOWERED_DIGEST_RETRIES = 2
 _ERROR_CLASSES = frozenset({
     "OSError", "PermissionError", "FileNotFoundError", "TimeoutError", "ConnectionError",
     "MemoryError", "MemoryLimit", "CalledProcessError", "ValueError", "KeyError", "RuntimeError",
@@ -135,7 +136,10 @@ def report_failure(ed: Path, base) -> str | None:
             dend = _parse_ts(df.get("ended"))
             if dend is not None:
                 err = safe_err_class(df.get("error_class"), df.get("limit_phase"))
-                consider((dend, "digest"), "failed", err)
+                # A MemoryLimit under a lowered ceiling does not block forever, bounded by LOWERED_DIGEST_RETRIES.
+                if not (err == "MemoryLimit" and df.get("limit_lowered") is True
+                        and int(df.get("lowered_attempts") or 1) < LOWERED_DIGEST_RETRIES):
+                    consider((dend, "digest"), "failed", err)
 
     if latest is not None and latest[1] == "failed":
         return latest[2]
@@ -169,6 +173,17 @@ def record_failure(ed: Path, base, error_class: str, mg: dict | None = None, *, 
         rec["phase_rss_mb"] = mg["phase_rss_mb"]
     if isinstance(mg.get("phase_cpu_s"), dict):
         rec["phase_cpu_s"] = mg["phase_cpu_s"]
+    if mg.get("limit_lowered") is True:
+        rec["limit_lowered"] = True
+        prev_n = 0
+        try:
+            prev = json.loads((ed / FAILURE_FILE).read_text(encoding="utf-8"))
+            if (isinstance(prev, dict) and prev.get("base") == base and prev.get("rev") == rec["rev"]
+                    and prev.get("build") == rec.get("build") and prev.get("limit_lowered") is True):
+                prev_n = int(prev.get("lowered_attempts") or 1)
+        except (OSError, ValueError, TypeError):
+            prev_n = 0
+        rec["lowered_attempts"] = prev_n + 1
     try:
         p = ed / FAILURE_FILE
         tmp = p.with_name(FAILURE_FILE + ".tmp")
@@ -275,7 +290,8 @@ def resolve(ed, res, base, parts):
 
 
 def main(argv=None) -> int:
-    from voyager import memguard
+    import shutil
+    from voyager import memguard, workslot
     ap = argparse.ArgumentParser()
     ap.add_argument("ed")
     ap.add_argument("out")
@@ -283,10 +299,16 @@ def main(argv=None) -> int:
     ap.add_argument("err")
     ap.add_argument("--base", type=float, default=None)
     args = ap.parse_args(argv)
+    ed_path = Path(args.ed)
+    inv = ed_path.parent if ed_path.name == "entities" else ed_path
+    stop_watch = workslot.watch_holder(
+        inv.parent,
+        on_gone=lambda: shutil.rmtree(Path(args.out).parent, ignore_errors=True),
+    )
     guard = memguard.MemoryGuard(on_limit=lambda *_: guard.write_sidecar(args.stage))
     guard.start()
     try:
-        parts = analyze_parts(Path(args.ed), None, args.base)
+        parts = analyze_parts(ed_path, None, args.base)
         tmp = Path(args.out).with_name(Path(args.out).name + ".tmp")
         tmp.write_text(json.dumps(parts), encoding="utf-8")
         os.replace(tmp, args.out)
@@ -301,6 +323,7 @@ def main(argv=None) -> int:
             pass
         return 1
     finally:
+        stop_watch.set()
         guard.stop()
         guard.write_sidecar(args.stage)
 

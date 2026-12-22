@@ -6,8 +6,8 @@ versions share the same coordination files.
 
 Lock acquisition order (strict partial order; no cycle possible):
 1. Per-job attempt lock:    `entities/topup/<jid>/topup.lock`
-2. Machine top-up lock:     `<inv_root>/.topup.lock` (non-blocking retry with #3; never held
-                            while waiting for #3)
+2. Machine top-up lock:     `<inv_root>/.topup.lock` (non-blocking retry with #3; released BEFORE
+                            waiting for #4 so other cases' top-up downloads proceed)
 3. Per-investigation locks: `<inv>/.<lock>.lock` (`.entities.lock`, `.network:<jid>.lock`,
                             `.structure.lock`), `<inv>/compact.lock` (non-blocking),
                             `<inv>/.rebuild-worker.lock`
@@ -45,11 +45,14 @@ INV_ENV = "VOYAGER_WORKSLOT_INV"
 INV_NAME_ENV = "VOYAGER_WORKSLOT_INV_NAME"
 MIN_FREE_RAM_ENV = "VOYAGER_MIN_FREE_RAM_MB"
 PROMOTE_AFTER_ENV = "VOYAGER_WORKSLOT_PROMOTE_S"
+ADAPTED_WAIT_MAX_ENV = "VOYAGER_ADAPTED_WAIT_MAX_S"
 
 MAX_USER_STREAK = 3
 DEFAULT_PROMOTE_AFTER_S = 600.0
 DEFAULT_POLL_S = 0.25
 LOW_MEM_REFRESH_S = 30.0
+ADAPTED_CEILING_MIN_FRAC = 0.70
+DEFAULT_ADAPTED_WAIT_MAX_S = 180.0
 
 ALLOWED_KINDS = frozenset({
     "report", "network", "compact", "rebuild", "topup",
@@ -173,6 +176,36 @@ def _promote_after_s() -> float:
     return DEFAULT_PROMOTE_AFTER_S
 
 
+def _adapted_wait_max_s() -> float:
+    raw = os.environ.get(ADAPTED_WAIT_MAX_ENV)
+    if raw is not None and str(raw).strip() != "":
+        try:
+            return max(0.0, float(str(raw).strip()))
+        except ValueError:
+            pass
+    return DEFAULT_ADAPTED_WAIT_MAX_S
+
+
+def _memory_wait_reason(adapted_wait_start: float | None) -> tuple[str | None, float | None]:
+    """Return (reason, updated_adapted_wait_start) if RAM is too low or adapted ceiling is far below fixed."""
+    min_mb = min_free_ram_mb()
+    avail = memguard.available_physical_mb()
+    if min_mb > 0 and avail > 0 and avail < min_mb:
+        return f"Waiting for free memory ({avail} MB free, need {min_mb} MB)", adapted_wait_start
+    if min_mb > 0 and avail > 0 and not os.environ.get(memguard.LIMIT_ENV):
+        fixed_mb = memguard.default_limit_mb(respect_available=False)
+        adapted_mb = memguard.default_limit_mb(avail_phys_mb=avail, respect_available=True)
+        if fixed_mb > memguard.FLOOR_MB and adapted_mb < int(fixed_mb * ADAPTED_CEILING_MIN_FRAC):
+            max_wait = _adapted_wait_max_s()
+            if max_wait > 0:
+                now_m = time.monotonic()
+                start = now_m if adapted_wait_start is None else adapted_wait_start
+                if (now_m - start) < max_wait:
+                    return f"Waiting for more free memory (ceiling {adapted_mb} MB of {fixed_mb} MB)", start
+                return None, start
+    return None, None
+
+
 def _pid_live(pid: int | None, started: float | None = None) -> bool:
     if not pid or not jobrun.pid_alive(pid):
         return False
@@ -236,6 +269,47 @@ def _inherited_held(root: Path) -> bool:
         return False
     holder = _read_holder(root)
     return bool(holder.get("token") == tok and _pid_live(holder.get("pid"), holder.get("pid_ctime")))
+
+
+def watch_holder(
+    root: str | Path | None = None,
+    token: str | None = None,
+    *,
+    on_gone=None,
+    poll_s: float = 0.5,
+) -> threading.Event:
+    """Watch the slot holder that delegated its token to this child; exit promptly if the holder dies."""
+    stop = threading.Event()
+    tok = token if token is not None else (os.environ.get(HELD_ENV) or "")
+    if not tok:
+        return stop
+    sroot = slot_dir(root)
+    holder = _read_holder(sroot)
+    h_pid, h_ct = holder.get("pid"), holder.get("pid_ctime")
+
+    def _alive() -> bool:
+        cur = _read_holder(sroot)
+        return bool(cur.get("token") == tok and _pid_live(h_pid, h_ct))
+
+    def _die() -> None:
+        if on_gone is not None:
+            try:
+                on_gone()
+            except Exception:
+                pass
+        memguard._terminate_children()
+        os._exit(1)
+
+    if holder.get("token") != tok or not _pid_live(h_pid, h_ct):
+        _die()
+
+    def _loop() -> None:
+        while not stop.wait(poll_s):
+            if not _alive():
+                _die()
+
+    threading.Thread(target=_loop, name="voyager-slot-watch", daemon=True).start()
+    return stop
 
 
 def _prune_waiters(entries: list[dict]) -> list[dict]:
@@ -347,8 +421,11 @@ def _acquire_nonblocking(sroot: Path, holder_info: dict, inv: str) -> int:
     avail = memguard.available_physical_mb()
     if min_mb > 0 and avail > 0 and avail < min_mb:
         raise SlotBusy(f"Waiting for free memory ({avail} MB free, need {min_mb} MB)")
-    if _read_queue(sroot)["waiters"]:
-        raise SlotBusy("Another heavy job is queued")
+    qpath = _queue_path(sroot)
+    if qpath.is_file():
+        with jobrun.locked(qpath):
+            if _read_queue(sroot)["waiters"]:
+                raise SlotBusy("Another heavy job is queued")
     fd = _try_claim_slot(sroot, holder_info)
     if fd is None:
         raise SlotBusy(_format_wait_reason(_read_holder(sroot), inv))
@@ -376,6 +453,7 @@ def _acquire_blocking(
     last_kind: str | None = None
     last_reason: str | None = None
     last_mem_refresh = 0.0
+    adapted_wait_start: float | None = None
     set_waiting = False
     fd = None
     try:
@@ -384,22 +462,20 @@ def _acquire_blocking(
                 why = stop()
                 if why:
                     raise SlotBusy(str(why))
-            min_mb = min_free_ram_mb()
-            avail = memguard.available_physical_mb()
-            if min_mb > 0 and avail > 0 and avail < min_mb:
+            mem_reason, adapted_wait_start = _memory_wait_reason(adapted_wait_start)
+            if mem_reason is not None:
                 now_mono = time.monotonic()
                 if last_kind != "low_memory" or (now_mono - last_mem_refresh) >= LOW_MEM_REFRESH_S:
-                    reason = f"Waiting for free memory ({avail} MB free, need {min_mb} MB)"
                     if last_kind != "low_memory":
                         _modify_queue(sroot, lambda st: [
                             w.update(waiting_for="memory") for w in st["waiters"] if w.get("id") == wid
                         ])
-                    _set_job_waiting(jdir, reason, "low_memory")
+                    _set_job_waiting(jdir, mem_reason, "low_memory")
                     set_waiting = True
                     if on_wait is not None:
-                        on_wait(reason, "low_memory")
+                        on_wait(mem_reason, "low_memory")
                     last_kind = "low_memory"
-                    last_reason = reason
+                    last_reason = mem_reason
                     last_mem_refresh = now_mono
                 time.sleep(poll_s)
                 continue
@@ -479,7 +555,12 @@ def heavy_slot(
                 _HELD_DEPTH -= 1
         return
     if _inherited_held(sroot):
-        yield os.environ.get(HELD_ENV) or ""
+        tok = os.environ.get(HELD_ENV) or ""
+        stop_watch = watch_holder(sroot, tok)
+        try:
+            yield tok
+        finally:
+            stop_watch.set()
         return
 
     skind = safe_kind(kind)
@@ -537,17 +618,11 @@ def pdf_slot(root: str | Path | None = None, *, timeout_s: float = 45.0, poll_s:
 
 
 def status_snapshot(root: str | Path | None = None) -> dict:
-    """Non-blocking snapshot of heavy slot state using fixed words and counts only (safe for #325)."""
+    """Non-blocking, lock-free snapshot of heavy slot state using fixed words and counts only (safe for #325)."""
     sroot = slot_dir(root)
-    busy, kind = False, None
-    lpath = _lock_path(sroot)
-    if lpath.is_file():
-        fd = _try_lock_file(lpath)
-        if fd is None:
-            busy = True
-            kind = safe_kind(_read_holder(sroot).get("kind"))
-        else:
-            _unlock_file(fd, clear=False)
+    holder = _read_holder(sroot)
+    busy = bool(holder and _pid_live(holder.get("pid"), holder.get("pid_ctime")))
+    kind = safe_kind(holder.get("kind")) if busy else None
     waiters = _read_queue(sroot)["waiters"] if _queue_path(sroot).is_file() else []
     wait_mem = sum(1 for w in waiters if w.get("waiting_for") == "memory")
     return {"busy": busy, "kind": kind, "waiting": len(waiters), "waiting_memory": wait_mem}
@@ -599,3 +674,91 @@ def try_acquire_search_slot(root: str | Path | None = None, limit: int | None = 
                 pass
             return SearchSlot(i, fd)
     return None
+
+
+class SearchSlotPool:
+    """Manages global Splunk search slots and wait-stage restoration for one splunk_export run."""
+
+    def __init__(self, hint: str | Path | None, max_jobs: int = 2, log=None):
+        self.sroot = infer_slot_dir(hint)
+        self.max_jobs = max(1, int(max_jobs or 1))
+        self.log = log
+        self.held: dict[int, SearchSlot] = {}
+        self._waiting = False
+        self._prev_stage: dict | None = None
+
+    def sync(self, active_windows: list[dict]) -> int:
+        """Release finished slots, claim free slots for resumed active windows; return unslotted count."""
+        active_ns = {w["n"] for w in active_windows}
+        for wn in [k for k in self.held if k not in active_ns]:
+            self.release(wn)
+        cap = search_slot_limit(default=self.max_jobs)
+        for w in active_windows:
+            if w["n"] not in self.held:
+                ss = try_acquire_search_slot(self.sroot, limit=cap)
+                if ss is None:
+                    break
+                self.held[w["n"]] = ss
+        return sum(1 for w in active_windows if w["n"] not in self.held)
+
+    def acquire(self, window_n: int) -> bool:
+        ss = try_acquire_search_slot(self.sroot, limit=search_slot_limit(default=self.max_jobs))
+        if ss is None:
+            self.note_waiting()
+            return False
+        self.clear_waiting()
+        self.held[window_n] = ss
+        return True
+
+    def release(self, window_n: int) -> None:
+        ss = self.held.pop(window_n, None)
+        if ss is not None:
+            ss.release()
+
+    def note_waiting(self) -> None:
+        if self._waiting:
+            return
+        from voyager import progress
+        sf = os.environ.get(progress.ENV)
+        if sf and Path(sf).is_file():
+            try:
+                self._prev_stage = json.loads(Path(sf).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                self._prev_stage = None
+        else:
+            self._prev_stage = None
+        if self.log is not None:
+            self.log("Waiting for a Splunk search slot")
+        progress.stage("Waiting for a Splunk search slot")
+        self._waiting = True
+
+    def clear_waiting(self) -> None:
+        if not self._waiting:
+            return
+        from voyager import progress
+        self._waiting = False
+        if isinstance(self._prev_stage, dict) and self._prev_stage.get("stage"):
+            progress.stage(
+                self._prev_stage["stage"],
+                done=self._prev_stage.get("done"),
+                total=self._prev_stage.get("total"),
+            )
+        else:
+            sf = os.environ.get(progress.ENV)
+            if sf:
+                try:
+                    Path(sf).unlink(missing_ok=True)
+                except OSError:
+                    pass
+        self._prev_stage = None
+
+    def close(self) -> None:
+        self.clear_waiting()
+        for wn in list(self.held):
+            self.release(wn)
+
+    def __enter__(self) -> SearchSlotPool:
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()

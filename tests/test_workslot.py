@@ -393,14 +393,14 @@ def test_low_free_ram_waits_with_reason_and_resumes_when_ram_frees(tmp_path):
 
     root = tmp_path / "investigations"
     _make_inv(root, "case-a", "Case Alpha")
-    samples = iter([100, 100, 2048])
+    samples = iter([100, 100, 16384])
     reasons = []
 
     def fake_avail():
         try:
             return next(samples)
         except StopIteration:
-            return 2048
+            return 16384
 
     with mock.patch.dict(os.environ, {"VOYAGER_MIN_FREE_RAM_MB": "512"}), \
             mock.patch.object(memguard, "available_physical_mb", side_effect=fake_avail):
@@ -532,14 +532,14 @@ def test_low_memory_wait_throttles_rewrites_to_30s(tmp_path):
     root = tmp_path / "investigations"
     _make_inv(root, "case-a", "Case Alpha")
     # 6 fluctuating low-RAM readings in < 0.3s, then enough RAM
-    samples = iter([100, 105, 110, 115, 120, 125, 2048])
+    samples = iter([100, 105, 110, 115, 120, 125, 16384])
     waits = []
 
     def fake_avail():
         try:
             return next(samples)
         except StopIteration:
-            return 2048
+            return 16384
 
     with mock.patch.dict(os.environ, {"VOYAGER_MIN_FREE_RAM_MB": "512"}), \
             mock.patch.object(memguard, "available_physical_mb", side_effect=fake_avail):
@@ -859,3 +859,172 @@ def test_search_slot_wait_stage_is_restored_after_slot_acquired(tmp_path):
     assert "Waiting for a Splunk search slot" in stages_seen
     final_stage = json.loads(stage_file.read_text(encoding="utf-8")).get("stage")
     assert final_stage == "Searching group g1", f"stage was not restored: {final_stage!r} (seen={stages_seen})"
+
+
+def test_a1_stop_ends_waiting_compaction_immediately(tmp_path):
+    """A1: Stop on a compaction job waiting for the heavy slot ends it promptly as stopped with no queue entry."""
+    from app.services import workbench as wb
+    from voyager import workslot
+
+    root = tmp_path / "investigations"
+    _make_inv(root, "case-a", "Case Alpha")
+    inv_b = _make_inv(root, "case-b", "Case Beta")
+    jd = inv_b / "jobs" / "compact-wait"
+    jd.mkdir(parents=True)
+    job = {
+        "id": "compact-wait",
+        "kind": "compact",
+        "title": "Compact storage",
+        "status": "queued",
+        "step": 0,
+        "meta": {"compact": True, "by": "Compact"},
+        "steps": [{"name": "Compact storage", "argv": ["{python}", "-m", "voyager.storage_compact", "compact", str(inv_b)]}],
+    }
+    (jd / "job.json").write_text(json.dumps(job), encoding="utf-8")
+
+    env = dict(os.environ, PYTHONPATH=str(ROOT), VOYAGER_MIN_FREE_RAM_MB="0")
+    env.pop(workslot.HELD_ENV, None)
+    with mock.patch.dict(os.environ, {"VOYAGER_MIN_FREE_RAM_MB": "0"}):
+        with workslot.heavy_slot(root, kind="report", inv="case-a", inv_name="Case Alpha"):
+            p = subprocess.Popen(
+                [sys.executable, "-B", "-m", "voyager.jobrun", str(jd)],
+                cwd=str(ROOT), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    st = wb.job_status(inv_b, "compact-wait", tail=0)
+                    if st.get("status") == "waiting":
+                        break
+                    time.sleep(0.05)
+                assert wb.job_status(inv_b, "compact-wait", tail=0)["status"] == "waiting"
+                with mock.patch.object(wb.core, "inv_dir", return_value=inv_b):
+                    wb.stop_job("case-b", "compact-wait")
+                p.wait(timeout=5)
+                assert wb.job_status(inv_b, "compact-wait", tail=0)["status"] == "stopped"
+                assert workslot.status_snapshot(root)["waiting"] == 0
+            finally:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+
+
+def test_a2_child_exits_and_cleans_temp_when_holder_killed(tmp_path):
+    """A2: A child holding an inherited slot token exits promptly when its holder dies and cleans temp dir."""
+    root = tmp_path / "investigations"
+    _make_inv(root, "case-a", "Case Alpha")
+    temp_dir = tmp_path / "sv-digest-orphan"
+    temp_dir.mkdir()
+    child_pid_file = tmp_path / "child.pid"
+    holder_ready = tmp_path / "holder.ready"
+
+    child_code = f"""
+import os, shutil, time
+from pathlib import Path
+from voyager import workslot
+Path({str(child_pid_file)!r}).write_text(str(os.getpid()), encoding="utf-8")
+stop = workslot.watch_holder(Path({str(root)!r}), on_gone=lambda: shutil.rmtree({str(temp_dir)!r}, ignore_errors=True), poll_s=0.1)
+try:
+    time.sleep(30)
+finally:
+    stop.set()
+"""
+    holder_code = f"""
+import os, subprocess, sys, time
+from pathlib import Path
+from voyager import workslot
+with workslot.heavy_slot(Path({str(root)!r}), kind="digest", inv="case-a") as tok:
+    env = dict(os.environ, PYTHONPATH={str(ROOT)!r}, VOYAGER_WORKSLOT_HELD=tok)
+    subprocess.Popen([sys.executable, "-B", "-c", {child_code!r}], cwd={str(ROOT)!r}, env=env)
+    Path({str(holder_ready)!r}).write_text("ready", encoding="utf-8")
+    time.sleep(30)
+"""
+    p = _spawn_helper(holder_code, {"VOYAGER_MIN_FREE_RAM_MB": "0"})
+    child_pid = None
+    try:
+        deadline = time.monotonic() + 10
+        while not (holder_ready.is_file() and child_pid_file.is_file()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert child_pid_file.is_file()
+        child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+        # Kill only the holder; child must detect dead holder, remove temp_dir, and exit on its own
+        p.kill()
+        p.wait(timeout=5)
+        import psutil
+        deadline = time.monotonic() + 5
+        while psutil.pid_exists(child_pid) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not psutil.pid_exists(child_pid), "orphan child stayed alive after holder died"
+        assert not temp_dir.exists(), "orphan temp dir was not cleaned up"
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+        if child_pid:
+            import psutil
+            try:
+                psutil.Process(child_pid).kill()
+            except Exception:
+                pass
+
+
+def test_a3_adapted_ceiling_wait_and_lowered_memory_failure_budget(tmp_path):
+    """A3: Wait (bounded) when adapted ceiling is far below fixed; lowered-ceiling MemoryLimit does not spend normal budget."""
+    from voyager import memguard, workslot
+    from voyager.sources import digest_fallback
+
+    root = tmp_path / "investigations"
+    inv = _make_inv(root, "case-a", "Case Alpha")
+    ed = inv / "entities"
+    waits = []
+
+    # 32 GB total -> fixed 6144 MB; 1800 MB free -> adapted 1024 MB (< 70% of 6144) -> waits up to bounded max then starts
+    with mock.patch.dict(os.environ, {"VOYAGER_MIN_FREE_RAM_MB": "512", "VOYAGER_ADAPTED_WAIT_MAX_S": "0.15"}), \
+            mock.patch.object(memguard, "total_physical_mb", return_value=32768), \
+            mock.patch.object(memguard, "available_physical_mb", return_value=1800):
+        os.environ.pop(memguard.LIMIT_ENV, None)
+        t0 = time.monotonic()
+        with workslot.heavy_slot(root, kind="report", inv="case-a",
+                                 on_wait=lambda r, k: waits.append((r, k)), poll_s=0.03):
+            pass
+        assert time.monotonic() - t0 >= 0.12
+    assert any(k == "low_memory" and "ceiling" in r.lower() for r, k in waits), waits
+
+    # Digest fallback: first lowered-ceiling MemoryLimit does NOT block report_failure; second (bounded) DOES
+    digest_fallback.record_failure(ed, 100.0, "MemoryLimit", {"limit_phase": "analyze", "limit_lowered": True})
+    assert digest_fallback.report_failure(ed, 100.0) is None
+    digest_fallback.record_failure(ed, 100.0, "MemoryLimit", {"limit_phase": "analyze", "limit_lowered": True})
+    assert digest_fallback.report_failure(ed, 100.0) == "MemoryLimit"
+
+
+def test_a6_topup_releases_global_lock_before_heavy_slot_wait(tmp_path):
+    """A6: A top-up releases .topup.lock before waiting for heavy_slot so other cases' downloads proceed."""
+    from voyager import topup, topup_replay as tr
+
+    root = tmp_path / "investigations"
+    inv_a = _make_inv(root, "case-a", "Case Alpha")
+    inv_b = _make_inv(root, "case-b", "Case Beta")
+    locks_a = topup.acquire(inv_a, "entities-a", lambda: None, pause=0.02)
+    try:
+        att = tr.Attempt(inv_a / "entities", "entities-a", ["actions"], {}, mock.MagicMock(),
+                         lambda _: None, lambda: None,
+                         release_global=lambda: topup.release(locks_a, 0))
+        att.release_global()
+        # Another case's top-up can now acquire .topup.lock immediately
+        locks_b = topup.acquire(inv_b, "entities-b", lambda: None, pause=0.02)
+        topup.release(locks_b)
+    finally:
+        topup.release(locks_a)
+
+
+def test_nit_status_snapshot_does_not_take_slot_lock(tmp_path):
+    """Nit: status_snapshot reads holder liveness without taking the OS slot lock."""
+    from voyager import workslot
+
+    root = tmp_path / "investigations"
+    _make_inv(root, "case-a", "Case Alpha")
+    with mock.patch.dict(os.environ, {"VOYAGER_MIN_FREE_RAM_MB": "0"}):
+        with workslot.heavy_slot(root, kind="report", inv="case-a"):
+            with mock.patch.object(workslot, "_try_lock_file", side_effect=AssertionError("must not lock")):
+                snap = workslot.status_snapshot(root)
+            assert snap["busy"] is True and snap["kind"] == "report"

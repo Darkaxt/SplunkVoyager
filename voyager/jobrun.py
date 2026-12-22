@@ -323,6 +323,102 @@ class Job:
         rec.save(runner=pid, runner_ctime=ctime(pid))
         return True
 
+    def _run_step(self, d, i, st, inv, inv_name, priority, env):
+        """Execute one step, handling heavy-slot waiting/stop/yield and code reloads."""
+        from contextlib import nullcontext
+        from voyager import archive, workslot
+
+        heavy_kind = workslot.step_heavy_kind(st.get("argv"))
+        step_priority = priority
+
+        def _stop_wait():
+            if archive.archived(inv, self.dir.name) is not None:
+                return "the investigation is archived"
+            if d.get("kind") == "compact" and optional(self.dir / "yield.json").get("reason") == "stopped by you":
+                return "stopped by you"
+            if optional(self.path).get("status") == "stopped":
+                return "stopped"
+            return None
+
+        while True:
+            slot_cm = (
+                workslot.heavy_slot(
+                    inv.parent, kind=heavy_kind, priority=step_priority, inv=inv.name,
+                    inv_name=inv_name, job=self.dir.name, job_dir=self.dir,
+                    stop=_stop_wait, on_wait=lambda r, _k: self.say(r),
+                )
+                if heavy_kind else nullcontext()
+            )
+            try:
+                with slot_cm as slot_tok:
+                    step_env = dict(env)
+                    if heavy_kind and slot_tok:
+                        step_env[workslot.HELD_ENV] = slot_tok
+                    else:
+                        step_env.pop(workslot.HELD_ENV, None)
+                    self.update(step=i, step_started=time.time(), status="running",
+                                waiting_reason=None, waiting_kind=None)
+                    self.say(f"== step {i + 1}/{len(d['steps'])}: {st['name']}")
+                    reloads, last_reload = 0, 0.0
+                    while True:
+                        argv = resolve_argv(st["argv"])
+                        self.child = subprocess.Popen(argv, cwd=st.get("cwd") or str(HERE), stdout=self.log,
+                                                      stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=step_env)
+                        rc = self.child.wait()
+                        if rc == RELOAD_CODE and archive.archived(inv, self.dir.name) is not None:
+                            self.say(f"Step '{st['name']}' not restarted: the investigation is archived.")
+                            self.update(status="stopped", ended=now(), pid=None)
+                            return None
+                        if rc == RELOAD_CODE:
+                            reloads += 1
+                            now_t = time.time()
+                            if now_t - last_reload < 2.0 and reloads > 5:
+                                self.say(f"Step '{st['name']}' stopped after {reloads} rapid reloads.")
+                                break
+                            last_reload = now_t
+                            self.say(f"Step '{st['name']}' reloading on updated code (#{reloads}).")
+                            continue
+                        break
+            except workslot.SlotBusy as why:
+                self.say("Stopped at a safe point." if str(why) == "stopped by you" else f"Stopped while waiting: {why}.")
+                self.update(status="stopped", rc=0 if d.get("kind") == "compact" else 1,
+                            ended=now(), pid=None, waiting_reason=None, waiting_kind=None)
+                return None
+            if rc == YIELD_SLOT_CODE:
+                if archive.archived(inv, self.dir.name) is not None:
+                    self.say(f"Step '{st['name']}' stopped after yielding: the investigation is archived.")
+                    self.update(status="stopped", ended=now(), pid=None)
+                    return None
+                if optional(self.dir / "yield.json").get("reason") == "stopped by you":
+                    self.say("Stopped at a safe point.")
+                    self.update(status="stopped", rc=0, ended=now(), pid=None)
+                    return None
+                self.say("Yielded heavy slot to a waiting user job; waiting to resume from safe point.")
+                step_priority = "background"
+                time.sleep(0.15)
+                continue
+            return rc
+
+    def _memguard_extra(self, *, failure=False):
+        mg = optional(self.dir / "memguard.json")
+        extra = {}
+        if isinstance(mg.get("peak_rss_mb"), int):
+            extra["peak_rss_mb"] = mg["peak_rss_mb"]
+        if isinstance(mg.get("phase_rss_mb"), dict):
+            extra["phase_rss_mb"] = mg["phase_rss_mb"]
+        if isinstance(mg.get("cpu_s"), (int, float)) and not isinstance(mg.get("cpu_s"), bool):
+            extra["cpu_s"] = mg["cpu_s"]
+        if isinstance(mg.get("phase_cpu_s"), dict):
+            extra["phase_cpu_s"] = mg["phase_cpu_s"]
+        if failure:
+            if mg.get("limit_phase"):
+                extra["limit_phase"] = mg["limit_phase"]
+            if mg.get("limit_analyzer"):
+                extra["limit_analyzer"] = mg["limit_analyzer"]
+            if mg.get("limit_lowered") is True:
+                extra["limit_lowered"] = True
+        return mg, extra
+
     def run(self, launch_id=None):
         from voyager import archive, keep_awake, rebuild
         inv = self.dir.parent.parent
@@ -405,7 +501,6 @@ class Job:
                 self.update(status="running", waiting_for_results=False, waiting_for_compaction=False)
             env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
             env["PYTHONPATH"] = os.pathsep.join(p for p in (str(HERE), env.get("PYTHONPATH")) if p)   # python -m voyager.x
-            from contextlib import nullcontext
             from voyager import workslot
             meta = d.get("meta") or {}
             priority = ("background" if meta.get("priority") == "background" or meta.get("by") == "automatic"
@@ -436,60 +531,9 @@ class Job:
                 except OSError:                 # the server reading it (Windows): the next stage overwrites it
                     pass
                 env["VOYAGER_STAGE_FILE"] = str(self.dir / "stage.json")
-                heavy_kind = workslot.step_heavy_kind(st.get("argv"))
-                step_priority = priority
-                while True:
-                    slot_cm = (
-                        workslot.heavy_slot(
-                            inv.parent, kind=heavy_kind, priority=step_priority, inv=inv.name,
-                            inv_name=inv_name, job=self.dir.name, job_dir=self.dir,
-                            on_wait=lambda r, _k: self.say(r),
-                        )
-                        if heavy_kind else nullcontext()
-                    )
-                    with slot_cm as slot_tok:
-                        step_env = dict(env)
-                        if heavy_kind and slot_tok:
-                            step_env[workslot.HELD_ENV] = slot_tok
-                        else:
-                            step_env.pop(workslot.HELD_ENV, None)
-                        self.update(step=i, step_started=time.time(), status="running",
-                                    waiting_reason=None, waiting_kind=None)
-                        self.say(f"== step {i + 1}/{len(d['steps'])}: {st['name']}")
-                        reloads, last_reload = 0, 0.0
-                        while True:
-                            argv = resolve_argv(st["argv"])
-                            self.child = subprocess.Popen(argv, cwd=st.get("cwd") or str(HERE), stdout=self.log,
-                                                          stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=step_env)
-                            rc = self.child.wait()
-                            if rc == RELOAD_CODE and archive.archived(inv, self.dir.name) is not None:
-                                self.say(f"Step '{st['name']}' not restarted: the investigation is archived.")
-                                self.update(status="stopped", ended=now(), pid=None)
-                                return 0
-                            if rc == RELOAD_CODE:
-                                reloads += 1
-                                now_t = time.time()
-                                if now_t - last_reload < 2.0 and reloads > 5:
-                                    self.say(f"Step '{st['name']}' stopped after {reloads} rapid reloads.")
-                                    break
-                                last_reload = now_t
-                                self.say(f"Step '{st['name']}' reloading on updated code (#{reloads}).")
-                                continue
-                            break
-                    if rc == YIELD_SLOT_CODE:
-                        if archive.archived(inv, self.dir.name) is not None:
-                            self.say(f"Step '{st['name']}' stopped after yielding: the investigation is archived.")
-                            self.update(status="stopped", ended=now(), pid=None)
-                            return 0
-                        if optional(self.dir / "yield.json").get("reason") == "stopped by you":
-                            self.say("Stopped at a safe point.")
-                            self.update(status="stopped", rc=0, ended=now(), pid=None)
-                            return 0
-                        self.say("Yielded heavy slot to a waiting user job; waiting to resume from safe point.")
-                        step_priority = "background"
-                        time.sleep(0.15)
-                        continue
-                    break
+                rc = self._run_step(d, i, st, inv, inv_name, priority, env)
+                if rc is None:
+                    return 0
                 if d.get("kind") == "compact" and optional(self.dir / "outcome.json").get("status") == "stopped":
                     self.say("Stopped at a safe point.")
                     self.update(status="stopped", rc=0, ended=now(), pid=None)
@@ -501,35 +545,13 @@ class Job:
                     self.update(status="stopped", ended=now(), pid=None)
                     return 0
                 if rc != 0:
-                    mg = optional(self.dir / "memguard.json")
+                    mg, extra = self._memguard_extra(failure=True)
                     err_cls = "MemoryLimit" if (mg.get("limit_phase") or rc == 137) else None
-                    extra = {}
-                    if isinstance(mg.get("peak_rss_mb"), int):
-                        extra["peak_rss_mb"] = mg["peak_rss_mb"]
-                    if isinstance(mg.get("phase_rss_mb"), dict):
-                        extra["phase_rss_mb"] = mg["phase_rss_mb"]
-                    if isinstance(mg.get("cpu_s"), (int, float)) and not isinstance(mg.get("cpu_s"), bool):
-                        extra["cpu_s"] = mg["cpu_s"]
-                    if isinstance(mg.get("phase_cpu_s"), dict):
-                        extra["phase_cpu_s"] = mg["phase_cpu_s"]
-                    if mg.get("limit_phase"):
-                        extra["limit_phase"] = mg["limit_phase"]
-                    if mg.get("limit_analyzer"):
-                        extra["limit_analyzer"] = mg["limit_analyzer"]
                     self.say(f"Step '{st['name']}' failed (exit {rc}).")
                     self.update(status="failed", rc=rc, ended=now(), pid=None,
                                 error=f"step '{st['name']}' failed (exit {rc})", error_class=err_cls, **extra)
                     return rc
-            mg = optional(self.dir / "memguard.json")
-            extra = {}
-            if isinstance(mg.get("peak_rss_mb"), int):
-                extra["peak_rss_mb"] = mg["peak_rss_mb"]
-            if isinstance(mg.get("phase_rss_mb"), dict):
-                extra["phase_rss_mb"] = mg["phase_rss_mb"]
-            if isinstance(mg.get("cpu_s"), (int, float)) and not isinstance(mg.get("cpu_s"), bool):
-                extra["cpu_s"] = mg["cpu_s"]
-            if isinstance(mg.get("phase_cpu_s"), dict):
-                extra["phase_cpu_s"] = mg["phase_cpu_s"]
+            _, extra = self._memguard_extra()
             self.say("Done.")
             self.update(status="done", step=len(d["steps"]), rc=0, ended=now(), pid=None, **extra)
             return 0

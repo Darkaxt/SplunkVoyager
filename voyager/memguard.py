@@ -345,6 +345,8 @@ class MemoryGuard:
         hard_grace_s: float | None = HARD_GRACE_S,
     ):
         self.limit_mb = default_limit_mb() if limit_mb is None else max(0, int(limit_mb))
+        self.fixed_limit_mb = default_limit_mb(respect_available=False) if limit_mb is None else self.limit_mb
+        self.limit_lowered = bool(self.limit_mb > 0 and self.limit_mb < self.fixed_limit_mb)
         self.limit_bytes = self.limit_mb * 1048576
         self.poll_s = max(0.01, float(poll_s))
         self.on_limit = on_limit
@@ -371,8 +373,11 @@ class MemoryGuard:
     def refresh_limit(self) -> int:
         """Re-evaluate the ceiling against currently available RAM (e.g. right after heavy-slot admission)."""
         lim = default_limit_mb()
+        fixed = default_limit_mb(respect_available=False)
         with self._lock:
             self.limit_mb = lim
+            self.fixed_limit_mb = fixed
+            self.limit_lowered = bool(lim > 0 and lim < fixed)
             self.limit_bytes = lim * 1048576
         return lim
 
@@ -520,6 +525,8 @@ class MemoryGuard:
                 "phase_cpu_s": {k: round(v, 1) for k, v in phase_cpu.items()},
                 "limit_mb": int(self.limit_mb),
             }
+            if self.limit_lowered:
+                out["limit_lowered"] = True
             if self.tripped is not None:
                 out["limit_phase"] = self.tripped[0]
                 out["limit_analyzer"] = self.tripped[1]

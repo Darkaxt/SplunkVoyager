@@ -62,6 +62,13 @@ def refresh_report_async(slug, include_creds=True):
 
 
 REPORT_AUTO_RETRIES = 2
+LOWERED_MEMORY_RETRIES = 2
+
+
+def _lowered_memory_failure(job) -> bool:
+    return bool(job.get("limit_lowered") is True and (
+        job.get("error_class") == "MemoryLimit" or job.get("limit_phase") or job.get("rc") == 137
+    ))
 
 
 def _same_report_budget(job, version, rev, build):
@@ -187,6 +194,7 @@ def report_status(slug, *, busy=None):
     build = updater.running_build()
     active = False
     auto_failed = 0
+    lowered_failed = 0
     last_error = ""
     jobs = d / "jobs"
     if jobs.is_dir():
@@ -205,10 +213,15 @@ def report_status(slug, *, busy=None):
                 active = True
             elif same and not deferred and (st in ("failed", "stopped", "cancelled") or (st == "done" and not current)):
                 if not meta.get("manual_retry"):
-                    auto_failed += 1
+                    if _lowered_memory_failure(job):
+                        lowered_failed += 1
+                    else:
+                        auto_failed += 1
                 if st_info.get("error"):
                     last_error = str(st_info["error"])
-    retry = bool(has_input and not current and not active and auto_failed >= REPORT_AUTO_RETRIES)
+    retry = bool(has_input and not current and not active and (
+        auto_failed >= REPORT_AUTO_RETRIES or lowered_failed >= LOWERED_MEMORY_RETRIES
+    ))
     # A missing mark may just mean the scope check has not run yet. Do not promise a job or a rebuild.
     state = None
     if has_input and not current and (not deferred or active):
@@ -368,7 +381,7 @@ def refresh_report(slug, include_creds=True, *, background=False):
         if current:
             return queue_accounts(d)
         from voyager import updater
-        auto_attempts, rev, build = 0, _rev(d), updater.running_build()
+        auto_attempts, lowered_attempts, rev, build = 0, 0, _rev(d), updater.running_build()
         for jd in (sorted(p for p in jobs.iterdir() if p.is_dir()) if jobs.is_dir() else ()):
             job = _read(jd / "job.json", {}) or {}
             meta = job.get("meta") or {}
@@ -378,8 +391,11 @@ def refresh_report(slug, include_creds=True, *, background=False):
             if st in ("queued", "running", "waiting"):
                 return None
             if not meta.get("manual_retry"):
-                auto_attempts += 1
-        if auto_attempts >= REPORT_AUTO_RETRIES:
+                if _lowered_memory_failure(job):
+                    lowered_attempts += 1
+                else:
+                    auto_attempts += 1
+        if auto_attempts >= REPORT_AUTO_RETRIES or lowered_attempts >= LOWERED_MEMORY_RETRIES:
             return None
         return _entities._report_job(
             d,
