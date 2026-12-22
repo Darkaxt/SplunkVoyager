@@ -1673,6 +1673,19 @@ class DigestMaskingScalingTest(unittest.TestCase):
         for sample in ("Zaxxx", "Zaxxx and Zaxxx", "plain"):
             self.assertEqual(rep2(sample), seq(sample))
 
+    def test_compile_replacer_reads_a_long_line_once_not_once_per_key(self):
+        from unittest.mock import patch
+
+        from voyager.sources import digest_mask
+        keys = {f"label-{i:03d}-of-a-source": "a pseudonym" for i in range(200)}
+        read, real = [], digest_mask._SubstringIndex.find
+        line = " ".join(f"{k} and some words" for k in keys)
+        with patch.object(digest_mask._SubstringIndex, "find",
+                          lambda self, text: read.append(len(text)) or real(self, text)):
+            out = digest_mask.compile_replacer(keys)(line)
+        self.assertEqual(out, " ".join(["a pseudonym and some words"] * 200))
+        self.assertLess(sum(read), 4 * len(line))
+
     def test_unicode_case_fold_variants_mask_without_keyerror(self):
         m = digest._Masker({"secret": "SEED_1", "istanbul": "SEED_2"}, set(), set())
         vm = m.value_masker()

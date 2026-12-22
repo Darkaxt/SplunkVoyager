@@ -6,6 +6,7 @@ numbering with the original per-line scan.
 """
 import re
 from collections import Counter
+from heapq import heappop, heappush
 
 _ASCII_ALNUM = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
 _UNICODE_FOLD_CHARS = ("\u0130", "\u0131", "\u017f", "\u212a")
@@ -255,32 +256,35 @@ class SeedIndex:
 
 
 def compile_replacer(mapping: dict):
-    """Exact sequential longest-first literal replacement in O(|line|) time."""
+    """Exact sequential longest-first literal replacement. A key that is not in the line can only come into being where
+    a replacement text was put, so later keys are looked for again there, never in the whole line each time (#312)."""
     ordered = [(k, mapping[k]) for k in sorted(mapping, key=len, reverse=True) if k]
     if not ordered:
         return lambda s: s
     index = _SubstringIndex([(i, k, v) for i, (k, v) in enumerate(ordered)])
+    reach = len(ordered[0][0]) - 1
 
     def replace(s: str) -> str:
-        hits = index.find(s)
-        if not hits:
-            return s
-        after = -1
-        while hits:
-            changed = False
-            for oid, k, v in hits:
-                if oid <= after:
-                    continue
-                if k in s:
-                    nxt = s.replace(k, v)
-                    after = oid
-                    if nxt != s:
-                        s = nxt
-                        hits = [h for h in index.find(s) if h[0] > after]
-                        changed = True
-                        break
-            if not changed:
-                break
+        heap = index.find(s)                        # sorted by order, so already a heap
+        seen = {h[0] for h in heap}
+        while heap:
+            oid, k, v = heappop(heap)
+            parts = s.split(k)
+            if len(parts) == 1 or k == v:
+                continue
+            s = v.join(parts)
+            if (len(parts) - 1) * (len(v) + 2 * reach) >= len(s):
+                found = index.find(s)
+            else:
+                found, pos = [], 0
+                for part in parts[:-1]:
+                    pos += len(part)
+                    found += index.find(s[max(0, pos - reach):pos + len(v) + reach])
+                    pos += len(v)
+            for ent in found:
+                if ent[0] > oid and ent[0] not in seen:
+                    seen.add(ent[0])
+                    heappush(heap, ent)
         return s
 
     return replace
