@@ -513,6 +513,24 @@ class RouteTest(unittest.TestCase):
         c.environ_base["HTTP_X_VOYAGER_TOKEN"] = self.token
         return c
 
+    def test_workspace_expand_posts_to_the_registered_entity_route(self):
+        import re
+        from unittest.mock import patch
+        from voyager.analyzers.incident.pages import workspace_js
+
+        expand = workspace_js().split("async function expandEntityInSplunk(value)", 1)[1].split("\n  }", 1)[0]
+        address = re.search(r'fetch\("([^"]+)" \+ encodeURIComponent\(SLUG\) \+ "([^"]+)"', expand)
+        self.assertIsNotNone(address)
+        self.assertIn('method: "POST"', expand)
+        self.assertIn("JSON.stringify({ values: [v] })", expand)
+        url = address[1] + "case" + address[2]
+        with patch.object(self.wb, "start_entities", return_value="job-a") as queue:
+            response = self.client().post(url, json={"values": ["192.0.2.7"]})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.get_json(), {"status": "started", "job": "job-a"})
+            queue.assert_called_once()
+            self.assertEqual(queue.call_args.args[:2], ("case", ["192.0.2.7"]))
+
     def test_the_workspace_is_served_and_marks_go_back_to_the_store(self):
         got = self.client().get("/api/inv/case/workspace").get_json()
         e10 = next(e for e in got["episodes"] if e["id"] == "E10")

@@ -46,22 +46,35 @@
     if (S.snap && S.snap.keepalive === false && S.snap.keepalive_url && window.Voyager && window.Voyager.openKeepalive) {
       window.Voyager.openKeepalive(S.snap.keepalive_url, { auto: true });
     }
-    setStatus("Queueing Splunk search for " + v + "…", true);
+    // The toolbar status may be off-screen or replaced by a running job's next poll.
+    const failed = (message) => {
+      setStatus(message, false);
+      const notice = el("button", { id: "ws-expand-error", class: "wb-notice", type: "button",
+        role: "alert", text: message + "  ·  Dismiss", onclick: () => notice.remove() });
+      $("#ws-expand-error")?.remove();
+      document.body.appendChild(notice);
+    };
+    $("#ws-expand-error")?.remove();
+    setStatus("Queueing search…", true);
     try {
-      const r = await fetch("/api/inv/" + encodeURIComponent(SLUG) + "/entities/run", {
+      const r = await fetch("/api/inv/" + encodeURIComponent(SLUG) + "/entities", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ values: [v] }),
       });
-      const d = await r.json();
+      const d = await r.json().catch(() => null);
       if (!r.ok) {
-        setStatus(d.message || "Could not queue Splunk search", false);
+        failed(d?.message || `Search request failed (HTTP ${r.status}). Check Jobs before trying again.`);
         return;
       }
-      setStatus("Expanding " + v + " in Splunk…", true);
+      if (d?.status !== "started" || !d.job) {
+        failed("Search not confirmed. Check Jobs before trying again.");
+        return;
+      }
+      setStatus("Search queued…", true);
       startPolling();
-    } catch (e) {
-      setStatus("Request failed: " + e.message, false);
+    } catch {
+      failed("Search not confirmed. Check Jobs before trying again.");
     }
   }
 
