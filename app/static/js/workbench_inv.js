@@ -280,7 +280,7 @@
       const rf = e.target.closest('[data-recreate-finish]');
       if (rf) { recreate([], rf); return; }
       const fd = e.target.closest('[data-unmap-found]');
-      if (fd) { unmap(last.entities.seeds.filter(s => s.found).map(s => s.value), fd); return; }
+      if (fd) { unmap(last.entities.seeds.filter(s => s.found).map(s => s.id || s.value), fd); return; }
       const b = e.target.closest('[data-unmap]');
       if (b) unmap([b.dataset.unmap], b);
     });
@@ -324,7 +324,7 @@
         <span class="muted">${esc(seedInfo(s))} · ${s.covered ? esc(rcRange(s.covered)) : `${esc(s.earliest)} → ${esc(s.latest || 'now')}`}</span>
         <button class="x" data-extend="${esc(s.value)}" title="Extend this search backwards…">⇤</button>
         <button class="x" data-recreate="${esc(s.value)}" title="Discard and search again…">↻</button>
-        <button class="x" data-unmap="${esc(s.value)}" title="Remove this value and its Splunk results">×</button></span>`).join('') : '<div class="empty">Nothing yet.</div>';
+        <button class="x" data-unmap="${esc(s.id || s.value)}" title="Remove this value and its Splunk results">×</button></span>`).join('') : '<div class="empty">Nothing yet.</div>';
       // O3: what the page opens is the toolbar's Report and Workbook (and each run's attack map)
       for (const [id, file] of [['#inv-report', inv.report], ['#inv-workbook', inv.workbook]]) {
         const a = $(id);

@@ -158,7 +158,30 @@ def start_job(slug, jid):
                 return _compaction._spawn_compact(d, automatic=automatic, recovery_only=True).name
             for name in ("yield.json", "outcome.json"):
                 (jd / name).unlink(missing_ok=True)
+        if st["kind"] == "entities":
+            _without_removed(d, jd)
         return _queue_job(d, jd, jid)
+
+
+def _without_removed(d, jd):
+    """An old search resumed: without the values the owner removed for good since."""
+    from voyager import cred_seeds
+    gone = cred_seeds.unmapped(d / "entities")
+    steps = (_read(jd / "job.json", {}) or {}).get("steps") or []
+    changed = False
+    for s in steps:
+        argv = s.get("argv") or []
+        if "voyager.pivot_graph" not in argv or "--" not in argv:
+            continue
+        at = argv.index("--") + 1
+        left = [v for v in argv[at:] if cred_seeds.tag(v) not in gone]
+        if len(left) == len(argv) - at:
+            continue
+        if not left:
+            raise RuntimeError("The values of this search were removed. Map them again to search them.")
+        s["argv"], changed = argv[:at] + left, True
+    if changed:
+        _modify_job(jd, lambda job: job.update(steps=steps))
 
 
 def _queue_job(d, jd, jid):

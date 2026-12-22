@@ -69,7 +69,6 @@ def plan(ed, argv):
         return None
     roots = _roots(case)
     mapped = {_identity(s["value"]) for s in case["seeds"]}
-    blocked = cred_seeds.unmapped(ed)
     new = {}
     app = None
     definitions = {}
@@ -79,7 +78,7 @@ def plan(ed, argv):
         name, domain = row["account"], row["domain"]
         if not seed or not _target(name, domain) or _identity(name) in mapped or _identity(name, domain) in mapped:
             continue
-        if cred_seeds.tag(name) in blocked or cred_seeds.tag(name.casefold()) in blocked:
+        if cred_seeds.account_unmapped(ed, name):
             continue
         if row["subject"] not in definitions:
             definitions[row["subject"]] = pg._team_definition(ed, case, pg.search_team(case, seed))

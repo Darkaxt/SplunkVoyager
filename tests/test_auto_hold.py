@@ -109,6 +109,53 @@ class AutoHoldTest(unittest.TestCase):
         self.assertEqual(r.status_code, 200, r.get_json())
         self.assertFalse(self.c.get("/api/inv/case").get_json()["automatic_paused"])
 
+    def test_a_removal_pauses_also_when_nothing_runs(self):
+        """Owner, 2026-12-22: "one of them keeps coming back"."""
+        self.assertEqual(self.remove(A).status_code, 200)
+        self.assertEqual((self.values(), self.jobs()), ([B, C], []))
+        self.assertEqual([x for x in self.automatic() if x], [])
+
+    def test_a_value_is_removed_by_its_id_whatever_its_characters(self):
+        odd = "Ex4\r\nmple!\u00a0Pass "
+        p = self.d / "entities" / "case.json"
+        p.write_text(json.dumps({"seeds": [{"value": odd, "slug": "01_cred-x", "kind": "credential"},
+                                           {"value": B, "slug": "02_x"}]}))
+        seed = next(s for s in self.c.get("/api/inv/case").get_json()["entities"]["seeds"] if s["value"] == odd)
+        self.assertEqual(self.remove(seed["id"]).status_code, 200)
+        self.assertEqual(self.values(), [B])
+
+    def test_a_removal_that_matches_nothing_says_so_and_changes_nothing(self):
+        jid = self.wb.refresh_report("case")
+        r = self.c.delete("/api/inv/case/entities", json={"values": ["not there"], "confirm": "delete"})
+        self.assertEqual(r.status_code, 404)
+        self.assertEqual(self.wb.job_status(self.d, jid, tail=0)["status"], "queued")
+        self.assertFalse(self.c.get("/api/inv/case").get_json()["automatic_paused"])
+
+    def test_a_password_the_logs_hold_is_not_offered_to_come_back_by_default(self):
+        (self.d / "entities" / "credentials_found.json").write_text(json.dumps(
+            [{"ref": "K1", "value": C, "verdict": "in clear", "account": "jdoe"}]))
+        ask = lambda v: self.c.delete("/api/inv/case/entities", json={"values": [v]}).get_json()["confirm"]  # noqa: E731
+        self.assertTrue(ask(C)["choice"]["default"])
+        self.assertFalse(ask(A)["choice"]["default"])
+
+    def test_resuming_an_old_search_does_not_bring_back_what_was_removed(self):
+        argv = ["py", "-m", "voyager.pivot_graph", "seeds", "x", "--max-events", "5"]
+        both = self.wb._new_job(self.d, "entities", "Map", [{"name": "s", "argv": [*argv, "--", A, B]}], lock="entities")
+        only = self.wb._new_job(self.d, "entities", "Map", [{"name": "s", "argv": [*argv, "--", A]}], lock="entities")
+        for jid in (both, only):
+            self.stop(jid)
+        self.c.delete("/api/inv/case/entities", json={"values": [A], "confirm": "delete", "blacklist": True})
+        self.assertEqual(self.c.post(f"/api/inv/case/jobs/{only}/resume", json={}).status_code, 400)
+        self.assertEqual(self.c.post(f"/api/inv/case/jobs/{both}/resume", json={}).status_code, 200)
+        self.assertEqual(json.loads((self.d / "jobs" / both / "job.json").read_text())["steps"][0]["argv"][-2:], ["--", B])
+
+    def test_a_linked_account_stays_removed_in_every_form_of_its_name(self):
+        from voyager import cred_seeds
+        cred_seeds.dismiss(self.d / "entities", ["svc_batch"])
+        for form in ("svc_batch", "CORP\\svc_batch", "SVC_Batch@corp.example.com"):
+            self.assertTrue(cred_seeds.account_unmapped(self.d / "entities", form), form)
+        self.assertFalse(cred_seeds.account_unmapped(self.d / "entities", "svc_batch2"))
+
     def test_the_page_is_told_when_the_pause_changes(self):
         tag = self.c.get("/api/inv/case").headers.get("ETag")
         from app.services.workbench import hold

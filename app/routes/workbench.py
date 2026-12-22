@@ -642,7 +642,9 @@ def api_entities_delete(slug):
         if need:
             return need
         return jsonify({"status": "deleted", "job": wb.hold.delete_values(slug, values, blacklist=blacklist)})
-    except (ValueError, FileNotFoundError) as e:
+    except FileNotFoundError as e:
+        return _err(e, 404)
+    except ValueError as e:
         return _err(e)
     except RuntimeError as e:
         return _err(e, 409)

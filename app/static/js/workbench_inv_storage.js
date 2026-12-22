@@ -79,9 +79,22 @@
           originBox.hidden = !hosts.length;
           const rows = document.createDocumentFragment();
           for (const host of hosts) {
-            rows.append(Object.assign(document.createElement('div'), {
+            const row = Object.assign(document.createElement('div'), {
               className: 'pill mono', textContent: window.Voyager.topup.originRow(host),
-            }));
+            });
+            if (host.state !== 'done') {        // nothing left to read of this one: nothing to cancel
+              const x = Object.assign(document.createElement('button'), {
+                type: 'button', className: 'x', textContent: '×',
+                title: 'Do not read this computer. What was already read stays.',
+              });
+              x.onclick = async () => {
+                x.disabled = true;
+                try { await api(`${base}/entities/suggested/discard`, {values: [host.host]}); row.remove(); loadStorage(); }
+                catch (e) { notice(e.message); x.disabled = false; }
+              };
+              row.append(x);
+            }
+            rows.append(row);
           }
           originBox.replaceChildren(rows);
         }

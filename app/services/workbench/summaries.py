@@ -254,7 +254,8 @@ def _page_seed(s, ed, stats=None, searching=False, case=None):
     exactly what is mapped, with its own stage-1 Splunk event/source counts and truthful status. `covered` is the
     absolute interval its finished searches cover (epoch seconds), apart from the range it was asked for."""
     done = bool(s.get("done")) or _stage1_done(ed, s)
-    out = {"value": s["value"], "earliest": s.get("earliest"), "latest": s.get("latest"),
+    from voyager import cred_seeds
+    out = {"value": s["value"], "id": cred_seeds.tag(s["value"]), "earliest": s.get("earliest"), "latest": s.get("latest"),
            "done": done}
     if case is not None and done:
         from voyager import pivot_graph as pg
@@ -273,7 +274,6 @@ def _page_seed(s, ed, stats=None, searching=False, case=None):
     if s.get("kind") in ("credential", "explicit_account") or s.get("expanded"):
         out["found"] = True         # taken from the logs, not typed: the page offers to remove them together
     if s.get("kind") == "credential":
-        from voyager import cred_seeds
         out.update(credential=True, note=cred_seeds.label(s["value"], ed))
     elif s.get("kind") == "explicit_account":
         out["note"] = "explicit-credential use"

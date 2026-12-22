@@ -48,15 +48,18 @@ def stop_job(slug, jid):
 
 
 def delete_values(slug, values, blacklist=None):
-    """Remove mapped values, stopping the entity jobs that would be in the way. A process that has not ended yet
-    raises (nothing is removed), and the pause stays, so asking again works."""
+    """Remove mapped values, stopping the entity jobs that would be in the way. The automatic work pauses, so none of
+    them is added again while the owner is still removing, and the report is written once, on resume. A process that
+    has not ended yet raises (nothing is removed), and the pause stays, so asking again works. FileNotFoundError when
+    none of them is mapped: nothing was removed, and nothing changes."""
     from . import entities, jobs
     d = _core.inv_dir(slug)
     rebuild.require_available(d)
-    if jobs._entities_busy(d):
-        put(d)
-        for jd in jobs._entities_busy(d):
-            jobs.stop_job(slug, jd.name)
+    if values is not None and not entities._entities_plan(d, set(values))[1]:
+        raise FileNotFoundError("This value is not mapped any more. Reload the page to see what is.")
+    put(d)
+    for jd in jobs._entities_busy(d):
+        jobs.stop_job(slug, jd.name)
     return entities.delete_entities(slug, values, blacklist=blacklist)
 
 

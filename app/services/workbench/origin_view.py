@@ -6,7 +6,7 @@ import sqlite3
 from voyager import archive, origin_process as op, published, rebuild, topup
 from voyager.analyzers.base import UNREAD
 from voyager.analyzers.incident import command_reasons
-from . import topups
+from . import hold, topups
 
 
 def _empty(ed):
@@ -84,7 +84,8 @@ def _view(d, states):
     attempts = [(h, r) for h, r in topups._attempts(d) if r.get('names') == [op.NAME]]
     live = next((r for h, r in reversed(attempts) if topups._live(h, r)), None)
     paused = next((s for s in states if s.get('analyzer') in (op.NAME, 'actions') and s['state'] == 'paused'), None)
-    reason = 'case archived' if archive.frozen(d) is not None else None
+    reason = 'case archived' if archive.frozen(d) is not None else \
+        'automatic updates paused' if hold.held(d) is not None else None
     if not reason and paused:
         reason = paused['reason']
         if any(h.name == paused['job'] and r.get('outcome') in ('failed', 'refused') and not topup.stopped(h)

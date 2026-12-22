@@ -80,6 +80,13 @@ def unmapped(ed):
     return set(_read(Path(ed).parent / UNMAPPED, []))
 
 
+def account_unmapped(ed, name):
+    """Whether the user removed an account, in any form its name is written in (with a domain, as an address)."""
+    from voyager.analyzers.incident.temporal.principals import _parse_account_parts
+    gone = unmapped(ed)
+    return any(tag(v) in gone for v in (name, name.casefold(), _parse_account_parts(name)[0]) if v)
+
+
 def dismiss(ed, values):
     """The user unmapped these values: they are not searched again."""
     if not values:

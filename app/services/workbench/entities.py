@@ -144,11 +144,9 @@ def _entities_plan(d, values=None):
     ed = d / "entities"
     case = _read(ed / "case.json", {"seeds": []})
     seeds = case.get("seeds", [])
-    if values is not None and any(s.get("kind") == "credential" or "_cred-" in str(s.get("slug") or "") for s in seeds):
-        from voyager import cred_seeds                 # Y2: the page sends a credential's tag, not its value
-        values = set(values) | {s["value"] for s in seeds
-                                if (s.get("kind") == "credential" or "_cred-" in str(s.get("slug") or ""))
-                                and cred_seeds.tag(s["value"]) in values}
+    if values is not None:
+        from voyager import cred_seeds                 # the page sends a value's id: HTML changes some characters
+        values = set(values) | {s["value"] for s in seeds if cred_seeds.tag(s["value"]) in values}
     gone = [s for s in seeds if values is None or s["value"] in values]
     stay = [s for s in seeds if s not in gone]
     from voyager import pivot_graph as pg

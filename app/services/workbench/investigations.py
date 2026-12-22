@@ -321,12 +321,15 @@ def impact(slug, action, jid=None, values=None, earliest=None, latest=None):
                          "under the value searched first: if that is a removed value, the graph shows the event no "
                          "longer until the value that stays is searched again (its authentication events stay).")
         lines.append("Getting them back means searching Splunk again. This cannot be undone.")
-        if _jobs._entities_busy(d):
-            lines.append("The running job is stopped first, and automatic updates of this investigation stay paused "
-                         "until you resume them.")
+        lines.append(("The running job is stopped first. " if _jobs._entities_busy(d) else "")
+                     + "Automatic updates of this investigation pause until you resume them, so you can remove more; "
+                       "the report is written again then.")
         if values is not None:
             lines.append("The values: " + ", ".join(s["value"] for s in gone))
-        has_auto = any(s.get("kind") in ("credential", "explicit_account") or s.get("expanded") for s in gone)
+        from voyager import cred_seeds              # what the app would add again by itself
+        clear = {str(r.get("value") or "").strip() for r in cred_seeds.found(ed) if r.get("verdict") == "in clear"}
+        has_auto = any(s.get("kind") in ("credential", "explicit_account") or s.get("expanded") or s["value"] in clear
+                       for s in gone)
         return {"title": f"Remove {len(gone)} mapped value(s) and their results?", "type": "delete", "token": "delete",
                 "label": "Clear & Blacklist" if has_auto else "Clear", "lines": lines,
                 "choice": {
@@ -334,7 +337,9 @@ def impact(slug, action, jid=None, values=None, earliest=None, latest=None):
                     "default": bool(has_auto),
                     "options": [
                         {"value": False, "label": "Clear only",
-                         "detail": "Remove the mapped results now; the value can still be collected again later.",
+                         "detail": ("Remove the mapped results now. The app adds it again by itself when the logs still hold it."
+                                    if has_auto else
+                                    "Remove the mapped results now; the value can still be collected again later."),
                          "button": "Clear"},
                         {"value": True, "label": "Clear and blacklist",
                          "detail": "Remove the mapped results and never auto-collect it again in this investigation.",
