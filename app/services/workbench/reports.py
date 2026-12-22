@@ -64,20 +64,17 @@ def refresh_report_async(slug, include_creds=True):
 REPORT_AUTO_RETRIES = 2
 
 
-def _running_build():
-    from voyager import updater
-    return (updater.running_version().get("sha") or "").strip()
-
-
-def _same_report_budget(meta, version, rev, build):
+def _same_report_budget(job, version, rev, build):
     """Shared retry-budget rule for report_status() and refresh_report(): charge failures only to
     the build that failed. Jobs without a recorded build do not count against a known build; without
     a known build sha, behave as before."""
+    meta = job.get("meta") or {}
     if meta.get("report") != version:
         return False
     if rev is not None and meta.get("rev", 0) != rev:
         return False
-    if build and meta.get("build") != build:
+    job_build = job.get("build") or meta.get("build")
+    if build and job_build != build:
         return False
     return True
 
@@ -185,8 +182,9 @@ def report_status(slug, *, busy=None):
     attempted = (d / 'entities' / 'topup').is_dir()
     deferred = busy and attempted
     current = None if deferred else has_input and _report_current(d, evaluate=False, stamp=stamp)
+    from voyager import updater
     rev = None if deferred else _rev(d) if has_input else 0
-    build = _running_build()
+    build = updater.running_build()
     active = False
     auto_failed = 0
     last_error = ""
@@ -197,7 +195,7 @@ def report_status(slug, *, busy=None):
             meta = job.get("meta") or {}
             # A detached report can outlive an app update. Show it, but never charge a previous
             # version's or build's failures against this build's retry budget.
-            same = _same_report_budget(meta, incident.REPORT_VERSION, rev, build)
+            same = _same_report_budget(job, incident.REPORT_VERSION, rev, build)
             if not same and not (meta.get("report") and job.get("status") in ("queued", "running", "waiting")
                                  and job.get("kind") == "entities" and job.get("title") == "Incident report"):
                 continue
@@ -369,11 +367,12 @@ def refresh_report(slug, include_creds=True):
             return _entities._report_job(d, meta={"report": incident.REPORT_VERSION, "creds": pend})
         if current:
             return queue_accounts(d)
-        auto_attempts, rev, build = 0, _rev(d), _running_build()
+        from voyager import updater
+        auto_attempts, rev, build = 0, _rev(d), updater.running_build()
         for jd in (sorted(p for p in jobs.iterdir() if p.is_dir()) if jobs.is_dir() else ()):
             job = _read(jd / "job.json", {}) or {}
             meta = job.get("meta") or {}
-            if not _same_report_budget(meta, incident.REPORT_VERSION, rev, build):
+            if not _same_report_budget(job, incident.REPORT_VERSION, rev, build):
                 continue
             st = _jobs.job_status(d, jd.name, tail=0)["status"]
             if st in ("queued", "running", "waiting"):

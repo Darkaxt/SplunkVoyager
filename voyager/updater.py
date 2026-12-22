@@ -54,6 +54,11 @@ def running_version(refresh=False):
     return {**_version_cache, "behind": int(status.get("behind") or 0), "checked": status.get("checked") or ""}
 
 
+def running_build():
+    """Short git sha of the currently running checkout, or empty string when unknown."""
+    return (running_version().get("sha") or "").strip()
+
+
 def _git(*args, timeout=60, strip=True):
     kw = {}
     if os.name == "nt":

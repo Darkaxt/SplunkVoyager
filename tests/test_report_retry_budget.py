@@ -75,8 +75,8 @@ class TestReportRetryBudget(unittest.TestCase):
             jid = wb.refresh_report("case-retry", include_creds=False)
             self.assertIsNotNone(jid)
             self.assertEqual(len(spawned), 1)
-            meta = json.loads((inv / "jobs" / jid / "job.json").read_text(encoding="utf-8"))["meta"]
-            self.assertEqual(meta.get("build"), "new2222")
+            job = json.loads((inv / "jobs" / jid / "job.json").read_text(encoding="utf-8"))
+            self.assertEqual(job.get("build"), "new2222")
 
     def test_detached_old_build_job_charged_to_old_build_after_update(self):
         inv = _seed_case(self.root)
@@ -87,7 +87,7 @@ class TestReportRetryBudget(unittest.TestCase):
         self.assertIsNotNone(jid)
         job_path = inv / "jobs" / jid / "job.json"
         job = json.loads(job_path.read_text(encoding="utf-8"))
-        self.assertEqual(job["meta"].get("build"), "old1111")
+        self.assertEqual(job.get("build"), "old1111")
 
         # Update installed while detached runner finishes and fails
         job["status"] = "failed"
@@ -158,7 +158,34 @@ class TestReportRetryBudget(unittest.TestCase):
         # Unknown sha still respects record without build
         with mock.patch.object(updater, "running_version", return_value={"sha": ""}):
             self.assertEqual(digest_fallback.report_failure(ed, base), "MemoryLimit")
-        _ = topup  # keep import used if needed
+
+    def test_topup_local_report_failure_scoped_to_build(self):
+        inv = _seed_case(self.root, "case-topup-digest")
+        ed = inv / "entities"
+        base = 1765000000.0
+
+        # Allocate a real top-up job under old1111 via jobs._allocate_job (no report meta)
+        with mock.patch.object(updater, "running_version", return_value={"sha": "old1111"}):
+            jid = wb.jobs._allocate_job(
+                inv, "entities", "Top-up",
+                [{"name": "Top-up", "argv": ["python", "-m", "voyager.topup_replay"]}],
+                lock="entities", meta={"topup": True},
+            )
+        jp = inv / "jobs" / jid / "job.json"
+        job = json.loads(jp.read_text(encoding="utf-8"))
+        job.update(status="done", ended="2026-12-21T20:26:00Z")
+        jp.write_text(json.dumps(job), encoding="utf-8")
+        rec = topup.Record(topup.home(inv, jid) / topup.RECORD)
+        rec.save(job=jid, outcome="ok", report_result="failed",
+                 report_error="MemoryLimit: phase local report", limit_phase="local report")
+
+        # Under the same build that ran the top-up, digest must skip analysis
+        with mock.patch.object(updater, "running_version", return_value={"sha": "old1111"}):
+            self.assertEqual(digest_fallback.report_failure(ed, base), "MemoryLimit")
+
+        # Under a newer build, the older build's top-up failure must not block digest analysis
+        with mock.patch.object(updater, "running_version", return_value={"sha": "new2222"}):
+            self.assertIsNone(digest_fallback.report_failure(ed, base))
 
 
 if __name__ == "__main__":

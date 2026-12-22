@@ -34,10 +34,14 @@ def _allocate_job(d, kind, title, steps, lock=None, meta=None):
     while (d / "jobs" / jid).exists() or (kind == "entities" and (d / "entities" / "topup" / jid).exists()):
         jid = f"{kind}-{datetime.now():%Y%m%d-%H%M%S}-{n}"
         n += 1
+    from voyager import updater
     jd = d / "jobs" / jid
     jd.mkdir(parents=True)
     job = {"id": jid, "kind": kind, "title": title, "created": _now(), "status": "queued", "step": 0,
            "steps": steps, "lock": lock, "meta": meta or {}, "version": common.FORMAT_VERSION}
+    build = updater.running_build()
+    if build:
+        job["build"] = build
     _write(jd / "job.json", job)
     return jid
 
@@ -93,9 +97,16 @@ def _spawn(jd):
         else:
             kw["start_new_session"] = True
             kw["preexec_fn"] = lambda: os.nice(10)
+        from voyager import updater
         launch_id = uuid4().hex
-        _modify_job(jd, lambda job: job.update(runner_required=True, launch_id=launch_id,
-                                                runner=None, runner_worker=None))
+        build = updater.running_build()
+
+        def _mark_launch(job):
+            job.update(runner_required=True, launch_id=launch_id, runner=None, runner_worker=None)
+            if build:
+                job["build"] = build
+
+        _modify_job(jd, _mark_launch)
         with (jd / "log.txt").open("ab") as log:
             log_start = log.tell()
             kw["stdout"] = kw["stderr"] = log
@@ -149,6 +160,9 @@ def start_job(slug, jid):
 
 
 def _queue_job(d, jd, jid):
+    from voyager import updater
+    build = updater.running_build()
+
     def queue(job):
         _refresh_analysis_steps(d, job)
         if job.get("kind") == "compact":
@@ -156,6 +170,8 @@ def _queue_job(d, jd, jid):
             job.pop("stop_detail", None)
         job.update(status="queued", error=None, error_class=None, started=None, ended=None, rc=None,
                    queued_at=_now(), runner_required=True, pid=None)
+        if build:
+            job["build"] = build
         for field in ("waiting_for_results", "waiting_for_compaction", "runner", "runner_worker", "launch_id"):
             job.pop(field, None)
     _modify_job(jd, queue)

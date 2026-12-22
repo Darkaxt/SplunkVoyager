@@ -49,19 +49,14 @@ def safe_err_class(raw_cls, limit_phase=None, rc=None) -> str:
     return "error"
 
 
-def _running_build() -> str:
-    from voyager import updater
-    return (updater.running_version().get("sha") or "").strip()
-
-
 def report_failure(ed: Path, base) -> str | None:
     """Allowlisted failure class if the investigation's last report attempt failed for the same base/revision
     on the current build, reading the same job records as status.py plus any recorded guarded digest-fallback failure."""
-    from voyager import topup
+    from voyager import topup, updater
     ed = Path(ed)
     case = ed.parent if ed.name == "entities" else ed
     cur_rev = topup.revision(ed)
-    cur_build = _running_build()
+    cur_build = updater.running_build()
     latest = None  # ((end_dt, id_str), outcome, err_cls)
 
     def consider(key, outcome, err_cls=None):
@@ -87,6 +82,7 @@ def report_failure(ed: Path, base) -> str | None:
             jid = path.parent.name
             key = (end, jid)
             meta = raw.get("meta") if isinstance(raw.get("meta"), dict) else {}
+            job_build = raw.get("build") or meta.get("build")
             steps = raw.get("steps") if isinstance(raw.get("steps"), list) else []
             if meta.get("topup"):
                 trec = {}
@@ -100,12 +96,12 @@ def report_failure(ed: Path, base) -> str | None:
                 if rr == "published":
                     consider(key, "ok")
                 elif rr == "failed":
-                    if not cur_build or meta.get("build") == cur_build:
+                    if not cur_build or job_build == cur_build:
                         err = safe_err_class(trec.get("report_error") or raw.get("error_class"),
                                              trec.get("limit_phase") or raw.get("limit_phase"), raw.get("rc"))
                         consider(key, "failed", err)
                 elif status in ("failed", "interrupted") and isinstance(trec, dict) and trec.get("phase") == "local report":
-                    if not cur_build or meta.get("build") == cur_build:
+                    if not cur_build or job_build == cur_build:
                         err = safe_err_class(raw.get("error_class") or trec.get("reason"),
                                              raw.get("limit_phase") or trec.get("limit_phase"), raw.get("rc"))
                         consider(key, "failed", err)
@@ -122,7 +118,7 @@ def report_failure(ed: Path, base) -> str | None:
                     failed_report = (len(steps) <= 1 or bool(meta.get("report"))
                                      or (isinstance(step_idx, int) and 0 <= step_idx < len(steps)
                                          and _is_report_step(steps[step_idx])))
-                    if failed_report and (not cur_build or meta.get("build") == cur_build):
+                    if failed_report and (not cur_build or job_build == cur_build):
                         err = safe_err_class(raw.get("error_class"), raw.get("limit_phase"), raw.get("rc"))
                         consider(key, "failed", err)
             elif status == "done" and raw.get("kind") in ("entities", "network", "rebuild"):
@@ -147,10 +143,10 @@ def report_failure(ed: Path, base) -> str | None:
 
 
 def record_failure(ed: Path, base, error_class: str, mg: dict | None = None, *, build: str | None = None) -> None:
-    from voyager import memguard, topup
+    from voyager import memguard, topup, updater
     ed = Path(ed)
     mg = mg if isinstance(mg, dict) else {}
-    cur_build = _running_build() if build is None else (build or "").strip()
+    cur_build = updater.running_build() if build is None else (build or "").strip()
     rec = {
         "base": base,
         "rev": topup.revision(ed),
@@ -205,8 +201,9 @@ def analyze_parts(ed, res, base):
 def run_child(ed: Path, base) -> tuple[dict | None, str | None]:
     """Run fallback incident analysis in a memguard-protected child process so a ceiling breach never kills
     the app server process and is recorded cleanly."""
+    from voyager import updater
     ed = Path(ed)
-    build = _running_build()
+    build = updater.running_build()
     root = Path(__file__).resolve().parents[2]
     with tempfile.TemporaryDirectory(prefix="sv-digest-") as tmp:
         td = Path(tmp)

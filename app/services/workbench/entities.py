@@ -58,11 +58,6 @@ def start_entities(slug, values, earliest=None, latest=None, include="", max_eve
     meta = {"values": values, "earliest": earliest, "latest": latest}
     if extra_meta:
         meta.update(extra_meta)
-    if meta.get("report") and not meta.get("build"):
-        from voyager import updater
-        build = (updater.running_version().get("sha") or "").strip()
-        if build:
-            meta["build"] = build
     jid = _jobs._new_job(d, "entities", title, steps, lock="entities", meta=meta)
     _jobs._spawn(d / "jobs" / jid)
     return jid
@@ -244,12 +239,7 @@ def _report_job(d, meta=None, include_creds=True):
         _drop_report(d)                     # nothing left to tell: no report of what is gone
         return None
     steps = _with_creds(d, [_report_step(d)]) if include_creds else [_report_step(d)]
-    from voyager import updater
-    meta = dict(meta) if meta else {}
-    build = (updater.running_version().get("sha") or "").strip()
-    if build and not meta.get("build"):
-        meta["build"] = build
-    jid = _jobs._new_job(d, "entities", "Incident report", steps, lock="entities", meta=meta or None)
+    jid = _jobs._new_job(d, "entities", "Incident report", steps, lock="entities", meta=meta)
     _jobs._spawn(d / "jobs" / jid)
     return jid
 

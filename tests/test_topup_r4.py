@@ -782,8 +782,7 @@ def test_a6_164_deleting_the_job_keeps_the_revision_and_an_unknown_one_is_never_
         wb.jobs.delete_job("case-a", jid)
         assert reports.report_status("case-a")["current"] is False
         got = reports.refresh_report("case-a", False)
-        meta = jobrun.read(d / "jobs" / got / "job.json")["meta"]
-        assert got and meta.get("report") == 97 and meta.get("rev") == 1
+        assert got and jobrun.read(d / "jobs" / got / "job.json")["meta"] == {"report": 97, "rev": 1}
         _set(d, got, status="failed", pid=None)
         store["rev"] = None                                  # the store cannot be read: unknown
         assert reports.report_status("case-a")["current"] is False
@@ -904,8 +903,7 @@ def test_add1_an_evidence_revision_the_report_lacks_makes_it_due_and_counts_its_
         for j in (old, old2):
             _set(d, j, status="failed", pid=None)
         got = reports.refresh_report("case-a", False)       # an earlier revision's failures do not count
-        meta = jobrun.read(d / "jobs" / got / "job.json")["meta"]
-        assert got and meta.get("report") == 97 and meta.get("rev") == 1
+        assert got and jobrun.read(d / "jobs" / got / "job.json")["meta"] == {"report": 97, "rev": 1}
         _report(d, 97, 1)
         _set(d, got, status="done", pid=None)
         assert reports.report_status("case-a")["current"] is True
