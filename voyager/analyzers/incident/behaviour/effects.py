@@ -441,6 +441,7 @@ def witnessed_adjacency(ev_model: dict | None, obs_by_id: dict, hop_ctx: dict, h
         accepted_hop_arrivals[(u_id, v_id)] = t_nx
         if (u_id, v_id, ek) not in adj_pairs:
             non_anchor_adj.setdefault(u_id, []).append(lk_full)
+            adj_pairs.add((u_id, v_id, ek))
         return t_nx
 
     for hyp in hypotheses.values():
@@ -467,7 +468,6 @@ def witnessed_adjacency(ev_model: dict | None, obs_by_id: dict, hop_ctx: dict, h
                 prev_t = _apply_hop(h, prev_t)
                 if prev_t is _STOP:
                     break
-                adj_pairs.add((u_id, v_id, ek))
     return non_anchor_adj, accepted_hop_arrivals
 
 

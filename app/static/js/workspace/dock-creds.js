@@ -471,7 +471,50 @@
           const devs = (asmt.variant_deviations || []).map((d) => (d.variant_id || "?") + ": " + (d.summary || ""));
           addList("Variant deviations", devs);
           const corr = g.correlation || {};
-          const matches = corr.matches || [];
+          const resolveMatches = () => {
+            const rawMatches = corr.matches || [];
+            const pool = ce.context_refs;
+            const cidx = ce.context_index;
+            if (!Array.isArray(pool) || !cidx || typeof cidx !== "object") return rawMatches;
+            const byKey = new Map();
+            for (const m of rawMatches) byKey.set((m.source || "") + "\0" + (m.ref_id || ""), m);
+            const seen = new Set();
+            const out = [];
+            const t0 = g.first_t;
+            const t1 = (g.last_t != null) ? g.last_t : t0;
+            for (const o of (corr.observables || [])) {
+              const byVal = cidx[o.type];
+              const cids = byVal && byVal[o.value];
+              if (!Array.isArray(cids)) continue;
+              for (const cid of cids) {
+                if (seen.has(cid)) continue;
+                seen.add(cid);
+                const rec = pool[cid];
+                if (!rec) continue;
+                const rk = (rec.source || "") + "\0" + (rec.ref_id || "");
+                const upgraded = byKey.get(rk);
+                if (upgraded) {
+                  out.push(upgraded);
+                } else {
+                  let rel = "unknown";
+                  if (rec.t != null && t0 != null) {
+                    rel = rec.t < t0 ? "before" : (rec.t > t1 ? "after" : "during");
+                  }
+                  out.push({
+                    ref_id: rec.ref_id, source: rec.source, title: rec.title,
+                    matched_type: o.type, matched_value: o.value, from_decoded: !!o.from_decoded,
+                    relation_kind: "context_reference", temporal_relation: rel,
+                  });
+                }
+              }
+            }
+            for (const m of rawMatches) {
+              const rk = (m.source || "") + "\0" + (m.ref_id || "");
+              if (!out.includes(m) && !seen.has(rk)) out.push(m);
+            }
+            return out;
+          };
+          const matches = resolveMatches();
           if (matches.length) {
             const mLines = matches.map((m) =>
               "[" + (m.relation_kind || "ref") + " · " + (m.temporal_relation || "unknown") + "] " +

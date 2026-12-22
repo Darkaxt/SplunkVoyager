@@ -135,6 +135,14 @@ def compact(evidence):
                 group['variants'].append(v)
         else:
             group['changes'] = []
+        corr = group.get('correlation')
+        if isinstance(corr, dict):
+            m = corr.get('matches')
+            if hasattr(m, 'non_context_matches'):
+                corr['matches'] = m.non_context_matches()
+            cr = corr.get('context_references')
+            if hasattr(cr, '_is_lazy_context_refs'):
+                corr['context_references'] = []
 
 
 def ordered_instances(group):

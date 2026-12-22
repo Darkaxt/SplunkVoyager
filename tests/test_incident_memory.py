@@ -359,3 +359,97 @@ def test_immutable_hop_cells_linear_storage_and_a2_identity(tmp_path):
     assert hs_ro["hop_count"] == len(hs_ro["hops"]) == len(list(hs_ro["hops"]))
     assert list(hs_ro["hops"]) == list(hs["hops"])
 
+
+def test_witnessed_adjacency_dedups_shared_cells_and_legacy_list_no_nameerror():
+    """Bug fix in behaviour/effects.py: witnessed_adjacency must add (u_id, v_id, ek) to adj_pairs
+    inside _apply_hop (so shared links across distinct cells are never duplicated) and must not
+    reference unbound u_id/v_id/ek in the legacy list branch."""
+    from voyager.analyzers.incident import temporal
+    from voyager.analyzers.incident.behaviour import effects
+    from voyager.analyzers.incident.temporal.model import _HopCell, _LazyHops
+
+    obs = [
+        {"obs_id": "A", "kind": "logon", "subject_typ": "account", "subject_val": "jdoe",
+         "target_typ": "host", "target_val": "h1", "t0": 100.0, "t1": 100.0,
+         "time_kind": "point", "outcome": "effect", "source": "win"},
+        {"obs_id": "B", "kind": "execution", "subject_typ": "account", "subject_val": "jdoe",
+         "target_typ": "host", "target_val": "h1", "t0": 120.0, "t1": 120.0,
+         "time_kind": "point", "outcome": "effect", "source": "win"},
+        {"obs_id": "C", "kind": "execution", "subject_typ": "account", "subject_val": "jdoe",
+         "target_typ": "host", "target_val": "h1", "t0": 130.0, "t1": 130.0,
+         "time_kind": "point", "outcome": "effect", "source": "win"},
+    ]
+    obs_by_id = {o["obs_id"]: o for o in obs}
+    hop_ctx = temporal.build_hop_context(obs)
+
+    # Part A: same hop (A -> B, enables) present in two distinct _HopCell objects (not in ev_model links)
+    hop_ab = {"from_obs": "A", "to_obs": "B", "edge_kind": "enables", "scope_kind": "credential",
+              "shared_entity": "account:jdoe", "t0": 100.0}
+    hop_bc = {"from_obs": "B", "to_obs": "C", "edge_kind": "enables", "scope_kind": "credential",
+              "shared_entity": "account:jdoe", "t0": 120.0}
+    cell1 = _HopCell(hop_ab, None)
+    cell2 = _HopCell(hop_bc, _HopCell(dict(hop_ab), None))
+    hyps = {
+        "B": {"status": "confirmed", "hops": _LazyHops(cell1)},
+        "C": {"status": "confirmed", "hops": _LazyHops(cell2)},
+    }
+    adj, arrivals = effects.witnessed_adjacency({"links": []}, obs_by_id, hop_ctx, hyps)
+    ab_edges = [lk for lk in adj.get("A", []) if lk.get("to_obs") == "B"]
+    assert len(ab_edges) == 1, f"Expected 1 deduplicated A->B edge, got {len(ab_edges)}"
+    assert arrivals[("A", "B")] == 120.0
+
+    # Part B: legacy plain-list hops with empty ev_model["links"] must not raise NameError
+    hyps_legacy = {"B": {"status": "confirmed", "hops": [hop_ab]}}
+    adj_leg, arr_leg = effects.witnessed_adjacency({"links": []}, obs_by_id, hop_ctx, hyps_legacy)
+    assert len([lk for lk in adj_leg.get("A", []) if lk.get("to_obs") == "B"]) == 1
+    assert arr_leg[("A", "B")] == 120.0
+
+
+def test_command_correlation_linear_storage_and_shared_context_pool():
+    """Command correlation must store context references once in a shared pool (O(G + R)) rather than
+    allocating G * R per-group dicts, while preserving exact matches, counts, and assessment."""
+    import json
+    from voyager.analyzers.incident import command_assessment as ca, command_correlation as cc
+    from voyager.analyzers.incident.command_spool import compact
+
+    def _run(n_groups: int, n_records: int) -> int:
+        base_t = 1764000000.0
+        hosts = ["srv-01.corp.example.com", "srv-02.corp.example.com"]
+        groups = []
+        for i in range(n_groups):
+            t = base_t + i * 10.0
+            h = hosts[i % 2]
+            dst = hosts[(i + 1) % 2]
+            groups.append({
+                "group_id": f"G{i:04d}", "host": h, "destination": dst,
+                "caller": "corp\\alice", "supplied_identities": ["corp\\alice"],
+                "linked": True, "attempts": 1, "process_instances": 1,
+                "suspicious_variants": 0, "scan_incomplete": False,
+                "first_t": t, "last_t": t + 1.0,
+                "variants": [{
+                    "variant_id": f"V{i:04d}", "linked": True,
+                    "caller": "corp\\alice", "supplied_identity": "corp\\alice", "destination": dst,
+                    "command_masked": f"powershell.exe -File C:\\job_{i % 5}.ps1",
+                    "instances": [{"instance_id": f"I{i:04d}", "event_t": t, "launch_t": t, "how": "confirmed"}],
+                }],
+            })
+        out_eps = [
+            {"id": f"E{j + 1}", "source": "win · security", "t": base_t + j * 2.0, "t1": base_t + j * 2.0 + 1.0,
+             "hosts": [hosts[j % 2]], "ents": [("account", "corp\\alice"), ("host", hosts[j % 2])],
+             "drivers": [], "events": []}
+            for j in range(n_records)
+        ]
+        ce = {"groups": groups}
+        corrs = cc.correlate_command_evidence(ce, out_eps=out_eps)
+        ca.assess_command_evidence(ce, corrs)
+        assert ce["groups"][0]["assessment"]["context_reference_count"] == n_records
+        assert len(ce["groups"][0]["correlation"]["context_references"]) == n_records
+        compact(ce)
+        assert "context_refs" in ce and "context_index" in ce
+        return len(json.dumps(ce))
+
+    b_small = _run(50, 200)
+    b_large = _run(100, 400)
+    # 2x G and 2x R would be ~4x under O(G * R); under O(G + R) it must be < 2.5x
+    assert b_large / b_small < 2.5, f"Expected linear O(G+R) growth, got {b_small} -> {b_large} ({b_large / b_small:.2f}x)"
+

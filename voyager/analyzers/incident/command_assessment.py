@@ -165,7 +165,11 @@ def _assess_group(g: dict, corr: dict, explicit_by_id: dict, coverage: dict = No
     exp_refs = list(corr.get("exposure_refs") or ())
     fail_n = int(corr.get("correlated_failures") or 0)
     effects = list(corr.get("observed_effects") or ())
-    ctx_refs = list(corr.get("context_references") or ())
+    ctx_ref_count = (
+        int(corr["context_reference_count"])
+        if "context_reference_count" in corr
+        else len(corr.get("context_references") or ())
+    )
     parent_ctx = corr.get("parent_context") or {}
     parent_known = bool(parent_ctx.get("parent_known"))
     secret_in_cmd = _has_redacted_secret(g)
@@ -300,7 +304,7 @@ def _assess_group(g: dict, corr: dict, explicit_by_id: dict, coverage: dict = No
         "contradicting_evidence": contradicting,
         "missing_evidence": missing,
         "variant_deviations": deviations,
-        "context_reference_count": len(ctx_refs),
+        "context_reference_count": ctx_ref_count,
         "distinct_commands": distinct_n,
         "parent_known": parent_known,
     }

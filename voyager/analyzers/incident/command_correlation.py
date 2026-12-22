@@ -244,13 +244,35 @@ def _contexts(out_eps, kerberos_analysis, http_analysis, windows_analysis, logon
 def build_evidence_index(out_eps=None, *, ev_model=None, kerberos_analysis=None, http_analysis=None,
                          windows_analysis=None, assessment=None, model=None, logon_rows=None):
     by_key = defaultdict(list)
+    key_ids = defaultdict(list)
+    key_sets = defaultdict(set)
+    key_seen_src = defaultdict(set)
+    records = []
+    auth_records = []
+    rec_key_to_kid = {}
     exposures = {}
 
     def add(keys, rec):
+        rec_id = len(records)
+        rk = (rec["source"], rec["ref_id"])
+        kid = rec_key_to_kid.get(rk)
+        if kid is None:
+            kid = len(rec_key_to_kid)
+            rec_key_to_kid[rk] = kid
+        rec["_rec_id"] = rec_id
+        rec["_kid"] = kid
+        records.append(rec)
+        if rec["relation_kind"] != "context_reference":
+            auth_records.append((rec_id, rec))
         for typ, val in keys:
             value = _norm_acct(val) if typ == "account" else str(val or "").strip().lower()
             if typ and value and value != "unknown":
-                by_key[typ, value].append(rec)
+                k = (typ, value)
+                by_key[k].append(rec)
+                if rk not in key_seen_src[k]:
+                    key_seen_src[k].add(rk)
+                    key_ids[k].append(rec_id)
+                    key_sets[k].add(rec_id)
 
     for keys, rec in _temporal_records(ev_model):
         add(keys, rec)
@@ -270,13 +292,25 @@ def build_evidence_index(out_eps=None, *, ev_model=None, kerberos_analysis=None,
         t = float(c["t0"])
         if acct not in exposures or t < exposures[acct]["t0"]:
             exposures[acct] = {"t0": t, "ref": ref or "K?"}
-    return {"by_key": by_key, "exposures": exposures}
+    return {
+        "by_key": by_key,
+        "key_ids": key_ids,
+        "key_sets": key_sets,
+        "records": records,
+        "auth_records": auth_records,
+        "exposures": exposures,
+    }
 
 
 def _attempt_index(db, groups):
+    batch = []
     for g in groups:
         origin = _norm_host(g.get("host"))
         dest = _norm_host(g.get("destination"))
+        hosts = {origin, dest} - {""}
+        if not hosts:
+            continue
+        gid = g["group_id"]
         for v in g.get("variants") or ():
             acct = _norm_acct(v.get("supplied_identity"))
             if not acct or not v.get("linked"):
@@ -285,10 +319,18 @@ def _attempt_index(db, groups):
                 t = inst.get("event_t")
                 if t is None or "not confirmed" in str(inst.get("how")):
                     continue
-                for host in {origin, dest} - {""}:
-                    db.executemany("INSERT INTO attempts VALUES (?,?,?,?,?,?,?,?)", (
-                        (acct, host, at, origin, _norm_session_id(inst.get("session_id")), g["group_id"],
-                         inst.get("instance_id"), int(host != dest)) for at in inst.get("attempt_times") or (t,)))
+                sid = _norm_session_id(inst.get("session_id"))
+                iid = inst.get("instance_id")
+                times = inst.get("attempt_times") or (t,)
+                for host in hosts:
+                    local = int(host != dest)
+                    for at in times:
+                        batch.append((acct, host, at, origin, sid, gid, iid, local))
+                if len(batch) >= 4000:
+                    db.executemany("INSERT INTO attempts VALUES (?,?,?,?,?,?,?,?)", batch)
+                    batch.clear()
+    if batch:
+        db.executemany("INSERT INTO attempts VALUES (?,?,?,?,?,?,?,?)", batch)
 
 
 def _unique_attempt(db, rec, acct, host, t, kind):
@@ -309,42 +351,160 @@ def _unique_attempt(db, rec, acct, host, t, kind):
     return found
 
 
-def _outcomes(g, idx, observables, inst_times, db):
-    dest = _norm_host(g.get("destination") or "")
-    origin = _norm_host(g.get("host") or "")
-    seen, matches, failures, failure_instances = set(), [], set(), set()
-    for o in observables:
-        for rec in idx["by_key"].get((o["type"], o["value"]), ()):
-            key = rec["source"], rec["ref_id"]
-            if key in seen:
+def _precompute_unique_attempts(db, auth_records):
+    """Run _unique_attempt ONCE per auth record occurrence (O(R_auth)) instead of per (group, record)."""
+    matched_by_group = defaultdict(lambda: defaultdict(list))
+    for rec_id, rec in auth_records:
+        kind = rec["relation_kind"]
+        host = next(iter(rec.get("hosts") or ()), "")
+        acct = next(iter(rec.get("accounts") or ()), "")
+        if not host or not acct:
+            continue
+        for t, end, count in rec["occurrences"]:
+            if t != end or count != 1:
                 continue
-            seen.add(key)
-            kind = rec["relation_kind"]
-            host = next(iter(rec.get("hosts") or ()), "")
-            acct = next(iter(rec.get("accounts") or ()), "")
-            valid_host = host and (host == dest or (kind == "failure" and host == origin))
-            matched = []
-            if g.get("linked") and valid_host and kind != "context_reference":
-                for t, end, count in rec["occurrences"]:
-                    if t != end or count != 1:
-                        continue
-                    match = _unique_attempt(db, rec, acct, host, t, kind)
-                    if match and match[0] == g["group_id"]:
-                        matched.append(t)
-                        if kind == "failure":
-                            failure_instances.add(match[1])
-            if not matched:
-                kind = "context_reference"
-            elif kind == "failure":
-                failures.update((acct, host, t) for t in matched)
-            first = rec["occurrences"][0][0] if rec["occurrences"] else None
-            rel = "unknown"
-            if first is not None and inst_times:
-                rel = "before" if first < inst_times[0] else "after" if first > inst_times[-1] else "during"
-            matches.append(dict(ref_id=key[1], source=key[0], title=rec["title"], matched_type=o["type"],
-                                matched_value=o["value"], from_decoded=o["from_decoded"], relation_kind=kind,
-                                temporal_relation="at or after attempt" if matched else rel))
-    return matches, len(failures), sorted({t for _, _, t in failures}), sorted(filter(None, failure_instances))
+            match = _unique_attempt(db, rec, acct, host, t, kind)
+            if match:
+                matched_by_group[match[0]][rec_id].append((t, match[1]))
+    return matched_by_group
+
+
+def _temporal_rel(first, inst_times):
+    if first is None or not inst_times:
+        return "unknown"
+    return "before" if first < inst_times[0] else "after" if first > inst_times[-1] else "during"
+
+
+def _iter_resolved_matches(context_refs, context_index, observables, inst_times, non_ctx_by_key, *, only_context=False):
+    seen = set()
+    emitted = set()
+    for o in observables:
+        cids = (context_index.get(o["type"]) or {}).get(o["value"])
+        if not cids:
+            continue
+        for cid in cids:
+            rec = context_refs[cid]
+            rk = (rec["source"], rec["ref_id"])
+            if rk in seen:
+                continue
+            seen.add(rk)
+            upgraded = non_ctx_by_key.get(rk)
+            if upgraded is not None:
+                if not only_context:
+                    emitted.add(rk)
+                    yield upgraded
+            else:
+                yield dict(
+                    ref_id=rec["ref_id"],
+                    source=rec["source"],
+                    title=rec["title"],
+                    matched_type=o["type"],
+                    matched_value=o["value"],
+                    from_decoded=o["from_decoded"],
+                    relation_kind="context_reference",
+                    temporal_relation=_temporal_rel(rec["t"], inst_times),
+                )
+    if not only_context:
+        for rk, m in non_ctx_by_key.items():
+            if rk not in emitted:
+                yield m
+
+
+class _LazyMatches:
+    """O(1)-memory lazy view of a group's correlated matches backed by the shared context_refs pool."""
+
+    __slots__ = ("_pool", "_cidx", "_obs", "_inst_times", "_non_ctx", "_non_ctx_list", "_total")
+
+    def __init__(self, pool, cidx, obs, inst_times, non_ctx_by_key, total):
+        self._pool = pool
+        self._cidx = cidx
+        self._obs = obs
+        self._inst_times = inst_times
+        self._non_ctx = non_ctx_by_key
+        self._non_ctx_list = list(non_ctx_by_key.values())
+        self._total = total
+
+    def non_context_matches(self) -> list:
+        return list(self._non_ctx_list)
+
+    def _materialize(self) -> list:
+        return list(_iter_resolved_matches(self._pool, self._cidx, self._obs, self._inst_times, self._non_ctx))
+
+    def __len__(self) -> int:
+        return self._total
+
+    def __bool__(self) -> bool:
+        return self._total > 0
+
+    def __iter__(self):
+        return _iter_resolved_matches(self._pool, self._cidx, self._obs, self._inst_times, self._non_ctx)
+
+    def __getitem__(self, item):
+        return self._materialize()[item]
+
+    def __eq__(self, other):
+        if isinstance(other, _LazyMatches):
+            return self._materialize() == other._materialize()
+        if isinstance(other, list):
+            return self._materialize() == other
+        return NotImplemented
+
+
+class _LazyContextRefs:
+    """O(1)-memory lazy view of a group's context_reference matches backed by the shared context_refs pool."""
+
+    _is_lazy_context_refs = True
+    __slots__ = ("_pool", "_cidx", "_obs", "_inst_times", "_non_ctx", "_count")
+
+    def __init__(self, pool, cidx, obs, inst_times, non_ctx_by_key, count):
+        self._pool = pool
+        self._cidx = cidx
+        self._obs = obs
+        self._inst_times = inst_times
+        self._non_ctx = non_ctx_by_key
+        self._count = count
+
+    def _materialize(self) -> list:
+        return list(_iter_resolved_matches(
+            self._pool, self._cidx, self._obs, self._inst_times, self._non_ctx, only_context=True,
+        ))
+
+    def __len__(self) -> int:
+        return self._count
+
+    def __bool__(self) -> bool:
+        return self._count > 0
+
+    def __iter__(self):
+        return _iter_resolved_matches(
+            self._pool, self._cidx, self._obs, self._inst_times, self._non_ctx, only_context=True,
+        )
+
+    def __getitem__(self, item):
+        return self._materialize()[item]
+
+    def __eq__(self, other):
+        if isinstance(other, _LazyContextRefs):
+            return self._materialize() == other._materialize()
+        if isinstance(other, list):
+            return self._materialize() == other
+        return NotImplemented
+
+
+def resolve_matches(command_evidence: dict, group: dict) -> list:
+    """Reconstruct the full ordered matches list for a group from either live or compacted command_evidence."""
+    corr = (group or {}).get("correlation") or {}
+    raw_matches = corr.get("matches")
+    if isinstance(raw_matches, _LazyMatches):
+        return raw_matches._materialize()
+    pool = (command_evidence or {}).get("context_refs")
+    cidx = (command_evidence or {}).get("context_index")
+    if not isinstance(pool, list) or not isinstance(cidx, dict):
+        return list(raw_matches or ())
+    non_ctx = {(m.get("source") or "", m.get("ref_id") or ""): m for m in (raw_matches or ()) if isinstance(m, dict)}
+    return list(_iter_resolved_matches(
+        pool, cidx, corr.get("observables") or (), _group_instance_times(group or {}), non_ctx,
+    ))
 
 
 def correlate_command_evidence(
@@ -375,15 +535,113 @@ def correlate_command_evidence(
     )
     groups = (command_evidence or {}).get("groups") or ()
     if proof_db is not None:
-        return _correlate_groups(groups, idx, process_context, proof_db)
+        return _correlate_groups(groups, idx, process_context, proof_db, command_evidence=command_evidence)
     with proofs() as db:
-        return _correlate_groups(groups, idx, process_context, db)
+        return _correlate_groups(groups, idx, process_context, db, command_evidence=command_evidence)
 
 
-def _correlate_groups(groups, idx, process_context, db):
+def _group_non_ctx_matches(g, obs_all, g_matched, records, key_sets):
+    """Build individual dicts only for non-context_reference rows (observed_effect / failure)."""
+    non_ctx_by_key = {}
+    failures = set()
+    failure_instances = set()
+    if not (g_matched and g.get("linked")):
+        return non_ctx_by_key, 0, [], []
+    dest = _norm_host(g.get("destination") or "")
+    origin = _norm_host(g.get("host") or "")
+    hit_order = []
+    for rec_id, hits in g_matched.items():
+        rec = records[rec_id]
+        kind = rec["relation_kind"]
+        host = next(iter(rec.get("hosts") or ()), "")
+        acct = next(iter(rec.get("accounts") or ()), "")
+        if not (host and (host == dest or (kind == "failure" and host == origin))):
+            continue
+        first_o, first_idx = None, -1
+        for oi, o in enumerate(obs_all):
+            ks = key_sets.get((o["type"], o["value"]))
+            if ks and rec_id in ks:
+                first_o, first_idx = o, oi
+                break
+        if first_o is not None:
+            hit_order.append((first_idx, rec_id, rec, first_o, hits, acct, host, kind))
+    hit_order.sort(key=lambda x: (x[0], x[1]))
+    for _oi, _rid, rec, o, hits, acct, host, kind in hit_order:
+        rk = (rec["source"], rec["ref_id"])
+        if rk in non_ctx_by_key:
+            continue
+        if kind == "failure":
+            for t, iid in hits:
+                failures.add((acct, host, t))
+                if iid:
+                    failure_instances.add(iid)
+        non_ctx_by_key[rk] = dict(
+            ref_id=rec["ref_id"], source=rec["source"], title=rec["title"],
+            matched_type=o["type"], matched_value=o["value"], from_decoded=o["from_decoded"],
+            relation_kind=kind, temporal_relation="at or after attempt",
+        )
+    return non_ctx_by_key, len(failures), sorted({t for _, _, t in failures}), sorted(failure_instances)
+
+
+def _correlate_groups(groups, idx, process_context, db, command_evidence=None):
     _attempt_index(db, groups)
+    matched_by_group = _precompute_unique_attempts(db, idx["auth_records"])
+    records = idx["records"]
+    key_ids = idx["key_ids"]
+    key_sets = idx["key_sets"]
     by_group = {}
     proc_ctx = process_context if isinstance(process_context, dict) else {}
+
+    # Shared O(R) pool of immutable context records and per-key posting lists (only keys hit by >=1 group).
+    context_refs = []
+    rec_id_to_cid = {}
+    context_index = {}
+    key_kid_sets = {}
+    union_count_cache = {}
+
+    def _ensure_key(typ, val):
+        k = (typ, val)
+        by_val = context_index.get(typ)
+        if by_val is not None and val in by_val:
+            return
+        rids = key_ids.get(k)
+        if not rids:
+            return
+        cids = []
+        kids = set()
+        for rid in rids:
+            cid = rec_id_to_cid.get(rid)
+            if cid is None:
+                rec = records[rid]
+                cid = len(context_refs)
+                rec_id_to_cid[rid] = cid
+                first = rec["occurrences"][0][0] if rec["occurrences"] else None
+                context_refs.append({
+                    "ref_id": rec["ref_id"],
+                    "source": rec["source"],
+                    "title": rec["title"],
+                    "t": first,
+                })
+            cids.append(cid)
+            kids.add(records[rid]["_kid"])
+        context_index.setdefault(typ, {})[val] = cids
+        key_kid_sets[k] = kids
+
+    def _union_count(active_keys):
+        if not active_keys:
+            return 0
+        cnt = union_count_cache.get(active_keys)
+        if cnt is not None:
+            return cnt
+        if len(active_keys) == 1:
+            cnt = len(key_kid_sets[next(iter(active_keys))])
+        else:
+            merged = set()
+            for k in active_keys:
+                merged.update(key_kid_sets[k])
+            cnt = len(merged)
+        union_count_cache[active_keys] = cnt
+        return cnt
 
     for g in groups:
         g_id = g.get("group_id") or ""
@@ -399,7 +657,20 @@ def _correlate_groups(groups, idx, process_context, db):
                     obs_seen.add(k)
                     obs_all.append(o)
 
-        matches, fail_count, failure_times, failure_instances = _outcomes(g, idx, obs_all, inst_times, db)
+        active_keys_list = []
+        for o in obs_all:
+            k = (o["type"], o["value"])
+            if k in key_sets:
+                _ensure_key(o["type"], o["value"])
+                active_keys_list.append(k)
+        active_keys = frozenset(active_keys_list)
+        total_unique = _union_count(active_keys)
+
+        non_ctx_by_key, fail_count, failure_times, failure_inst_list = _group_non_ctx_matches(
+            g, obs_all, matched_by_group.get(g_id), records, key_sets,
+        )
+        ctx_count = max(0, total_unique - len(non_ctx_by_key))
+        observed_effects = [m for m in non_ctx_by_key.values() if m["relation_kind"] == "observed_effect"]
 
         # Proven clear password exposure before/after comparison
         accts = {_norm_acct(g.get("caller") or "")} | {_norm_acct(a) for a in (g.get("supplied_identities") or ())}
@@ -437,22 +708,31 @@ def _correlate_groups(groups, idx, process_context, db):
         gc = {
             "group_id": g_id,
             "observables": obs_all,
-            "matches": matches,
-            "observed_effects": [m for m in matches if m["relation_kind"] == "observed_effect"],
-            "context_references": [m for m in matches if m["relation_kind"] == "context_reference"],
+            "matches": _LazyMatches(context_refs, context_index, obs_all, inst_times, non_ctx_by_key, total_unique),
+            "observed_effects": observed_effects,
+            "context_references": _LazyContextRefs(context_refs, context_index, obs_all, inst_times, non_ctx_by_key, ctx_count),
+            "context_reference_count": ctx_count,
             "exposure_relation": exposure_relation,
             "earliest_exposure_t": earliest_exp,
             "exposure_refs": [e["ref"] for e in exp_hits],
             "correlated_failures": fail_count,
             "failure_times": failure_times,
-            "failure_instances": failure_instances,
+            "failure_instances": failure_inst_list,
             "attempts_per_launch": attempts_per_launch,
             "parent_context": parent_ctx,
         }
         by_group[g_id] = gc
         g["correlation"] = gc
 
-    return {"version": 1, "by_group": by_group}
+    if isinstance(command_evidence, dict):
+        command_evidence["context_refs"] = context_refs
+        command_evidence["context_index"] = context_index
+    return {
+        "version": 1,
+        "by_group": by_group,
+        "context_refs": context_refs,
+        "context_index": context_index,
+    }
 
 
 def attach_process_context(command_evidence: dict, correlations: dict, process_context: dict) -> None:
