@@ -1,4 +1,6 @@
 {% extends "base.html" %}
+{% block symbol_font %}{% endblock %}
+{% block account_icon %}<span aria-hidden="true">●</span>{% endblock %}
 {% block extra_head %}<meta name="color-scheme" content="dark"><meta name="darkreader-lock">{% endblock %}
 {% block title %}{{ inv.name }} · Workspace · Voyager{% endblock %}
 {% block extra_css %}<link rel="stylesheet" href="{{ url_for('static', filename='css/workspace.css', v=(voyager_version.sha if voyager_version and voyager_version.sha else '1')) }}">{% endblock %}
@@ -29,7 +31,7 @@
     <span class="ws-sep"></span>
     <button id="ws-focus" title="Cycle focus mode (Off / 1-hop / 2-hop)">◎ Focus</button>
     <label class="ws-chk" title="Include low-signal baseline episodes"><input type="checkbox" id="ws-show-base"> Base</label>
-    <button id="ws-marked" title="Episodes marked as baseline/expected in this investigation">Marked (0)</button>
+    <button id="ws-marked" disabled title="Episodes marked as baseline/expected in this investigation">Marked</button>
     <button id="ws-hidden-btn" title="Restore hidden nodes" hidden>Hidden (0)</button>
     <span class="ws-spacer"></span>
     <a class="ws-btn ws-btn-pdf" id="ws-export-pdf" title="Generate and download Executive PDF Report (.pdf)" download>PDF Report</a>
@@ -38,7 +40,7 @@
     <span id="ws-status" class="ws-status"></span>
   </div>
 
-  <div class="ws-shell" id="ws-grid">
+  <div class="ws-shell" id="ws-grid" data-loading="true">
     <aside class="ws-left" id="ws-palette" aria-label="Entities and log sources"></aside>
     <div class="ws-vsplit" id="ws-vsplit-l" role="separator" aria-orientation="vertical" title="Drag to resize palette"></div>
 
@@ -55,11 +57,17 @@
         <div class="ws-drop-hint" id="ws-drop-hint" hidden>Drop entity here to expand in Splunk</div>
         <div class="ws-drop-pop" id="ws-drop-pop" hidden></div>
         <div class="ws-empty" id="ws-empty" hidden></div>
+        <div class="ws-load" id="ws-load">
+          <strong role="status" aria-live="polite">Opening workspace…</strong>
+          <progress aria-label="Workspace loading"></progress>
+          <span id="ws-load-detail"></span>
+          <button type="button" class="ws-btn" id="ws-retry" hidden>Retry</button>
+        </div>
       </section>
 
       <div class="ws-hsplit" id="ws-hsplit" role="separator" aria-orientation="horizontal" title="Drag to resize dock"></div>
 
-      <section class="ws-dock" id="ws-dock" aria-label="Investigation dock">
+      <section class="ws-dock" id="ws-dock" aria-busy="true" aria-label="Investigation dock">
         <div class="ws-dock-bar">
           <div class="ws-dock-tabs" id="ws-dock-tabs" role="tablist">
             <button data-tab="timeline" class="on" role="tab">Timeline</button>

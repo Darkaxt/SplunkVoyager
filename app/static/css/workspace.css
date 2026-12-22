@@ -339,6 +339,30 @@ body:has(#ws) .container, body:has(#ws) main { max-width: none !important; margi
 .ws-drop-actions button { background: var(--ws-elev); color: var(--ws-text); border: 1px solid var(--ws-border); border-radius: 6px; padding: 4px 10px; cursor: pointer; font-size: 12px; }
 .ws-drop-actions button.primary { background: #0e7490; border-color: #06b6d4; color: #fff; font-weight: 600; }
 
+.ws-load {
+  position: absolute;
+  z-index: 12;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: min(360px, 85%);
+  display: grid;
+  gap: 10px;
+  padding: 18px 22px;
+  background: var(--ws-panel);
+  border: 1px solid var(--ws-border-hi);
+  border-radius: 10px;
+  box-shadow: 0 8px 32px #0005;
+}
+.ws-load strong { font-size: 14px; }
+.ws-load progress { width: 100%; height: 8px; accent-color: var(--ws-accent); }
+.ws-load span { color: var(--ws-muted); font-variant-numeric: tabular-nums; }
+.ws-load span:empty { display: none; }
+.ws-load button { justify-self: start; }
+#ws-grid[data-loading="true"] .ws-dock { visibility: hidden; }
+#ws-grid[data-loading="true"] .ws-overlay-tl,
+#ws-grid[data-loading="true"] .ws-overlay-tc { display: none; }
+
 .ws-empty {
   position: absolute;
   inset: 0;

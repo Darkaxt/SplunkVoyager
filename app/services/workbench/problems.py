@@ -11,7 +11,7 @@ KINDS = frozenset({"workspace", "pdf"})
 STATES = frozenset({"running", "ok", "failed", "missing"})
 REASONS = frozenset({
     "timeout", "network", "http_4xx", "http_5xx", "parse", "render",
-    "locked", "corrupt", "missing", "browser", "error",
+    "locked", "changed", "corrupt", "missing", "browser", "error",
 })
 STEPS = frozenset({
     "read", "serialize", "fetch", "parse", "render",
@@ -120,6 +120,25 @@ def _format_part(entry, *, allow_missing=False):
     return "unknown", None
 
 
+_VIEW_STAGES = ("shell", "wait", "receive", "parse", "details", "render")
+
+
+def _view_seconds(values):
+    if not isinstance(values, dict):
+        return {}
+    return {k: values[k] for k in _VIEW_STAGES if type(values.get(k)) is int and 0 <= values[k] <= 86400}
+
+
+def record_view(case_dir, timings):
+    """Last completed browser view, independent of the latest server read or PDF outcome."""
+    seconds = _view_seconds(timings)
+    if len(seconds) != len(_VIEW_STAGES):
+        return False
+    data = _read(case_dir)
+    data["view"] = dict(seconds, at=time.time())
+    return _write(Path(case_dir), data)
+
+
 def status_line(case_dir):
     """One sanitized status-bridge line per active case."""
     data = _read(case_dir)
@@ -127,4 +146,9 @@ def status_line(case_dir):
     pdf_text, pdf_ts = _format_part(data.get("pdf"), allow_missing=True)
     times = [t for t in (ws_ts, pdf_ts) if t is not None]
     last = _utc(max(times)) if times else "unknown"
-    return f"- Problems: workspace {ws_text}; pdf {pdf_text}; last {last}"
+    line = f"- Problems: workspace {ws_text}; pdf {pdf_text}; last {last}"
+    view = data.get("view")
+    seconds = _view_seconds(view)
+    if seconds:
+        line += f"; view {_utc(view.get('at'))} " + " ".join(f"{k} {v}s" for k, v in seconds.items())
+    return line

@@ -212,11 +212,11 @@
     host.appendChild(body);
   }
 
-  function renderInspector() {
+  function renderInspector(preview) {
     const host = $("#ws-inspector");
     if (!host) return;
     clearEl(host);
-    const snap = S.snap;
+    const snap = preview || S.snap;
     if (!snap) return;
 
     // 1. Selected Link Inspector

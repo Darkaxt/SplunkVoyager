@@ -544,6 +544,41 @@ class RouteTest(unittest.TestCase):
         self.assertNotIn(SECRET, got["html"][:got["html"].index("<h2>Credentials found</h2>")])
         self.assertTrue(any(SECRET in c["value"] for c in got["creds"]))
 
+    def test_live_workspace_loads_before_job_history_and_binds_details_to_the_view(self):
+        from unittest.mock import patch
+        from app.services.workbench import jobs, problems
+        c = self.client()
+        base = "/api/inv/case/workspace"
+        full = c.get(base).get_json()
+        with patch.object(jobs, "jobs_running", wraps=jobs.jobs_running) as scan, \
+                patch.object(self.wb, "jobs_running", wraps=self.wb.jobs_running) as count:
+            r = c.get(base + "?view=live")
+            lines = r.get_data().splitlines()
+            self.assertEqual(scan.call_count + count.call_count, 0)
+            self.assertEqual(r.mimetype, "application/x-ndjson")
+            tag = r.headers["ETag"]
+            self.assertEqual(r.headers["Cache-Control"], "no-store")
+            head, *batches, end = [json.loads(line) for line in lines]
+            self.assertEqual(end, {"done": True})
+            self.assertEqual(head["total"], len(full["episodes"]))
+            got = head["snapshot"]
+            got["episodes"] = [ep for batch in batches for ep in batch]
+            self.assertEqual(got, {k: v for k, v in full.items() if k not in ("links", "jobs_running")})
+            self.assertNotIn(SECRET, r.get_data(as_text=True))
+            poll = c.get(base + "?view=live", headers={"If-None-Match": tag})
+            self.assertEqual(poll.status_code, 304)
+            self.assertEqual(poll.headers["X-Workspace-Jobs"], "0")
+            self.assertEqual(scan.call_count + count.call_count, 1)
+        details = base + "/report?creds=1"
+        self.assertEqual(c.get(details, headers={"If-Match": tag}).get_json(), c.get(details).get_json())
+        self.assertEqual(c.get(details, headers={"If-Match": '"older"'}).status_code, 412)
+        timings = dict(shell=1, wait=2, receive=4, parse=3, details=0, render=5, other="alice@example.com")
+        self.assertEqual(c.post(base + "/problem", json={"kind": "workspace", "state": "ok",
+                         "step": "render", "timings": timings}).status_code, 200)
+        line = problems.status_line(self.wb.core.INV_ROOT / "case")
+        self.assertIn("wait 2s", line)
+        self.assertNotIn("alice", line)
+
     def test_the_workspace_page_has_its_three_panes(self):
         r = self.client().get("/investigations/case/workspace")
         self.assertEqual(r.status_code, 200)

@@ -46,6 +46,20 @@ byte-identical copy); the package re-exports both.
   `mark`, `mark_workbook` and `clear` write.
 - No clear credential value in `snapshot`: only `creds_clear` and the report's Credentials found table hold them.
 
+## Opening the live workspace
+
+`?view=live` streams a read-only overview and the exact episode count, then ordered batches and a
+completion line from the same snapshot. The graph uses `relations`, not the episode `links` that
+remain in the normal JSON API and export. The browser only installs a complete view after the
+separate Credentials found request matches its ETag. A changed report invalidates that attempt;
+a truncated stream offers Retry. The conditional poll checks running jobs after opening, returning
+`X-Workspace-Jobs` on a 304. A changed legacy tag always replaces the view, even at equal row counts.
+
+The status line separates server time from the last successful visible view, in whole seconds:
+`shell` to the first request, `wait` to headers on the successful attempt, `receive` for the stream
+including preview and yields but excluding JSON `parse`, `details` for the matching rows, and `render`
+through the next frame after layout. These are elapsed browser stages, not pure network or CPU time.
+
 ## Workspace script (`app/static/js/workspace/`)
 
 The canvas, inspector, dock and timeline of the page and of the self-contained export. Split from one 6262-line

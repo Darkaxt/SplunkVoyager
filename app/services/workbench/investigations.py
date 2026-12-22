@@ -792,7 +792,7 @@ def _stat_wal_into(h, p):
     h.update(f"{p}|-\n".encode())
 
 
-def workspace_etag(slug):
+def workspace_etag(slug, *, live=False):
     """Poll the published generation, not every unrelated pull's WAL writes. Legacy stores use file stats."""
     import sqlite3
     from voyager.analyzers.incident.workspace.store import report_generation
@@ -811,5 +811,8 @@ def workspace_etag(slug):
     _stat_into(h, d / "investigation.json")
     with _summaries._DB_CACHE_LOCK:
         rev = _ws_rev.get(slug, 0)
-    h.update(f"running|{_jobs.jobs_running(slug)}|ka|{_keepalive(d)}|rev|{rev}\n".encode())
+    # The live view polls the job count separately from the snapshot representation. Counting
+    # historical jobs must neither block first paint nor invalidate an unchanged report.
+    running = "live" if live else _jobs.jobs_running(slug)
+    h.update(f"running|{running}|ka|{_keepalive(d)}|rev|{rev}\n".encode())
     return h.hexdigest()

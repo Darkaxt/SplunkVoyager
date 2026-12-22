@@ -747,12 +747,18 @@ def api_workspace(slug):
     from voyager.analyzers.incident import workspace
     try:
         d = wb.core.inv_dir(slug)
-        tag = wb.workspace_etag(slug)
+        live = request.args.get("view") == "live"
+        # Only the conditional poll needs a job count. Read the tag *after* that potentially
+        # slow walk so a publication during it is not missed when the last job finishes.
+        running = wb.jobs_running(slug) if live and request.if_none_match else None
+        tag = wb.workspace_etag(slug, live=live)
     except (FileNotFoundError, ValueError):
         abort(404)
     if tag and tag in request.if_none_match:
         r = Response(status=304)
         r.set_etag(tag)
+        if live:
+            r.headers["X-Workspace-Jobs"] = str(running)
         r.headers["Cache-Control"] = "no-store"
         return r
     problems.start(d, "workspace", "read")
@@ -771,13 +777,23 @@ def api_workspace(slug):
         problems.record(d, "workspace", "failed", "error", "read")
         return _err("workspace load failed", 500)
     if snap is None:
+        problems.record(d, "workspace", "missing", step="read")
         return jsonify({"status": "error", "message": "no analysis of this investigation yet",
-                        "jobs_running": wb.jobs_running(slug)}), 404
+                        "jobs_running": running if running is not None else wb.jobs_running(slug)}), 404
     try:
         wb.summaries.command_history(snap)
-        snap["jobs_running"] = wb.jobs_running(slug)        # the workspace polls while jobs expand it
         snap["keepalive"] = wb._keepalive(d)
         snap["keepalive_url"] = wb._keepalive_url(d)
+        if live:
+            from app.services.workbench.workspace_view import lines
+            if not tag or wb.workspace_etag(slug, live=True) != tag:
+                problems.record(d, "workspace", "failed", "changed", "read")
+                return _err("Workspace changed while opening; retrying…", 409)
+            r = Response(lines(snap, d), mimetype="application/x-ndjson")
+            r.set_etag(tag)
+            r.headers["Cache-Control"] = "no-store"
+            return r
+        snap["jobs_running"] = wb.jobs_running(slug)
         r = jsonify(snap)
     except Exception:  # noqa: BLE001 - return JSON error and record fixed reason
         problems.record(d, "workspace", "failed", "error", "serialize")
@@ -800,6 +816,10 @@ def api_workspace_problem(slug):
     body = request.get_json(silent=True) or {}
     if not isinstance(body, dict):
         return _err("invalid payload", 400)
+    if body.get("kind") == "workspace" and body.get("state") == "ok" and "timings" in body:
+        if not problems.record_view(d, body["timings"]):
+            return _err("invalid workspace timings", 400)
+        return jsonify({"status": "ok"})
     ok = problems.record(
         d,
         body.get("kind"),
@@ -821,7 +841,17 @@ def api_workspace_report(slug):
     try:
         ed = wb.core.inv_dir(slug) / "entities"
         if request.args.get("creds") == "1":
-            return jsonify({"creds": workspace.read_creds(ed)})
+            # A separate, non-cacheable response is the only live source of clear rows. Never
+            # attach rows from another generation to the overview, including for legacy stores.
+            expected = request.if_match
+            if expected and wb.workspace_etag(slug, live=True) not in expected:
+                return _err("Workspace changed; reload it", 412)
+            rows = workspace.read_creds(ed)
+            if expected and wb.workspace_etag(slug, live=True) not in expected:
+                return _err("Workspace changed; reload it", 412)
+            response = jsonify({"creds": rows})
+            response.headers["Cache-Control"] = "no-store"
+            return response
         body = workspace.read_report(ed)
     except (FileNotFoundError, ValueError):
         abort(404)

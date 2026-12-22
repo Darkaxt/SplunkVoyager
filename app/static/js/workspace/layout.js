@@ -299,8 +299,8 @@
     }
 
     savePositions();
+    // buildGraph's callers draw once after installing the camera and filters.
     if (animateFit !== false) fitGraph();
-    else renderCanvas();
   }
 
   // ── Canvas 2D Camera & Geometry ────────────────────────────────────────────

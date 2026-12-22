@@ -181,11 +181,11 @@ def export_page(title, body, marked, snap=None, creds=None):
     <span class="ws-sep"></span>
     <button id="ws-focus" title="Cycle focus mode (Off / 1-hop / 2-hop)">◎ Focus: Off</button>
     <label class="ws-chk"><input type="checkbox" id="ws-show-base"> Baseline</label>
-    <button id="ws-marked" title="Episodes marked as baseline/expected">Marked (0)</button>
+    <button id="ws-marked" disabled title="Episodes marked as baseline/expected">Marked</button>
     <button id="ws-hidden-btn" title="Restore hidden nodes" hidden>Hidden (0)</button>
     <span id="ws-status" class="ws-status"></span>
   </div>
-  <div class="ws-shell" id="ws-grid">
+  <div class="ws-shell" id="ws-grid" data-loading="true">
     <aside class="ws-left" id="ws-palette" aria-label="Entities and log sources"></aside>
     <div class="ws-vsplit" id="ws-vsplit-l" role="separator" aria-orientation="vertical" title="Drag to resize"></div>
     <div class="ws-center" id="ws-center">
@@ -201,9 +201,15 @@ def export_page(title, body, marked, snap=None, creds=None):
         <div class="ws-drop-hint" id="ws-drop-hint" hidden>Drop entity here to expand in Splunk</div>
         <div class="ws-drop-pop" id="ws-drop-pop" hidden></div>
         <div class="ws-empty" id="ws-empty" hidden></div>
+        <div class="ws-load" id="ws-load">
+          <strong role="status" aria-live="polite">Opening workspace…</strong>
+          <progress aria-label="Workspace loading"></progress>
+          <span id="ws-load-detail"></span>
+          <button type="button" class="ws-btn" id="ws-retry" hidden>Retry</button>
+        </div>
       </section>
       <div class="ws-hsplit" id="ws-hsplit" role="separator" aria-orientation="horizontal" title="Drag to resize"></div>
-      <section class="ws-dock" id="ws-dock" aria-label="Investigation dock">
+      <section class="ws-dock" id="ws-dock" aria-busy="true" aria-label="Investigation dock">
         <div class="ws-dock-bar">
           <div class="ws-dock-tabs" id="ws-dock-tabs" role="tablist">
             <button data-tab="timeline" class="on" role="tab">Timeline</button>
