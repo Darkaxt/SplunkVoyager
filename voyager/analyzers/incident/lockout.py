@@ -41,15 +41,32 @@ class Watch:
     """The selected accounts' logons in time order, kept as counts per client."""
 
     def __init__(self):
-        self.accounts = {}
+        self.accounts = {}      # user -> its records, one per domain
+        self.locks = {}         # user -> [(t, computer)]: a lockout record does not say its account's domain
+
+    def _account(self, e):
+        """The record of an event's account: a Kerberos record gives no domain, another the short or the full name."""
+        from voyager.cred_seeds import same_domain
+        dom = domain(e).lower()
+        mine = self.accounts.setdefault(str(e["account"]).lower(), [])
+        a = next((x for x in mine if same_domain(x["domain"], dom)), None)
+        if a is None:
+            a = {"account": e["account"], "domain": dom, "event": e, "refused": Counter(), "clients": {}, "before": 0,
+                 "after": 0, "wrong": 0, "first": None, "last": None, "used": set(), "failed": {}, "pending": None,
+                 "guessed": [], "new": {}}
+            mine.append(a)
+        elif dom and not a["domain"]:
+            a["domain"], a["event"] = dom, e
+        return a
 
     def observe(self, e):
         if e.get("t") is None or not e.get("account"):
             return
-        a = self.accounts.setdefault((str(e["account"]).lower(), domain(e).lower()), {
-            "account": e["account"], "event": e, "refused": Counter(), "clients": {}, "before": 0, "after": 0, "wrong": 0,
-            "first": None, "last": None, "lockouts": [],
-            "used": set(), "failed": {}, "pending": None, "guessed": [], "new": {}})
+        if str(e.get("code") or "").startswith("4740"):        # the lockout itself, not a try
+            by = e.get("src_ip") or e.get("src_host") or e.get("target") or ""      # there, the calling computer
+            self.locks.setdefault(str(e["account"]).lower(), []).append((e["t"], str(by)))
+            return
+        a = self._account(e)
         client = str(e.get("src_ip") or e.get("src_host") or "")
         name = str(e.get("src_host") or "") if e.get("src_ip") else ""
         if e["result"] == "success":
@@ -67,11 +84,6 @@ class Watch:
         if why is None:
             a["wrong"] += e.get("result") == "invalid credentials"
             a["pending"] = a["failed"][client] = e["t"]
-            return
-        if str(e.get("code") or "").startswith("4740"):        # the lockout itself, not a try
-            a["lockouts"].append((e["t"], client or str(e.get("target") or "")))   # there, the calling computer
-            a["first"] = e["t"] if a["first"] is None else a["first"]
-            a["last"] = e["t"]
             return
         a["refused"][why] += 1
         a["first"] = e["t"] if a["first"] is None else a["first"]
@@ -115,7 +127,7 @@ def explain(watch, lk_ctx, others, guessed):
     refusal: {"account", "first", "last", "refused", "text", "title"}. `others`: how many other accounts each client
     failed against; `guessed`: the accounts a password-guessing step names (lowercased)."""
     out = []
-    for a in watch.accounts.values():
+    for user, a, alone in ((u, a, len(mine) == 1) for u, mine in watch.accounts.items() for a in mine):
         n = sum(a["refused"].values())
         if n < MIN_REFUSED:
             continue
@@ -124,12 +136,14 @@ def explain(watch, lk_ctx, others, guessed):
         unlocks = [u[0] if isinstance(u, (tuple, list)) else u for u in unlocks]
         if _against(a, others, unlocks, guessed):
             continue
+        locks = watch.locks.get(user, ()) if alone else ()      # two accounts of one name: whose is not said
+        lock = max((x for x in locks if x[0] <= a["first"]), default=min(locks, default=None))
         out.append({"account": a["account"], "first": a["first"], "last": a["last"], "refused": n,
-                    "title": "Outdated saved password", "text": _text(a, n, unlocks)})
+                    "title": "Outdated saved password", "text": _text(a, n, unlocks, lock)})
     return sorted(out, key=lambda r: r["first"])
 
 
-def _text(a, n, unlocks):
+def _text(a, n, unlocks, lock):
     states = [s for s, _ in a["refused"].most_common()]
     if len(states) > 1:                         # said better by the answers that tell the three apart
         states = [s for s in states if s != _ANY] or states
@@ -142,8 +156,8 @@ def _text(a, n, unlocks):
     before, after = a["before"], a["after"]
     s = (f"The account {a['account']} is {told}, and something keeps trying it: {n:,} refused logons from "
          f"{when(a['first'])} to {when(a['last'])}, from {'; '.join(clients)}.")
-    if a["lockouts"]:
-        t, client = a["lockouts"][0]
+    if lock:
+        t, client = lock
         s += f" It was locked at {when(t)}" + (f" by tries from {client}" if client else "") + "."
     times = f"{before:,} time{'' if before == 1 else 's'}" if before else "never"
     s += (f" It logged on {times} before the first refusal and {after:,} after it, from clients it already used"

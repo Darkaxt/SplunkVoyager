@@ -10,7 +10,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 from relevance_case import (  # noqa: E402
     T0, _ids_alert, _ingest_raw, _read_findings_sheet, _run_pipeline, _win_4624, _win_4625, _win_4688, _win_4740,
-    _win_4767)
+    _win_4767, _win_4771)
 
 APP, WEB, DC = "app-01.corp.example", "web-01.corp.example", "dc-01.corp.example"
 PW = "Ex4mple!Pass99"
@@ -191,8 +191,29 @@ class RefusedAccountTest(Case):
         self.assertEqual(kind, "refused_account")
         opening = md.split("## What happened")[1][:900]
         self.assertIn("The account jdoe is locked, and something keeps trying it: 30 refused logons", opening)
+        self.assertIn(" by tries from ws-01.", opening)
         self.assertIn("192.0.2.10 (ws-01) on app-01.corp.example (30, about every 15 s)", opening)
         self.assertNotIn("Password guessing", md)
+
+    def test_a_lockout_record_names_the_computer_that_locked_the_account(self):
+        """A real one: no caller field, and the calling computer where another event has the domain."""
+        real = _win_4740(T0 + 600, DC, "jdoe", "-")
+        real["_raw"] = real["_raw"].replace(">CORP<", ">WS-01<")
+        for seed in ("jdoe", "CORP\\jdoe"):
+            for lock in (real, _win_4740(T0 + 600, DC, "jdoe", "WS-01")):
+                kind, md = self.lead([_win_4624(T0, APP, "jdoe", "192.0.2.10", "ws-01"), lock, *self.refused()], (seed,))
+                self.assertEqual(kind, "refused_account")
+                self.assertRegex(md, r"It was locked at [^.]+ by tries from WS-01\.")
+
+    def test_the_records_of_one_account_are_one_however_they_give_its_domain(self):
+        rows = [_win_4624(T0, APP, "jdoe", "192.0.2.10", "ws-01"), _win_4740(T0 + 600, DC, "jdoe", "WS-01"),
+                *self.refused(3), *(_win_4771(T0 + 1200 + 60 * i, DC, "jdoe", "192.0.2.10") for i in range(4))]
+        for r in rows[-4:]:
+            r["_raw"] = r["_raw"].replace("<Data Name='TargetDomainName'>CORP</Data>", "")
+        kind, md = self.lead(rows)
+        self.assertEqual(kind, "refused_account")
+        self.assertIn("7 refused logons", md)
+        self.assertIn(" by tries from WS-01.", md)
 
     def test_wrong_passwords_until_the_lockout_are_guessing(self):
         kind, md = self.lead(self.refused(35, code="0xc000006a", start=T0) + [_win_4740(T0 + 600, DC, "jdoe", "ws-01")]

@@ -5,6 +5,7 @@ import hashlib
 import os
 import re
 import sqlite3
+from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -802,9 +803,9 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None,
                 own_bursts.setdefault((kind, group), []).append(t)
 
         def bursts(kind, group, window, least, **fixed):
-            times = own_bursts.get((kind, group), ())
+            times = sorted(own_bursts.get((kind, group), ()))
             for acc in _stream_burst_windows(spool.iter_group(kind, group), window, least, **fixed):
-                acc.own = any(acc.t0 <= t <= acc.t1 for t in times)
+                acc.own = bisect_left(times, acc.t0) < bisect_right(times, acc.t1)
                 yield acc
 
         def classify(eid, t, acct, ip, machine, service, src, ep_id, priv_labels, f, status, enc, pkg, mine):

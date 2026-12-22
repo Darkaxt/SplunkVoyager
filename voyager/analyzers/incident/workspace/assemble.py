@@ -293,6 +293,7 @@ def snapshot(res, model, title=None, ed=None, log=None, ev_out=None, *, auth_pro
         else:
             try:
                 kerberos_analysis = _kerb.analyze_kerberos(ed, out_eps, own=model.get("selected"))
+                kerberos_analysis.pop("other_findings", None)
             except Exception as exc:                     # noqa: BLE001 - record explicit failure
                 kerberos_analysis = _kerb.failed_result(exc)
         ks = kerberos_analysis.get("stats") or {}
