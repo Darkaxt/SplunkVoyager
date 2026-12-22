@@ -5,6 +5,7 @@ import re
 from flask import Response, abort, jsonify, request
 
 from app.routes.workbench import (
+    _busy,
     _case_results,
     _confirm,
     _err,
@@ -13,6 +14,7 @@ from app.routes.workbench import (
     wb,
     workbench_bp,
 )
+from voyager import jobrun
 
 logger = logging.getLogger(__name__)
 # work the owner starts themselves: it ends the pause their Stop put on the automatic work (services/workbench/hold)
@@ -41,6 +43,8 @@ def api_automatic_resume(slug):
         return jsonify({"status": "ok", "job": jid})
     except (ValueError, FileNotFoundError) as e:
         return _err(e, 404)
+    except jobrun.LockBusy:
+        return _busy()
     except (RuntimeError, OSError) as e:
         return _err(e, 409)
 

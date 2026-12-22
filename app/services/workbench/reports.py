@@ -374,7 +374,9 @@ def refresh_report(slug, include_creds=True, *, background=False):
         # Release 18.9: if an update just ruled one or more auto-added credential seeds unconditionally invalid
         # (e.g. auth-scheme tokens, bare hashes, plain words), stop any active entity search wasting Splunk time on
         # them, cancel its Splunk SIDs, prune/blacklist the invalid seeds, and immediately resume the valid ones.
-        invalid_now = cred_seeds.auto_added(d / "entities", prune_stale=False)
+        invalid_now = cred_seeds.auto_added(d / "entities", prune_stale=False) if hold.held(d) is None else []
+        if hold.held(d) is not None:            # each check may read for minutes: the owner paused meanwhile
+            return None
         if invalid_now:
             busy = _jobs._entities_busy(d)
             for jd in busy:
@@ -383,6 +385,8 @@ def refresh_report(slug, include_creds=True, *, background=False):
             return _entities.delete_entities(slug, [v for _, v in invalid_now], include_creds=include_creds, blacklist=True)
         # Release 14.2 / 16.0.1 / 17.1: unmap stale auto-added seeds dropped by a current report once idle
         gone = cred_seeds.auto_added(d / "entities", prune_stale=current)
+        if hold.held(d) is not None:
+            return None
         if gone and not _jobs._entities_busy(d):
             return _entities.delete_entities(slug, [v for _, v in gone], include_creds=include_creds)
         # Y1: a password in clear not searched yet (a network run found it, or a search stopped) is searched on its
@@ -410,10 +414,14 @@ def refresh_report(slug, include_creds=True, *, background=False):
             if job.get("lock") == "entities" and job.get("status") in ("queued", "running", "waiting") and \
                     _jobs.job_status(d, jd.name, tail=0)["status"] in ("queued", "running", "waiting"):
                 return None
+        if hold.held(d) is not None:
+            return None
         topups_cleanup(d)
         jid = queue_topup(d)                    # a new module's records read again in the background (auto top-up)
         if jid:
             return jid
+        if hold.held(d) is not None:
+            return None
         if inc_tags and not inc_tried:
             return _entities.start_entities(slug, [], include_incomplete=True,
                                   title=f"Search {len(inc)} incomplete value(s)",

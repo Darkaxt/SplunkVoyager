@@ -1,4 +1,5 @@
 """Entity mapper searches: map values, analyzers, remove values, recreate, extend; report jobs."""
+import logging
 import shutil
 import time
 from datetime import datetime, timezone
@@ -6,6 +7,8 @@ from pathlib import Path
 
 from .core import PY, _case_writer, _entity_progress, _read, _report_step, _with_creds, _write
 from . import hold, core as _core, jobs as _jobs, summaries as _summaries
+
+logger = logging.getLogger(__name__)
 
 
 @_case_writer
@@ -226,7 +229,10 @@ def delete_entities(slug, values=None, include_creds=True, blacklist=None):
     case["groups"] = cleaned_groups
     _write(ed / "case.json", case)
     for f in entity_outputs():
-        _output(ed, f).unlink(missing_ok=True)
+        try:
+            _output(ed, f).unlink(missing_ok=True)
+        except OSError as e:                    # open in another program: the next report replaces it
+            logger.warning("%s stays until the next report: %s", f, type(e).__name__)
     from voyager.analyzers import incident
     return _report_after_removal(d, meta={"report": incident.REPORT_VERSION}, include_creds=include_creds)
 

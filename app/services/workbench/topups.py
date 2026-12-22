@@ -295,6 +295,8 @@ def queue_topup(d, *, reporting=None):
         elif live:
             return None
         due = [s for s in topup_state(d, reporting=reporting) if s["state"] == "eligible"]
+        if hold.held(d) is not None:        # paused while the store was read
+            return None
         if not due:
             return _survivors(d, reporting=reporting)
         top = max(due, key=lambda s: s["version"])

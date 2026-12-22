@@ -25,10 +25,13 @@ def held(d):
 
 
 def put(d):
-    """Pause. Under the case's admission: work being queued right now is queued before this returns, so the caller
-    sees it among the jobs, and nothing is queued by itself after."""
+    """Pause. The record first, so a check that holds the case's admission stops at its next step; then the admission:
+    work being queued right now is queued before this returns, so the caller sees it among the jobs, and nothing is
+    queued by itself after. A check that takes longer raises jobrun.LockBusy: the pause stays, and asking again goes on."""
+    if held(d) is None:
+        _write(Path(d) / MARK, {"since": _now()})
     with rebuild.admission(d):
-        if held(d) is None:
+        if held(d) is None:                     # a resume was ending the last pause meanwhile
             _write(Path(d) / MARK, {"since": _now()})
 
 

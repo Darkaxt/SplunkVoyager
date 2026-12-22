@@ -3,12 +3,19 @@ window.WB = (window.Voyager = window.Voyager || {}).workbench = (() => {
 const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
   const $ = s => document.querySelector(s);
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
-  async function api(url, body, method) {
+  async function api(url, body, method, tries = 0) {
     const opt = body === undefined ? {method: method || 'GET'} :
       {method: method || 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)};
     const r = await fetch(url, opt);
     const ct = r.headers.get('content-type') || '';
     const data = ct.includes('json') ? await r.json() : await r.text();
+    // Stop, a removal and Resume wait for a check the app is finishing instead of failing
+    if (r.status === 409 && data && data.status === 'busy' && (opt.method === 'DELETE' || /\/(stop|automatic\/resume)$/.test(url))
+        && tries < 40) {
+      notice('The app is finishing a check on this investigation; this goes on by itself…');
+      await new Promise(done => setTimeout(done, 1000));
+      return api(url, body, method, tries + 1);
+    }
     if (!r.ok) { const e = new Error((data && data.message) || `HTTP ${r.status}`); e.status = r.status; e.data = data; throw e; }
     return data;
   }

@@ -324,10 +324,11 @@ def impact(slug, action, jid=None, values=None, earliest=None, latest=None):
         lines.append(("The running job is stopped first. " if _jobs._entities_busy(d) else "")
                      + "Automatic updates of this investigation pause until you resume them, so you can remove more; "
                        "the report is written again then.")
-        if values is not None:
-            lines.append("The values: " + ", ".join(s["value"] for s in gone))
         from voyager import cred_seeds              # what the app would add again by itself
         clear = {str(r.get("value") or "").strip() for r in cred_seeds.found(ed) if r.get("verdict") == "in clear"}
+        if values is not None:                      # a password by its label, as everywhere outside its table
+            lines.append("The values: " + ", ".join(cred_seeds.label(s["value"], ed) if s.get("kind") == "credential"
+                                                    or s["value"] in clear else s["value"] for s in gone))
         has_auto = any(s.get("kind") in ("credential", "explicit_account") or s.get("expanded") or s["value"] in clear
                        for s in gone)
         return {"title": f"Remove {len(gone)} mapped value(s) and their results?", "type": "delete", "token": "delete",

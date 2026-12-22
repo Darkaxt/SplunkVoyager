@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import sqlite3
 from contextlib import ExitStack
 from functools import wraps
 
@@ -9,7 +10,7 @@ from flask import (Blueprint, render_template, jsonify, request, g, send_from_di
                    current_app, make_response)
 from werkzeug.wsgi import ClosingIterator
 
-from voyager import voyager_settings
+from voyager import jobrun, voyager_settings
 from app.config import logger, BASE_DIR as ROOT_DIR
 from app.routes.views import load_preferred_user
 from app.services import workbench as wb
@@ -63,6 +64,12 @@ def _check_ids(endpoint, values):
 
 def _err(e, code=400):
     return jsonify({"status": "error", "message": str(e)}), code
+
+
+@workbench_bp.app_errorhandler(jobrun.LockBusy)
+def _busy(e=None):
+    """The app itself is still working on the investigation: nothing was refused, the page asks again."""
+    return jsonify({"status": "busy", "message": "The app is finishing a check on this investigation."}), 409
 
 
 def _case_results(fn):
@@ -642,8 +649,13 @@ def api_entities_delete(slug):
         if need:
             return need
         return jsonify({"status": "deleted", "job": wb.hold.delete_values(slug, values, blacklist=blacklist)})
+    except jobrun.LockBusy:
+        return _busy()
     except FileNotFoundError as e:
         return _err(e, 404)
+    except (OSError, sqlite3.Error) as e:       # said, never a bare 500: what is left is removed when asked again
+        logger.error("removing values of %s stopped", slug, exc_info=True)
+        return _err(f"The removal did not finish ({type(e).__name__}). Automatic updates stay paused; remove it again.", 500)
     except ValueError as e:
         return _err(e)
     except RuntimeError as e:

@@ -64,6 +64,60 @@ class AutoHoldTest(unittest.TestCase):
                 compaction.priority_topup(self.d), topups.queue_topup(self.d), reports.queue_accounts(self.d),
                 *self.wb.refresh_stale_reports(wait=False)]
 
+    def test_a_removal_waits_for_a_check_the_app_is_finishing(self):
+        """Owner, 2026-12-22: the removal answered 500 after 30 s, and the value stayed."""
+        import threading
+        from voyager import jobrun, rebuild
+        go, inside = threading.Event(), threading.Event()
+
+        def check():
+            with rebuild.admission(self.d):
+                inside.set()
+                go.wait(20)
+        t = threading.Thread(target=check)
+        t.start()
+        self.addCleanup(go.set)
+        inside.wait(5)
+        with mock.patch.object(jobrun.locked.__wrapped__, "__defaults__", (0.2,)):
+            r = self.remove(A)
+            self.assertEqual((r.status_code, r.get_json()["status"]), (409, "busy"))
+            self.assertIn(A, self.values())
+            self.assertIsNotNone(self.wb.hold.held(self.d))         # the check stops at its next step
+        go.set()
+        t.join()
+        self.assertEqual(self.remove(A).status_code, 200)
+        self.assertNotIn(A, self.values())
+
+    def test_a_check_stops_when_the_owner_pauses_meanwhile(self):
+        from voyager import cred_seeds
+        before = self.jobs()
+
+        def slow(*_a, **_k):
+            (self.d / self.wb.hold.MARK).write_text("{}")
+            return []
+        with mock.patch.object(cred_seeds, "auto_added", slow):
+            self.assertIsNone(self.wb.refresh_report("case"))
+        self.assertEqual(self.jobs(), before)
+
+    def test_a_removal_that_fails_says_so(self):
+        from voyager import mapper_store
+        import sqlite3
+        (self.d / "entities" / "seeds" / "00_x").mkdir(parents=True)
+        with mock.patch.object(mapper_store, "drop", side_effect=sqlite3.OperationalError("database is locked")):
+            r = self.remove(A)
+        self.assertIn("did not finish (OperationalError)", r.get_json()["message"])
+        self.assertEqual(self.remove(A).status_code, 200)
+        self.assertNotIn(A, self.values())
+
+    def test_the_question_never_shows_a_password(self):
+        p = self.d / "entities" / "case.json"
+        case = json.loads(p.read_text())
+        case["seeds"].append({"value": "Ex4mple!Pass99", "slug": "03_cred-1", "kind": "credential"})
+        p.write_text(json.dumps(case))
+        r = self.c.delete("/api/inv/case/entities", json={"values": ["Ex4mple!Pass99"]})
+        self.assertEqual(r.status_code, 409)
+        self.assertNotIn("Ex4mple", json.dumps(r.get_json()))
+
     def test_after_a_stop_nothing_starts_until_the_owner_resumes(self):
         jid = self.wb.refresh_report("case")
         self.assertTrue(jid)                                       # the report is missing: written by itself

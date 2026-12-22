@@ -594,7 +594,8 @@ class WorkbenchTest(unittest.TestCase):
         from voyager import cred_seeds
         asked = self.wb.impact("case", "delete_entities", values=[CLEAR])
         self.assertIsNotNone(asked)
-        self.assertIn(CLEAR, json.dumps(asked))
+        self.assertNotIn(CLEAR, json.dumps(asked))             # by its label, never its value
+        self.assertIn("The values: password", json.dumps(asked))
         # Confirm dialog asks the user whether to clear only or also blacklist (defaulting True for auto-collected creds)
         self.assertEqual(asked["choice"]["key"], "blacklist")
         self.assertTrue(asked["choice"]["default"])
