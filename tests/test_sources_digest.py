@@ -1538,5 +1538,129 @@ class PublishedReportDigestTest(unittest.TestCase):
             self.assertIn("report not produced: MemoryLimit", body2)
 
 
+class DigestMaskingScalingTest(unittest.TestCase):
+    """Count work (not wall clock) so digest masking stays linear in text rather than lines x values."""
+
+    class _CountingDict(dict):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.item_visits = 0
+
+        def items(self):
+            for kv in super().items():
+                self.item_visits += 1
+                yield kv
+
+    def test_incident_masking_builds_lookup_once_and_caches_identical_lines(self):
+        import sqlite3
+        from unittest.mock import patch
+        from voyager import pivot_graph as pg
+
+        seed_of = self._CountingDict({f"cred_variant_{i:03d}": f"SEED_{i + 1}" for i in range(200)})
+        masker = digest._Masker(seed_of, set(), set())
+        con = sqlite3.connect(":memory:")
+        con.execute("CREATE TABLE ent (typ TEXT, low TEXT)")
+        con.executemany("INSERT INTO ent VALUES (?, ?)", [(("host", f"known-h-{i:03d}")) for i in range(200)])
+        hosts = [f"srv-h-{i:03d}.example.test" for i in range(400)]
+        accounts = [f"acct_{i:03d}" for i in range(200)]
+        firm = {f"firm_u_{i:03d}": "account" for i in range(100)}
+        sources = [[f"idx_{i:02d} · st_{i:02d}", f"idx_{i:02d}", f"st_{i:02d}"] for i in range(50)]
+        ids = [f"CUSTOM_RULE_{i:02d}_SIG" for i in range(30)]
+        distinct = [
+            f"| E{i} · 2026-12-20 10:{i % 60:02d} UTC — idx_{i % 50:02d} · st_{i % 50:02d} | "
+            f"srv-h-{i:03d}.example.test | acct_{i:03d} | firm_u_{i % 100:03d} | 192.0.2.{(i % 200) + 1} |"
+            for i in range(80)
+        ]
+        repeated = [distinct[0]] * 40
+        parts = {
+            "base": 0.0,
+            "lines": distinct + repeated,
+            "sources": sources,
+            "series": [],
+            "hosts": hosts,
+            "accounts": accounts,
+            "firm": firm,
+            "extra": {},
+            "ids": ids,
+        }
+
+        def src_name(k):
+            return f"st-{k[1]} | ix-{k[0]}"
+
+        from datetime import datetime, timezone
+        from voyager.sources import digest_mask
+
+        digest._values_words()
+        datetime.strptime("2026-12-20 10:00", "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc)
+        real_compile = re.compile
+        real_extract = pg.extract
+        compile_calls = 0
+        extract_calls = 0
+
+        def count_compile(*args, **kwargs):
+            nonlocal compile_calls
+            compile_calls += 1
+            return real_compile(*args, **kwargs)
+
+        def count_extract(*args, **kwargs):
+            nonlocal extract_calls
+            extract_calls += 1
+            return real_extract(*args, **kwargs)
+
+        with patch.object(digest.re, "compile", side_effect=count_compile), \
+                patch.object(digest_mask.re, "compile", side_effect=count_compile), \
+                patch.object(pg, "extract", side_effect=count_extract):
+            out = digest._incident(None, None, masker, src_name, 0.0, con, parts=parts)
+        con.close()
+        self.assertIsNotNone(out)
+        self.assertLessEqual(seed_of.item_visits, len(seed_of) * 2)
+        self.assertEqual(compile_calls, 0)
+        self.assertLessEqual(extract_calls, 85)
+
+    def test_template_builds_seed_lookup_once_without_per_event_regex_compile(self):
+        from unittest.mock import patch
+
+        seed_of = self._CountingDict({f"cred_variant_{i:03d}": f"SEED_{i + 1}" for i in range(200)})
+        masker = digest._Masker(seed_of, set(), set())
+        events = [
+            f"2026-12-20T10:{i % 60:02d}:00Z src=192.0.2.{(i % 200) + 1} user=cred_variant_{i:03d} msg=ok"
+            for i in range(60)
+        ]
+        real_compile = re.compile
+        compile_calls = 0
+
+        def count_compile(*args, **kwargs):
+            nonlocal compile_calls
+            compile_calls += 1
+            return real_compile(*args, **kwargs)
+
+        with patch.object(digest.re, "compile", side_effect=count_compile):
+            res = [masker.template(ev) for ev in events]
+        self.assertEqual(len(res), 60)
+        self.assertLessEqual(seed_of.item_visits, len(seed_of) * 2)
+        self.assertLessEqual(compile_calls, 10)
+
+    def test_value_masker_preserves_precedence_paths_overlaps_and_non_ascii(self):
+        seed_of = {"web1": "SEED_1", "web": "SEED_2", "café": "SEED_3", "12345": "SEED_4"}
+        firm = {"jd": "account", "jdoe": "account", "web1": "account", "99": "account", "xy": "host"}
+        known = {"ab": "account", "web10": "host", "windows": "host", "srv-01": "host", "jdoe": "host"}
+        hosts = ["srv-01", "WS-02", "windows", "1234", "ab"]
+        m = digest._Masker(seed_of, set(), set())
+        vm = m.value_masker(hosts, known, firm)
+        # Precedence, longest-first, standing-alone, soft Windows path vs UNC, 2-char account, digits skipped
+        self.assertEqual(
+            vm.mask("| WEB1 | Web10 | web12 | JD | ab | 12345 | 99 | xy | CAFÉ |"),
+            "| {SEED_1} | {HOST_1} | web12 | {ACCOUNT_1} | {ACCOUNT_2} | 12345 | 99 | xy | {SEED_3} |",
+        )
+        self.assertEqual(
+            vm.mask(r"C:\Windows\System32\srv-01\cmd.exe and \\srv-01\share and C:\jdoe\run.exe"),
+            r"C:\Windows\System32\srv-01\cmd.exe and \\{HOST_3}\share and C:\{ACCOUNT_3}\run.exe",
+        )
+        # Identical line cached without changing subsequent numbering
+        self.assertEqual(vm.mask("WS-02 connected"), "{HOST_4} connected")
+        self.assertEqual(vm.mask("WS-02 connected"), "{HOST_4} connected")
+        self.assertEqual(vm.mask("192.0.2.99 connected"), "{IP_1} connected")
+
+
 if __name__ == "__main__":
     unittest.main()

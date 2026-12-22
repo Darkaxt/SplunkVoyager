@@ -18,7 +18,7 @@ from urllib.parse import unquote_plus
 
 from voyager import families
 from voyager.analyzers.anomalies import encoded
-from voyager.sources import delivery, digest_fallback, digest_inputs, unread
+from voyager.sources import delivery, digest_fallback, digest_inputs, digest_mask, unread
 from voyager.sources.command_summary import _command_evidence_lines
 from voyager.sources.anonymise import ValueSet, _checked_names, _found, key_ok
 from voyager.sources.shape import KEEP_CLOSE, KEEP_OPEN, keywords, normalize, pieces, segments, token
@@ -198,6 +198,7 @@ class _Masker:
         self.banned = banned
         self.name_segs = frozenset(seg for nm in names for seg in segments(nm) if len(seg) >= 3
                                    and seg not in keywords())
+        self._seed_index = None
 
     def placeholder(self, typ, low):
         if low in self.seed_of:
@@ -219,71 +220,29 @@ class _Masker:
             return ["t", token(x)]
         return [kind, x]
 
+    def value_masker(self, hosts=(), known=None, firm=None):
+        return digest_mask.ValueMasker(self, hosts, known, firm, _values_words())
+
     def values(self, text: str, hosts=(), known=None, firm=None) -> str:
         """text with the mapped values, the entity map's `known` values ({low: type}), the given hosts and the
         extracted entities as their typed placeholders, where they stand alone; nothing else masked (the incident
         report's own wording). A map value or host that is a segment of a Windows path (`C:\\Windows\\System32`)
         stays: a path segment is not a host (field digest, 2026-12-10); a UNC host (`\\\\host`) is still replaced."""
-        from voyager import pivot_graph as pg
-        low_text = text.lower()
-        repl = {low: ph for low, ph in self.seed_of.items()
-                if low and len(low) >= 3 and not low.isdigit() and low in low_text}
-        soft = set()
-        for low, typ in (firm or {}).items():
-            min_len = 2 if typ == "account" else 3
-            if len(low) >= min_len and not low.isdigit() and low in low_text and low not in repl:
-                repl[low] = self.placeholder(typ, low)
-        for low, typ in (known or {}).items():
-            min_len = 2 if typ == "account" else 3
-            if len(low) >= min_len and not low.isdigit() and low in low_text and low not in repl:
-                repl[low] = self.placeholder(typ, low)
-                soft.add(low)
-        words = _report_words() | _TEMPLATE_WORDS  # "user:password" & template headings ("Windows") stay prose
-        for h in hosts:
-            hl = str(h or "").strip().lower()
-            if (len(hl) >= 3 and not hl.isdigit() and any(c.isalpha() for c in hl)
-                    and hl not in words and hl in low_text and hl not in repl):
-                repl[hl] = self.placeholder("host", hl)
-                soft.add(hl)
-        for typ, val in sorted(pg.extract(pg.redact(text))):
-            vl = val.lower()
-            if len(vl) >= 3 and not vl.isdigit() and vl not in repl and vl not in words:
-                repl[vl] = self.placeholder(typ, vl)
-                soft.discard(vl)
-        if not repl:
-            return text
-        rx = re.compile("(?<![A-Za-z0-9])(?:" + "|".join(re.escape(v) for v in sorted(repl, key=lambda v: (-len(v), v)))
-                        + ")(?![A-Za-z0-9])", re.I)
-
-        def sub(m):
-            low, i = m.group(0).lower(), m.start()
-            if low in soft and i >= 1 and text[i - 1] == "\\" and (i < 2 or text[i - 2] != "\\"):
-                return m.group(0)
-            return "{" + repl[low] + "}"
-        return rx.sub(sub, text)
+        return self.value_masker(hosts, known, firm).mask(text)
 
     def template(self, raw: str):
         """(masked text, family name or "none", the canonical fields it filled as `name=shape`)."""
         from voyager import pivot_graph as pg
-        repl = {}
-        lower = raw.lower()
-        for low, ph in self.seed_of.items():
-            if low and low in lower:
-                repl[low] = ph
+        if self._seed_index is None:
+            self._seed_index = digest_mask.SeedIndex(self.seed_of)
+        repl = self._seed_index.match(raw.lower())
         for typ, val in sorted(pg.extract(pg.redact(raw))):
             low = val.lower()
             repl.setdefault(low, self.placeholder(typ, low))
-        keep, sub = [], raw.replace(KEEP_OPEN, " ").replace(KEEP_CLOSE, " ")
-        if repl:
-            # Release 10.2: only where the value stands alone, not inside a longer word or an encoded payload (a
-            # short value was replaced 1,842 times in one event and near-identical events no longer grouped)
-            rx = re.compile("(?<![A-Za-z0-9])(?:" + "|".join(re.escape(v) for v in sorted(repl, key=lambda v: (-len(v), v)))
-                            + ")(?![A-Za-z0-9])", re.I)
-
-            def mark(m):
-                keep.append("{" + repl[m.group(0).lower()] + "}")
-                return f"{KEEP_OPEN}{len(keep) - 1}{KEEP_CLOSE}"
-            sub = rx.sub(mark, sub)
+        sub = raw.replace(KEEP_OPEN, " ").replace(KEEP_CLOSE, " ")
+        # Release 10.2: only where the value stands alone, not inside a longer word or an encoded payload (a
+        # short value was replaced 1,842 times in one event and near-identical events no longer grouped)
+        sub, keep = digest_mask.replace_template(sub, repl, KEEP_OPEN, KEEP_CLOSE)
         out = [self._shown(k, x) for k, x in pieces(sub, keep=keep)]
         text = "".join(x for _, x in normalize(out)).strip().replace("~~~", "~ ~ ~")
         fam, got = families.read({"_raw": raw})
@@ -1101,9 +1060,14 @@ from voyager.sources.digest_inputs import (  # noqa: E402
 )
 
 
+@functools.lru_cache(maxsize=1)
+def _values_words():
+    return _report_words() | _TEMPLATE_WORDS
+
+
 def _common():
     from voyager.sources.shape import STOPWORDS, keywords
-    return keywords() | STOPWORDS | _report_words() | _TEMPLATE_WORDS  # a word, not a value (as _known)
+    return keywords() | STOPWORDS | _values_words()  # a word, not a value (as _known)
 
 
 def _incident(ed, res, masker, src_name, base, con, sources=(), parts=None, *, failure_out=None) -> list[str] | None:
@@ -1138,20 +1102,20 @@ def _incident(ed, res, masker, src_name, base, con, sources=(), parts=None, *, f
     lines = ["", "### Incident report", "", "The incident report this investigation's analyzers write, as it reads: "
              "sources as pseudonyms, values as the placeholders above, times as offsets.", ""]
 
+    replace_labels = digest_mask.compile_replacer(labels)
+    replace_ids = digest_mask.compile_replacer({sig: "a custom rule" for sig in ids_custom_sorted})
+
     body = []
     for line in parts["lines"]:
         if line.startswith("## "):
             line = "#### " + line[3:]
         elif line.startswith("### "):
             line = "##### " + line[4:]
-        for lab in sorted(labels, key=len, reverse=True):
-            line = line.replace(lab, labels[lab])
+        line = replace_labels(line)
         if "**IDS alerts**:" in line:
             line = _sanitize_ids_answer_line(line)
         else:
-            for raw_sig in ids_custom_sorted:
-                if raw_sig in line:
-                    line = line.replace(raw_sig, "a custom rule")
+            line = replace_ids(line)
             if "ETPRO" in line or "etpro" in line.lower():
                 line = _ETPRO_RE.sub("ET", line)
         # Also catch any "<cred_field> of <account>" inside rendered prose lines (e.g. Answers > Credentials in clear)
@@ -1168,7 +1132,8 @@ def _incident(ed, res, masker, src_name, base, con, sources=(), parts=None, *, f
     # a logon's account is a value whatever its length ("jd"); only a word of the report's own stays
     known = {**{k: t for k, t in extra.items() if len(k) >= 3 and k not in common},
              **{a: "account" for a in accounts if a not in common}, **_known(con, body)}
-    return lines + [masker.values(line, hosts, known, firm) for line in body]
+    vm = masker.value_masker(hosts, known, firm)
+    return lines + [vm.mask(line) for line in body]
 
 
 _INLINE = re.compile(r"\*\*(.+?)\*\*")
