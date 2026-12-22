@@ -978,13 +978,13 @@ def test_a3_adapted_ceiling_wait_and_lowered_memory_failure_budget(tmp_path):
     ed = inv / "entities"
     waits = []
 
-    # 32 GB total -> fixed 6144 MB; 1800 MB free -> adapted 1024 MB (< 70% of 6144) -> waits up to bounded max then starts
+    # 32 GB total -> fixed 6144 MB; 1800 MB free -> adapted 1024 MB (< 70% of 6144) -> retry waits up to bounded max then starts
     with mock.patch.dict(os.environ, {"VOYAGER_MIN_FREE_RAM_MB": "512", "VOYAGER_ADAPTED_WAIT_MAX_S": "0.15"}), \
             mock.patch.object(memguard, "total_physical_mb", return_value=32768), \
             mock.patch.object(memguard, "available_physical_mb", return_value=1800):
         os.environ.pop(memguard.LIMIT_ENV, None)
         t0 = time.monotonic()
-        with workslot.heavy_slot(root, kind="report", inv="case-a",
+        with workslot.heavy_slot(root, kind="report", inv="case-a", wait_for_full_ceiling=True,
                                  on_wait=lambda r, k: waits.append((r, k)), poll_s=0.03):
             pass
         assert time.monotonic() - t0 >= 0.12
@@ -1092,3 +1092,64 @@ with workslot.heavy_slot(Path({str(root)!r}), kind="digest", inv="case-a") as to
                 psutil.Process(child_pid).kill()
             except Exception:
                 pass
+
+
+def test_a12_ordinary_memory_starts_immediately_and_queued_job_shows_queue_reason(tmp_path):
+    """A12: Ordinary memory (4500 MB on 16 GB) starts at once; queued waiter shows queue reason and doesn't spend bound."""
+    import threading
+    from voyager import memguard, workslot
+
+    root = tmp_path / "investigations"
+    _make_inv(root, "case-a", "Case Alpha")
+    _make_inv(root, "case-b", "Case Beta")
+
+    # 1) Ordinary job on 16 GB with 4500 MB free starts immediately with no wait
+    waits = []
+    with mock.patch.dict(os.environ, {"VOYAGER_MIN_FREE_RAM_MB": "512", "VOYAGER_ADAPTED_WAIT_MAX_S": "5.0"}), \
+            mock.patch.object(memguard, "total_physical_mb", return_value=16384), \
+            mock.patch.object(memguard, "available_physical_mb", return_value=4500):
+        os.environ.pop(memguard.LIMIT_ENV, None)
+        t0 = time.monotonic()
+        with workslot.heavy_slot(root, kind="report", inv="case-a",
+                                 on_wait=lambda r, k: waits.append((r, k)), poll_s=0.03):
+            pass
+        assert (time.monotonic() - t0) < 0.5
+        assert waits == []
+
+    # 2) Retry job queued behind another shows queue reason first, and only spends its 0.2s bound after slot frees
+    retry_waits = []
+    holder_entered = threading.Event()
+    holder_release = threading.Event()
+    acquired_at = []
+
+    def holder():
+        with workslot.heavy_slot(root, kind="report", inv="case-a", inv_name="Case Alpha", poll_s=0.02):
+            holder_entered.set()
+            holder_release.wait(timeout=5)
+
+    def waiter():
+        holder_entered.wait(timeout=5)
+        with workslot.heavy_slot(root, kind="report", inv="case-b", inv_name="Case Beta",
+                                 wait_for_full_ceiling=True,
+                                 on_wait=lambda r, k: retry_waits.append((r, k)), poll_s=0.02):
+            acquired_at.append(time.monotonic())
+
+    with mock.patch.dict(os.environ, {"VOYAGER_MIN_FREE_RAM_MB": "512", "VOYAGER_ADAPTED_WAIT_MAX_S": "0.20"}), \
+            mock.patch.object(memguard, "total_physical_mb", return_value=16384), \
+            mock.patch.object(memguard, "available_physical_mb", return_value=4500):
+        os.environ.pop(memguard.LIMIT_ENV, None)
+        t1 = threading.Thread(target=holder)
+        t2 = threading.Thread(target=waiter)
+        t1.start()
+        t2.start()
+        holder_entered.wait(timeout=5)
+        time.sleep(0.25)  # longer than the 0.20s bound while slot is still held
+        released_at = time.monotonic()
+        holder_release.set()
+        t1.join(timeout=10)
+        t2.join(timeout=10)
+
+    assert len(retry_waits) >= 2, retry_waits
+    assert retry_waits[0][1] == "heavy_slot" and "Case Alpha" in retry_waits[0][0]
+    assert any(k == "low_memory" and "ceiling" in r.lower() for r, k in retry_waits[1:]), retry_waits
+    assert acquired_at and (acquired_at[0] - released_at) >= 0.15

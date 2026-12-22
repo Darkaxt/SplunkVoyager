@@ -118,6 +118,50 @@ class TestReportRetryBudget(unittest.TestCase):
             self.assertTrue(rs["needs_manual_retry"])
 
         # Unknown sha behaves as before: counts jobs without recorded build
+
+    def test_new_build_gets_one_attempt_after_full_ceiling_memory_limit_and_two_after_other(self):
+        inv = _seed_case(self.root, "case-mem-one")
+        _write_job(inv, "rep-old-mem", status="failed",
+                   meta={"report": incident.REPORT_VERSION, "build": "old1111"}, error="MemoryLimit")
+        spawned = []
+        with mock.patch.object(updater, "running_version", return_value={"sha": "new2222"}), \
+                mock.patch.object(wb.jobs, "_spawn", side_effect=lambda jd: spawned.append(Path(jd).name)):
+            rs0 = wb.report_status("case-mem-one")
+            self.assertEqual(rs0["max_auto_retries"], 1)
+            self.assertFalse(rs0["needs_manual_retry"])
+            jid1 = wb.refresh_report("case-mem-one", include_creds=False)
+            self.assertIsNotNone(jid1)
+            jp = inv / "jobs" / jid1 / "job.json"
+            j = json.loads(jp.read_text(encoding="utf-8"))
+            j.update(status="failed", error="MemoryLimit", error_class="MemoryLimit")
+            jp.write_text(json.dumps(j), encoding="utf-8")
+            # Second automatic attempt is blocked: new build got 1, not 2
+            self.assertIsNone(wb.refresh_report("case-mem-one", include_creds=False))
+            rs1 = wb.report_status("case-mem-one")
+            self.assertTrue(rs1["needs_manual_retry"])
+
+        # Non-MemoryLimit failure on old build keeps 2 automatic attempts on new build
+        inv2 = _seed_case(self.root, "case-other-two")
+        _write_job(inv2, "rep-old-err", status="failed",
+                   meta={"report": incident.REPORT_VERSION, "build": "old1111"}, error="RuntimeError")
+        with mock.patch.object(updater, "running_version", return_value={"sha": "new2222"}), \
+                mock.patch.object(wb.jobs, "_spawn"):
+            rs2 = wb.report_status("case-other-two")
+            self.assertEqual(rs2["max_auto_retries"], 2)
+
+        # Lowered-ceiling MemoryLimit keeps its own bound of 2 and marks retry_after_lowered_memory
+        inv3 = _seed_case(self.root, "case-lowered-two")
+        jd3 = _write_job(inv3, "rep-low-1", status="failed",
+                         meta={"report": incident.REPORT_VERSION, "build": "new2222"}, error="MemoryLimit")
+        j3 = json.loads((jd3 / "job.json").read_text(encoding="utf-8"))
+        j3["limit_lowered"] = True
+        (jd3 / "job.json").write_text(json.dumps(j3), encoding="utf-8")
+        with mock.patch.object(updater, "running_version", return_value={"sha": "new2222"}), \
+                mock.patch.object(wb.jobs, "_spawn"):
+            jid_retry = wb.refresh_report("case-lowered-two", include_creds=False)
+            self.assertIsNotNone(jid_retry)
+            jr = json.loads((inv3 / "jobs" / jid_retry / "job.json").read_text(encoding="utf-8"))
+            self.assertTrue(jr["meta"].get("retry_after_lowered_memory"))
         inv2 = _seed_case(self.root, "case-nosha")
         for i in range(reports.REPORT_AUTO_RETRIES):
             _write_job(inv2, f"rep-{i}", status="failed", meta={"report": incident.REPORT_VERSION})

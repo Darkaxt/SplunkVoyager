@@ -346,6 +346,7 @@ class Job:
                     inv.parent, kind=heavy_kind, priority=step_priority, inv=inv.name,
                     inv_name=inv_name, job=self.dir.name, job_dir=self.dir,
                     stop=_stop_wait, on_wait=lambda r, _k: self.say(r),
+                    wait_for_full_ceiling=bool((d.get("meta") or {}).get("retry_after_lowered_memory")),
                 )
                 if heavy_kind else nullcontext()
             )

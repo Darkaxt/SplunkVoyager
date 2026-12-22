@@ -186,13 +186,18 @@ def _adapted_wait_max_s() -> float:
     return DEFAULT_ADAPTED_WAIT_MAX_S
 
 
-def _memory_wait_reason(adapted_wait_start: float | None) -> tuple[str | None, float | None]:
-    """Return (reason, updated_adapted_wait_start) if RAM is too low or adapted ceiling is far below fixed."""
+def _memory_wait_reason(
+    adapted_wait_start: float | None,
+    *,
+    wait_for_full_ceiling: bool = False,
+) -> tuple[str | None, float | None]:
+    """Return (reason, updated_adapted_wait_start) if RAM is below min_free_ram_mb or (for retries after a
+    lowered-ceiling memory failure only) if the adapted ceiling is still far below the fixed ceiling."""
     min_mb = min_free_ram_mb()
     avail = memguard.available_physical_mb()
     if min_mb > 0 and avail > 0 and avail < min_mb:
         return f"Waiting for free memory ({avail} MB free, need {min_mb} MB)", adapted_wait_start
-    if min_mb > 0 and avail > 0 and not os.environ.get(memguard.LIMIT_ENV):
+    if wait_for_full_ceiling and min_mb > 0 and avail > 0 and not os.environ.get(memguard.LIMIT_ENV):
         fixed_mb = memguard.default_limit_mb(respect_available=False)
         adapted_mb = memguard.default_limit_mb(avail_phys_mb=avail, respect_available=True)
         if fixed_mb > memguard.FLOOR_MB and adapted_mb < int(fixed_mb * ADAPTED_CEILING_MIN_FRAC):
@@ -465,6 +470,14 @@ def _acquire_nonblocking(sroot: Path, holder_info: dict, inv: str) -> int:
     return fd
 
 
+def _slot_busy_now(sroot: Path) -> bool:
+    with _LOCAL_GUARD:
+        if _HELD_OWNER_TID is not None:
+            return True
+    holder = _read_holder(sroot)
+    return bool(holder and _pid_live(holder.get("pid"), holder.get("pid_ctime")))
+
+
 def _acquire_blocking(
     sroot: Path,
     holder_info: dict,
@@ -475,6 +488,7 @@ def _acquire_blocking(
     stop,
     on_wait,
     poll_s: float,
+    wait_for_full_ceiling: bool = False,
 ) -> int:
     wid = f"{holder_info['pid']}-{uuid.uuid4().hex[:8]}"
     entry = {
@@ -495,25 +509,28 @@ def _acquire_blocking(
                 why = stop()
                 if why:
                     raise SlotBusy(str(why))
-            mem_reason, adapted_wait_start = _memory_wait_reason(adapted_wait_start)
-            if mem_reason is not None:
-                now_mono = time.monotonic()
-                if last_kind != "low_memory" or (now_mono - last_mem_refresh) >= LOW_MEM_REFRESH_S:
-                    if last_kind != "low_memory":
-                        _modify_queue(sroot, lambda st: [
-                            w.update(waiting_for="memory") for w in st["waiters"] if w.get("id") == wid
-                        ])
-                    _set_job_waiting(jdir, mem_reason, "low_memory")
-                    set_waiting = True
-                    if on_wait is not None:
-                        on_wait(mem_reason, "low_memory")
-                    last_kind = "low_memory"
-                    last_reason = mem_reason
-                    last_mem_refresh = now_mono
-                time.sleep(poll_s)
-                continue
 
-            if _next_waiter_id(_read_queue(sroot), time.time()) == wid:
+            if _next_waiter_id(_read_queue(sroot), time.time()) == wid and not _slot_busy_now(sroot):
+                mem_reason, adapted_wait_start = _memory_wait_reason(
+                    adapted_wait_start, wait_for_full_ceiling=wait_for_full_ceiling,
+                )
+                if mem_reason is not None:
+                    now_mono = time.monotonic()
+                    if last_kind != "low_memory" or (now_mono - last_mem_refresh) >= LOW_MEM_REFRESH_S:
+                        if last_kind != "low_memory":
+                            _modify_queue(sroot, lambda st: [
+                                w.update(waiting_for="memory") for w in st["waiters"] if w.get("id") == wid
+                            ])
+                        _set_job_waiting(jdir, mem_reason, "low_memory")
+                        set_waiting = True
+                        if on_wait is not None:
+                            on_wait(mem_reason, "low_memory")
+                        last_kind = "low_memory"
+                        last_reason = mem_reason
+                        last_mem_refresh = now_mono
+                    time.sleep(poll_s)
+                    continue
+
                 fd = _try_claim_slot(sroot, holder_info)
                 if fd is not None:
                     def _claim(st):
@@ -568,6 +585,7 @@ def heavy_slot(
     on_wait=None,
     poll_s: float = DEFAULT_POLL_S,
     job_dir: str | Path | None = None,
+    wait_for_full_ceiling: bool = False,
 ):
     """Serialize heavy local work across all investigations and processes of this installation.
     Yields the holder token (to pass explicitly via HELD_ENV only to the holder's own child)."""
@@ -609,7 +627,8 @@ def heavy_slot(
     }
     if blocking:
         fd = _acquire_blocking(sroot, holder_info, prio=prio, inv=inv, jdir=jdir,
-                               stop=stop, on_wait=on_wait, poll_s=poll_s)
+                               stop=stop, on_wait=on_wait, poll_s=poll_s,
+                               wait_for_full_ceiling=wait_for_full_ceiling)
     else:
         fd = _acquire_nonblocking(sroot, holder_info, inv)
     try:

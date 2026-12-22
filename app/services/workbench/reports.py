@@ -62,28 +62,95 @@ def refresh_report_async(slug, include_creds=True):
 
 
 REPORT_AUTO_RETRIES = 2
+MEMORY_AUTO_RETRIES = 1
 LOWERED_MEMORY_RETRIES = 2
 
 
+def _is_memory_failure(job) -> bool:
+    return bool(job.get("error_class") == "MemoryLimit" or job.get("limit_phase") or job.get("rc") == 137)
+
+
 def _lowered_memory_failure(job) -> bool:
-    return bool(job.get("limit_lowered") is True and (
-        job.get("error_class") == "MemoryLimit" or job.get("limit_phase") or job.get("rc") == 137
-    ))
+    return bool(job.get("limit_lowered") is True and _is_memory_failure(job))
+
+
+def _same_report_version(job, version, rev) -> bool:
+    meta = job.get("meta") or {}
+    if meta.get("report") != version:
+        return False
+    if rev is not None and meta.get("rev", 0) != rev:
+        return False
+    return True
 
 
 def _same_report_budget(job, version, rev, build):
     """Shared retry-budget rule for report_status() and refresh_report(): charge failures only to
     the build that failed. Jobs without a recorded build do not count against a known build; without
     a known build sha, behave as before."""
+    if not _same_report_version(job, version, rev):
+        return False
     meta = job.get("meta") or {}
-    if meta.get("report") != version:
-        return False
-    if rev is not None and meta.get("rev", 0) != rev:
-        return False
     job_build = job.get("build") or meta.get("build")
     if build and job_build != build:
         return False
     return True
+
+
+def _report_retry_budget(d, version, rev, build, *, current=False, deferred=False) -> dict:
+    """Shared retry budget for report_status() and refresh_report().
+
+    When the last failure of this (version, rev) across any build was a full-ceiling MemoryLimit,
+    a new build gets 1 automatic attempt instead of 2; other failures keep 2; lowered-ceiling
+    MemoryLimit failures keep their own bound of 2 and flag retries to wait for full ceiling.
+    """
+    active = False
+    auto_failed = 0
+    lowered_failed = 0
+    last_error = ""
+    last_failure_key = None
+    last_failure_full_mem = False
+    jobs = d / "jobs"
+    if jobs.is_dir():
+        for jd in sorted(p for p in jobs.iterdir() if p.is_dir()):
+            job = _read(jd / "job.json", {}) or {}
+            meta = job.get("meta") or {}
+            same_ver = _same_report_version(job, version, rev)
+            same = _same_report_budget(job, version, rev, build)
+            is_active_report = (
+                meta.get("report") and job.get("status") in ("queued", "running", "waiting")
+                and job.get("kind") == "entities" and job.get("title") == "Incident report"
+            )
+            if not same_ver and not is_active_report:
+                continue
+            st_info = _jobs.job_status(d, jd.name, tail=0)
+            st = st_info.get("status")
+            if st in ("queued", "running", "waiting") and (same or is_active_report):
+                active = True
+                continue
+            if not deferred and (st in ("failed", "stopped", "cancelled") or (st == "done" and not current)):
+                if same_ver and st == "failed":
+                    fkey = (str(job.get("ended") or job.get("created") or ""), jd.name)
+                    if last_failure_key is None or fkey > last_failure_key:
+                        last_failure_key = fkey
+                        last_failure_full_mem = _is_memory_failure(job) and not _lowered_memory_failure(job)
+                if same:
+                    if not meta.get("manual_retry"):
+                        if _lowered_memory_failure(job):
+                            lowered_failed += 1
+                        else:
+                            auto_failed += 1
+                    if st_info.get("error"):
+                        last_error = str(st_info["error"])
+    max_retries = MEMORY_AUTO_RETRIES if last_failure_full_mem else REPORT_AUTO_RETRIES
+    exhausted = bool(auto_failed >= max_retries or lowered_failed >= LOWERED_MEMORY_RETRIES)
+    return {
+        "active": active,
+        "auto_failed": auto_failed,
+        "lowered_failed": lowered_failed,
+        "max_retries": max_retries,
+        "exhausted": exhausted,
+        "last_error": last_error,
+    }
 
 
 def _report_is_valid_current(d, target_version):
@@ -192,36 +259,12 @@ def report_status(slug, *, busy=None):
     from voyager import updater
     rev = None if deferred else _rev(d) if has_input else 0
     build = updater.running_build()
-    active = False
-    auto_failed = 0
-    lowered_failed = 0
-    last_error = ""
-    jobs = d / "jobs"
-    if jobs.is_dir():
-        for jd in sorted(p for p in jobs.iterdir() if p.is_dir()):
-            job = _read(jd / "job.json", {}) or {}
-            meta = job.get("meta") or {}
-            # A detached report can outlive an app update. Show it, but never charge a previous
-            # version's or build's failures against this build's retry budget.
-            same = _same_report_budget(job, incident.REPORT_VERSION, rev, build)
-            if not same and not (meta.get("report") and job.get("status") in ("queued", "running", "waiting")
-                                 and job.get("kind") == "entities" and job.get("title") == "Incident report"):
-                continue
-            st_info = _jobs.job_status(d, jd.name, tail=0)
-            st = st_info.get("status")
-            if st in ("queued", "running", "waiting"):
-                active = True
-            elif same and not deferred and (st in ("failed", "stopped", "cancelled") or (st == "done" and not current)):
-                if not meta.get("manual_retry"):
-                    if _lowered_memory_failure(job):
-                        lowered_failed += 1
-                    else:
-                        auto_failed += 1
-                if st_info.get("error"):
-                    last_error = str(st_info["error"])
-    retry = bool(has_input and not current and not active and (
-        auto_failed >= REPORT_AUTO_RETRIES or lowered_failed >= LOWERED_MEMORY_RETRIES
-    ))
+    budget = _report_retry_budget(d, incident.REPORT_VERSION, rev, build, current=bool(current), deferred=bool(deferred))
+    active = budget["active"]
+    auto_failed = budget["auto_failed"]
+    last_error = budget["last_error"]
+    max_retries = budget["max_retries"]
+    retry = bool(has_input and not current and not active and budget["exhausted"])
     # A missing mark may just mean the scope check has not run yet. Do not promise a job or a rebuild.
     state = None
     if has_input and not current and (not deferred or active):
@@ -244,7 +287,7 @@ def report_status(slug, *, busy=None):
         "current": current,
         "active": active,
         "auto_failed": auto_failed,
-        "max_auto_retries": REPORT_AUTO_RETRIES,
+        "max_auto_retries": max_retries,
         "needs_manual_retry": retry,
         "last_error": last_error,
         "rebuild": _rebuild_status(d),
@@ -381,26 +424,15 @@ def refresh_report(slug, include_creds=True, *, background=False):
         if current:
             return queue_accounts(d)
         from voyager import updater
-        auto_attempts, lowered_attempts, rev, build = 0, 0, _rev(d), updater.running_build()
-        for jd in (sorted(p for p in jobs.iterdir() if p.is_dir()) if jobs.is_dir() else ()):
-            job = _read(jd / "job.json", {}) or {}
-            meta = job.get("meta") or {}
-            if not _same_report_budget(job, incident.REPORT_VERSION, rev, build):
-                continue
-            st = _jobs.job_status(d, jd.name, tail=0)["status"]
-            if st in ("queued", "running", "waiting"):
-                return None
-            if not meta.get("manual_retry"):
-                if _lowered_memory_failure(job):
-                    lowered_attempts += 1
-                else:
-                    auto_attempts += 1
-        if auto_attempts >= REPORT_AUTO_RETRIES or lowered_attempts >= LOWERED_MEMORY_RETRIES:
+        rev, build = _rev(d), updater.running_build()
+        budget = _report_retry_budget(d, incident.REPORT_VERSION, rev, build, current=False, deferred=False)
+        if budget["active"] or budget["exhausted"]:
             return None
         return _entities._report_job(
             d,
             meta={"report": incident.REPORT_VERSION, **({"rev": rev} if rev else {}),
-                  **({"priority": "background"} if background else {})},
+                  **({"priority": "background"} if background else {}),
+                  **({"retry_after_lowered_memory": True} if budget["lowered_failed"] > 0 else {})},
             include_creds=False,
         )
 
