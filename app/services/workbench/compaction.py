@@ -7,7 +7,7 @@ from pathlib import Path
 
 from voyager import rebuild
 from .core import PY, _case_writer, _read, _write
-from . import core as _core, entities as _entities, jobs as _jobs, reports as _reports
+from . import hold, core as _core, entities as _entities, jobs as _jobs, reports as _reports
 
 
 _COMPACT_LOCK = threading.Lock()
@@ -471,7 +471,7 @@ def _compact_pass(stop_event, log, *, recovery_only=False):
             with rebuild.result_access(p, "checking storage compaction candidates"):
                 if not (p / "investigation.json").is_file():
                     continue
-                stopped = _user_stopped(p)
+                stopped = _user_stopped(p) or hold.held(p) is not None
                 if _needs_recovery(p):
                     candidates.append((float("inf"), 0, p, recovery_only or stopped))
                     continue

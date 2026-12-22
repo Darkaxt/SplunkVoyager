@@ -261,6 +261,13 @@
       finally { emNowBtn.disabled = false; }
     };
     $('#em-clear').onclick = () => unmap(null, $('#em-clear'));
+    $('#inv-paused-resume').onclick = async () => {
+      const b = $('#inv-paused-resume');
+      b.disabled = true;
+      try { await api(`${base}/automatic/resume`, {}); force = true; refresh(); }
+      catch (err) { notice(err.message); }
+      b.disabled = false;
+    };
     $('#em-state').addEventListener('click', e => {
       const r = e.target.closest('[data-resume-inc]');
       if (r) { mapValues([], r); return; }
@@ -272,6 +279,8 @@
       if (rc) { askRecreate(rc.dataset.recreate); return; }
       const rf = e.target.closest('[data-recreate-finish]');
       if (rf) { recreate([], rf); return; }
+      const fd = e.target.closest('[data-unmap-found]');
+      if (fd) { unmap(last.entities.seeds.filter(s => s.found).map(s => s.value), fd); return; }
       const b = e.target.closest('[data-unmap]');
       if (b) unmap([b.dataset.unmap], b);
     });
@@ -294,6 +303,10 @@
       const incBar = inc.length
         ? `<div class="actions" style="margin:0 0 8px"><button class="primary" data-resume-inc="1" title="Run one combined Splunk search (with URL-encoding variants) for all incomplete entities">▶ Search ${inc.length} incomplete value${inc.length === 1 ? '' : 's'} together</button></div>`
         : '';
+      const found = e.seeds.filter(s => s.found).length;
+      const foundBar = found
+        ? `<div class="actions" style="margin:0 0 8px"><button class="danger" data-unmap-found="1" title="Remove every password and linked account that was taken from the logs, with their results. The other values stay.">Remove the ${found} value${found === 1 ? '' : 's'} found in the logs…</button></div>`
+        : '';
       const rcs = e.recreate || {};
       const exs = e.extend || {};
       const rcPend = rcs.pending
@@ -307,7 +320,7 @@
         : '';
       const extSkip = Object.entries(exs.skipped || {}).map(([v, why]) =>
         `<div class="muted" style="margin:0 0 4px">Not extended backwards: ${esc(v)} (${esc(why)}).</div>`).join('');
-      let h = e.seeds.length ? rcPend + rcSkip + extPend + extSkip + incBar + e.seeds.map(s => `<span class="pill mono" title="asked for ${esc(s.earliest)} → ${esc(s.latest || 'now')}${s.covered ? ' · covers ' + esc(rcRange(s.covered)) : ''} · ${esc(seedInfo(s))}${s.note ? ' · ' + esc(s.note) : ''}">${esc(s.value)}
+      let h = e.seeds.length ? rcPend + rcSkip + extPend + extSkip + incBar + foundBar + e.seeds.map(s => `<span class="pill mono" title="asked for ${esc(s.earliest)} → ${esc(s.latest || 'now')}${s.covered ? ' · covers ' + esc(rcRange(s.covered)) : ''} · ${esc(seedInfo(s))}${s.note ? ' · ' + esc(s.note) : ''}">${esc(s.value)}
         <span class="muted">${esc(seedInfo(s))} · ${s.covered ? esc(rcRange(s.covered)) : `${esc(s.earliest)} → ${esc(s.latest || 'now')}`}</span>
         <button class="x" data-extend="${esc(s.value)}" title="Extend this search backwards…">⇤</button>
         <button class="x" data-recreate="${esc(s.value)}" title="Discard and search again…">↻</button>
@@ -495,6 +508,7 @@
       }
       for (const id of ['#inv-rebuild', '#inv-maint-sep', '#edit-range', '#edit-range-wrap']) { const el = $(id); if (el) el.hidden = !!arch; }
       document.querySelectorAll('#inv-report-recovery [data-rebuild-action]').forEach(b => { b.hidden = !!arch; });
+      $('#inv-paused').hidden = !inv.automatic_paused || !!arch;
       const runBadge = $('#inv-running');
       if (runBadge) {
         const nRun = (inv.jobs || []).filter(j => ACTIVE.has(j.status)).length;

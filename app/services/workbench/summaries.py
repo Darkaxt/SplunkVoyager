@@ -270,6 +270,8 @@ def _page_seed(s, ed, stats=None, searching=False, case=None):
         out["status"] = "mapped"
     else:
         out["status"] = "searching" if searching else "incomplete"
+    if s.get("kind") in ("credential", "explicit_account") or s.get("expanded"):
+        out["found"] = True         # taken from the logs, not typed: the page offers to remove them together
     if s.get("kind") == "credential":
         from voyager import cred_seeds
         out.update(credential=True, note=cred_seeds.label(s["value"], ed))

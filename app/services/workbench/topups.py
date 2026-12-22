@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 from voyager import rebuild
-from . import core as _core, jobs as _jobs
+from . import hold, core as _core, jobs as _jobs
 
 DEATHS = 3                  # attempts that died without a durable store change before the module latches (D2)
 
@@ -275,6 +275,8 @@ def queue_topup(d, *, reporting=None):
     """One eligible attempt; only an opted-in reporting predecessor may still be live."""
     d = Path(d)
     with rebuild.admission(d):
+        if hold.held(d) is not None:        # paused by the owner's Stop
+            return None
         try:
             rebuild.require_available(d)
         except (RuntimeError, ValueError, OSError):

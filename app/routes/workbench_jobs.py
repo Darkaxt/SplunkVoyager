@@ -1,4 +1,7 @@
 """Job control, storage maintenance, parser refresh, and rebuild endpoints for the workbench blueprint."""
+import logging
+import re
+
 from flask import Response, abort, jsonify, request
 
 from app.routes.workbench import (
@@ -10,6 +13,36 @@ from app.routes.workbench import (
     wb,
     workbench_bp,
 )
+
+logger = logging.getLogger(__name__)
+# work the owner starts themselves: it ends the pause their Stop put on the automatic work (services/workbench/hold)
+_OWNER_STARTS = re.compile(
+    r"/api/inv/([^/]+)/(?:entities|entities/extend|parsers/refresh|report/retry|rebuild|jobs/[^/]+/resume)")
+
+
+@workbench_bp.after_request
+def _owner_start_ends_the_pause(response):
+    m = _OWNER_STARTS.fullmatch(request.path) if request.method == "POST" and response.status_code == 200 else None
+    if m:
+        try:
+            wb.hold.resume(m[1])
+        except (RuntimeError, ValueError, OSError) as e:        # what they started runs all the same
+            logger.warning("automatic updates of %s stay paused: %s", m[1], e)
+    return response
+
+
+@workbench_bp.route("/api/inv/<slug>/automatic/resume", methods=["POST"])
+def api_automatic_resume(slug):
+    _json()
+    try:
+        jid = wb.hold.resume(slug)
+        if not jid:
+            wb.refresh_report_async(slug)
+        return jsonify({"status": "ok", "job": jid})
+    except (ValueError, FileNotFoundError) as e:
+        return _err(e, 404)
+    except RuntimeError as e:
+        return _err(e, 409)
 
 
 @workbench_bp.route("/api/inv/<slug>/analyzers/<name>", methods=["POST"])
@@ -109,7 +142,7 @@ def api_job_action(slug, jid, action):
             if need:
                 return need
         if action == "stop":
-            wb.stop_job(slug, jid, owner=True)
+            wb.hold.stop_job(slug, jid)
         elif action == "resume":
             wb.start_job(slug, jid)
         elif action == "delete":

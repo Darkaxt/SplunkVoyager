@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .core import PY, _case_writer, _entity_progress, _read, _report_step, _with_creds, _write
-from . import core as _core, jobs as _jobs, summaries as _summaries
+from . import hold, core as _core, jobs as _jobs, summaries as _summaries
 
 
 @_case_writer
@@ -197,7 +197,7 @@ def delete_entities(slug, values=None, include_creds=True, blacklist=None):
     # (a password or an entity the report expanded to, Z3: not searched again unless cleared without blacklisting)
     if values is None:
         shutil.rmtree(ed, ignore_errors=True)
-        return _report_job(d, include_creds=include_creds)
+        return _report_after_removal(d, include_creds=include_creds)
     from voyager import mapper_store, pivot_graph as pg
     for p in dirs:
         shutil.rmtree(p, ignore_errors=True)
@@ -229,7 +229,16 @@ def delete_entities(slug, values=None, include_creds=True, blacklist=None):
     for f in entity_outputs():
         _output(ed, f).unlink(missing_ok=True)
     from voyager.analyzers import incident
-    return _report_job(d, meta={"report": incident.REPORT_VERSION}, include_creds=include_creds)
+    return _report_after_removal(d, meta={"report": incident.REPORT_VERSION}, include_creds=include_creds)
+
+
+def _report_after_removal(d, **kw):
+    """The report without what was removed: now, or on resume while the owner paused the automatic work (they may
+    have more to remove, and a report job would be in the way)."""
+    if hold.held(d) is None or not _has_report_input(d):
+        return _report_job(d, **kw)
+    hold.report_later(d)
+    return None
 
 
 def _report_job(d, meta=None, include_creds=True):

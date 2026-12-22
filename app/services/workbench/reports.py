@@ -6,7 +6,7 @@ from pathlib import Path
 from voyager import rebuild
 from app.config import logger
 from .core import _case_writer, _cred_step, _read
-from . import core as _core, entities as _entities, jobs as _jobs, summaries as _summaries
+from . import hold, core as _core, entities as _entities, jobs as _jobs, summaries as _summaries
 from .topups import cleanup as topups_cleanup, queue_topup, resume_topup, topup_state  # noqa: F401
 
 
@@ -322,7 +322,7 @@ def queue_accounts(d):
     from voyager import archive, explicit_accounts, published, storage_compact, topup
     ed = d / "entities"
     if (not published.path(ed, explicit_accounts.FOUND).is_file() or archive.frozen(d) is not None
-            or storage_compact.is_compaction_locked(d) or _jobs._entities_busy(d)):
+            or storage_compact.is_compaction_locked(d) or _jobs._entities_busy(d) or hold.held(d) is not None):
         return None
     try:
         rebuild.require_available(d)
@@ -363,7 +363,7 @@ def refresh_report(slug, include_creds=True, *, background=False):
     if archive.frozen(d) is not None:       # archived: the report stays as it was archived
         return None
     with rebuild.admission(d), _slug_refresh_lock(slug):
-        if (d / rebuild.MARK).exists():
+        if (d / rebuild.MARK).exists() or hold.held(d) is not None:     # paused by the owner's Stop
             return None
         if not _entities._has_report_input(d):
             return None

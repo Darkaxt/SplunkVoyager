@@ -638,12 +638,10 @@ def api_entities_delete(slug):
     values = None if values is None else [str(v) for v in values]
     blacklist = bool(body["blacklist"]) if "blacklist" in body and body["blacklist"] is not None else None
     try:
-        if wb.jobs._entities_busy(wb.core.inv_dir(slug)):
-            raise RuntimeError("An entity job is running: stop it first.")
         need = _confirm(body, wb.impact(slug, "delete_entities", values=values))
         if need:
             return need
-        return jsonify({"status": "deleted", "job": wb.delete_entities(slug, values, blacklist=blacklist)})
+        return jsonify({"status": "deleted", "job": wb.hold.delete_values(slug, values, blacklist=blacklist)})
     except (ValueError, FileNotFoundError) as e:
         return _err(e)
     except RuntimeError as e:

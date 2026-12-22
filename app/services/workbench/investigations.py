@@ -9,7 +9,7 @@ import time
 from voyager import voyager_settings
 from voyager import common, published, rebuild
 from .core import _keepalive, _keepalive_url, _now, _read, _requests_path, _write, slugify
-from . import core as _core, entities as _entities, findings as _findings, jobs as _jobs, summaries as _summaries
+from . import hold, core as _core, entities as _entities, findings as _findings, jobs as _jobs, summaries as _summaries
 
 
 def list_investigations():
@@ -56,6 +56,7 @@ def get_investigation(slug):
     jobs = [_jobs.job_status(d, j.name) for j in (d / "jobs").glob("*") if j.is_dir()]
     jobs.sort(key=lambda j: (j.get("created") or "", j["id"]), reverse=True)   # newest first
     inv["jobs"] = jobs
+    inv["automatic_paused"] = hold.held(d) is not None
     _archive_view(d, inv)
     inv["keepalive"] = _keepalive(d)
     inv["keepalive_url"] = _keepalive_url(d)
@@ -320,6 +321,9 @@ def impact(slug, action, jid=None, values=None, earliest=None, latest=None):
                          "under the value searched first: if that is a removed value, the graph shows the event no "
                          "longer until the value that stays is searched again (its authentication events stay).")
         lines.append("Getting them back means searching Splunk again. This cannot be undone.")
+        if _jobs._entities_busy(d):
+            lines.append("The running job is stopped first, and automatic updates of this investigation stay paused "
+                         "until you resume them.")
         if values is not None:
             lines.append("The values: " + ", ".join(s["value"] for s in gone))
         has_auto = any(s.get("kind") in ("credential", "explicit_account") or s.get("expanded") for s in gone)
@@ -724,6 +728,7 @@ def investigation_etag(slug):
     _stat_into(h, d / "investigation.json")
     _stat_into(h, d / rebuild.MARK)
     _stat_into(h, d / rebuild.REQUEST)
+    _stat_into(h, d / hold.MARK)
     _stat_into(h, voyager_settings.SETTINGS_PATH)
     try:
         jids = sorted(j.name for j in (d / "jobs").iterdir() if j.is_dir())

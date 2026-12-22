@@ -17,7 +17,7 @@ import subprocess  # noqa: F401 - tests patch subprocess.Popen through this name
 import time  # noqa: F401 - tests patch time.time through this name
 
 from voyager import rebuild, voyager_settings  # noqa: F401 - used through this package by tests
-from . import core, findings, summaries, investigations, jobs, network, entities, reports, compaction, sources
+from . import hold, core, findings, summaries, investigations, jobs, network, entities, reports, compaction, sources
 from .core import (INV_ROOT, PY, _analysis_steps, _keepalive, _keepalive_url, _modify_job, _now, _read, _report_step,
     _tail, _write, check_job_id, get_investigation_meta, inv_dir, job_title)
 from .findings import (FINDINGS_PAGE, FINDINGS_TOP, _findings_cache, _findings_jobs, _rows_cache, _rows_jobs,
@@ -42,7 +42,7 @@ from .compaction import (_COMPACT_LOCK, _request_compact_yield, compact_idle_tic
 from .sources import (_profiler_dir, beacon_tick, digest_tick, profiler_jobs, profiler_tick, sources_data_dir,
     start_poster, start_profiler, start_structure)
 
-__all__ = ["core", "findings", "summaries", "investigations", "jobs", "network", "entities", "reports", "compaction",
+__all__ = ["hold", "core", "findings", "summaries", "investigations", "jobs", "network", "entities", "reports", "compaction",
     "sources", "COMPACT_FIRST", "FINDINGS_PAGE", "FINDINGS_TOP", "INV_ROOT", "PY", "_COMPACT_LOCK",
     "_REFRESH_INFLIGHT", "_SUMMARIES", "_alive", "_analysis_steps", "_analyzer_list", "_drop_report",
     "_entities_busy", "_findings_cache", "_findings_jobs", "_keepalive", "_keepalive_url", "_modify_job", "_new_job",

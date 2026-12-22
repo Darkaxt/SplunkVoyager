@@ -184,8 +184,8 @@ class WebAppTest(unittest.TestCase):
             busy = wb._entities_busy(d)
             if busy:                                                    # the rebuild job (not started: _spawn mocked)
                 rb = self.c.delete("/api/inv/rm-case/entities", json={"values": ["c"]})
-                self.assertEqual(rb.status_code, 409)
-                self.assertEqual(rb.get_json()["status"], "error")     # fails immediately before asking to type "delete"
+                self.assertEqual(rb.status_code, 409)                  # asked first: the job is stopped by the removal
+                self.assertIn("stopped first", " ".join(rb.get_json()["confirm"]["lines"]))
                 with self.assertRaises(RuntimeError):
                     wb.delete_entities("rm-case", ["c"])
                 shutil.rmtree(d / "jobs")

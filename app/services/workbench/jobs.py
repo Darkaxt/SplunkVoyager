@@ -371,7 +371,7 @@ def delete_job(slug, jid):
         shutil.rmtree(j, ignore_errors=True)
     if st["kind"] == "network":
         shutil.rmtree(d / "network" / jid, ignore_errors=True)
-        _entities._report_job(d)                      # K1: the report no longer tells the removed run
+        _entities._report_after_removal(d)            # K1: the report no longer tells the removed run
 
 
 QUEUED_GRACE_S = 120
