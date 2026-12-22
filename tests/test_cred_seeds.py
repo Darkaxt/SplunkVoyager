@@ -110,6 +110,20 @@ class PendingTest(unittest.TestCase):
         self.assertEqual(cred_seeds.tag(CLEAR), TAG)
         self.assertEqual(cred_seeds.label(CLEAR), "a password found in clear")   # 14.2: never the tag
 
+    def test_overlapping_forms_keep_boundaries_and_mask_unicode_case_matches(self):
+        from voyager import cred_seeds
+        from voyager.analyzers.incident import _hider
+
+        values = ["Star!123", "Star!123+", "!123", "Star!123+tail", "!star!123"]
+        case_with(self.ed, [], found(*((v, "in clear") for v in values)))
+        mask = cred_seeds.masker(values, self.ed)
+        self.assertEqual(mask("Star!123+tail Star!123+x x!star!123 xStar!123 Star!1234"),
+                         "password K4 password K2x xpassword K5 xStarpassword K3 Star!1234")
+        self.assertEqual(mask("ſTAR!123"), "password K1")
+        hide = _hider([{"creds": [{"value": v, "n": f"K{i}"} for i, v in enumerate(values, 1)]}])
+        self.assertEqual(hide("Star!123+tail Star!123/a Star!123.example star!123"),
+                         "password K4 Star!123/a Star!123.example starpassword K3")
+
     def test_masker_replaces_every_form(self):
         from urllib.parse import quote
         from voyager import cred_seeds

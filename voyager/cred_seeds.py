@@ -320,6 +320,46 @@ def credential_values(ed):
             and s.get("value")]
 
 
+def literal_masker(labels, left, right, *, ignore_case=False):
+    """Replace the longest eligible literal at each position. Boundaries apply to alphanumeric ends.
+
+    Test the common left boundary once, then dispatch by first character instead of retrying every
+    form at every character of a report. Folded ASCII initials are disjoint even with re.I; Unicode
+    initials can match one another, so keep their global length order in that case.
+    """
+    if not labels:
+        return lambda text: text
+    flags = re.I if ignore_case else 0
+    ordered = sorted(labels, key=len, reverse=True)
+    group_initials = not ignore_case or all(v[0].isascii() for v in ordered)
+    groups = {}
+    for value in ordered:
+        guarded = value[0].isalnum()
+        prefix = value[:1] if group_initials else ""
+        suffix = re.escape(value[len(prefix):]) + (right if value[-1].isalnum() else "")
+        if not group_initials and guarded:
+            suffix = left + suffix
+        groups.setdefault(group_initials and guarded, {}).setdefault(prefix, []).append(suffix)
+    branches = []
+    for guarded, initials in groups.items():
+        choices = [re.escape(c) + "(?:" + "|".join(tails) + ")" for c, tails in initials.items()]
+        branches.append((left if guarded else "") + "(?:" + "|".join(choices) + ")")
+    rx = re.compile("|".join(branches), flags)
+
+    def replacement(match):
+        text = match.group()
+        key = text.lower() if ignore_case else text
+        if key in labels:
+            return labels[key]
+        # Unicode case-insensitive matching covers more than lower(), e.g. long s and s.
+        for value in ordered:
+            if re.fullmatch(re.escape(value), text, flags):
+                return labels[value]
+        return "****"
+
+    return lambda text: rx.sub(replacement, text) if text else text
+
+
 def masker(values, ed=None):
     """text -> text with every searched form of each value (as given, encoded, decoded...) replaced by its label."""
     if not values:
@@ -331,13 +371,7 @@ def masker(values, ed=None):
             # as searched, and as an HTML page or a Markdown table cell writes it
             for g in (f, html.escape(f), html.escape(f, quote=False), f.replace("\\", "\\\\"), f.replace("|", "\\|")):
                 forms.setdefault(g.lower(), label(v, ed))
-    parts = []
-    for f in sorted(forms, key=len, reverse=True):
-        left = r"(?<![A-Za-z0-9_])" if f and f[0].isalnum() else ""
-        right = r"(?![A-Za-z0-9_])" if f and f[-1].isalnum() else ""
-        parts.append(f"{left}{re.escape(f)}{right}")
-    rx = re.compile("|".join(parts), re.I)
-    return lambda text: rx.sub(lambda m: forms[m.group(0).lower()], text) if text else text
+    return literal_masker(forms, r"(?<![A-Za-z0-9_])", r"(?![A-Za-z0-9_])", ignore_case=True)
 
 
 def mask_data(obj, mask):
