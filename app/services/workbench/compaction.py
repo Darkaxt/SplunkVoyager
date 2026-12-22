@@ -391,7 +391,7 @@ def _compact_job(p, stop_event, log, *, recovery_only=False):
     with rebuild.admission(p):
         if (p / rebuild.MARK).exists() or stop_event.is_set() or _jobs._busy_reason(p):
             return {"busy": True}
-        if not recovery_only and _user_stopped(p):  # inspection can predate the user's Stop
+        if not recovery_only and (_user_stopped(p) or hold.held(p) is not None):  # inspection can predate the user's Stop
             return {"busy": True}
         if recovery_only and not _needs_recovery(p):
             return {"busy": True}

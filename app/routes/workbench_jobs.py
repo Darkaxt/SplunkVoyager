@@ -41,7 +41,7 @@ def api_automatic_resume(slug):
         return jsonify({"status": "ok", "job": jid})
     except (ValueError, FileNotFoundError) as e:
         return _err(e, 404)
-    except RuntimeError as e:
+    except (RuntimeError, OSError) as e:
         return _err(e, 409)
 
 
