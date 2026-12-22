@@ -278,18 +278,17 @@ def watch_holder(
     on_gone=None,
     poll_s: float = 0.5,
 ) -> threading.Event:
-    """Watch the slot holder that delegated its token to this child; exit promptly if the holder dies."""
+    """Watch the slot holder that delegated its token to this child; exit promptly if the holder dies.
+
+    Decides primarily by the holder's recorded (pid, pid_ctime): transient unreadable/empty holder
+    files while the holder process is alive never end the child. A different token ends the child
+    only after several consecutive complete, readable reads show another token.
+    """
     stop = threading.Event()
     tok = token if token is not None else (os.environ.get(HELD_ENV) or "")
     if not tok:
         return stop
     sroot = slot_dir(root)
-    holder = _read_holder(sroot)
-    h_pid, h_ct = holder.get("pid"), holder.get("pid_ctime")
-
-    def _alive() -> bool:
-        cur = _read_holder(sroot)
-        return bool(cur.get("token") == tok and _pid_live(h_pid, h_ct))
 
     def _die() -> None:
         if on_gone is not None:
@@ -300,13 +299,47 @@ def watch_holder(
         memguard._terminate_children()
         os._exit(1)
 
-    if holder.get("token") != tok or not _pid_live(h_pid, h_ct):
+    holder: dict = {}
+    mismatch_init = 0
+    for _ in range(5):
+        cur = _read_holder(sroot)
+        cur_tok = cur.get("token") if isinstance(cur, dict) else None
+        if cur_tok == tok and cur.get("pid"):
+            holder = cur
+            break
+        if isinstance(cur_tok, str) and cur_tok and cur_tok != tok:
+            mismatch_init += 1
+            if mismatch_init >= 3:
+                _die()
+        else:
+            mismatch_init = 0
+        time.sleep(0.05)
+
+    if not holder:
+        if jobrun.pid_alive(os.getppid()):
+            import sys
+            print("workslot: holder record unreadable at startup while parent is alive; "
+                  "continuing without holder watcher", file=sys.stderr, flush=True)
+            return stop
+        _die()
+
+    h_pid, h_ct = holder.get("pid"), holder.get("pid_ctime")
+    if not _pid_live(h_pid, h_ct):
         _die()
 
     def _loop() -> None:
+        mismatch = 0
         while not stop.wait(poll_s):
-            if not _alive():
+            if not _pid_live(h_pid, h_ct):
                 _die()
+            cur = _read_holder(sroot)
+            cur_tok = cur.get("token") if isinstance(cur, dict) else None
+            if isinstance(cur_tok, str) and cur_tok and cur_tok != tok:
+                mismatch += 1
+                if mismatch >= 3:
+                    _die()
+            else:
+                mismatch = 0
 
     threading.Thread(target=_loop, name="voyager-slot-watch", daemon=True).start()
     return stop

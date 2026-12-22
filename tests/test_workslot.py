@@ -1028,3 +1028,67 @@ def test_nit_status_snapshot_does_not_take_slot_lock(tmp_path):
             with mock.patch.object(workslot, "_try_lock_file", side_effect=AssertionError("must not lock")):
                 snap = workslot.status_snapshot(root)
             assert snap["busy"] is True and snap["kind"] == "report"
+
+
+def test_a2_unreadable_or_empty_holder_file_does_not_kill_live_child(tmp_path):
+    """An empty or unreadable holder file while the holder process lives never kills the child; killing holder does."""
+    import psutil
+
+    root = tmp_path / "investigations"
+    _make_inv(root, "case-a", "Case Alpha")
+    child_pid_file = tmp_path / "child.pid"
+    holder_ready = tmp_path / "holder.ready"
+
+    child_code = f"""
+import os, time
+from pathlib import Path
+from voyager import workslot
+Path({str(child_pid_file)!r}).write_text(str(os.getpid()), encoding="utf-8")
+stop = workslot.watch_holder(Path({str(root)!r}), poll_s=0.05)
+try:
+    time.sleep(30)
+finally:
+    stop.set()
+"""
+    holder_code = f"""
+import os, subprocess, sys, time
+from pathlib import Path
+from voyager import workslot
+with workslot.heavy_slot(Path({str(root)!r}), kind="digest", inv="case-a") as tok:
+    env = dict(os.environ, PYTHONPATH={str(ROOT)!r}, VOYAGER_WORKSLOT_HELD=tok)
+    subprocess.Popen([sys.executable, "-B", "-c", {child_code!r}], cwd={str(ROOT)!r}, env=env)
+    Path({str(holder_ready)!r}).write_text("ready", encoding="utf-8")
+    time.sleep(30)
+"""
+    p = _spawn_helper(holder_code, {"VOYAGER_MIN_FREE_RAM_MB": "0"})
+    child_pid = None
+    try:
+        deadline = time.monotonic() + 10
+        while not (holder_ready.is_file() and child_pid_file.is_file()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert child_pid_file.is_file()
+        child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+        # Corrupt / empty the holder file while holder is still alive: child must NOT exit
+        (root / ".heavy-slot.lock").write_text("{half-written", encoding="utf-8")
+        time.sleep(0.45)
+        assert psutil.pid_exists(child_pid), "child died on half-written holder file while holder was alive"
+        (root / ".heavy-slot.lock").write_text("", encoding="utf-8")
+        time.sleep(0.45)
+        assert psutil.pid_exists(child_pid), "child died on empty holder file while holder was alive"
+        # Now kill the holder process: child must exit within ~1s
+        p.kill()
+        p.wait(timeout=5)
+        t0 = time.monotonic()
+        while psutil.pid_exists(child_pid) and (time.monotonic() - t0) < 3.0:
+            time.sleep(0.05)
+        assert not psutil.pid_exists(child_pid), "child stayed alive after holder died"
+        assert (time.monotonic() - t0) < 1.5
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+        if child_pid:
+            try:
+                psutil.Process(child_pid).kill()
+            except Exception:
+                pass
