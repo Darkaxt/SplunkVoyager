@@ -259,13 +259,20 @@ def _try_lock_file(path: Path) -> int | None:
 def _unlock_file(fd: int, *, clear: bool = True) -> None:
     try:
         if clear:
-            os.lseek(fd, 0, os.SEEK_SET)
-            os.ftruncate(fd, 0)
-        jobrun._unlock(fd)
-    except OSError:
-        pass
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                os.ftruncate(fd, 0)
+            except OSError:
+                pass
+        try:
+            jobrun._unlock(fd)
+        except OSError:
+            pass
     finally:
-        os.close(fd)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def _inherited_held(root: Path) -> bool:
@@ -427,7 +434,7 @@ def _set_job_waiting(job_dir: Path | None, reason: str | None, wait_kind: str | 
         pass
 
 
-def _try_claim_slot(sroot: Path, holder_info: dict) -> int | None:
+def _try_claim_slot(sroot: Path, holder_info: dict, *, write_holder: bool = True) -> int | None:
     """Atomically claim thread-local ownership and the OS lock; returns fd or None if busy."""
     global _HELD_OWNER_TID, _HELD_DEPTH, _HELD_TOKEN
     tid = threading.get_ident()
@@ -440,18 +447,19 @@ def _try_claim_slot(sroot: Path, holder_info: dict) -> int | None:
         _HELD_OWNER_TID = tid
         _HELD_DEPTH = 1
         _HELD_TOKEN = holder_info["token"]
-    _write_holder(fd, holder_info)
+    if write_holder:
+        _write_holder(fd, holder_info)
     return fd
 
 
-def _release_claimed_slot(fd: int) -> None:
+def _release_claimed_slot(fd: int, *, clear: bool = True) -> None:
     global _HELD_OWNER_TID, _HELD_DEPTH, _HELD_TOKEN
     with _LOCAL_GUARD:
         _HELD_DEPTH = max(0, _HELD_DEPTH - 1)
         if _HELD_DEPTH == 0:
             _HELD_OWNER_TID = None
             _HELD_TOKEN = ""
-    _unlock_file(fd, clear=True)
+    _unlock_file(fd, clear=clear)
 
 
 def _acquire_nonblocking(sroot: Path, holder_info: dict, inv: str) -> int:
@@ -468,14 +476,6 @@ def _acquire_nonblocking(sroot: Path, holder_info: dict, inv: str) -> int:
     if fd is None:
         raise SlotBusy(_format_wait_reason(_read_holder(sroot), inv))
     return fd
-
-
-def _slot_busy_now(sroot: Path) -> bool:
-    with _LOCAL_GUARD:
-        if _HELD_OWNER_TID is not None:
-            return True
-    holder = _read_holder(sroot)
-    return bool(holder and _pid_live(holder.get("pid"), holder.get("pid_ctime")))
 
 
 def _acquire_blocking(
@@ -510,29 +510,33 @@ def _acquire_blocking(
                 if why:
                     raise SlotBusy(str(why))
 
-            if _next_waiter_id(_read_queue(sroot), time.time()) == wid and not _slot_busy_now(sroot):
-                mem_reason, adapted_wait_start = _memory_wait_reason(
-                    adapted_wait_start, wait_for_full_ceiling=wait_for_full_ceiling,
-                )
-                if mem_reason is not None:
-                    now_mono = time.monotonic()
-                    if last_kind != "low_memory" or (now_mono - last_mem_refresh) >= LOW_MEM_REFRESH_S:
-                        if last_kind != "low_memory":
-                            _modify_queue(sroot, lambda st: [
-                                w.update(waiting_for="memory") for w in st["waiters"] if w.get("id") == wid
-                            ])
-                        _set_job_waiting(jdir, mem_reason, "low_memory")
-                        set_waiting = True
-                        if on_wait is not None:
-                            on_wait(mem_reason, "low_memory")
-                        last_kind = "low_memory"
-                        last_reason = mem_reason
-                        last_mem_refresh = now_mono
-                    time.sleep(poll_s)
-                    continue
-
-                fd = _try_claim_slot(sroot, holder_info)
+            if _next_waiter_id(_read_queue(sroot), time.time()) == wid:
+                fd = _try_claim_slot(sroot, holder_info, write_holder=False)
                 if fd is not None:
+                    mem_reason, adapted_wait_start = _memory_wait_reason(
+                        adapted_wait_start, wait_for_full_ceiling=wait_for_full_ceiling,
+                    )
+                    if mem_reason is not None:
+                        _release_claimed_slot(fd, clear=False)
+                        fd = None
+                        now_mono = time.monotonic()
+                        if last_kind != "low_memory" or (now_mono - last_mem_refresh) >= LOW_MEM_REFRESH_S:
+                            if last_kind != "low_memory":
+                                _modify_queue(sroot, lambda st: [
+                                    w.update(waiting_for="memory") for w in st["waiters"] if w.get("id") == wid
+                                ])
+                            _set_job_waiting(jdir, mem_reason, "low_memory")
+                            set_waiting = True
+                            if on_wait is not None:
+                                on_wait(mem_reason, "low_memory")
+                            last_kind = "low_memory"
+                            last_reason = mem_reason
+                            last_mem_refresh = now_mono
+                        time.sleep(poll_s)
+                        continue
+
+                    _write_holder(fd, holder_info)
+
                     def _claim(st):
                         st["waiters"] = [w for w in st["waiters"] if w.get("id") != wid]
                         has_bg = any(_prio_num(w.get("priority")) == 1 for w in st["waiters"])

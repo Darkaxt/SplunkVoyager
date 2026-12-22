@@ -1153,3 +1153,40 @@ def test_a12_ordinary_memory_starts_immediately_and_queued_job_shows_queue_reaso
     assert retry_waits[0][1] == "heavy_slot" and "Case Alpha" in retry_waits[0][0]
     assert any(k == "low_memory" and "ceiling" in r.lower() for r, k in retry_waits[1:]), retry_waits
     assert acquired_at and (acquired_at[0] - released_at) >= 0.15
+
+
+def test_stale_holder_record_of_live_process_does_not_stall_waiter(tmp_path):
+    """A stale holder record pointing to a live PID with a FREE OS lock must NOT stall the next waiter."""
+    from voyager import jobrun
+
+    root = tmp_path / "investigations"
+    _make_inv(root, "case-a", "Case Alpha")
+    _make_inv(root, "case-b", "Case Beta")
+    # Write a stale record for our own live PID, without holding the OS lock
+    (root / ".heavy-slot.lock").write_text(json.dumps({
+        "token": "stale-token",
+        "pid": os.getpid(),
+        "pid_ctime": jobrun.ctime(os.getpid()),
+        "kind": "digest",
+        "inv": "case-a",
+        "inv_name": "Case Alpha",
+        "since": time.time(),
+    }), encoding="utf-8")
+
+    # Separate process must acquire the free OS lock immediately despite the stale live-PID record
+    done_flag = tmp_path / "acquired.flag"
+    code = f"""
+from pathlib import Path
+from voyager import workslot
+with workslot.heavy_slot(Path({str(root)!r}), kind="report", inv="case-b", inv_name="Case Beta", poll_s=0.05):
+    Path({str(done_flag)!r}).write_text("ok", encoding="utf-8")
+"""
+    p = _spawn_helper(code, {"VOYAGER_MIN_FREE_RAM_MB": "0"})
+    try:
+        _, err = p.communicate(timeout=3)
+        assert p.returncode == 0, err
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+    assert done_flag.read_text(encoding="utf-8") == "ok"
