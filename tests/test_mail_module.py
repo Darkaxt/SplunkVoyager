@@ -1001,7 +1001,8 @@ class MailModuleTest(unittest.TestCase):
 
         # Confirm hub1 (alice) and hub2 (bob) do NOT link via mbx01 in incident report
         (self.ed / "case.json").write_text(
-            json.dumps({"seeds": [{"value": "alice@corp.example", "slug": "k"}]}), encoding="utf-8",
+            json.dumps({"seeds": [{"value": "alice@corp.example", "slug": "k"}, {"value": "bob@corp.example", "slug": "b"}]}),
+            encoding="utf-8",
         )
         _, model, _, _ = incident.prepare(self.ed)
         hub2_eps = [e for e in model["episodes"]["all"] if "corp:hub2" in (e.get("source") or "")]

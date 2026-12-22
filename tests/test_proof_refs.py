@@ -14,7 +14,7 @@ class ProofRefsTest(unittest.TestCase):
         from voyager import analyzers
         from voyager.analyzers.auth import store as auth_store
         from voyager.analyzers.incident import temporal
-        from tests.test_anomalies import build_case
+        from tests.test_anomalies import IP, build_case
         from tests.test_mapper_stream import stream_copy
 
         tmp = tempfile.mkdtemp()
@@ -31,8 +31,8 @@ class ProofRefsTest(unittest.TestCase):
         for i, ts in enumerate(times):
             ev = {"t": ts, "sourcetype": "XmlWinEventLog:Security", "host": "app01.example",
                   "target_host": "app01.example", "kind": "logon", "account": "CORP\alice", "target": "CORP",
-                  "code": "4624 0x0", "result": "success", "meaning": "logon type 3", "ip": "198.51.100.77",
-                  "src_ip": "198.51.100.77", "src_host": "", "os_user": "", "via": "NTLM", "raw": ""}
+                  "code": "4624 0x0", "result": "success", "meaning": "logon type 3", "ip": IP,
+                  "src_ip": IP, "src_host": "", "os_user": "", "via": "NTLM", "raw": ""}
             lines.append(json.dumps([ts, f"k{i:02d}", ev]))
         con.execute("INSERT INTO auth_block (run, tmin, tmax, n, data) VALUES (?, ?, ?, ?, ?)",
                     ("seeds/01_ip/raw/win__sec", times[0], times[-1], len(times),

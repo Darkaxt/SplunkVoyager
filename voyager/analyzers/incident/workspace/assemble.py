@@ -396,8 +396,9 @@ def snapshot(res, model, title=None, ed=None, log=None, ev_out=None, *, auth_pro
             },
         )
     refused = (res.get("logons") or {}).get("refused") if isinstance(res, dict) else None
-    if refused and (beh_res["verdict"] != "lead" or (beh_res["lead"] or {}).get("kind") != "compromise"):
-        from voyager.analyzers.incident import lockout
+    from voyager.analyzers.incident import lockout
+    if lockout.leads(refused or (), res.get("findings") if isinstance(res, dict) else ()) and (
+            beh_res["verdict"] != "lead" or (beh_res["lead"] or {}).get("kind") != "compromise"):
         beh_res = {**beh_res, **lockout.lead(refused, cov_map.get("logons"))}
     beh_summary = {
         "verdict": beh_res["verdict"],

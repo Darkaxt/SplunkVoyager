@@ -14,7 +14,7 @@ MIN_REFUSED = 5             # refusals of one account before it is told as somet
 SPRAY = 3                   # accounts one client fails against besides the selected ones: not one saved password
 CRITERION = (f"at least {MIN_REFUSED} logons refused because the account was locked, disabled or expired; no burst of "
              f"wrong passwords, no client of it failing against {SPRAY} or more other accounts, and no logon from a new "
-             f"client that worked between the first refusal and an unlock.")
+             f"client that worked after wrong passwords, or between the first refusal and an unlock.")
 _ANY = "locked, disabled or expired"
 _STATE = {"locked": "locked", "expired": "with an expired password"}
 
@@ -32,8 +32,9 @@ def state(e):
 
 
 def domain(e):
-    """The domain of a logon event's account: a Windows event's target; another source's is the system logged on to."""
-    return str(e.get("target") or "") if re.match(r"4[67]\d\d\b", str(e.get("code") or "")) else ""
+    """The domain of a logon event's account: a Windows event's target; another source's is the system logged on to,
+    and a lockout record's is the computer the tries came from."""
+    return str(e.get("target") or "") if re.match(r"4(?!740)[67]\d\d\b", str(e.get("code") or "")) else ""
 
 
 class Watch:
@@ -46,19 +47,29 @@ class Watch:
         if e.get("t") is None or not e.get("account"):
             return
         a = self.accounts.setdefault((str(e["account"]).lower(), domain(e).lower()), {
-            "account": e["account"], "event": e, "refused": Counter(), "clients": {}, "ok": [], "wrong": 0,
-            "first": None, "last": None, "lockouts": []})
+            "account": e["account"], "event": e, "refused": Counter(), "clients": {}, "before": 0, "after": 0, "wrong": 0,
+            "first": None, "last": None, "lockouts": [],
+            "used": set(), "failed": {}, "pending": None, "guessed": [], "new": {}})
         client = str(e.get("src_ip") or e.get("src_host") or "")
         name = str(e.get("src_host") or "") if e.get("src_ip") else ""
         if e["result"] == "success":
-            a["ok"].append((e["t"], client))
+            a["before" if a["first"] is None else "after"] += 1
+            if a["first"] is not None and client not in a["used"]:
+                a["new"][client] = e["t"]              # its first logon from there, after the first refusal
+            # a client's first logon after its own wrong passwords, or after anyone's since the last logon that worked
+            wrong = a["failed"].get(client) or a["pending"]
+            if wrong is not None and client not in a["used"]:
+                a["guessed"].append((wrong, e["t"]))
+            a["used"].add(client)
+            a["pending"] = None
             return
         why = state(e)
         if why is None:
             a["wrong"] += e.get("result") == "invalid credentials"
+            a["pending"] = a["failed"][client] = e["t"]
             return
         if str(e.get("code") or "").startswith("4740"):        # the lockout itself, not a try
-            a["lockouts"].append((e["t"], client))
+            a["lockouts"].append((e["t"], client or str(e.get("target") or "")))   # there, the calling computer
             a["first"] = e["t"] if a["first"] is None else a["first"]
             a["last"] = e["t"]
             return
@@ -90,12 +101,12 @@ def _against(a, others, unlocks, guessed):
     """Why an account's refusals are not told as an outdated password, or ""."""
     if a["account"].lower() in guessed:
         return "a burst of wrong passwords"
-    if any(others.get(c, 0) >= SPRAY for c in a["clients"]):
+    if any(others.get(c, 0) >= SPRAY for c in (*a["clients"], *a["failed"])):
         return "a client that fails against many accounts"
-    known = {c for t, c in a["ok"] if t < a["first"]}
-    for t, c in a["ok"]:
-        if t > a["first"] and c not in known and not any(a["first"] <= u <= t for u in unlocks):
-            return "a logon from a new client while the account was refused"
+    if any(not any(t0 <= u <= t for u in unlocks) for t0, t in a["guessed"]):
+        return "a first logon from a client after wrong passwords"
+    if any(not any(a["first"] <= u <= t for u in unlocks) for t in a["new"].values()):
+        return "a logon from a new client while the account was refused"
     return ""
 
 
@@ -128,21 +139,28 @@ def _text(a, n, unlocks):
         who = f"{ip} ({c['name']})" if ip and c["name"] and c["name"] != ip else ip or "a client the logs do not name"
         hosts = ", ".join(h for h, _ in c["hosts"].most_common() if h)
         clients.append(f"{who}{' on ' + hosts if hosts else ''} ({c['n']:,}{_every(c)})")
-    before = [x for x in a["ok"] if x[0] < a["first"]]
-    after = [x for x in a["ok"] if x[0] > a["first"]]
+    before, after = a["before"], a["after"]
     s = (f"The account {a['account']} is {told}, and something keeps trying it: {n:,} refused logons from "
          f"{when(a['first'])} to {when(a['last'])}, from {'; '.join(clients)}.")
     if a["lockouts"]:
         t, client = a["lockouts"][0]
         s += f" It was locked at {when(t)}" + (f" by tries from {client}" if client else "") + "."
-    times = f"{len(before):,} time{'' if len(before) == 1 else 's'}" if before else "never"
-    s += (f" It logged on {times} before the first refusal and {len(after):,} after it, from clients it already used"
+    times = f"{before:,} time{'' if before == 1 else 's'}" if before else "never"
+    s += (f" It logged on {times} before the first refusal and {after:,} after it, from clients it already used"
           + (" or after an unlock" if unlocks else "") + "." if after else
           f" It logged on {times} before the first refusal, and never since." if before else " None of its logons worked.")
     if a["wrong"]:
         s += f" {a['wrong']:,} other logon{'' if a['wrong'] == 1 else 's'} failed on a wrong password."
     return s + (" This is how an outdated saved password behaves (a service, a scheduled task, a mapped drive); the "
                 "logs do not say which program sends it: look for it on those clients.")
+
+
+def leads(refused, findings):
+    """Whether the records of explain() may make the verdict: not while another selected account's logons show guessing
+    or a logon after failed attempts."""
+    told = {r["account"].lower() for r in refused}
+    return bool(refused) and all(told & {str(a).lower() for a in f.get("accounts") or ()} for f in findings or ()
+                                 if f.get("own") and f["rule"] in ("auth.guessing", "auth.valid"))
 
 
 def lead(refused, cov):

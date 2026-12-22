@@ -74,6 +74,19 @@ class KerberosTests(unittest.TestCase):
         self.assertTrue(any(f["severity"] == "high" for f in rules(analyze_kerberos(raw_events=records), "preauth_burst")))
         self.assertTrue(any(f["severity"] == "medium" for f in rules(analyze_kerberos(raw_events=records[-4:-1]), "preauth_burst")))
 
+    def test_a_burst_that_takes_in_a_selected_account_is_seen_whole(self):
+        """Its own events alone never reach the number of accounts, or of services, that makes the burst."""
+        from voyager.analyzers.incident.relevance import Selected
+        spray = [event(4771, i, TargetUserName=u, IpAddress="192.0.2.5", Status="0x18")
+                 for i, u in enumerate(("alice", "bob", "carol", "dave", "erin", "frank"))]
+        tickets = [event(4769, i, TargetUserName="mallory", ServiceName=f"svc_{i}", IpAddress="192.0.2.6", Status="0x0")
+                   for i in range(6)]
+        for rows, rule, mine, other in ((spray, "preauth_burst", "erin", "zoe"), (tickets, "kerberoast", "svc_3", "svc_9")):
+            got = analyze_kerberos(raw_events=rows, own=Selected([mine]))
+            self.assertEqual([f["count"] for f in rules(got, rule)], [6], rule)
+            got = analyze_kerberos(raw_events=rows, own=Selected([other]))
+            self.assertEqual((rules(got, rule), len(got["other_findings"]), got["account_summary"]), ([], 1, []), rule)
+
     def test_ntlm_and_explicit_target_without_false_positives(self):
         records = [event(4624, 1, TargetUserName="alice", LmPackageName="NTLM V1", AuthenticationPackageName="NTLM"),
                    event(4624, 2, TargetUserName="bob", LmPackageName="NTLM V2", AuthenticationPackageName="NTLM"),

@@ -55,9 +55,9 @@ class _DirectoryCase(unittest.TestCase):
         finally:
             sink.close()
 
-    def report_md(self, seed="uid=alice,dc=example,dc=org"):
+    def report_md(self, *seeds, seed="uid=alice,dc=example,dc=org"):
         (self.ed / "case.json").write_text(
-            json.dumps({"seeds": [{"value": seed, "slug": "k"}]}),
+            json.dumps({"seeds": [{"value": v, "slug": f"k{i}"} for i, v in enumerate(seeds or (seed,))]}),
             encoding="utf-8",
         )
         out = Path(tempfile.mkdtemp())
@@ -508,11 +508,7 @@ class DirectoryModuleTests(_DirectoryCase):
             ),
         ]
         self.pull(rows)
-        (self.ed / "case.json").write_text(
-            json.dumps({"seeds": [{"value": "alice", "slug": "k"}]}),
-            encoding="utf-8",
-        )
-        local_md = self.report_md(seed="alice")
+        local_md = self.report_md("alice", "198.51.100.95", "203.0.113.55")      # each event names one of them
         for v in (conn_id, obj_cls, opaque_scope, opaque_elapsed):
             self.assertIn(v, local_md)
 

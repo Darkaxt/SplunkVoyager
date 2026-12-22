@@ -10,9 +10,11 @@ GUESS_MIN = 10
 GUESS_WINDOW = 600
 
 GUESS_CRITERION = (f"a source with at least {GUESS_MIN} failed logons within {GUESS_WINDOW // 60} minutes, "
-                   f"to any account; failures whose source is not named count per account.")
+                   f"to any account; an account's tries refused because it is locked, disabled or expired count once; "
+                   f"failures whose source is not named count per account.")
 VALID_CRITERION = ("an account's first successful logon after failed ones, and each later one from a source that "
                    "had not logged it on before.")
+_OTHER = "\0"               # ends the key of an account that is not a selected one
 EXT_IP_CRITERION = "a key entity logged on successfully from a globally routable external IP address."
 
 
@@ -68,11 +70,14 @@ def _finding(rule, title, sev, criterion, evs, t0, t1, count, detail, accounts, 
             "source": "logons · " + (", ".join(sts) or "unknown"),
             "hosts": sorted({e.get("target_host") or e.get("host") or "" for e in evs} - {""}),
             # the logons themselves, for whoever checks the step (spec R4)
-            "raw_events": [(e["t"], e.get("host") or e.get("target_host") or "", e.get("raw") or "") for e in evs]}
+            "raw_events": [(e["t"], e.get("host") or e.get("target_host") or "", e.get("raw") or "") for e in evs],
+            # whether one of them is a selected value's (absent: no value is selected)
+            **({"own": any(e["own"] for e in evs)} if "own" in evs[0] else {})}
 
 
 def steps(logons, seeds=None, all_events=None, lockout_ctx=None):
     """Finding dicts for the logon steps, in time order."""
+    from voyager.analyzers.incident import lockout
     out = []
     by_src = {}
     for e in logons:
@@ -82,28 +87,49 @@ def steps(logons, seeds=None, all_events=None, lockout_ctx=None):
             by_src.setdefault((src, e["account"] if src == "(unknown)" else ""), []).append(e)
     for (src, _), fails in sorted(by_src.items()):
         fails.sort(key=lambda e: e["t"])
-        j, peak, lo, hi = 0, 0, 0, 0
-        for i, e in enumerate(fails):
-            while e["t"] - fails[j]["t"] > GUESS_WINDOW:
-                j += 1
-            if i - j + 1 > peak:
-                peak, lo, hi = i - j + 1, j, i
-        if peak < GUESS_MIN:
-            continue
-        if _only_refused(fails[lo:hi + 1]):
-            continue
-        burst = fails[lo:hi + 1]                 # the step is the burst; the source's other failures are told
-        out.append(_guessing_finding(src, burst, len(fails), fails[0]["t"], fails[-1]["t"]))
+        got = _burst((i, e["t"], e["account"], bool(lockout.state(e)), False) for i, e in enumerate(fails))
+        if got:                                  # the step is the burst; the source's other failures are told
+            lo, hi, *rest = got
+            out.append(_guessing_finding(src, fails[lo:hi + 1], *rest))
     for a in after_failures(logons, all_events=all_events, lockout_ctx=lockout_ctx):
         out.append(_valid_finding(a))
     out.extend(_external_findings(logons, seeds))
     return sorted(out, key=lambda f: f["t0"])
 
 
-def _only_refused(burst):
-    """One account refused whatever its password (locked, disabled, expired) and tried again: nothing is guessed."""
-    from voyager.analyzers.incident import lockout
-    return len({e["account"] for e in burst}) == 1 and all(lockout.state(e) for e in burst)
+def _burst(rows):
+    """The strongest burst of a source's failures: (first key, last key, all its failures, first time, last time), or
+    None when no window holds GUESS_MIN tries. `rows`: (key, t, account, refused, own) in time order. An account refused
+    whatever its password says nothing of one more guess: its refusals count as one try. A burst that holds a selected
+    value's failure goes before a stronger one that does not."""
+    win, refused = deque(), Counter()            # per time: [t, first key, tries, own ones, {account: refusals}]
+    tries = own = total = 0
+    best = first = last = None
+    for key, t, account, was_refused, mine in rows:
+        first = t if first is None else first
+        last = t
+        total += 1
+        while win and t - win[0][0] > GUESS_WINDOW:
+            _, _, n, k, gone = win.popleft()
+            tries, own = tries - n, own - k
+            for a, c in gone.items():
+                refused[a] -= c
+                if not refused[a]:
+                    del refused[a]
+        if not win or win[-1][0] != t:
+            win.append([t, key, 0, 0, Counter()])
+        if was_refused:
+            win[-1][4][account] += 1
+            refused[account] += 1
+        else:
+            win[-1][2] += 1
+            tries += 1
+        win[-1][3] += bool(mine)
+        own += bool(mine)
+        rank = own > 0, tries + len(refused)
+        if rank[1] >= GUESS_MIN and (best is None or rank > best[0]):
+            best = rank, win[0][1], key
+    return (best[1], best[2], total, first, last) if best else None
 
 
 def _guessing_finding(src, burst, total, first, last):
@@ -219,12 +245,15 @@ class StreamingSteps:
         self.candidates = {}
 
     def observe(self, e):
+        """`e["own"]`, in a case with selected values: whether it is one's."""
+        from voyager.analyzers.incident import lockout
         if e["t"] is None:
             return
-        k = e["account"], e.get("target_host") or ""
+        # a selected account and its namesake of another domain are two accounts
+        k = (e["account"] or "") + ("" if e.get("own", True) else _OTHER), e.get("target_host") or ""
         src = _src(e)
         if e["result"] != "success":
-            seq = self.replay.add(e, *k, src)
+            seq = self.replay.add(e, *k, src, refused=bool(lockout.state(e)), own=e.get("own", False))
             self.pending.setdefault(k, seq)
             return
         first_fail = self.pending.pop(k, None)
@@ -240,32 +269,17 @@ class StreamingSteps:
         out = []
         replay.index()
         for (src, unnamed), rows in replay.guessing():
-            recent = deque()
-            first = None
-            total = count = peak = 0
-            for _, _, rowid, t in rows:
-                first = t if first is None else first
-                total += 1
-                while recent and t - recent[0][0] > GUESS_WINDOW:
-                    count -= recent.popleft()[2]
-                if recent and recent[-1][0] == t:
-                    recent[-1][2] += 1
-                else:
-                    recent.append([t, rowid, 1])
-                count += 1
-                if count > peak:
-                    peak, lo, hi = count, recent[0][1], rowid
-            if peak >= GUESS_MIN:
-                burst = list(replay.guess_range(src, unnamed, lo, hi))
-                if not _only_refused(burst):
-                    out.append(_guessing_finding(src, burst, total, first, t))
+            got = _burst(row[2:] for row in rows)
+            if got:
+                lo, hi, *rest = got
+                out.append(_guessing_finding(src, list(replay.guess_range(src, unnamed, lo, hi)), *rest))
 
         after = []
         for (acct, host), successes in sorted(self.candidates.items()):
             for first, last, ev, src in successes:
                 active = list(_active_failures(replay.account_range(acct, host, first, last), float(ev["t"]), lk_ctx))
                 if active:
-                    after.append({"account": acct, "host": host, "t": ev["t"], "src": src,
+                    after.append({"account": acct.removesuffix(_OTHER), "host": host, "t": ev["t"], "src": src,
                                   "failed": len(active), "events": active + [ev],
                                   "unmitigated_lockout": any(e["result"] == "locked" for e in active)})
         out.extend(_valid_finding(a) for a in after)

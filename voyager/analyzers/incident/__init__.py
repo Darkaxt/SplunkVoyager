@@ -214,7 +214,7 @@ class Incident(Analyzer):
         _write(out / origin_process.FOUND, json.dumps(origins))
         ka.pop("account_uses", None)  # only the eligible pairs go into the local report
         _write(out / explicit_accounts.FOUND, json.dumps(model["explicit_accounts"]))
-        from voyager.analyzers.incident import creds as cr
+        from voyager.analyzers.incident import creds as cr, relevance
         t_ren = time.perf_counter()
         plog.emit(f"Stage 5/7: rendering Markdown & HTML reports ({len(model['steps'])} steps, "
                   f"{len(model.get('creds') or [])} credentials)...",
@@ -224,7 +224,10 @@ class Incident(Analyzer):
                                                     "shape": r["shape"], "account": r["account"],
                                                     "fields": list(r.get("fields") or ()),
                                                     "cred_type": cr.cred_type(r["value"], r.get("fields") or (), r["verdict"])}
-                                                   for r in model.get("creds") or []]))
+                                                   for r in model.get("creds") or []]
+                                                  + relevance.left_out_passwords(res, {
+                                                      v for v in model["cred_seeds"]
+                                                      if v not in {r["value"] for r in model.get("creds") or []}})))
         cmask = cred_seeds.masker(model["cred_seeds"], ed)
         html_path = out / "incident_report.html"
         html_bytes = [0]

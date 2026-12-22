@@ -81,7 +81,7 @@ class LogonContextTest(unittest.TestCase):
         ed = tmp / "entities"
         ed.mkdir()
         res, _ = model_of(case())
-        with mock.patch.object(store, "events", lambda _ed: iter(case())):
+        with mock.patch.object(store, "events", lambda _ed, **_kw: iter(case())):
             incident.write_workbook(tmp / "w.xlsx", res, [], ed)
         with zipfile.ZipFile(tmp / "w.xlsx") as z:
             book = "\n".join(z.read(n).decode("utf-8") for n in z.namelist() if n.endswith(".xml"))

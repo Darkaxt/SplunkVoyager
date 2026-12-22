@@ -103,7 +103,10 @@ def _prepare_auth(ed, seeds, plog, started, handoff, sel=None):
                     for v in (ev.get("src_host"), ev.get("src_ip"), ev.get("host"), ev.get("target_host")):
                         if v:
                             names["hosts"].add(v)
-                    if sel and not relevance.auth_event(sel, ev):
+                    own = relevance.auth_event(sel, ev) if sel else None
+                    if ev["kind"] == "logon":       # a spray is seen whole; its step says whether a selected value is in it
+                        findings.observe(ev if own is None else {**ev, "own": own})
+                    if own is False:
                         if ev["kind"] == "logon" and ev["result"] != "success" and ev.get("account"):
                             others.setdefault(ev.get("src_ip") or ev.get("src_host") or "", set()).add(
                                 str(ev["account"]).lower())
@@ -111,7 +114,6 @@ def _prepare_auth(ed, seeds, plog, started, handoff, sel=None):
                     if sel.account(ev.get("account"), lockout.domain(ev)) if sel else False:
                         watch.observe(ev)
                     if ev["kind"] == "logon":
-                        findings.observe(ev)
                         if facts is not None:
                             facts.add(ev)
                         t, result = ev["t"], ev["result"]
@@ -139,6 +141,7 @@ def _prepare_auth(ed, seeds, plog, started, handoff, sel=None):
 
         an = report.analyse(measured(), lockout_ctx=final_context, ordered=True)
         steps, after = findings.finish(lk_ctx)
+        after = [a for a in after if a["events"][-1].get("own", True)]
         auth_facts = facts.finish() if facts is not None else None
         if handoff is not None and not auth_err:
             handoff["projection"] = projection
@@ -149,7 +152,7 @@ def _prepare_auth(ed, seeds, plog, started, handoff, sel=None):
             "acct_hourly": {k: [[h, *c] for h, c in sorted(v.items())] for k, v in acct_hr.items()},
             "times": times, "src_hosts": sorted(src_hosts), "names": names,
             "refused": lockout.explain(watch, lk_ctx, {src: len(a) for src, a in others.items() if src},
-                                       {a.lower() for f in steps if f["rule"] == "auth.guessing"
+                                       {a.lower() for f in steps if f["rule"] == "auth.guessing" and f.get("own", True)
                                         for a in f["accounts"]})}
     cov = coverage.make("logons", eligible=n_ev, scanned=n_ev, skipped=0, failed=int(bool(auth_err)),
                         found=len(steps), reason=auth_err)
@@ -428,6 +431,9 @@ def prepare(ed, res=None, log=None, *, auth_handoff=None, memo=None):
             ka = _kerb.analyze_kerberos(ed, own=sel or None)
         res["kerberos_analysis"] = ka
         k_steps = _kerb.findings_as_steps(ka)
+        if sel:
+            theirs = _kerb.findings_as_steps({"findings": ka.pop("other_findings", ())})
+            k_steps = [{**f, "own": True} for f in k_steps] + [{**f, "own": False} for f in theirs]
         for i, f in enumerate(k_steps):
             f["id"] = f"k{i + 1}"
             res["findings"].append(f)

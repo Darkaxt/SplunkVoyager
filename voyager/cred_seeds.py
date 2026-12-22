@@ -200,7 +200,7 @@ def pending(ed):
     allowed = _of_a_selected_account({"seeds": [s for s in case.get("seeds", []) if isinstance(s, dict)]}, rows)
     out = []
     for r in rows:
-        if not allowed(r):
+        if not allowed(r) or r.get("left_out"):       # an event the report is not about is no reason to search
             continue
         v = (r.get("value") or "").strip()            # as the search maps it
         fields = r.get("fields") or ()
@@ -300,7 +300,7 @@ def auto_added(ed, prune_stale=False):
     (Z3, removed in 14.2), credentials that are not passwords (API keys, secret access keys, tokens, encoded keys,
     Word+Digits identifiers, syntax/escape garbage), extreme volume outliers (>100x investigated key entities), and
     (when prune_stale is set after a current report) auto-mapped credential seeds no longer found as expandable
-    clear passwords.
+    clear passwords in any event, told or left out.
 
     Cached by file signatures (with a short WAL-churn TTL) so frequent polling never repeats SQLite scans."""
     from voyager import published

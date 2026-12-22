@@ -31,6 +31,17 @@ def _same_host(a, b):
     return bool(a) and (a == b or (("." in a) != ("." in b) and a.split(".", 1)[0] == b.split(".", 1)[0]))
 
 
+def _holds(text, value):
+    """Whether a text holds a value whole: not as a part of a longer word."""
+    i = text.find(value)
+    while i >= 0:
+        before, after = text[max(i - 1, 0):i], text[i + len(value):i + len(value) + 1]
+        if not (before.isalnum() and value[0].isalnum()) and not (after.isalnum() and value[-1].isalnum()):
+            return True
+        i = text.find(value, i + 1)
+    return False
+
+
 class Selected:
     """The selected values as an event names them, and the passwords the logs disclose as theirs."""
 
@@ -41,9 +52,12 @@ class Selected:
         self.km = KeyEntities(self.values)
         self.hosts = [v for v in self.values if _ip(v) is None and "\\" not in v and "@" not in v]
         self.users = {_account(v)[0] for v in self.values if _ip(v) is None} - {""}
-        # a value that is no single word (a path, a phrase, a link) is looked for whole
-        self.phrases = [v.casefold() for v in self.values if _ip(v) is None and not _PLAIN.fullmatch(v)]
-        self._needles = [v.casefold() for v in self.values] + sorted(self.users)
+        # a value that is no single word (a path, a phrase, a link, a host with its port) is looked for whole, as it
+        # is written or as JSON writes it
+        self.phrases = {v: {v.casefold(), v.casefold().replace("\\", "\\\\")} for v in self.values
+                        if _ip(v) is None and (":" in v or not _PLAIN.fullmatch(v))}
+        self._needles = sorted({v.casefold() for v in self.values} | self.users | {p for f in self.phrases.values() for p in f})
+        self._v6 = any(_ip(v) is not None and ":" in v for v in self.values)      # one address, many spellings
         self.accounts = {v for v in self.values if cred_seeds.is_account(v)}
         self.passwords = {}                         # a password disclosed as a selected account's -> the account
 
@@ -73,6 +87,8 @@ class Selected:
         """The user names an event's own account fields give to an account of another domain only."""
         from voyager.analyzers.incident.kerberos import extract_fields
         f, out, mine = extract_fields(raw), set(), set()
+        if f["event_id"] == "4740":                 # its target domain is the computer the tries came from
+            f["target_domain"] = ""
         for who in ("target", "subject"):
             user = f[f"{who}_account"].strip().casefold()
             if user in self.users:
@@ -85,19 +101,20 @@ class Selected:
         raw = str(raw or "")
         out = self.host(host) | self.km.address(host)
         low = raw.casefold()
-        if not any(n in low for n in self._needles) and not encoded._might_decode(raw, False):
+        if not self._v6 and not any(n in low for n in self._needles) and not encoded._might_decode(raw, False):
             return out
         found = self.km.text(raw, len(self.values))
         if found:
             other = self._elsewhere(raw)
             if other:
                 from voyager.analyzers.incident.episodes import _account
-                found = {v for v in found if _account(v)[0] not in other}
+                found = {v for v in found if _account(v)[0] not in other
+                         or (_account(v)[1] and _holds(low, v.casefold()))}
         out |= found
         if self.phrases:
             for view in encoded.views(raw):
                 v_low = view.casefold()
-                out |= {v for v in self.values if v.casefold() in self.phrases and v.casefold() in v_low}
+                out |= {v for v, forms in self.phrases.items() if any(_holds(v_low, p) for p in forms)}
         return out
 
     def learn(self, raw, who):
@@ -115,13 +132,8 @@ class Selected:
         """The disclosed password an event holds whole, or None."""
         from voyager.analyzers.anomalies import encoded
         for p in self.passwords:
-            for view in encoded.views(str(raw or "")):
-                i = view.find(p)
-                while i >= 0:
-                    before, after = view[i - 1:i], view[i + len(p):i + len(p) + 1]
-                    if not (before.isalnum() and p[0].isalnum()) and not (after.isalnum() and p[-1].isalnum()):
-                        return p
-                    i = view.find(p, i + 1)
+            if any(_holds(view, p) for view in encoded.views(str(raw or ""))):
+                return p
         return None
 
     def own(self, raw, host=""):
@@ -184,6 +196,8 @@ def _reason(sel, f, hits, why, labels):
     mine = [i for i in f.get("hits") or () if i in why]
     if f["rule"].startswith("net."):
         return "found by a network run the user started", f
+    if "own" in f:                                  # a step of the logons knows whose events it is made of
+        return (f"names {', '.join(sorted(typed))}" if typed else "one of its own logons") if f["own"] else "", f
     if f.get("module") or not f.get("hits"):        # a finding about its typed entities, not a list of events
         if typed:
             return "names " + ", ".join(sorted(typed)), f
@@ -228,7 +242,6 @@ def _fold(findings, hits):
         times = [t for t in (a["t0"], a["t1"], f["t0"], f["t1"]) if t is not None]
         out[first] = {**a, "hits": sorted({*(a.get("hits") or ()), *(f.get("hits") or ())}),
                       "count": (a.get("count") or 0) + (f.get("count") or 0),
-                      "times_seen": a.get("times_seen", 1) + 1,
                       "t0": min(times, default=None), "t1": max(times, default=None)}
         if a.get("raw_events") or f.get("raw_events"):
             out[first]["raw_events"] = [*(a.get("raw_events") or ()), *(f.get("raw_events") or ())]
@@ -237,7 +250,7 @@ def _fold(findings, hits):
 
 def apply(ed, res, sel):
     """Leave in res["findings"] what the report is about. res["all_findings"] keeps every detection for the workbook
-    (each with "relevance"), res["left_out"] counts the others by title, res["own_hits"] holds the kept events
+    (each with "relevance"), res["left_out"] counts the others by kind, res["own_hits"] holds the kept events
     (None: all of them)."""
     from voyager import cred_seeds
     hits, every = res.get("hits") or (), res["findings"]
@@ -254,11 +267,40 @@ def apply(ed, res, sel):
             own["relevance"] = reason
             kept.append(own)
         else:
-            left[str(f.get("title") or f["rule"])] += 1
+            left[_kind(f)] += 1
     res["findings"] = _fold(kept, hits)
     res["own_hits"] = frozenset(why)
     res["left_out"] = dict(left.most_common())
     res["keys"] = list(sel.values)
+
+
+def left_out_passwords(res, values):
+    """The rows of credentials_found.json for the searched passwords (`values`) that only events the report leaves out
+    still hold in clear: what is not told is not gone from the logs, so nothing may drop them for it."""
+    from voyager.analyzers.anomalies import encoded
+    from voyager.analyzers.incident import creds
+    rows = {}
+    texts = (h.get("raw") for h in res.get("hits") or ()) if values and res.get("own_hits") is not None else ()
+    for raw in map(str, texts):
+        # an escaped or encoded text may hold it in another spelling
+        if not any(v in raw for v in values) and "\\" not in raw and not encoded._might_decode(raw, False):
+            continue
+        for c in creds.collect_event(raw, decoded=True):
+            if c["value"] in values:
+                r = rows.setdefault(c["value"], {"ref": None, "value": c["value"], "account": c.get("account") or "",
+                                                 "fields": {}, "left_out": True})
+                r["fields"][c["field"]] = None
+    for r in rows.values():
+        r["fields"] = list(r["fields"])
+        r["verdict"], _ = creds.verdict(r["value"], fields=tuple(r["fields"]))
+        r["shape"] = creds.shape(r["value"])
+        r["cred_type"] = creds.cred_type(r["value"], tuple(r["fields"]), r["verdict"])
+    return list(rows.values())
+
+
+def _kind(f):
+    """What a detection left out is counted as, in fixed words: a module's title may name what its events hold."""
+    return str(f["rule"]).replace(".", ": ", 1).replace("_", " ") if f.get("module") else str(f.get("title") or f["rule"])
 
 
 def left_out_line(res):
@@ -268,6 +310,6 @@ def left_out_line(res):
     if not n:
         return ""
     kinds = ", ".join(f"{title} ({c:,})" for title, c in left.items())
-    return (f"{n:,} other detection{'' if n == 1 else 's'} in the same logs do not name "
-            f"{' or '.join(map(str, res.get('keys') or ()))} or use a password disclosed for them, so they are not part of "
-            f"this story: {kinds}. The workbook lists every one.")
+    return (f"{n:,} other detection{'' if n == 1 else 's'} in the same logs {'does' if n == 1 else 'do'} not name "
+            f"{' or '.join(map(str, res.get('keys') or ()))} or use a password disclosed for them, so not part of this "
+            f"story: {kinds}. The workbook lists every one.")

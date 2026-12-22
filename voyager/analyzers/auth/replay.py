@@ -11,7 +11,7 @@ class FailureReplay:
         self.con.execute("PRAGMA temp_store=FILE")
         self.con.execute("PRAGMA cache_size=-4096")
         self.con.execute("CREATE TABLE failures (seq INTEGER PRIMARY KEY, acct TEXT, host TEXT, "
-                         "src TEXT, unnamed TEXT, t REAL, data TEXT)")
+                         "src TEXT, unnamed TEXT, t REAL, refused INTEGER, own INTEGER, data TEXT)")
         self.pending = []
         self.bytes = self.seq = 0
 
@@ -21,10 +21,11 @@ class FailureReplay:
     def __exit__(self, *_exc):
         self.con.close()
 
-    def add(self, e, acct, host, src):
+    def add(self, e, acct, host, src, refused=False, own=False):
         data = json.dumps(e, separators=(",", ":"))
         self.seq += 1
-        self.pending.append((self.seq, acct, host, src, acct if src == "(unknown)" else "", e["t"], data))
+        self.pending.append((self.seq, acct, host, src, acct if src == "(unknown)" else "", e["t"],
+                             int(refused), int(own), data))
         self.bytes += len(data)
         if self.bytes >= 512 * 1024 or len(self.pending) >= 1024:
             self.flush()
@@ -32,7 +33,7 @@ class FailureReplay:
 
     def flush(self):
         if self.pending:
-            self.con.executemany("INSERT INTO failures VALUES (?,?,?,?,?,?,?)", self.pending)
+            self.con.executemany("INSERT INTO failures VALUES (?,?,?,?,?,?,?,?,?)", self.pending)
             self.pending.clear()
             self.bytes = 0
 
@@ -42,7 +43,8 @@ class FailureReplay:
         self.con.execute("CREATE INDEX fail_source ON failures(src, unnamed, seq, t)")
 
     def guessing(self):
-        rows = self.con.execute("SELECT src, unnamed, seq, t FROM failures ORDER BY src, unnamed, seq")
+        rows = self.con.execute("SELECT src, unnamed, seq, t, acct, refused, own FROM failures "
+                                "ORDER BY src, unnamed, seq")
         return groupby(rows, key=lambda row: row[:2])
 
     def account_range(self, acct, host, first, last):
