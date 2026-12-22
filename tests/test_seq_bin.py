@@ -1,9 +1,11 @@
 """Stage E (d): the per-entity kind sequence is stored with its run/tag, entity and kind named once each (seq_bin and
 its dictionaries) instead of repeating the three strings on every 60-second row. Stores written before keep their
 `ent_kind_bin` rows and read the same; a pull removed takes its rows with it. Invented data."""
+import json
 import shutil
 import sqlite3
 import tempfile
+import tracemalloc
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -69,6 +71,39 @@ class SeqBinTest(unittest.TestCase):
         self.assertTrue(want["ent_kind_first_trans"])
         self.assertEqual(_seq(new), want)
         self.assertEqual(_seq(mixed), want)
+
+    def test_report_does_not_buffer_legacy_minutes_or_cross_every_entity_with_every_cut(self):
+        ed, con = _case(self)
+        episodes = []
+        with con:
+            for i in range(160):
+                low, cut = f"host-{i}.example", B + 60 * i
+                episodes.append({"id": f"E{i + 1}", "hosts": [low], "t": cut, "source": "os · audit",
+                                 "kind_sigs": ["next"]})
+                con.executemany("INSERT INTO ent_kind_bin VALUES (?, '', ?, ?, ?, 1)", (
+                    (RUN_A, low, "next" if m == 2 else "prior", cut - 60 * m) for m in range(1, 101)
+                ))
+                # An additional signature in the last minute has not led to 'next' yet.
+                # The transition at the cut cannot prove otherwise, even for an early query.
+                if i % 2:
+                    mapper_store.write_seq(con, RUN_A, [("w", low.upper(), "extra", cut - 60, 1),
+                                                       ("w", low, "next", cut, 1)])
+        con.close()
+        tracing = tracemalloc.is_tracing()
+        if not tracing:
+            tracemalloc.start()
+        try:
+            start, previous_peak = tracemalloc.get_traced_memory()
+            result = behaviour.build_behaviour_and_hypotheses(ed, {}, {}, {}, {"episodes": episodes})
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            if not tracing:
+                tracemalloc.stop()
+        self.assertEqual(result["errors"], [])
+        facts = [json.loads(row["meta_json"]) for row in result["behaviour"]]
+        self.assertEqual([(f["sequence_measured"], f["novel_transition"]) for f in facts],
+                         [(True, False), (True, True)] * 80)
+        self.assertLessEqual(peak, max(previous_peak, start + 4 * 1024 * 1024))
 
     def test_sparse_runs_only_seek_present_entity_pairs(self):
         def scan(size):

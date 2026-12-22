@@ -13,6 +13,7 @@ Dependencies run top to bottom (no cycles): a module imports only modules above 
 | `thresholds` | the named thresholds (labels only), `CALIBRATION_NOTE`, `scope_criteria` (their plain words for Scope and limits) |
 | `store` | `STAGE_D_TABLES`, `STAGE_D_SCHEMA`, `persist_behaviour`, `behaviour_schema`, `write_behaviour`, `read_behaviour_ro` |
 | `origins` | `_stable_id`, `_split_source`, `_infer_plane`, `_build_origins` (forwarded copies and derived detections collapse), `_independent_source_id`, `_ep_sort_key` |
+| `sequences` | run coverage and ordered per-entity histories across both stores; answer each sequence query before its minute |
 | `bins` | `_scan_bins_ro` (the one read-only pass over the bin tables, `b < cutoff` only), `_median_mad`, `_sparse_median_mad`, `_is_periodic_bins` |
 | `wording` | `_human_interval`, `_plain_behaviour_sentence`, `_fmt_names`, `_fmt_list_display`, `_chain_lead_sentence`, `_facts_for_chain` |
 | `coverage` | `_coverage_summary` (stored coverage and unpulled sources; module coverage rows lower it), `behaviour_coverage` (plus bin read errors and unmeasured role/sequence) |

@@ -37,7 +37,8 @@ def build_behaviour_and_hypotheses(
 
     # 2. Causal behavioural profiling (`ev_behaviour`) over strictly earlier bins
     queries = profile.collect_queries(observations, steps, episodes_list, post_reset_uses)
-    bin_scan = bins._scan_bins_ro(ed, queries["active_lows"], queries["cutoffs"], active_pairs=queries["active_pairs"])
+    bin_scan = bins._scan_bins_ro(ed, queries["active_lows"], queries["cutoffs"],
+                                  active_pairs=queries["active_pairs"], queries=queries["queries"])
     prof = profile.profile_queries(queries["queries"], bin_scan, compromised_hosts)
     beh_fact_records = prof["facts"]
 

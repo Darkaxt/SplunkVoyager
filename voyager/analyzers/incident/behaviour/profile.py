@@ -6,7 +6,7 @@ import json
 from collections import defaultdict
 
 from voyager.analyzers.incident.behaviour.bins import _is_periodic_bins, _sparse_median_mad
-from voyager.analyzers.incident.behaviour.origins import _split_source, _stable_id
+from voyager.analyzers.incident.behaviour.origins import _stable_id
 from voyager.analyzers.incident.behaviour.thresholds import (
     BASELINE_MIN_PRIOR_BINS,
     BASELINE_MIN_PRIOR_SPAN_S,
@@ -17,7 +17,6 @@ from voyager.analyzers.incident.behaviour.thresholds import (
     RATE_MAD_MULTIPLIER,
     RATE_MIN_PRIOR_WINDOWS,
     ROLE_CHANGE_MIN_PRIOR_EVENTS,
-    SEQUENCE_MIN_PRIOR_TRANSITIONS,
 )
 from voyager.analyzers.incident.behaviour.wording import _human_interval, _plain_behaviour_sentence
 
@@ -167,11 +166,7 @@ def profile_queries(beh_queries: list[tuple], bin_scan: dict, compromised_hosts:
     dir_dst_first = bin_scan["dir_dst_first"]
     dir_dst_counts = bin_scan["dir_dst_counts"]
     dir_pair_bins = bin_scan["dir_pair_bins"]
-    ek_first_trans = bin_scan["ent_kind_first_trans"]
-    ek_last_sigs = bin_scan["ent_kind_last_sigs"]
-    ek_trans_cnt = bin_scan["ent_kind_trans_cnt"]
-    ek_runs_by_ent = bin_scan["ent_kind_runs_by_ent"]
-    run_source_labels = bin_scan.get("run_source_labels") or {}
+    sequence_flags = bin_scan["sequence_flags"]
 
     beh_rows: list[dict] = []
     episode_context: dict[str, str] = {}
@@ -179,7 +174,7 @@ def profile_queries(beh_queries: list[tuple], bin_scan: dict, compromised_hosts:
     # Structured per-query supporting facts so each chain carries ONLY its own facts (zero global pooling!)
     beh_fact_records: list[dict] = []
 
-    for e_typ, e_val, t_typ, t_val, ft, dur_s, ep_ref, kind_sigs, src_scope in beh_queries:
+    for i, (e_typ, e_val, t_typ, t_val, ft, dur_s, ep_ref, _, _) in enumerate(beh_queries):
         b_cut = int(ft // 60) * 60
         el = e_val.lower()
         tl = t_val.lower()
@@ -249,36 +244,8 @@ def profile_queries(beh_queries: list[tuple], bin_scan: dict, compromised_hosts:
             if prior_dst_srcs and not prior_src_tgts and prior_dst_ev_n >= ROLE_CHANGE_MIN_PRIOR_EVENTS:
                 role_change = True
 
-        # 3b. Per-entity, same-source ordered sequence strictly from `ent_kind_bin` (< b_cut) — NEVER global `kind_bin`!
-        novel_transition = False
-        seq_measured = False
-        if kind_sigs:
-            cand_runs = ek_runs_by_ent.get(el) or set()
-            if src_scope:
-                s_idx, s_st = _split_source(src_scope)
-                s_pair_q = (s_idx.lower(), s_st.lower())
-                matched_runs = {
-                    r_v for r_v in cand_runs
-                    if _split_source(run_source_labels.get(r_v, r_v)) == s_pair_q
-                    or r_v.lower() == src_scope.lower()
-                }
-            else:
-                matched_runs = set(cand_runs)
-            for r_v in sorted(matched_runs):
-                if ek_trans_cnt.get((el, r_v, b_cut), 0) >= SEQUENCE_MIN_PRIOR_TRANSITIONS:
-                    seq_measured = True
-                    prev_sigs = ek_last_sigs.get((el, r_v, b_cut)) or set()
-                    if prev_sigs:
-                        for ps in prev_sigs:
-                            for cs in kind_sigs:
-                                first_b = ek_first_trans.get((el, r_v, ps, cs))
-                                if first_b is None or first_b >= b_cut:
-                                    novel_transition = True
-                                    break
-                            if novel_transition:
-                                break
-                if novel_transition:
-                    break
+        # 3b. The ordered history was evaluated at this exact query's cutoff during the scan.
+        seq_measured, novel_transition = sequence_flags.get(i, (False, False))
 
         # 3c. Relationship rate: count in [cut - W, cut) against same-length windows before it (W >= 60 s)
         rate_change = False
