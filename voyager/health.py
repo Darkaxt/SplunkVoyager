@@ -37,6 +37,9 @@ class HealthTracker:
         self.probe_error: str = ""
         self.web_thread_alive: bool = True
         self.keep_awake: dict = {"enabled": True, "supported": False, "active": False, "holding": False, "total": 0}
+        # The jobs of every investigation with their names: for this console only, never part of snapshot(),
+        # which the health page and the beacon read.
+        self.jobs: list[dict] | None = None
         self._issues: deque[dict] = deque(maxlen=MAX_ISSUES)
         self._last_high_load_at = 0.0
 
@@ -113,6 +116,9 @@ class HealthTracker:
             if dt >= SLOW_REQUEST_S:
                 self.slow_requests += 1
                 self._add_issue_locked("warn", "slow_req", f"Slow request ({dt:.1f}s): {clean_path}")
+
+    def record_jobs(self, rows: list[dict]):
+        self.jobs = list(rows)
 
     def record_keep_awake(self, state: dict):
         with self._lock:

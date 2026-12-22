@@ -316,6 +316,7 @@ def start_application(open_browser=True):
         """Keep the laptop awake & display on while any Voyager job, profiler, query, or refresh task runs."""
         from voyager import keep_awake
         from app.services import workbench as _wb
+        from app.services.workbench.running import RunningJobs
         mon = keep_awake.KeepAwakeMonitor(
             inv_root=_wb.core.INV_ROOT,
             sources_dir=_wb._profiler_dir(),
@@ -323,6 +324,7 @@ def start_application(open_browser=True):
             interval=10.0,
             log=logger.info,
             health_tracker=health.tracker,
+            running=RunningJobs(_wb.core.INV_ROOT, _wb._profiler_dir()),
         )
         mon.run(awake_stop)
     threading.Thread(target=keep_awake_loop, daemon=True, name="keep-awake").start()

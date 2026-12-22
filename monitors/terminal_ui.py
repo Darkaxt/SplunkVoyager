@@ -21,6 +21,25 @@ from monitors.session_monitor import SessionMonitor
 from monitors.query_monitor import QueryMonitor
 from monitors.system_monitor import SystemMonitor
 
+def job_line(row, now=None):
+    """One job in one line: how long, whose, what, and where it is or what it waits for."""
+    try:
+        secs = max(0, int(((now or datetime.now()) - datetime.fromisoformat(row["started"])).total_seconds()))
+        took = f"{secs // 3600}:{secs % 3600 // 60:02d}:{secs % 60:02d}"
+    except (TypeError, ValueError):
+        took = "-"
+    parts = [f"{took:>8}", row["name"], row["title"]]
+    if row["status"] != "running":
+        parts.append(row["reason"])
+    else:
+        if row["steps"] > 1:
+            parts.append(f"step {row['step']}/{row['steps']}: {row['step_name']}")
+        parts.append(row["stage"])
+        if row["total"]:
+            parts.append(f"{row['done'] or 0:,}/{row['total']:,} ({100 * (row['done'] or 0) // row['total']}%)")
+    return " | ".join(" ".join(str(p).split()) if i else p for i, p in enumerate(parts) if p)
+
+
 class SafeScreen:
     """Wraps the curses screen so writes outside the window are clipped instead of raising.
 
@@ -231,9 +250,32 @@ class TerminalUI:
             row += 1
         return row + 1
 
+    def _render_jobs(self, y, x):
+        """The jobs of every investigation that run, wait or are queued. A background thread lists them
+        (app.services.workbench.running): drawing never waits for a disk."""
+        from voyager import health
+        rows = health.tracker.jobs
+        self.screen.addstr(y, x, "=== RUNNING JOBS ===" + (f" ({len(rows)})" if rows else ""), curses.A_BOLD)
+        if not rows:
+            self.screen.addstr(y + 1, x, "No running jobs" if rows is not None else "Looking for jobs...")
+            return y + 3
+        width = max(40, (self.max_x or 100) - x - 1)
+        room = max(1, (self.max_y or 40) - y - 6)       # as many as the window holds; the rest is counted
+        shown = rows if len(rows) <= room else rows[:max(1, room - 1)]
+        colors = {"running": COLOR_GREEN, "waiting": COLOR_YELLOW, "queued": COLOR_CYAN}
+        for i, row in enumerate(shown, 1):
+            self.screen.addstr(y + i, x, f"{row['status'].upper():<8}", curses.color_pair(colors[row["status"]]))
+            self.screen.addstr(y + i, x + 9, truncate_text(job_line(row), width - 9))
+        y += len(shown) + 1
+        if len(shown) < len(rows):
+            self.screen.addstr(y, x, f"... and {len(rows) - len(shown)} more")
+            y += 1
+        return y + 1
+
     def render_main_view(self, y, x):
         """Render the main overview screen"""
         y = self._render_stability(y, x)
+        y = self._render_jobs(y, x)
 
         # Database statistics
         self.screen.addstr(y, x, "=== DATABASE STATISTICS ===", curses.A_BOLD)

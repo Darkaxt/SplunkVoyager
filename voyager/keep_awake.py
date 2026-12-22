@@ -226,7 +226,9 @@ class KeepAwakeMonitor:
         interval: float = 10.0,
         log=None,
         health_tracker=None,
+        running=None,
     ):
+        self.running = running                      # lists the live jobs, shown on the console and counted here
         self.inv_root = inv_root
         self.sources_dir = sources_dir
         self.db_path = db_path
@@ -235,10 +237,32 @@ class KeepAwakeMonitor:
         self.health_tracker = health_tracker
         self.active = False
 
+    def _jobs(self):
+        """The live jobs, handed to the console; None when they cannot be listed: they are then counted as before, so
+        a fault of the list never lets the laptop sleep."""
+        if self.running is None:
+            return None
+        try:
+            rows = self.running()
+        except Exception as e:
+            if self.log:
+                self.log(f"Listing the running jobs failed: {type(e).__name__}")
+            return None
+        if self.health_tracker is not None:
+            self.health_tracker.record_jobs(rows)
+        return rows
+
     def poll_once(self) -> dict:
         enabled = is_enabled()
         supported = is_supported()
-        counts = count_active_jobs(self.inv_root, self.sources_dir, self.db_path)
+        rows = self._jobs()
+        if rows is None:
+            counts = count_active_jobs(self.inv_root, self.sources_dir, self.db_path)
+        else:
+            counts = count_active_jobs(None, None, self.db_path)
+            counts["profiler"] = sum(1 for r in rows if r["profiler"])
+            counts["jobs"] = len(rows) - counts["profiler"]
+            counts["total"] += len(rows)
         want = enabled and counts["total"] > 0
 
         if want:
