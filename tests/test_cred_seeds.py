@@ -71,6 +71,29 @@ class PendingTest(unittest.TestCase):
         write(self.ed / "case.json", {"seeds": [{"value": CLEAR, "kind": "credential"}]})
         self.assertEqual(cred_seeds.pending(self.ed), [])
 
+    def test_a_case_about_an_account_searches_only_its_own_passwords(self):
+        """Owner, 2026-12-22: one selected account came back with everybody's events, as every password met in its logs
+        was searched, and the events of that search brought in more passwords."""
+        from voyager import cred_seeds
+        rows = [{"ref": f"K{i}", "value": f"Ex4mple!Pass{i}", "verdict": "in clear", "account": a}
+                for i, a in enumerate(("jdoe", "CORP\\JDoe", "OTHER\\jdoe", "asmith", "jdoe2", "", None))]
+        write(published.path(self.ed, "credentials_found.json"), rows)
+        every = [r["value"] for r in rows]
+
+        def pending(*selected, **kv):
+            write(self.ed / "case.json", {"seeds": [{"value": v} for v in selected] + kv.get("added", [])})
+            return cred_seeds.pending(self.ed)
+        self.assertEqual(pending("CORP\\jdoe"), every[:2])
+        self.assertEqual(pending("jdoe@corp"), every[:2])
+        self.assertEqual(pending("jdoe"), every[:3])
+        self.assertEqual(pending("jdoe", "asmith"), every[:4])
+        # an account the app added by itself (a 4648 target, a searched password) opens no door
+        self.assertEqual(pending("CORP\\jdoe", added=[{"value": "asmith", "kind": "explicit_account"},
+                                                       {"value": "Zz9!other", "kind": "credential"}]), every[:2])
+        for not_an_account in ("203.0.113.9", "shop.example.com", "http://shop.example.com/x", "d" * 40):
+            self.assertEqual(pending(not_an_account), every, not_an_account)
+        self.assertEqual(pending("CORP\\jdoe", "203.0.113.9"), every)
+
     def test_no_report_yet_nothing_pending(self):
         from voyager import cred_seeds
         published.path(self.ed, "credentials_found.json").unlink()

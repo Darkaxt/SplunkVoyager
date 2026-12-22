@@ -138,15 +138,40 @@ def found(ed):
     return rows
 
 
+# a name as an account is written, alone, with its domain or as an address; a long hexadecimal text is a hash
+_ACCOUNT_NAME = re.compile(r"(?!(?:[0-9A-Fa-f]{32,})$)(?:[^\\/:\s@]+\\)?[^\\/:\s@]+(?:@[^\\/:\s@]+)?")
+
+
+def _of_a_selected_account(case):
+    """row -> whether its password may be searched on its own. In a case about accounts, only a password of one of the
+    accounts the user selected: the logs of a shared server hold everybody's, each search brings in events with more
+    of them, and the case grows without end (owner, 2026-12-22). A selected address, network name or file is no
+    account: whose password it met is what such a case asks, so any is searched, as before."""
+    from voyager import explicit_accounts, pivot_graph
+    selected = [str(v) for v in explicit_accounts._roots(case)]
+    if not selected or not all(pivot_graph.ent_key_for_seed(v).split(":", 1)[0] in ("ioc", "email", "account")
+                               and _ACCOUNT_NAME.fullmatch(v.strip()) for v in selected):
+        return lambda row: True
+    mine = [explicit_accounts._identity(v) for v in selected]
+
+    def allowed(row):
+        name, realm = explicit_accounts._identity(str(row.get("account") or ""))
+        return bool(name) and any(name == n and (not realm or not r or realm == r) for n, r in mine)
+    return allowed
+
+
 def pending(ed):
     """The values to search: genuine clear passwords (never API keys/tokens), MIN_LEN or more,
-    not mapped, not unmapped; in the report's order."""
+    not mapped, not unmapped, of a selected account when the case is about accounts; in the report's order."""
     from voyager.analyzers.incident import creds
     case = _read(Path(ed) / "case.json", {})
     have = {s.get("value") for s in case.get("seeds", []) if isinstance(s, dict)}
     gone = unmapped(ed)
+    allowed = _of_a_selected_account({"seeds": [s for s in case.get("seeds", []) if isinstance(s, dict)]})
     out = []
     for r in found(ed):
+        if not allowed(r):
+            continue
         v = (r.get("value") or "").strip()            # as the search maps it
         fields = r.get("fields") or ()
         verd = r.get("verdict") or ""
