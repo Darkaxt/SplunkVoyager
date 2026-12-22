@@ -63,14 +63,31 @@ class RunningJobsTest(unittest.TestCase):
         self.assertEqual([r["name"] for r in tracker.jobs], ["Case one", "Sources"])
         self.assertNotIn("Case one", json.dumps(tracker.snapshot(), default=str))
 
+    def test_a_searched_value_is_never_named(self):
+        self.job(self.root / "one", "m", "running", title="Map Ex4mple!Pass", meta={"values": ["Ex4mple!Pass"]},
+                 steps=[{"name": "Search Ex4mple!Pass", "argv": []}, {"name": "Report", "argv": []}])
+        row = running.RunningJobs(self.root)()[0]
+        self.assertEqual((row["title"], row["step_name"]), ("Search 1 value", "Search"))
+        self.assertNotIn("Ex4mple", json.dumps(row))
+
+    def test_one_odd_record_never_hides_the_others(self):
+        self.job(self.root / "one", "a", "running")
+        self.job(self.root / "two", "odd", "running", steps="x")
+        self.assertEqual(sorted(r["name"] for r in running.RunningJobs(self.root)()), ["Case one", "Case two"])
+
     def test_a_fault_of_the_list_never_lets_the_laptop_sleep(self):
         self.job(self.root / "one", "b", "running")
 
         def broken():
             raise OSError
-        mon = keep_awake.KeepAwakeMonitor(inv_root=self.root, running=broken)
+        tracker, said = health.HealthTracker(), []
+        tracker.record_jobs([{"name": "of an earlier pass"}])
+        mon = keep_awake.KeepAwakeMonitor(inv_root=self.root, running=broken, health_tracker=tracker, log=said.append)
         with patch.object(keep_awake, "set_execution_state", return_value=1),                 patch.object(keep_awake, "is_enabled", return_value=True),                 patch.object(keep_awake, "_is_live_job", return_value=True),                 patch.object(keep_awake, "in_process_count", return_value=0):
             self.assertEqual(mon.poll_once()["total"], 1)
+            mon.poll_once()
+        self.assertIsNone(tracker.jobs)
+        self.assertEqual(sum("Listing the running jobs failed" in s for s in said), 1)
 
 
 class JobsPanelTest(unittest.TestCase):
@@ -100,11 +117,15 @@ class JobsPanelTest(unittest.TestCase):
         self.assertTrue(job_line({**self.ROW, "started": None}).strip().startswith("- | Case one"))
 
     def test_none_yet_none_and_more_than_the_window_holds(self):
-        self.assertIn("Looking for jobs", self.draw(None)[1])
+        self.assertIn("not listed yet", self.draw(None)[1])
         self.assertIn("No running jobs", self.draw([])[1])
-        out = self.draw([self.ROW] * 30, height=16)
+        out = self.draw([self.ROW] * 30, height=30)
         self.assertEqual(sum("Case one" in line for line in out), 9)
         self.assertIn("... and 21 more", " ".join(out))
+
+    def test_a_control_character_never_reaches_the_screen(self):
+        from monitors.terminal_ui import job_line
+        self.assertTrue(job_line({**self.ROW, "name": "a\0b\x1b[2J\ud800"}).isprintable())
 
 
 if __name__ == "__main__":

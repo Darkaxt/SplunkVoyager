@@ -228,6 +228,7 @@ class KeepAwakeMonitor:
         health_tracker=None,
         running=None,
     ):
+        self._list_fault = None
         self.running = running                      # lists the live jobs, shown on the console and counted here
         self.inv_root = inv_root
         self.sources_dir = sources_dir
@@ -245,9 +246,13 @@ class KeepAwakeMonitor:
         try:
             rows = self.running()
         except Exception as e:
-            if self.log:
+            if self.log and type(e) is not self._list_fault:        # once per kind, not at every pass
                 self.log(f"Listing the running jobs failed: {type(e).__name__}")
+            self._list_fault = type(e)
+            if self.health_tracker is not None:
+                self.health_tracker.record_jobs(None)               # never the rows of an earlier pass
             return None
+        self._list_fault = None
         if self.health_tracker is not None:
             self.health_tracker.record_jobs(rows)
         return rows

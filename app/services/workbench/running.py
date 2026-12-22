@@ -44,7 +44,10 @@ class RunningJobs:
                 seen[path] = known
                 if not known[1]:
                     continue
-                job = _jobs.job_status(case, path.parent.name, tail=0, record=known[2])
+                try:
+                    job = _jobs.job_status(case, path.parent.name, tail=0, record=known[2])
+                except Exception:                   # one odd record never hides the other jobs: listed bare (#315)
+                    job = {"status": known[2]["status"], "title": "Job with an unreadable record"}
                 if job["status"] not in LIVE:       # its runner is gone
                     continue
                 if name is None:
@@ -59,9 +62,14 @@ class RunningJobs:
         steps = job.get("steps") or []
         at = min(job.get("step") or 0, max(0, len(steps) - 1))
         stage, progress = job.get("stage") or {}, job.get("progress") or {}
+        title, step_name = str(job.get("title") or job.get("kind") or "Job"), str(steps[at]) if steps else ""
+        values = (job.get("meta") or {}).get("values")
+        if values:                                  # both name what is searched, a leaked password too (#316)
+            title = "Search 1 value" if len(values) == 1 else f"Search {len(values):,} values"
+            step_name = "Search" if step_name.startswith("Search") else step_name
         counted = stage if stage.get("total") else progress
-        return {"profiler": profiler, "name": str(name), "title": str(job.get("title") or job.get("kind") or "Job"),
+        return {"profiler": profiler, "name": str(name), "title": title,
                 "status": job["status"], "started": job.get("started") or job.get("created"),
-                "step": at + 1 if steps else 0, "steps": len(steps), "step_name": str(steps[at]) if steps else "",
+                "step": at + 1 if steps else 0, "steps": len(steps), "step_name": step_name,
                 "stage": str(stage.get("stage") or ""), "done": counted.get("done"), "total": counted.get("total"),
                 "reason": str(job.get("waiting_reason") or "")}

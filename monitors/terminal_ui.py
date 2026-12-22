@@ -37,7 +37,8 @@ def job_line(row, now=None):
         parts.append(row["stage"])
         if row["total"]:
             parts.append(f"{row['done'] or 0:,}/{row['total']:,} ({100 * (row['done'] or 0) // row['total']}%)")
-    return " | ".join(" ".join(str(p).split()) if i else p for i, p in enumerate(parts) if p)
+    line = " | ".join(" ".join(str(p).split()) if i else p for i, p in enumerate(parts) if p)
+    return "".join(c if c.isprintable() else "?" for c in line)     # a control character ends the screen (#316)
 
 
 class SafeScreen:
@@ -65,7 +66,7 @@ class SafeScreen:
             return
         try:
             self._screen.addstr(y, x, text[:room], *attr)
-        except curses.error:
+        except (curses.error, ValueError):          # ValueError: a null character or a lone surrogate
             pass
 
 
@@ -257,10 +258,10 @@ class TerminalUI:
         rows = health.tracker.jobs
         self.screen.addstr(y, x, "=== RUNNING JOBS ===" + (f" ({len(rows)})" if rows else ""), curses.A_BOLD)
         if not rows:
-            self.screen.addstr(y + 1, x, "No running jobs" if rows is not None else "Looking for jobs...")
+            self.screen.addstr(y + 1, x, "No running jobs" if rows is not None else "The jobs are not listed yet")
             return y + 3
         width = max(40, (self.max_x or 100) - x - 1)
-        room = max(1, (self.max_y or 40) - y - 6)       # as many as the window holds; the rest is counted
+        room = max(3, ((self.max_y or 40) - y) // 3)    # a third of the window at most; the rest is counted
         shown = rows if len(rows) <= room else rows[:max(1, room - 1)]
         colors = {"running": COLOR_GREEN, "waiting": COLOR_YELLOW, "queued": COLOR_CYAN}
         for i, row in enumerate(shown, 1):
