@@ -142,13 +142,23 @@ def found(ed):
 _ACCOUNT_NAME = re.compile(r"(?!(?:[0-9A-Fa-f]{32,})$)(?:[^\\/:\s@]+\\)?[^\\/:\s@]+(?:@[^\\/:\s@]+)?")
 
 
-def _of_a_selected_account(case):
+def _same_domain(a, b):
+    """Equal, one not given, or the short name of the other ("corp", "corp.example.com")."""
+    return not a or not b or a == b or (("." in a) != ("." in b) and a.split(".", 1)[0] == b.split(".", 1)[0])
+
+
+def _of_a_selected_account(case, rows=()):
     """row -> whether its password may be searched on its own. In a case about accounts, only a password of one of the
     accounts the user selected: the logs of a shared server hold everybody's, each search brings in events with more
     of them, and the case grows without end (owner, 2026-12-22). A selected address, network name or file is no
-    account: whose password it met is what such a case asks, so any is searched, as before."""
+    account: whose password it met is what such a case asks, so any is searched, as before. Neither is a full host
+    name under an internal suffix ("srv01.corp.local"), unless a row names it as an account."""
     from voyager import explicit_accounts, pivot_graph
+    case = {"seeds": [{**s, "slug": s.get("slug") or ""} for s in case.get("seeds", [])]}
     selected = [str(v) for v in explicit_accounts._roots(case)]
+    named = {explicit_accounts._identity(str(r.get("account") or ""))[0] for r in rows}
+    if any(re.fullmatch(r"[\w-]+(?:\.[\w-]+){2,}", v.strip()) and v.strip().casefold() not in named for v in selected):
+        return lambda row: True
     if not selected or not all(pivot_graph.ent_key_for_seed(v).split(":", 1)[0] in ("ioc", "email", "account")
                                and _ACCOUNT_NAME.fullmatch(v.strip()) for v in selected):
         return lambda row: True
@@ -156,7 +166,7 @@ def _of_a_selected_account(case):
 
     def allowed(row):
         name, realm = explicit_accounts._identity(str(row.get("account") or ""))
-        return bool(name) and any(name == n and (not realm or not r or realm == r) for n, r in mine)
+        return bool(name) and any(name == n and _same_domain(realm, r) for n, r in mine)
     return allowed
 
 
@@ -167,9 +177,10 @@ def pending(ed):
     case = _read(Path(ed) / "case.json", {})
     have = {s.get("value") for s in case.get("seeds", []) if isinstance(s, dict)}
     gone = unmapped(ed)
-    allowed = _of_a_selected_account({"seeds": [s for s in case.get("seeds", []) if isinstance(s, dict)]})
+    rows = found(ed)
+    allowed = _of_a_selected_account({"seeds": [s for s in case.get("seeds", []) if isinstance(s, dict)]}, rows)
     out = []
-    for r in found(ed):
+    for r in rows:
         if not allowed(r):
             continue
         v = (r.get("value") or "").strip()            # as the search maps it

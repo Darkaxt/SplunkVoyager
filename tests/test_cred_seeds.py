@@ -94,6 +94,24 @@ class PendingTest(unittest.TestCase):
             self.assertEqual(pending(not_an_account), every, not_an_account)
         self.assertEqual(pending("CORP\\jdoe", "203.0.113.9"), every)
 
+    def test_a_domain_is_the_same_in_its_short_and_its_dotted_form(self):
+        """#332: one log writes the short domain, another the dotted one or an address. #333: a host is no account."""
+        from voyager import cred_seeds
+        accounts = ("CORP\\jdoe", "jdoe@corp.example.com", "jdoe@corp.example.net", "jdoe@other.example.com")
+        rows = [{"ref": f"K{i}", "value": f"Ex4mple!Pass{i}", "verdict": "in clear", "account": a}
+                for i, a in enumerate(accounts)]
+        write(published.path(self.ed, "credentials_found.json"), rows)
+        every = [r["value"] for r in rows]
+
+        def pending(value, **kv):
+            write(self.ed / "case.json", {"seeds": [{"value": value, **kv}]})
+            return cred_seeds.pending(self.ed)
+        self.assertEqual(pending("CORP\\jdoe"), every[:3])
+        self.assertEqual(pending("jdoe@corp.example.com"), every[:2])
+        self.assertEqual(pending("srv01.corp.local"), every)
+        self.assertEqual(pending("jane.doe"), [])              # an account nobody's password names: nobody else's
+        self.assertEqual(pending("jdoe", slug=None), every)
+
     def test_no_report_yet_nothing_pending(self):
         from voyager import cred_seeds
         published.path(self.ed, "credentials_found.json").unlink()
