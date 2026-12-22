@@ -159,6 +159,9 @@
       }
     }
 
+    const shown = aggRows.slice(0, 300);
+    const count = shown.length === aggRows.length ? shown.length : `${shown.length} of ${aggRows.length}`;
+    tb.appendChild(el("span", { text: Array.isArray(S.snap.episodes) ? `Rows shown: ${count}` : "Not examined" }));
     if (!aggRows.length) {
       host.appendChild(el("div", { class: "dk-empty", text: "No key events match the current filter." }));
       return;
@@ -169,7 +172,7 @@
         el("th", { text: "Time (UTC)" }), el("th", { text: "Ep" }), el("th", { text: "Sev" }),
         el("th", { text: "Log Source" }), el("th", { text: "Host" }), el("th", { text: "Interpreted Event" }))));
     const tbody = el("tbody");
-    for (const r of aggRows.slice(0, 300)) {
+    for (const r of shown) {
       const cell = el("td");
       cell.appendChild(el("div", { class: "ev-interp", text: r.summary }));
       if (r.fields && r.fields.command) {
@@ -232,21 +235,29 @@
         type: "search", placeholder: "Filter HTTP payloads, URIs, params, IPs…", value: S.httpFilter.q,
         oninput: (ev) => { S.httpFilter.q = ev.target.value; renderDock(); },
       }));
+    const stages = new Map(), categories = new Map(), origins = new Map();
+    for (const it of items) {
+      const origin = it.origin === "network_run" ? "network runs" : it.origin === "http_logs" ? "HTTP logs" : "unknown origin";
+      origins.set(origin, (origins.get(origin) || 0) + 1);
+      stages.set(it.stage, (stages.get(it.stage) || 0) + 1);
+      if (it.category_label) categories.set(it.category_label, (categories.get(it.category_label) || 0) + 1);
+    }
+    if (!categories.has(S.httpFilter.cat)) S.httpFilter.cat = "all";
     for (const stage of ["all", "exploitation", "extraction", "enumeration", "probing"]) {
-      const cnt = stage === "all" ? items.length : ((st.stages || {})[stage] || 0);
+      const cnt = stage === "all" ? items.length : (stages.get(stage) || 0);
       tb.appendChild(el("button", {
         class: "dk-pill" + (S.httpFilter.stage === stage ? " on" : ""),
         text: (stage === "all" ? "All" : stage) + " (" + cnt + ")",
         onclick: () => { S.httpFilter.stage = stage; renderDock(); },
       }));
     }
-    const cats = Object.keys(st.categories || {});
+    const cats = [...categories.keys()];
     if (cats.length > 1) {
       const sel = el("select", {
         class: "ws-sel",
         onchange: (ev) => { S.httpFilter.cat = ev.target.value; renderDock(); },
       }, el("option", { value: "all", text: "All attack types" }),
-        ...cats.map((c) => el("option", { value: c, text: c + " (" + st.categories[c] + ")" })));
+        ...cats.map((c) => el("option", { value: c, text: c + " (" + categories.get(c) + ")" })));
       sel.value = S.httpFilter.cat;
       tb.appendChild(sel);
     }
@@ -254,9 +265,9 @@
 
     const [hLo, hHi] = (st.t0 != null || st.t1 != null) ? [st.t0, st.t1] : spanBounds(items);
     const hWinTxt = (hLo != null || hHi != null) ? (" · Window: " + utcSpan(hLo, hHi, false).replace(/\n/g, " ")) : "";
-    const metaLine = "Scanned " + fmtNum(st.total_http_events || 0) + " HTTP log events · " +
-      (st.from_http_logs || 0) + " matched via Payload Analyzer (HTTP logs) · " +
-      (st.from_network_runs || 0) + " from dedicated Network runs" + hWinTxt;
+    const scan = st.total_http_events == null ? [] : ["HTTP log events scanned: " + fmtNum(st.total_http_events)];
+    const metaLine = scan.concat([...origins].map(([name, count]) =>
+      `Payloads from ${name}: ${fmtNum(count)}`)).join(" · ") + hWinTxt;
     host.appendChild(el("div", { class: "ins-k", style: { marginBottom: "8px" }, text: metaLine }));
 
     const q = S.httpFilter.q.trim().toLowerCase();
@@ -273,6 +284,8 @@
       return true;
     });
 
+    const shown = rows.slice(0, 250);
+    tb.appendChild(el("span", { text: `Rows shown: ${shown.length} of ${rows.length} matching` }));
     if (!rows.length) {
       host.appendChild(el("div", {
         class: "dk-empty",
@@ -289,7 +302,7 @@
         el("th", { text: "Origin" }), el("th", { text: "Target" }), el("th", { text: "Param & Decoded Payload" }),
         el("th", { text: "Source IPs" }), el("th", { text: "Status" }), el("th", { text: "Reqs" }))));
     const tbody = el("tbody");
-    for (const it of rows.slice(0, 250)) {
+    for (const it of shown) {
       const matchEdge = S.edges.find((e) => e.cat === "http" &&
         ((it.episodes || []).some((eid) => (e.episodes || []).includes(eid)) ||
           (it.site && (S.nodeMap.get(e.to) || {}).label && S.nodeMap.get(e.to).label.toLowerCase() === it.site.toLowerCase())));
@@ -303,12 +316,12 @@
         el("td", null, el("span", { class: "badge b-" + (it.sev || "low"), text: it.stage.toUpperCase() })),
         el("td", null, el("span", { class: "badge b-http", text: it.category_label })),
         el("td", { class: "mono", style: { fontSize: "11px", whiteSpace: "pre" }, text: utcSpan(it.t0, it.t1, false) }),
-        el("td", { class: "mono", text: it.origin === "network_run" ? "Network Run" : (it.log_source || "HTTP Logs") }),
+        el("td", { class: "mono", text: it.origin === "network_run" ? "Network run " + (it.run_id || "") : (it.log_source || (it.origin === "http_logs" ? "HTTP logs" : "—")) }),
         el("td", { class: "mono", text: (it.site || "") + (it.uri_path || "") }),
-        el("td", null, el("div", { class: "code-snip", text: (it.param ? it.param + " = " : "") + it.decoded })),
+        el("td", null, el("div", { class: "code-snip", text: (it.param ? it.param + " = " : "") + (it.decoded ?? "—") })),
         el("td", { class: "mono", text: (it.source_ips || []).join(", ") || "—" }),
         el("td", { class: "mono", text: (it.statuses || []).join(", ") || "—" }),
-        el("td", { class: "mono", text: String(it.requests || 1) })));
+        el("td", { class: "mono", text: String(it.requests ?? "—") })));
     }
     tbl.appendChild(tbody);
     host.appendChild(tbl);

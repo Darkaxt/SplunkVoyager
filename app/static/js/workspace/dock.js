@@ -11,47 +11,32 @@
     else renderDock();
   }
 
+  function rowCount(rows, unit, coverage) {
+    if (!rows?.length) {
+      if (coverage?.status === "failed") return "check failed";
+      if (coverage?.status === "incomplete") return "incomplete";
+      if (!Array.isArray(rows) || ["skipped", "unobserved"].includes(coverage?.status)) return "not examined";
+    }
+    return unit ? rows.length + " " + unit + (rows.length === 1 ? "" : "s") : rows.length;
+  }
+
   function updateTabBadges() {
     const snap = S.snap;
     if (!snap) return;
-    const sigEps = (snap.episodes || []).filter((e) => e.state !== "base" && !e.marked).length;
-    const httpItems = (snap.http_analysis || {}).items || [];
-    const httpCnt = ((snap.http_analysis || {}).stats || {}).matched_payloads || httpItems.length || 0;
-    const hasHttp = httpCnt > 0 || httpItems.length > 0;
-    const winAn = snap.windows_analysis || {};
-    const winSt = winAn.stats || {};
-    const psGroups = winAn.powershell_groups || [];
-    const psChains = winAn.logon_chains || [];
-    const psAppLocker = winAn.applocker || [];
-    const psCnt = (winSt.ps_groups || psGroups.length || 0) ||
-      ((winSt.logon_sessions_joined || psChains.length || 0) + (winSt.applocker_blocked || psAppLocker.length || 0));
-    const hasPs = psCnt > 0 || psGroups.length > 0 || psChains.length > 0 || psAppLocker.length > 0;
-    const psAlert = (winSt.ps_high || 0) > 0 || (winSt.decoded_payloads || 0) > 0 || (winSt.applocker_blocked || 0) > 0;
-
-    const ka = snap.kerberos_analysis || {};
-    const kerbSt = ka.stats || {};
-    const kerbFindings = ka.findings || [];
-    const kerbFindCnt = (kerbSt.findings_high || 0) + (kerbSt.findings_medium || 0) +
-      kerbFindings.filter((f) => String(f.severity || "").toLowerCase() === "low").length;
-    const hasKerb = Boolean((kerbSt.total_auth_events || 0) > 0 || kerbFindings.length ||
-      (ka.spn_targets && ka.spn_targets.length) || (ka.explicit_targets && ka.explicit_targets.length) ||
-      (ka.kerb_failures && ka.kerb_failures.length));
-    const kerbCnt = kerbFindCnt || (kerbSt.kerberos_ticket_events || kerbSt.total_auth_events || 0);
-    const kerbAlert = (kerbSt.findings_high || 0) > 0 || (kerbSt.rc4_tickets || 0) > 0;
-
-    const cmdEv = snap.command_evidence || {};
-    const cmdGroups = cmdEv.groups || [];
-    const cmdSt = cmdEv.stats || {};
-    const hasCmd = cmdGroups.length > 0;
-    const cmdCnt = cmdGroups.length;
-    const cmdAlert = (cmdSt.suspicious_variants || 0) > 0 || (cmdSt.exception_variants || 0) > 0;
-
+    const sources = new Set(Object.keys(snap.series || {}));
+    for (const ep of snap.episodes || []) if (ep.source) sources.add(ep.source);
+    const http = snap.http_analysis || {}, items = http.items || [];
+    const win = snap.windows_analysis || {}, groups = win.powershell_groups || [];
+    const hasPs = Boolean(groups.length || win.logon_chains?.length || win.applocker?.length);
+    const auth = snap.kerberos_analysis || {}, findings = auth.findings || [];
+    const hasKerb = Boolean(auth.stats?.total_auth_events || findings.length || auth.spn_targets?.length ||
+      auth.explicit_targets?.length || auth.kerb_failures?.length);
+    const commands = snap.command_evidence?.groups || [];
+    const hasHttp = items.length > 0, hasCmd = commands.length > 0;
     const credCnt = (S.creds || []).length;
     const clearCredCnt = (S.creds || []).filter((c) => c.verdict === "in clear" || c.verdict === "clear").length;
     const hasCreds = credCnt > 0;
-    const entCnt = (snap.indicators || []).length + ((snap.logons || {}).rows || []).length;
-    const evCnt = (snap.episodes || []).reduce((acc, e) => acc + Math.max(1, (e.events || []).length), 0);
-
+    // These are the totals behind each tab's All filter. Never substitute event volume for findings.
     const setTab = (name, label, cnt, alert, visible = true) => {
       const b = $("#ws-dock-tabs button[data-tab='" + name + "']");
       if (!b) return;
@@ -60,18 +45,22 @@
       clearEl(b);
       b.appendChild(document.createTextNode(label));
       if (cnt !== null && cnt !== undefined) {
-        b.appendChild(el("span", { class: "tab-cnt" + (alert && cnt > 0 ? " alert" : ""), text: String(cnt) }));
+        b.appendChild(el("span", { class: "tab-cnt" + (alert ? " alert" : ""), text: String(cnt) }));
       }
     };
-    setTab("timeline", "Timeline", Object.keys(snap.series || {}).length || null, false);
-    setTab("chain", "Attack Chain", sigEps, sigEps > 0);
-    setTab("events", "Key Events", evCnt, false);
-    setTab("http", "HTTP & Network", httpCnt, httpCnt > 0, hasHttp);
-    setTab("powershell", "PowerShell & Win", psCnt, psAlert, hasPs);
-    setTab("kerberos", "Kerberos & Auth", kerbCnt, kerbAlert, hasKerb);
-    setTab("commands", "Command Evidence", cmdCnt, cmdAlert, hasCmd);
+    setTab("timeline", "Timeline", sources.size || snap.series ? sources.size + (sources.size === 1 ? " source" : " sources") : null, false);
+    // Filtered episodes and grouped event rows are counted where they are rendered.
+    setTab("chain", "Attack Chain", null, false);
+    setTab("events", "Key Events", null, false);
+    setTab("http", "HTTP & Network", rowCount(items, "payload"), hasHttp, hasHttp);
+    setTab("powershell", "PowerShell & Win", groups.length ? rowCount(groups, "template") : null,
+      groups.some(g => g.severity === "high" || g.decoded?.length), hasPs);
+    setTab("kerberos", "Kerberos & Auth", rowCount(auth.findings, "finding", auth.coverage || snap.coverage?.kerberos),
+      findings.some(f => f.severity === "high"), hasKerb);
+    setTab("commands", "Command Evidence", rowCount(commands, "group"),
+      commands.some(g => g.suspicious_variants > 0 || g.exception_variants > 0), hasCmd);
     setTab("creds", "Credentials", credCnt, clearCredCnt > 0, hasCreds);
-    setTab("entities", "Entities", entCnt, false);
+    setTab("entities", "Entities", null, false);
     if ((!hasHttp && S.activeTab === "http") || (!hasPs && S.activeTab === "powershell") ||
         (!hasKerb && S.activeTab === "kerberos") || (!hasCmd && S.activeTab === "commands") ||
         (!hasCreds && S.activeTab === "creds")) {
@@ -386,7 +375,7 @@
     renderClaims(host, snap);
 
     const eps = filteredEpisodes();
-    host.appendChild(el("div", { class: "dk-sec-title", text: "Attack Chain & Signal Episodes (" + eps.length + ")" }));
+    host.appendChild(el("div", { class: "dk-sec-title", text: "Episodes (" + (Array.isArray(snap.episodes) ? eps.length : "not examined") + ")" }));
     if (!eps.length) {
       host.appendChild(el("div", { class: "dk-empty", text: "No signal episodes match the current filters or playhead window." }));
     } else {

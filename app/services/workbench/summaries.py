@@ -358,8 +358,44 @@ def command_gap_groups(d, sig, *, reason=False):
         return hit[3 if reason else 2] if hit and hit[0] == sig else None
 
 
+def _shared_events(case, ws, candidates):
+    """One witness per address from the already loaded snapshot, not an episode-level join."""
+    if not candidates or not case.get("seeds"):
+        return {}
+    from voyager.explicit_accounts import _roots
+    roots = {str(v).strip().casefold() for v in _roots(case) if str(v).strip()}
+    matches = {}
+    if not roots:
+        return matches
+    addresses = ("client_ip", "src_ip", "dst_ip", "src", "dst")
+    identities = ("user", "target_user", "subject_account", "target_account", "host", "workstation", "http_host")
+    for ep in ws.get("episodes") or ():
+        if not isinstance(ep, dict):
+            continue
+        for row in ep.get("events") or ():
+            if isinstance(row, dict):
+                fields, host = row, row.get("host")
+            elif isinstance(row, (list, tuple)) and len(row) >= 5 and isinstance(row[4], dict):
+                fields, host = row[4], row[1]
+            else:
+                continue
+            if not any(fields.get(k) for k in addresses):
+                continue
+            if str(host or "").strip().casefold() not in roots and not any(
+                    str(fields[k]).strip().casefold() in roots for k in identities + addresses if fields.get(k)):
+                continue
+            for key in addresses:
+                if fields.get(key):
+                    ip = _valid_ip(fields[key])
+                    if ip in candidates:
+                        matches.setdefault(ip, ep.get("id"))
+            if len(matches) == len(candidates):
+                return matches
+    return matches
+
+
 def suggested_entities(d, bl=None):
-    """Detected candidate entities (high-signal malicious IPs) awaiting explicit user confirmation before being
+    """Addresses from detections awaiting explicit user confirmation before being
     searched in Splunk. Excludes already-mapped seeds, discarded values, and blocklisted IPs. Passwords in clear are
     not suggestions: the owner's rule searches them on their own (Y1).
 
@@ -384,9 +420,7 @@ def suggested_entities(d, bl=None):
     mapped_low = {v.lower() for v in mapped}
     dismissed = cred_seeds.unmapped(ed)
 
-    out = []
-    # 2. High-signal malicious IPs: exploitation/extraction HTTP attackers (network runs + HTTP logs),
-    # high-severity IDS alert sources, and Kerberos/Windows auth attack source IPs.
+    # An address may be mentioned without being the source of an attack.
     ip_info = {}
     locked = False
 
@@ -398,11 +432,8 @@ def suggested_entities(d, bl=None):
             return
         if bl and bl.match(ip):
             return
-        rec = ip_info.setdefault(ip, {"reasons": [], "sources": [], "sev": sev, "rank": rank, "count": 0})
-        if reason and reason not in rec["reasons"]:
-            rec["reasons"].append(reason)
-        if source and source not in rec["sources"]:
-            rec["sources"].append(source)
+        rec = ip_info.setdefault(ip, {"evidence": {}, "sev": sev, "rank": rank, "count": 0})
+        rec["evidence"].setdefault(source, {})[reason] = None
         if sev == "high":
             rec["sev"] = "high"
         rec["rank"] = max(rec["rank"], rank)
@@ -418,31 +449,21 @@ def suggested_entities(d, bl=None):
             try:
                 con = sqlite3.connect(f"file:{adb.resolve().as_posix()}?mode=ro", uri=True, timeout=1.0)
                 try:
-                    by_ip = {}
-                    for ip, phase, cat, site, reqs in con.execute(
-                            "SELECT i.ip, p.phase, p.cat, coalesce(t.site, ''), sum(g.requests) "
+                    for ip, phase, cat, reqs, sites in con.execute(
+                            "SELECT i.ip, p.phase, p.cat, sum(g.requests), count(DISTINCT nullif(t.site, '')) "
                             "FROM payload p JOIN grp g ON g.payload = p.id "
                             "JOIN srcset_ip si ON si.srcset = g.srcset "
                             "JOIN ip i ON i.id = si.ip LEFT JOIN target t ON t.id = g.target "
                             "WHERE p.phase IN ('exploitation', 'extraction') "
-                            "GROUP BY i.ip, p.phase, p.cat, t.site"):
-                        e = by_ip.setdefault(ip, {"phases": set(), "cats": set(), "sites": set(), "reqs": 0})
-                        e["phases"].add(str(phase or ""))
-                        if cat:
-                            e["cats"].add(str(cat).upper())
-                        if site:
-                            e["sites"].add(str(site))
-                        e["reqs"] += int(reqs or 0)
-                    for ip, e in by_ip.items():
-                        stage = "Exploitation" if "exploitation" in e["phases"] else "Extraction"
-                        cats = ", ".join(sorted(e["cats"])[:3])
-                        msg = f"{stage} ({cats})" if cats else stage
-                        if e["reqs"]:
-                            msg += f" · {e['reqs']:,} req"
-                        if e["sites"]:
-                            msg += f" · {len(e['sites'])} site(s)"
-                        add_ip(ip, "Network run", msg, sev="high",
-                               rank=4 if stage == "Exploitation" else 3, count=e["reqs"])
+                            "GROUP BY i.ip, p.phase, p.cat"):
+                        stage = phase.capitalize()
+                        msg = f"{stage} ({cat.upper()})" if cat else stage
+                        if reqs:
+                            msg += f" · {reqs:,} request{'s' if reqs != 1 else ''}"
+                        if sites:
+                            msg += f" · {sites} site{'s' if sites != 1 else ''}"
+                        add_ip(ip, f"Network run {nd.name}", msg,
+                               rank=4 if phase == "exploitation" else 3, count=reqs)
                 finally:
                     con.close()
             except sqlite3.OperationalError as e:
@@ -476,7 +497,10 @@ def suggested_entities(d, bl=None):
                 continue
             cat = str(it.get("category_label") or it.get("category") or "HTTP attack")
             reqs = int(it.get("requests") or 1)
-            src_lbl = "Network run" if it.get("origin") == "network_run" else "HTTP logs"
+            if it.get("origin") == "network_run":
+                src_lbl = "Network run " + str(it.get("run_id") or it.get("log_source") or "(not named)")
+            else:
+                src_lbl = "Report · HTTP logs"
             for ip in (it.get("source_ips") or ()):
                 add_ip(ip, src_lbl, f"{stage.capitalize()} ({cat})", sev="high",
                        rank=4 if stage == "exploitation" else 3, count=reqs)
@@ -489,13 +513,14 @@ def suggested_entities(d, bl=None):
             is_ids = ep.get("cat") == "ids" or "ids.alert" in rules
             if not is_ids or str(ep.get("sev") or "").lower() != "high":
                 continue
-            sig_lbl = str(ep.get("title") or ep.get("summary") or "High IDS alert")[:80]
+            sig_lbl = str(ep.get("title") or "High severity alert")
             ips = list(ep.get("addresses") or ())
             for ev in (ep.get("events") or ()):
                 if isinstance(ev, dict) and ev.get("src"):
                     ips.append(ev["src"])
+            source = "Report · IDS alert" + (f" {ep['id']}" if ep.get("id") else "")
             for ip in ips:
-                add_ip(ip, "IDS alert", sig_lbl, sev="high", rank=3, count=int(ep.get("count") or 1))
+                add_ip(ip, source, sig_lbl, sev="high", rank=3, count=int(ep.get("count") or 1))
 
         # 2d. Kerberos & Windows auth attack source IPs (high/medium findings)
         for f in ((ws.get("kerberos_analysis") or {}).get("findings") or ()):
@@ -507,26 +532,30 @@ def suggested_entities(d, bl=None):
             title = str(f.get("title") or f.get("rule") or "Kerberos finding")
             cnt = int(f.get("count") or 1)
             for ip in (f.get("src_ips") or ()):
-                add_ip(ip, "Kerberos", f"{title} ({cnt:,}×)", sev=sev,
+                add_ip(ip, "Report · Kerberos", f"{title} ({cnt:,}×)", sev=sev,
                        rank=3 if sev == "high" else 2, count=cnt)
 
     if locked and hit:
-        return [dict(item) for item in hit[1]]
+        # A previous result can still supply addresses, but cannot prove a link for the current selection.
+        return [dict(item, same_event=False, event_episode=None) for item in hit[1]
+                if item["value"] not in mapped and cred_seeds.tag(item["value"]) not in dismissed
+                and not (bl and bl.match(item["value"]))]
 
-    ip_rows = []
-    for ip, rec in sorted(ip_info.items(), key=lambda kv: (-kv[1]["rank"], -kv[1]["count"], kv[0])):
-        meta = " · ".join(rec["reasons"][:2])
-        if rec["sources"]:
-            meta = f"{meta} [{', '.join(rec['sources'][:2])}]" if meta else ", ".join(rec["sources"][:2])
-        ip_rows.append({
-            "kind": "attacker_ip",
-            "kind_label": "Attacker IP",
+    shared = _shared_events(case, ws, ip_info) if isinstance(ws, dict) else {}
+    result = []
+    for ip in sorted(ip_info, key=lambda x: (x not in shared, -ip_info[x]["rank"], -ip_info[x]["count"], x)):
+        rec = ip_info[ip]
+        details = [f"{source}: {', '.join(reasons)}" for source, reasons in rec["evidence"].items()]
+        result.append({
+            "event_episode": shared.get(ip),
+            "kind": "attacker_ip",  # legacy filter key, not a verdict
+            "kind_label": "IP address",
             "value": ip,
-            "meta": meta or "High-signal attacker IP",
+            "same_event": ip in shared,
+            "meta": " · ".join(details),
             "severity": rec["sev"],
-            "sources": rec["sources"],
+            "sources": list(rec["evidence"]),
         })
-    result = out + ip_rows
     if not locked:
         groups = command_history(ws) if isinstance(ws, dict) and ws else None
         with _DB_CACHE_LOCK:

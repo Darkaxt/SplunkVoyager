@@ -231,10 +231,12 @@
     if (S.entSubTab === "creds") S.entSubTab = "indicators";
     const tb = el("div", { class: "dk-toolbar" });
     const acctProfs = (snap.logons && Array.isArray(snap.logons.accounts)) ? snap.logons.accounts : [];
-    const logonCount = acctProfs.length || ((snap.logons || {}).rows || []).length;
+    const grouped = !acctProfs.length && Array.isArray(snap.logons?.rows);
+    const loginRows = grouped ? snap.logons.rows : snap.logons?.accounts;
+    const subLabel = (label, rows, coverage) => label + " (" + rowCount(rows, null, coverage) + ")";
     const subs = [
-      ["indicators", "Signal Indicators (" + (snap.indicators || []).length + ")"],
-      ["logons", "Accounts & Logons (" + logonCount + ")"],
+      ["indicators", subLabel("Indicator groups", snap.indicators)],
+      ["logons", subLabel(grouped ? "Logon groups" : "Accounts", loginRows, snap.coverage?.logons)],
     ];
     for (const [k, label] of subs) {
       tb.appendChild(el("button", {
@@ -243,7 +245,7 @@
         onclick: () => { S.entSubTab = k; renderDock(); },
       }));
     }
-    if (S.entSubTab === "logons") {
+    if (S.entSubTab === "logons" && acctProfs.length) {
       tb.appendChild(el("input", {
         type: "search", placeholder: "Filter accounts, targets, hosts, sources, actions…", value: S.logonFilter,
         style: { marginLeft: "auto", maxWidth: "280px" },
@@ -269,6 +271,7 @@
           ].join(" ").toLowerCase();
           return hay.includes(q);
         });
+        if (q) tb.children[1].textContent = `Accounts (${profs.length} of ${acctProfs.length})`;
         if (!profs.length) {
           host.appendChild(el("div", { class: "dk-empty", text: "No accounts match the filter." }));
           return;

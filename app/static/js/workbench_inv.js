@@ -283,9 +283,13 @@
     // entity state
     function entityHtml(inv) {
       const e = inv.entities;
-      const seedInfo = s => s.events != null
-        ? (Number(s.events) === 0 ? '0 ev' : `${Number(s.events).toLocaleString()} ev · ${Number(s.sources || 0).toLocaleString()} src`)
-        : (s.done ? '0 ev' : (s.status === 'searching' ? 'searching…' : 'incomplete'));
+      const seedInfo = s => {
+        if (inv.summaries_loading && s.done && !s.events) return 'counting search hits…';
+        if (s.events == null) return s.done ? 'count unavailable' : (s.status === 'searching' ? 'searching…' : 'incomplete');
+        const hits = Number(s.events), sources = Number(s.sources);
+        const from = s.sources == null ? 'source count unavailable' : `${sources.toLocaleString()} source${sources === 1 ? '' : 's'}`;
+        return `${hits.toLocaleString()} search hit${hits === 1 ? '' : 's'} · ${from}`;
+      };
       const inc = e.seeds.filter(s => s.status === 'incomplete');
       const incBar = inc.length
         ? `<div class="actions" style="margin:0 0 8px"><button class="primary" data-resume-inc="1" title="Run one combined Splunk search (with URL-encoding variants) for all incomplete entities">▶ Search ${inc.length} incomplete value${inc.length === 1 ? '' : 's'} together</button></div>`

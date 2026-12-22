@@ -613,6 +613,30 @@ class WorkbenchTest(unittest.TestCase):
         cred_seeds.dismiss(self.ed, [CLEAR])
         self.assertEqual(cred_seeds.pending_all(self.ed), [])
 
+    def test_address_review_needs_the_selected_value_and_address_in_one_event(self):
+        from voyager import blocklist
+        write(self.ed / "case.json", {"seeds": [{"value": "alice@example.com"},
+                                               {"value": "bob@example.net", "expanded": True}]})
+        write(self.ed / "workspace.json", {
+            "episodes": [{"id": "E2", "key_entities": ["alice@example.com"], "events": [
+                [1, "", "", "", {"user": "alice@example.com"}],
+                [2, "", "", "", {"user": "bob@example.net", "src_ip": "192.0.2.1"}],
+                [3, "", "", "", {"user": "ALICE@example.com", "client_ip": "192.0.2.2"}],
+                [4, "", "alice@example.com", "", {"user": "malice@example.com", "src_ip": "192.0.2.3"}],
+            ]}],
+            "http_analysis": {"items": [
+                {"origin": "network_run", "run_id": run, "stage": "extraction", "category_label": rule,
+                 "source_ips": ["192.0.2.1", "192.0.2.2", "192.0.2.3"]}
+                for run, rule in [("run-a", "Read"), ("run-b", "Copy"), ("run-c", "Download")]]},
+        })
+        rows = self.wb.suggested_entities(self.d, bl=blocklist.Blocklist(""))
+        self.assertEqual([r["value"] for r in rows], ["192.0.2.2", "192.0.2.1", "192.0.2.3"])
+        self.assertEqual([r["same_event"] for r in rows], [True, False, False])
+        for row in rows:
+            self.assertNotIn("attacker", row["kind_label"].lower())
+            for run, rule in [("run-a", "Read"), ("run-b", "Copy"), ("run-c", "Download")]:
+                self.assertIn(f"{run}: Extraction ({rule})", row["meta"])
+
     def test_suggested_entities_aggregates_high_signal_ips_and_excludes_low_signal_and_blocklisted(self):
         import sqlite3
         from voyager import attack_store, blocklist
@@ -666,7 +690,7 @@ class WorkbenchTest(unittest.TestCase):
         vals = {s["value"]: s for s in sug}
         self.assertNotIn(CLEAR, vals)          # a password in clear is searched on its own, never a suggestion
         self.assertEqual({s["kind"] for s in sug}, {"attacker_ip"})
-        self.assertIn("198.51.100.11", vals)   # network exploitation
+        self.assertIn("network-20261214-01: Exploitation (SQLI)", vals["198.51.100.11"]["meta"])
         self.assertIn("198.51.100.21", vals)   # HTTP log extraction
         self.assertIn("198.51.100.31", vals)   # high IDS alert
         self.assertIn("198.51.100.41", vals)   # Kerberos attack

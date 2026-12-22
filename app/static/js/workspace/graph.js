@@ -40,9 +40,9 @@
 
   // ── Semantic Relation Synthesizer (backward-compat fallback for pre-v22 snapshots) ──
   function synthRelations(snap) {
-    if (Array.isArray(snap.relations) && snap.relations.length) return snap.relations;
+    // Only snapshots that predate the field need a fallback. An empty list is a result.
+    if ("relations" in snap) return Array.isArray(snap.relations) ? snap.relations : [];
     const rels = [];
-    const keys = snap.keys || [];
     let idx = 1;
     const pushRel = (ft, fv, tt, tv, label, cat, sev, opts) => {
       if (!fv || !tv || String(fv).toLowerCase() === String(tv).toLowerCase()) return;
@@ -74,8 +74,8 @@
       const lbl = (it.category_label || it.category || "HTTP attack") + " (" + (it.stage || "probing") + ")";
       const relFlag = it.stage !== "probing";
       if (it.site && it.site !== "(unknown host)") {
-        const ips = (it.source_ips || []).length ? it.source_ips : keys.slice(0, 1);
-        for (const ip of ips.slice(0, 4)) {
+        for (const ip of Array.isArray(it.source_ips) ? it.source_ips : []) {
+          if (typeof ip !== "string" || !/[.:]/.test(ip) || /[^0-9a-f:.]/i.test(ip)) continue;
           pushRel("ip", ip, "host", it.site, lbl, "http", it.sev || "medium",
             { relevant: relFlag, episodes: it.episodes || [], sources: it.log_sources || [it.log_source].filter(Boolean), count: it.requests, t0: it.t0, t1: it.t1, summary: it.summary });
         }
@@ -85,8 +85,8 @@
       const isBase = ep.state === "base" || ep.marked;
       const isRel = !isBase && (ep.state === "chain" || (ep.group !== null && ep.group !== undefined) || ep.sev === "high" || (ep.creds && ep.creds.length > 0));
       const lbl = (ep.detections && ep.detections[0]) || ep.headline || ep.what || "Activity";
-      const epKeys = ep.key_entities || keys.slice(0, 1);
-      const hosts = ep.hosts || [];
+      const epKeys = Array.isArray(ep.key_entities) ? ep.key_entities : [];
+      const hosts = Array.isArray(ep.hosts) ? ep.hosts : [];
       let emitted = 0;
       for (const k of epKeys.slice(0, 2)) {
         for (const h of hosts.slice(0, 3)) {

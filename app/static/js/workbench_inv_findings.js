@@ -310,7 +310,7 @@
           <div class="sug-body" data-sug-body="1" hidden>
             <div class="sug-controls">
               <div class="sug-filters">
-                <input type="search" class="sug-search" data-sug-search="1" placeholder="Filter detected entities…" autocomplete="off" spellcheck="false">
+                <input type="search" class="sug-search" data-sug-search="1" placeholder="Filter addresses…" autocomplete="off" spellcheck="false">
                 <div class="sug-types" data-sug-types="1"></div>
               </div>
               <div class="sug-actions">
@@ -344,9 +344,10 @@
 
       if (headEl) headEl.setAttribute('aria-expanded', sugOpen ? 'true' : 'false');
       if (chevEl) chevEl.textContent = sugOpen ? '▾' : '▸';
-      if (titleEl) titleEl.textContent = `Detected entities (${list.length})`;
+      if (titleEl) titleEl.textContent = `Addresses to review (${list.length})`;
       if (sumEl) {
-        const parts = [...kindCounts.entries()].map(([k, n]) => `${n} ${kindLabels.get(k)}${n === 1 ? '' : 's'}`);
+        const parts = [inv.summaries_loading ? 'Updating links…' :
+          `${list.filter(s => s.same_event).length} seen in an event naming the selected entity`];
         if (nSel) parts.push(`${nSel} selected`);
         sumEl.textContent = '· ' + parts.join(' · ');
       }
@@ -373,18 +374,21 @@
         mapBtn.textContent = `Search selected (${nSel})`;
       }
 
-      const rowsHtml = vis.length ? vis.map(s => {
+      const rowsHtml = vis.length ? vis.map((s, i) => {
         const checked = sugSelected.has(s.value) ? ' checked' : '';
-        const bCls = s.kind === 'credential' ? 'cred' : 'atk';
-        return `<div class="sug-row">
+        const group = inv.summaries_loading ? 'Previous results. Updating links…' :
+          s.same_event ? 'Seen in an event naming the selected entity' :
+            'Seen elsewhere in this investigation. No link to the selected entity shown.';
+        const heading = !i || (!inv.summaries_loading && s.same_event !== vis[i - 1].same_event) ? `<strong>${group}</strong>` : '';
+        return `${heading}<div class="sug-row">
           <label><input type="checkbox" data-sug-val="${esc(s.value)}"${checked}>
-            <span class="badge ${bCls}">${esc(s.kind_label || s.kind)}</span>
+            <span class="badge">${esc(s.kind_label || s.kind)}</span>
             <span class="sug-val">${esc(s.value)}</span>
-            <span class="sug-meta">— ${esc(s.meta || '')}</span>
+            <span class="sug-meta">— ${esc(s.meta || '')}${!inv.summaries_loading && s.event_episode ? ` · Shared event in ${esc(s.event_episode)}` : ''}</span>
           </label>
           <button type="button" class="ghost" data-sug-discard="${esc(s.value)}" title="Discard and never suggest again in this investigation">Discard</button>
         </div>`;
-      }).join('') : `<div class="empty">No detected entities match the current filter.</div>`;
+      }).join('') : `<div class="empty">No addresses match this filter.</div>`;
 
       if (listEl && (listEl._html !== rowsHtml || forceList) && !selecting(listEl)) {
         listEl._html = rowsHtml;
