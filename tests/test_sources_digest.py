@@ -1661,6 +1661,30 @@ class DigestMaskingScalingTest(unittest.TestCase):
         self.assertEqual(vm.mask("WS-02 connected"), "{HOST_4} connected")
         self.assertEqual(vm.mask("192.0.2.99 connected"), "{IP_1} connected")
 
+    def test_compile_replacer_matches_keys_formed_across_replacement_boundaries(self):
+        from voyager.sources import digest_mask
+
+        rep = digest_mask.compile_replacer({"ab": "cb", "Yc": "a"})
+        self.assertEqual(rep("Yab"), "ab")
+        # Chain where each replacement creates a later key across the join with surrounding text
+        mapping = {"xxx": "b", "ab": "c", "Zc": "OK"}
+        seq = lambda s: [s := s.replace(k, mapping[k]) for k in sorted(mapping, key=len, reverse=True)][-1]
+        rep2 = digest_mask.compile_replacer(mapping)
+        for sample in ("Zaxxx", "Zaxxx and Zaxxx", "plain"):
+            self.assertEqual(rep2(sample), seq(sample))
+
+    def test_unicode_case_fold_variants_mask_without_keyerror(self):
+        m = digest._Masker({"secret": "SEED_1", "istanbul": "SEED_2"}, set(), set())
+        vm = m.value_masker()
+        self.assertEqual(vm.mask("secret and \u017fecret"), "{SEED_1} and {SEED_1}")
+        self.assertEqual(
+            vm.mask("istanbul and \u0131stanbul and \u0130stanbul"),
+            "{SEED_2} and {SEED_2} and {SEED_2}",
+        )
+        t_out = m.template("secret \u017fecret istanbul \u0131stanbul \u0130stanbul")[0]
+        self.assertEqual(t_out.count("{SEED_1}"), 2, t_out)
+        self.assertEqual(t_out.count("{SEED_2}"), 3, t_out)
+
 
 if __name__ == "__main__":
     unittest.main()

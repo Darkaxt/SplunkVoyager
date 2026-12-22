@@ -99,6 +99,16 @@ def _ascii_spans(text: str, low_text: str, repl: dict) -> list:
     return spans
 
 
+def _match_key(matched: str, repl: dict, ordered: list) -> str:
+    low = matched.lower()
+    if low in repl:
+        return low
+    for value in ordered:
+        if re.fullmatch(re.escape(value), matched, re.I):
+            return value
+    return low
+
+
 def replace_values(text: str, low_text: str, repl: dict, soft: set) -> str:
     """Replace standing-alone matches of `repl` in `text`, longest first, keeping soft Windows path segments."""
     if _can_fast_replace(text, low_text, repl):
@@ -120,14 +130,14 @@ def replace_values(text: str, low_text: str, repl: dict, soft: set) -> str:
         if cur < len(text):
             out.append(text[cur:])
         return "".join(out)
+    ordered = sorted(repl, key=lambda v: (-len(v), v))
     rx = re.compile(
-        "(?<![A-Za-z0-9])(?:" + "|".join(re.escape(v) for v in sorted(repl, key=lambda v: (-len(v), v)))
-        + ")(?![A-Za-z0-9])",
+        "(?<![A-Za-z0-9])(?:" + "|".join(re.escape(v) for v in ordered) + ")(?![A-Za-z0-9])",
         re.I,
     )
 
     def sub(m):
-        low, i = m.group(0).lower(), m.start()
+        low, i = _match_key(m.group(0), repl, ordered), m.start()
         if low in soft and i >= 1 and text[i - 1] == "\\" and (i < 2 or text[i - 2] != "\\"):
             return m.group(0)
         return "{" + repl[low] + "}"
@@ -158,14 +168,15 @@ def replace_template(text: str, repl: dict, keep_open: str, keep_close: str) -> 
         if cur < len(text):
             out.append(text[cur:])
         return "".join(out), keep
+    ordered = sorted(repl, key=lambda v: (-len(v), v))
     rx = re.compile(
-        "(?<![A-Za-z0-9])(?:" + "|".join(re.escape(v) for v in sorted(repl, key=lambda v: (-len(v), v)))
-        + ")(?![A-Za-z0-9])",
+        "(?<![A-Za-z0-9])(?:" + "|".join(re.escape(v) for v in ordered) + ")(?![A-Za-z0-9])",
         re.I,
     )
 
     def mark(m):
-        keep.append("{" + repl[m.group(0).lower()] + "}")
+        low = _match_key(m.group(0), repl, ordered)
+        keep.append("{" + repl[low] + "}")
         return f"{keep_open}{len(keep) - 1}{keep_close}"
 
     return rx.sub(mark, text), keep
@@ -249,17 +260,27 @@ def compile_replacer(mapping: dict):
     if not ordered:
         return lambda s: s
     index = _SubstringIndex([(i, k, v) for i, (k, v) in enumerate(ordered)])
-    if any(index.find(v) for _, v in ordered):
-        def slow_replace(s: str) -> str:
-            for k, v in ordered:
-                if k in s:
-                    s = s.replace(k, v)
-            return s
-        return slow_replace
 
-    def fast_replace(s: str) -> str:
-        for _oid, k, v in index.find(s):
-            s = s.replace(k, v)
+    def replace(s: str) -> str:
+        hits = index.find(s)
+        if not hits:
+            return s
+        after = -1
+        while hits:
+            changed = False
+            for oid, k, v in hits:
+                if oid <= after:
+                    continue
+                if k in s:
+                    nxt = s.replace(k, v)
+                    after = oid
+                    if nxt != s:
+                        s = nxt
+                        hits = [h for h in index.find(s) if h[0] > after]
+                        changed = True
+                        break
+            if not changed:
+                break
         return s
 
-    return fast_replace
+    return replace
