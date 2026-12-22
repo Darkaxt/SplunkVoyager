@@ -319,34 +319,39 @@ def snapshot(res, model, title=None, ed=None, log=None, ev_out=None, *, auth_pro
     t_sub = time.perf_counter()
     plog.emit("Workspace: building account profiles, exposure assessment & compromise chains...",
               stage="Incident report: accounts & graph")
-    from voyager import cred_seeds as _cs
+    from voyager import cred_seeds as _cs, memguard as _mg
     from voyager.analyzers.incident import _hider, command_evidence as _cmd_ev
     _cmask = _cs.masker(model.get("cred_seeds"), ed)
     _hide = _hider(model.get("steps") or [])
     from contextlib import nullcontext
     from voyager.analyzers.incident.command_spool import compact, proofs
     with (proofs() if command_db is None else nullcontext(command_db)) as proof_db:
-        command_evidence = _cmd_ev.build_command_evidence(
-            ed, kerberos_analysis, out_eps, scrubber=lambda s: _hide(_cmask(s)), proof_db=proof_db,
-        )
+        with _mg.scope("snapshot", "command_evidence"):
+            command_evidence = _cmd_ev.build_command_evidence(
+                ed, kerberos_analysis, out_eps, scrubber=lambda s: _hide(_cmask(s)), proof_db=proof_db,
+            )
         if isinstance(res, dict):
             res["command_evidence"] = command_evidence
         cmd_ids_links = _correlate_commands_and_ids(out_eps)
         sources_graph = _sources_graph(res, out_eps, ents, http_analysis)
-        account_profiles = _account_profiles(res, model, ed=ed)
-        assessment = _assess_exposure_and_compromise(
-            res, model, out_eps, account_profiles, http_analysis, cmd_ids_links, unpulled,
-        )
+        with _mg.scope("snapshot", "account_profiles"):
+            account_profiles = _account_profiles(res, model, ed=ed)
+        with _mg.scope("snapshot", "assessment"):
+            assessment = _assess_exposure_and_compromise(
+                res, model, out_eps, account_profiles, http_analysis, cmd_ids_links, unpulled,
+            )
         cred_key_map = {k.lower(): k for k in keys if k.lower() in cred_seed_low}
-        init_rels = _build_relations(out_eps, model.get("creds") or [], cred_key_map, logon_rows, http_analysis, keys,
-                                     label_to_cred=label_to_cred, cmd_ids_links=cmd_ids_links, assessment=assessment,
-                                     windows_analysis=windows_analysis)
+        with _mg.scope("snapshot", "relations"):
+            init_rels = _build_relations(out_eps, model.get("creds") or [], cred_key_map, logon_rows, http_analysis, keys,
+                                         label_to_cred=label_to_cred, cmd_ids_links=cmd_ids_links, assessment=assessment,
+                                         windows_analysis=windows_analysis)
         ev_holder_snap = ev_out if isinstance(ev_out, dict) else {}
-        assessment["chains"] = _compute_compromise_chains(
-            res, model, init_rels, account_profiles, assessment, keys, cred_key_map=cred_key_map,
-            ed=ed, http_analysis=http_analysis, windows_analysis=windows_analysis,
-            kerberos_analysis=kerberos_analysis, ev_out=ev_holder_snap, auth_projection=auth_projection,
-        )
+        with _mg.scope("snapshot", "chains"):
+            assessment["chains"] = _compute_compromise_chains(
+                res, model, init_rels, account_profiles, assessment, keys, cred_key_map=cred_key_map,
+                ed=ed, http_analysis=http_analysis, windows_analysis=windows_analysis,
+                kerberos_analysis=kerberos_analysis, ev_out=ev_holder_snap, auth_projection=auth_projection,
+            )
         ev_cov = ev_holder_snap.get("coverage")
         if isinstance(ev_cov, dict):
             cov_map["temporal_evidence"] = ev_cov
@@ -358,34 +363,37 @@ def snapshot(res, model, title=None, ed=None, log=None, ev_out=None, *, auth_pro
             command_correlation as _cmd_corr,
             process_lineage as _proc_lin,
         )
-        _cmd_corrs = _cmd_corr.correlate_command_evidence(
-            command_evidence, proof_db=proof_db,
-            out_eps=out_eps,
-            ev_model=ev_holder_snap.get("ev_model"),
-            kerberos_analysis=kerberos_analysis,
-            http_analysis=http_analysis,
-            windows_analysis=windows_analysis,
-            assessment=assessment,
-            model=model,
-            logon_rows=logon_rows,
-        )
-        _c1_lineage = _proc_lin.reconstruct_process_lineage(
-            ed, command_evidence, coverage=cov_map, correlations=_cmd_corrs,
-        )
-        _proc_ctx = _c1_lineage.get("process_context") or {}
-        _cmd_corr.attach_process_context(command_evidence, _cmd_corrs, _proc_ctx)
-        _cmd_as.assess_command_evidence(command_evidence, _cmd_corrs, coverage=cov_map)
+        with _mg.scope("snapshot", "cmd_correlation"):
+            _cmd_corrs = _cmd_corr.correlate_command_evidence(
+                command_evidence, proof_db=proof_db,
+                out_eps=out_eps,
+                ev_model=ev_holder_snap.get("ev_model"),
+                kerberos_analysis=kerberos_analysis,
+                http_analysis=http_analysis,
+                windows_analysis=windows_analysis,
+                assessment=assessment,
+                model=model,
+                logon_rows=logon_rows,
+            )
+        with _mg.scope("snapshot", "process_lineage"):
+            _c1_lineage = _proc_lin.reconstruct_process_lineage(
+                ed, command_evidence, coverage=cov_map, correlations=_cmd_corrs,
+            )
+            _proc_ctx = _c1_lineage.get("process_context") or {}
+            _cmd_corr.attach_process_context(command_evidence, _cmd_corrs, _proc_ctx)
+            _cmd_as.assess_command_evidence(command_evidence, _cmd_corrs, coverage=cov_map)
         compact(command_evidence)
     # Stage D: causal behavioural profiling, independent origins, and explainable competing hypotheses
     from voyager.analyzers.incident import behaviour as _beh
-    beh_res = _beh.build_behaviour_and_hypotheses(
-        ed, res, model, ev_holder_snap.get("ev_model"),
-        {
-            "episodes": out_eps,
-            "compromised_hosts": ev_holder_snap.get("compromised_hosts") or {},
-            "obs_entity_meta": ev_holder_snap.get("obs_entity_meta") or {},
-        },
-    )
+    with _mg.scope("snapshot", "behaviour"):
+        beh_res = _beh.build_behaviour_and_hypotheses(
+            ed, res, model, ev_holder_snap.get("ev_model"),
+            {
+                "episodes": out_eps,
+                "compromised_hosts": ev_holder_snap.get("compromised_hosts") or {},
+                "obs_entity_meta": ev_holder_snap.get("obs_entity_meta") or {},
+            },
+        )
     beh_summary = {
         "verdict": beh_res["verdict"],
         "lead": beh_res["lead"],
@@ -488,6 +496,7 @@ def snapshot(res, model, title=None, ed=None, log=None, ev_out=None, *, auth_pro
         "behaviour": beh_summary,
         "claims": cl["claims"],
         "witnesses": cl["witnesses"],
+        "contradictions": cl.get("contradictions") or [],
         "gaps": gap_list,
         "assessment": {k: v for k, v in assessment.items() if k != "by_ref"},
         "kpis": kpis,

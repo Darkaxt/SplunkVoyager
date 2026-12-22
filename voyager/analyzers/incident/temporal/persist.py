@@ -5,6 +5,7 @@ import json
 import sqlite3
 from pathlib import Path
 
+from voyager.analyzers.incident.temporal.model import _HopCell, _LazyHops
 from voyager.analyzers.incident.temporal.observations import _obs_occurrences_with_proof, _stable_obs_id
 from voyager.analyzers.incident.temporal.vocab import OUTCOME_INFO, STATUS_TEXT
 
@@ -69,6 +70,11 @@ CREATE TABLE IF NOT EXISTS ev_hypothesis (
     blocked_reason TEXT,
     incomplete INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS ev_hop_cell (
+    cell_id INTEGER PRIMARY KEY,
+    prev_id INTEGER,
+    hop_json TEXT NOT NULL
+);
 """
 
 
@@ -100,8 +106,12 @@ def write_evidence(con, result: dict) -> dict:
     link_list = result.get("links") or []
     hyps = list(((result.get("inference") or {}).get("hypotheses") or {}).values())
     occ_count = 0
+    existing = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     for tbl in EV_TABLES:
         con.execute(f"DELETE FROM {tbl}")
+    has_cell_tbl = "ev_hop_cell" in existing
+    if has_cell_tbl:
+        con.execute("DELETE FROM ev_hop_cell")
     obs_rows = []
     occ_rows = []
     for o in obs_list:
@@ -158,14 +168,40 @@ def write_evidence(con, result: dict) -> dict:
         "INSERT OR REPLACE INTO ev_link VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         link_rows,
     )
+    cell_ids: dict[int, int] = {}
+    cell_rows: list[tuple[int, int | None, str]] = []
+
+    def _intern_cell(cell: _HopCell) -> int:
+        stack: list[_HopCell] = []
+        cur: _HopCell | None = cell
+        while cur is not None and id(cur) not in cell_ids:
+            stack.append(cur)
+            cur = cur.prev
+        for node in reversed(stack):
+            cid = len(cell_rows) + 1
+            prev_id = cell_ids[id(node.prev)] if node.prev is not None else None
+            cell_ids[id(node)] = cid
+            cell_rows.append((cid, prev_id, json.dumps(node.hop)))
+        return cell_ids[id(cell)]
+
     hyp_rows = []
     for h in hyps:
+        hops = h.get("hops")
+        if has_cell_tbl and isinstance(hops, _LazyHops):
+            hops_json = json.dumps({"v": 3, "cell": _intern_cell(hops._cell)}) if hops._cell is not None else "[]"
+        else:
+            hops_json = json.dumps(list(hops) if isinstance(hops, _LazyHops) else (hops or []))
         hyp_rows.append((
             str(h.get("hyp_id") or ""), str(h.get("anchor_id") or ""), str(h.get("target_id") or ""),
             str(h.get("status") or "unlinked"), str(h.get("status_text") or STATUS_TEXT["unlinked"]),
-            int(h.get("hop_count") or 0), json.dumps(h.get("hops") or []),
+            int(h.get("hop_count") or 0), hops_json,
             str(h.get("blocked_reason") or ""), 1 if h.get("incomplete") else 0,
         ))
+    if has_cell_tbl and cell_rows:
+        con.executemany(
+            "INSERT OR REPLACE INTO ev_hop_cell VALUES (?, ?, ?)",
+            cell_rows,
+        )
     con.executemany(
         "INSERT OR REPLACE INTO ev_hypothesis VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         hyp_rows,
@@ -212,6 +248,15 @@ def read_evidence_ro(db_path: str | Path) -> dict | None:
             ("link_id", "from_obs", "to_obs", "edge_kind", "reason", "shared_entity", "t0", "t1", "meta_json"),
             r,
         )) for r in con.execute("SELECT * FROM ev_link")]
+        cells: dict[int, _HopCell] = {}
+        if "ev_hop_cell" in tables:
+            for cid, prev_id, hop_json in con.execute(
+                "SELECT cell_id, prev_id, hop_json FROM ev_hop_cell ORDER BY cell_id"
+            ):
+                cells[int(cid)] = _HopCell(
+                    json.loads(hop_json),
+                    cells.get(int(prev_id)) if prev_id is not None else None,
+                )
         hyps = {}
         for r in con.execute("SELECT * FROM ev_hypothesis"):
             h = dict(zip(
@@ -219,7 +264,12 @@ def read_evidence_ro(db_path: str | Path) -> dict | None:
                  "hop_count", "hops_json", "blocked_reason", "incomplete"),
                 r,
             ))
-            h["hops"] = json.loads(h.pop("hops_json") or "[]")
+            raw_hops = json.loads(h.pop("hops_json") or "[]")
+            if isinstance(raw_hops, dict) and raw_hops.get("v") == 3:
+                cid = raw_hops.get("cell")
+                h["hops"] = _LazyHops(cells.get(int(cid)) if isinstance(cid, int) else None)
+            else:
+                h["hops"] = raw_hops if isinstance(raw_hops, list) else []
             h["incomplete"] = bool(h["incomplete"])
             hyps[h["target_id"]] = h
         return {

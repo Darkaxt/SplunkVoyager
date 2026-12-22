@@ -12,6 +12,70 @@ from voyager.analyzers.incident.temporal.traversal import build_gated_adj, build
 from voyager.analyzers.incident.temporal.vocab import _PASSWORD_RESET_KINDS, STATUS_TEXT
 
 
+class _HopCell:
+    """Immutable cons-cell `(hop, prev)` for shared Dijkstra path prefixes (O(1) memory per node)."""
+
+    __slots__ = ("hop", "prev", "length", "to_obs")
+
+    def __init__(self, hop: dict, prev: _HopCell | None):
+        self.hop = hop
+        self.prev = prev
+        self.length = 1 if prev is None else prev.length + 1
+        self.to_obs = str(hop.get("to_obs") or "")
+
+
+def _cell_has(cell: _HopCell | None, target_id: str) -> bool:
+    c = cell
+    while c is not None:
+        if c.to_obs == target_id:
+            return True
+        c = c.prev
+    return False
+
+
+class _LazyHops:
+    """Lazy list view over an immutable _HopCell chain (reconstructed only when iterated/sliced)."""
+
+    __slots__ = ("_cell",)
+
+    def __init__(self, cell: _HopCell | None):
+        self._cell = cell
+
+    def _materialize(self) -> list[dict]:
+        rev: list[dict] = []
+        c = self._cell
+        while c is not None:
+            rev.append(c.hop)
+            c = c.prev
+        rev.reverse()
+        return rev
+
+    def __len__(self) -> int:
+        return 0 if self._cell is None else self._cell.length
+
+    def __bool__(self) -> bool:
+        return self._cell is not None
+
+    def __iter__(self):
+        return iter(self._materialize())
+
+    def __getitem__(self, item):
+        if isinstance(item, int) and self._cell is not None:
+            if item == -1 or (self._cell.length == 1 and item == 0):
+                return self._cell.hop
+        return self._materialize()[item]
+
+    def __eq__(self, other):
+        if isinstance(other, _LazyHops):
+            return self._cell is other._cell or self._materialize() == other._materialize()
+        if isinstance(other, list):
+            return self._materialize() == other
+        return NotImplemented
+
+    def __repr__(self) -> str:
+        return f"_LazyHops(length={len(self)})"
+
+
 def build_temporal_model(
     anchor_id: str,
     observations: list[dict],
@@ -89,13 +153,14 @@ def build_temporal_model(
                 gated_reach.add(nxt)
                 q_r.append(nxt)
 
-    # Exact earliest-arrival Dijkstra on gated directed graph (NO hop cap, NO frontier[:12], NO score floor)
+    # Exact earliest-arrival Dijkstra on gated directed graph with immutable shared _HopCell chains
+    # (NO hop cap, NO frontier[:12], NO score floor, NO O(N^2) copied hop lists; identical results to list copies).
     anc_id = anchor["obs_id"]
     anc_occs = _obs_occurrences(anchor)
     anc_unknown = str(anchor.get("time_kind") or "point").lower() == "unknown" or not anc_occs
 
-    best_state: dict[str, tuple[float, int, int, list[dict]]] = {}
-    used_after_reset_nodes: dict[str, tuple[int, list[dict]]] = {}
+    best_state: dict[str, tuple[float, int, int, _HopCell | None]] = {}
+    used_after_reset_nodes: dict[str, tuple[int, _HopCell | None]] = {}
     incomplete_nodes: dict[str, str] = {}
     ambiguous_nodes: dict[str, str] = {}
     revoked_nodes: dict[str, str] = {}
@@ -103,11 +168,11 @@ def build_temporal_model(
 
     if not anc_unknown:
         anc_t0 = anc_occs[0][0]
-        best_state[anc_id] = (anc_t0, 0, 0, [])
-        pq: list[tuple[float, int, int, str, list[dict]]] = [(anc_t0, 0, 0, anc_id, [])]
+        best_state[anc_id] = (anc_t0, 0, 0, None)
+        pq: list[tuple[float, int, int, str, _HopCell | None]] = [(anc_t0, 0, 0, anc_id, None)]
         expansions = 0
         while pq:
-            arr_t, rank, hops, u_id, path = heapq.heappop(pq)
+            arr_t, rank, hops, u_id, cell = heapq.heappop(pq)
             cur_best = best_state.get(u_id)
             if cur_best is not None and (arr_t, rank, hops) > (cur_best[0], cur_best[1], cur_best[2]):
                 continue
@@ -119,11 +184,18 @@ def build_temporal_model(
             if expansions % 4096 == 0:
                 memguard.check()
             u = obs_by_id[u_id]
-            in_path = {anc_id} | {h["to_obs"] for h in path}
             for lk in gated_adj.get(u_id, ()):
                 v_id = str(lk["to_obs"])
-                if v_id in in_path:
+                if v_id == anc_id or v_id == u_id:
                     continue
+                prev_v = best_state.get(v_id)
+                if prev_v is not None:
+                    # Ancestors are always in best_state with (t, rank, hops) <= (arr_t, rank, hops);
+                    # skip O(1) when v cannot be improved and witness_resolver cannot emit "incomplete".
+                    if witness_resolver is None and (prev_v[0], prev_v[1], prev_v[2]) <= (arr_t, rank, hops):
+                        continue
+                    if _cell_has(cell, v_id):
+                        continue
                 v = obs_by_id[v_id]
                 is_anc_link = bool(lk.get("anchor_entry"))
                 st, nxt_t = hop_status(u, v, lk, hop_ctx, u_arr_t=arr_t)
@@ -141,10 +213,10 @@ def build_temporal_model(
                         "t0": nxt_t,
                         "anchor_entry": is_anc_link,
                     }
-                    nxt_path = path if is_anc_link else (path + [hop_rec])
+                    nxt_cell = cell if is_anc_link else _HopCell(hop_rec, cell)
                     nxt_hops = hops + (0 if is_anc_link else 1)
                     if v_id not in used_after_reset_nodes or nxt_hops < used_after_reset_nodes[v_id][0]:
-                        used_after_reset_nodes[v_id] = (nxt_hops, nxt_path)
+                        used_after_reset_nodes[v_id] = (nxt_hops, nxt_cell)
                     continue
                 if st == "incomplete":
                     search_incomplete = True
@@ -166,8 +238,7 @@ def build_temporal_model(
                 ek = str(lk.get("edge_kind") or "").lower()
                 nxt_rank = rank if ek == "enables" else 1
                 nxt_hops = hops + (0 if is_anc_link else 1)
-                prev = best_state.get(v_id)
-                if prev is not None and (prev[0], prev[1], prev[2]) <= (nxt_t, nxt_rank, nxt_hops):
+                if prev_v is not None and (prev_v[0], prev_v[1], prev_v[2]) <= (nxt_t, nxt_rank, nxt_hops):
                     continue
                 hop_rec = {
                     "link_id": str(lk.get("link_id") or ""),
@@ -179,9 +250,9 @@ def build_temporal_model(
                     "t0": nxt_t,
                     "anchor_entry": is_anc_link,
                 }
-                nxt_path = path if is_anc_link else (path + [hop_rec])
-                best_state[v_id] = (nxt_t, nxt_rank, nxt_hops, nxt_path)
-                heapq.heappush(pq, (nxt_t, nxt_rank, nxt_hops, v_id, nxt_path))
+                nxt_cell = cell if is_anc_link else _HopCell(hop_rec, cell)
+                best_state[v_id] = (nxt_t, nxt_rank, nxt_hops, nxt_cell)
+                heapq.heappush(pq, (nxt_t, nxt_rank, nxt_hops, v_id, nxt_cell))
     else:
         for oid in gated_reach:
             if oid != anc_id:
@@ -189,7 +260,7 @@ def build_temporal_model(
 
     paths_out = []
 
-    def hyp_for(oid: str, status: str, *, hop_count: int = 0, hops: list | None = None,
+    def hyp_for(oid: str, status: str, *, hop_count: int = 0, cell: _HopCell | None = None,
                 blocked: str | None = None, incomplete: bool | None = None) -> dict:
         return {
             "hyp_id": f"{anc_id}->{oid}",
@@ -198,7 +269,7 @@ def build_temporal_model(
             "status": status,
             "status_text": STATUS_TEXT[status],
             "hop_count": hop_count,
-            "hops": [] if hops is None else hops,
+            "hops": _LazyHops(cell),
             "blocked_reason": STATUS_TEXT[status] if blocked is None else blocked,
             "incomplete": bool(search_incomplete) if incomplete is None else incomplete,
         }
@@ -207,14 +278,14 @@ def build_temporal_model(
         if oid == anc_id:
             hyp = hyp_for(oid, "anchor", blocked="")
         elif oid in best_state:
-            _, rank, hops, path = best_state[oid]
-            hyp = hyp_for(oid, "confirmed" if rank == 0 else "plausible", hop_count=hops, hops=path, blocked="")
+            _, rank, hops, cell = best_state[oid]
+            hyp = hyp_for(oid, "confirmed" if rank == 0 else "plausible", hop_count=hops, cell=cell, blocked="")
             paths_out.append(hyp)
         elif oid in incomplete_nodes:
             hyp = hyp_for(oid, "search_incomplete", blocked=incomplete_nodes[oid], incomplete=True)
         elif oid in used_after_reset_nodes:
-            u_hops, u_path = used_after_reset_nodes[oid]
-            hyp = hyp_for(oid, "used_after_reset", hop_count=u_hops, hops=u_path)
+            u_hops, u_cell = used_after_reset_nodes[oid]
+            hyp = hyp_for(oid, "used_after_reset", hop_count=u_hops, cell=u_cell)
             paths_out.append(hyp)
         elif oid in ambiguous_nodes:
             hyp = hyp_for(oid, "ambiguous")

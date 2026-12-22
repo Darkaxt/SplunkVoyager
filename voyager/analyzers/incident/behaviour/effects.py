@@ -412,37 +412,61 @@ def witnessed_adjacency(ev_model: dict | None, obs_by_id: dict, hop_ctx: dict, h
         for u_id, lks in non_anchor_adj.items()
         for lk in lks
     }
+    # Verify Stage C accepted anchor paths (`confirmed` / `plausible`), visiting each shared _HopCell
+    # at most once so walking all hypotheses stays O(N) with identical verified arrivals.
+    _STOP = object()
+    cell_arrival: dict[int, object] = {}
+
+    def _apply_hop(h: dict, prev_t: float | None):
+        u_id = str(h.get("from_obs") or "")
+        v_id = str(h.get("to_obs") or "")
+        ek = str(h.get("edge_kind") or "").lower()
+        raw_t0 = h.get("t0")
+        t_hop = float(raw_t0) if raw_t0 is not None else None
+        u_o = obs_by_id.get(u_id)
+        v_o = obs_by_id.get(v_id)
+        if (
+            not u_id or not v_id or u_id.startswith("ANCHOR:")
+            or (u_o is not None and str(u_o.get("kind") or "").lower() == "anchor")
+        ):
+            return t_hop
+        lk_full = links_by_pair.get((u_id, v_id, ek)) or h
+        if lk_full.get("anchor_entry"):
+            return t_hop
+        if u_o is None or v_o is None:
+            return _STOP
+        st_h, t_nx = temporal.hop_status(u_o, v_o, lk_full, hop_ctx, u_arr_t=prev_t)
+        if st_h != "ok" or t_nx is None:
+            return _STOP
+        accepted_hop_arrivals[(u_id, v_id)] = t_nx
+        if (u_id, v_id, ek) not in adj_pairs:
+            non_anchor_adj.setdefault(u_id, []).append(lk_full)
+        return t_nx
+
     for hyp in hypotheses.values():
         if str(hyp.get("status") or "").lower() not in ("confirmed", "plausible"):
             continue
-        prev_t: float | None = None
-        for h in (hyp.get("hops") or ()):
-            u_id = str(h.get("from_obs") or "")
-            v_id = str(h.get("to_obs") or "")
-            ek = str(h.get("edge_kind") or "").lower()
-            raw_t0 = h.get("t0")
-            t_hop = float(raw_t0) if raw_t0 is not None else None
-            u_o = obs_by_id.get(u_id)
-            v_o = obs_by_id.get(v_id)
-            if (
-                not u_id or not v_id or u_id.startswith("ANCHOR:")
-                or (u_o is not None and str(u_o.get("kind") or "").lower() == "anchor")
-            ):
-                prev_t = t_hop
-                continue
-            lk_full = links_by_pair.get((u_id, v_id, ek)) or h
-            if lk_full.get("anchor_entry"):
-                prev_t = t_hop
-                continue
-            if u_o is None or v_o is None:
-                break
-            st_h, t_nx = temporal.hop_status(u_o, v_o, lk_full, hop_ctx, u_arr_t=prev_t)
-            if st_h != "ok" or t_nx is None:
-                break
-            accepted_hop_arrivals[(u_id, v_id)] = t_nx
-            prev_t = t_nx
-            if (u_id, v_id, ek) not in adj_pairs:
-                non_anchor_adj.setdefault(u_id, []).append(lk_full)
+        raw_h = hyp.get("hops")
+        cell = getattr(raw_h, "_cell", None)
+        if cell is not None:
+            chain = []
+            c = cell
+            while c is not None and id(c) not in cell_arrival:
+                chain.append(c)
+                c = c.prev
+            prev_t = None if c is None else cell_arrival[id(c)]
+            for step_c in reversed(chain):
+                if prev_t is _STOP:
+                    cell_arrival[id(step_c)] = _STOP
+                else:
+                    prev_t = _apply_hop(step_c.hop, prev_t)
+                    cell_arrival[id(step_c)] = prev_t
+        else:
+            prev_t = None
+            for h in (raw_h or ()):
+                prev_t = _apply_hop(h, prev_t)
+                if prev_t is _STOP:
+                    break
                 adj_pairs.add((u_id, v_id, ek))
     return non_anchor_adj, accepted_hop_arrivals
 

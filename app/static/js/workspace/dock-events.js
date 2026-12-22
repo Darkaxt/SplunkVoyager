@@ -1,8 +1,9 @@
 /* Workspace script, part dock-events: Dock: claims with witnesses, key events, HTTP and PowerShell tabs. Load order: pages.WS_JS. */
 "use strict";
   // E(f): what the report claims, each with the exact observed witnesses that support or oppose it
-  function witnessChip(w, e) {
-    const why = [e.role, e.reason].filter((x) => x).join(": ");
+  function witnessChip(w, e, contraText) {
+    const rsn = e.reason || (e.contradiction && contraText ? contraText(e.contradiction) : e.contradiction || "");
+    const why = [e.role, rsn].filter((x) => x).join(": ");
     return el("button", {
       class: "dk-wit" + (S.focusW === w.id ? " on" : "") + (w.proof === "stored" ? "" : " noproof"),
       "data-w": w.id,
@@ -18,6 +19,8 @@
     if (!claims.length) return;
     const wm = new Map((snap.witnesses || []).map((w) => [w.id, w]));
     const gm = new Map((snap.gaps || []).map((g) => [g.id, g]));
+    const cm = new Map((snap.contradictions || []).map((x) => [x.id, x]));
+    const contraText = (v) => (cm.get(v)?.text || v || "");
     host.appendChild(el("div", { class: "dk-sec-title", text: "Claims and their evidence (" + claims.length + ")" }));
     const status = { "shown": "SHOWN", "not shown": "NOT SHOWN", "against": "CONTRADICTED", "possible": "POSSIBLE",
       "not examined": "NOT EXAMINED" };
@@ -25,7 +28,7 @@
       const side = (lbl, edges) => {
         const ws = (edges || []).map((e) => [wm.get(e.w), e]).filter((x) => x[0]);
         return ws.length ? el("div", { class: "dk-claim-side" }, el("span", { class: "dk-ans-lbl", text: lbl }),
-          ...ws.map(([w, e]) => witnessChip(w, e))) : null;
+          ...ws.map(([w, e]) => witnessChip(w, e, contraText))) : null;
       };
       host.appendChild(el("div", { class: "dk-claim st-" + c.status.replaceAll(" ", "-"), "data-c": c.id },
         el("div", { class: "dk-card-top" },
@@ -35,7 +38,7 @@
         side("Against:", c.oppose),
         (c.contradictions || []).length ? el("div", { class: "dk-claim-side" },
           el("span", { class: "dk-ans-lbl", text: "Contradicted by:" }),
-          ...c.contradictions.map((t) => el("span", { class: "dk-wit noproof", text: t + " · no witness kept" })))
+          ...c.contradictions.map((t) => el("span", { class: "dk-wit noproof", text: contraText(t) + " · no witness kept" })))
           : null,
         // E(g): what would settle it, most decisive first; nothing is pulled from here
         gapSide((c.gaps || []).map((id) => gm.get(id)).filter((g) => g))));

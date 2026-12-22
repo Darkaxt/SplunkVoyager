@@ -100,15 +100,33 @@ def build(ev_model, beh=None, meta=None, creds=()):
                               "proof": "stored" if ref else "unavailable"})
         return wid[key]
 
-    def edge(oid, t, role, reason="", **extra):
+    def edge(oid, t, role, reason="", contradiction="", **extra):
         x = w(oid, t, **extra)
-        return {"w": x, "role": role, "reason": reason} if x else None
+        if not x:
+            return None
+        rec = {"w": x, "role": role, "reason": reason}
+        if contradiction:
+            rec["contradiction"] = contradiction
+        return rec
 
-    # the hops the engine accepted, each on its exact landing witness, with the status of the path it is on
+    # the hops the engine accepted, each on its exact landing witness, with the status of the path it is on;
+    # visit each shared _HopCell once so walking all hypotheses stays O(N) with identical output
     out_hops, in_hops = defaultdict(list), defaultdict(list)
-    landing, seen = {}, set()
+    landing, seen, visited_cells = {}, set(), set()
     for h in hyps.values():
-        for hp in h.get("hops") or ():
+        raw_h = h.get("hops")
+        cell = getattr(raw_h, "_cell", None)
+        if cell is not None:
+            suffix = []
+            c = cell
+            while c is not None and id(c) not in visited_cells:
+                visited_cells.add(id(c))
+                suffix.append(c.hop)
+                c = c.prev
+            h_iter = reversed(suffix)
+        else:
+            h_iter = raw_h or ()
+        for hp in h_iter:
             k = (hp.get("from_obs"), hp.get("to_obs"), hp.get("t0"))
             # each hop carries the engine's decision about its own destination, not the path it was read from
             st = str((hyps.get(hp.get("to_obs")) or {}).get("status") or "")
@@ -231,7 +249,20 @@ def build(ev_model, beh=None, meta=None, creds=()):
             support.append(edge(oid, t_run, "execution", "ran"))
             add("execution", "shown", summ, support, [])
 
-    # competing explanations, with the engine's own decision; contradictions are opposed by the other side
+    # competing explanations, with the engine's own decision; contradictions are stored once and referenced by id
+    contra_records: list[dict] = []
+    contra_by_key: dict[tuple[str, tuple[str, ...]], str] = {}
+
+    def contra_id(text: str, eps=()) -> str:
+        ep_list = [str(e) for e in (eps or ()) if e]
+        key = (text, tuple(ep_list))
+        cid = contra_by_key.get(key)
+        if cid is None:
+            cid = f"X{len(contra_records) + 1}"
+            contra_by_key[key] = cid
+            contra_records.append({"id": cid, "text": text, "episodes": ep_list})
+        return cid
+
     exps = [x for x in ((beh or {}).get("explanations") or ()) if x.get("kind") in ("compromise", "benign")]
 
     def sup(x, role, reason):
@@ -243,18 +274,21 @@ def build(ev_model, beh=None, meta=None, creds=()):
         # for is stated as it is, with no witness, never another explanation's observations in its place
         contra = _json_list(x, "contradictions")
         try:
-            scoped = json.loads(x.get("meta_json") or "{}").get("contradiction_obs") or []
+            meta_x = json.loads(x.get("meta_json") or "{}")
         except (TypeError, ValueError, AttributeError):
-            scoped = []
-        scoped = x.get("contradiction_obs") or scoped
+            meta_x = {}
+        scoped = x.get("contradiction_obs") or (meta_x.get("contradiction_obs") if isinstance(meta_x, dict) else None) or []
+        scoped_eps = x.get("contradiction_eps") or (meta_x.get("contradiction_eps") if isinstance(meta_x, dict) else None) or []
         against, stated = [], []
         for i, text in enumerate(contra):
             ids = [str(s) for s in (scoped[i] if i < len(scoped) else ()) if str(s) in obs]
-            edges = [edge(s, landing.get(s, _first_t(obs[s])), "contradicts", text) for s in ids]
+            eps_i = scoped_eps[i] if i < len(scoped_eps) else ()
+            cid = contra_id(text, eps_i)
+            edges = [edge(s, landing.get(s, _first_t(obs[s])), "contradicts", "", contradiction=cid) for s in ids]
             if any(edges):
                 against += edges
             else:
-                stated.append(text)
+                stated.append(cid)
         if not mine and not contra:
             continue                        # nothing either way: nothing to claim
         status = _VERDICT.get(str(x.get("verdict") or ""), "possible")
@@ -277,7 +311,7 @@ def build(ev_model, beh=None, meta=None, creds=()):
                 m["support"].append(e)
     for i, c in enumerate(merged, 1):
         c["id"] = f"C{i}"
-    return {"claims": merged, "witnesses": witnesses}
+    return {"claims": merged, "witnesses": witnesses, "contradictions": contra_records}
 
 
 XREF_COLS = ["claim", "kind", "status", "claim text", "relation", "ref", "observation", "source", "time (UTC)",
@@ -292,12 +326,19 @@ def _utc(t):
         return ""
 
 
-def xref(claims, witnesses, gaps=()):
+def xref(claims, witnesses, gaps=(), contradictions=()):
     """E(h): one row per claim and each thing that bears on it (XREF_COLS): the witnesses that support or oppose it,
     a contradiction stated with no witness of its own, and the gaps whose evidence would settle it. The same W#/G#
     ids as the canvas, timeline and report, so the workbook and the PDF cite the same evidence."""
     wm = {w["id"]: w for w in witnesses or ()}
     gm = {g["id"]: g for g in gaps or ()}
+    cm = {x["id"]: x for x in (contradictions or ()) if isinstance(x, dict) and x.get("id")}
+
+    def _resolve_contra(val):
+        if isinstance(val, str) and val in cm:
+            return str(cm[val].get("text") or val)
+        return str(val or "")
+
     for c in claims or ():
         head = [c.get("id") or "", c.get("kind") or "", c.get("status") or "", c.get("text") or ""]
         for rel, edges in (("supports", c.get("support")), ("opposes", c.get("oppose"))):
@@ -305,10 +346,11 @@ def xref(claims, witnesses, gaps=()):
                 w = wm.get(e.get("w"))
                 if w is None:
                     continue
+                why = e.get("reason") or _resolve_contra(e.get("contradiction")) or e.get("role") or ""
                 yield head + [rel, w["id"], w.get("obs") or "", w.get("source") or "", _utc(w.get("t")),
-                              ", ".join(w.get("eps") or ()), w.get("proof") or "", e.get("reason") or e.get("role") or ""]
-        for text in c.get("contradictions") or ():
-            yield head + ["opposes", "", "", "", "", "", "stated, no observation of its own", text]
+                              ", ".join(w.get("eps") or ()), w.get("proof") or "", why]
+        for item in c.get("contradictions") or ():
+            yield head + ["opposes", "", "", "", "", "", "stated, no observation of its own", _resolve_contra(item)]
         for gid in c.get("gaps") or ():
             g = gm.get(gid)
             if g is None:

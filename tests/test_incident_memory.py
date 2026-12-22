@@ -181,4 +181,181 @@ def test_causal_links_large_hub_matches_pairwise_inference_and_stays_linear():
                 pass
 
 
+def test_claims_contradictions_store_once_and_grows_linearly():
+    """Point 1: contradictions are stored once with full structured episode refs and referenced by id,
+    so claims JSON bytes grow linearly from N to 2N (<2.5x) and legacy inline snapshots still resolve."""
+    import json
+    from voyager.analyzers.incident import behaviour, claims as cl
+    from voyager.analyzers.incident.temporal import links as t_links, model as t_model, principals
+
+    def _build_claims(n_obs: int) -> dict:
+        resolver = principals.PrincipalResolver()
+        t0 = 1764000000.0
+        nodes = {
+            "n_anc": {"id": "n_anc", "typ": "ip", "label": "203.0.113.42"},
+            "n_h1": {"id": "n_h1", "typ": "host", "label": "srv-01.corp.example.com"},
+            "n_a1": {"id": "n_a1", "typ": "account", "label": "CORP\\alice", "principal": "corp\\alice"},
+        }
+        obs = [
+            {"obs_id": "ANC", "kind": "anchor", "subject_typ": "ip", "subject_val": "203.0.113.42",
+             "target_typ": "ip", "target_val": "203.0.113.42", "t0": t0, "t1": t0,
+             "time_kind": "point", "outcome": "effect", "source": "web"},
+            {"obs_id": "EXP_0", "kind": "exploit", "subject_typ": "ip", "subject_val": "203.0.113.42",
+             "target_typ": "host", "target_val": "srv-01.corp.example.com", "t0": t0 + 10.0, "t1": t0 + 10.0,
+             "time_kind": "point", "outcome": "effect", "source": "web"},
+        ]
+        meta = {
+            "ANC": {"from_nid": "n_anc", "to_nid": "n_anc"},
+            "EXP_0": {"from_nid": "n_anc", "to_nid": "n_h1", "episodes": ["E1"]},
+        }
+        for i in range(n_obs):
+            oid = f"EX_{i}"
+            ti = t0 + 120.0 + i * 300.0
+            obs.append({
+                "obs_id": oid, "kind": "execution", "subject_typ": "account", "subject_val": "CORP\\alice",
+                "target_typ": "host", "target_val": "srv-01.corp.example.com", "t0": ti, "t1": ti,
+                "time_kind": "point", "outcome": "effect", "seen": "ran", "source": "win",
+                "summary": "Encoded PowerShell",
+            })
+            meta[oid] = {"from_nid": "n_a1", "to_nid": "n_h1", "episodes": [f"E{i + 2}"]}
+        links = t_links.causal_links(obs, meta, nodes, resolver, {}, "n_anc", "ANC")
+        ev_m = t_model.build_temporal_model("ANC", obs, links=links, compromised_hosts={"srv-01.corp.example.com": t0 + 10.0})
+        beh = behaviour.build_behaviour_and_hypotheses(
+            None, {}, {}, ev_m, {"compromised_hosts": {"srv-01.corp.example.com": t0 + 10.0}, "obs_entity_meta": meta},
+        )
+        return cl.build(ev_m, beh, meta, [])
+
+    p_n = _build_claims(200)
+    p_2n = _build_claims(400)
+    b_n, b_2n = len(json.dumps(p_n)), len(json.dumps(p_2n))
+    assert b_2n / b_n < 2.5, f"Expected linear byte growth, got {b_n} -> {b_2n} ({b_2n / b_n:.2f}x)"
+
+    contras = p_2n.get("contradictions") or []
+    assert contras and contras[0]["id"].startswith("X")
+    assert len(contras[0]["episodes"]) >= 400
+    assert "E399" not in contras[0]["text"]
+    benign = next(c for c in p_2n["claims"] if c.get("oppose"))
+    assert all(e.get("contradiction") == contras[0]["id"] and not e.get("reason") for e in benign["oppose"])
+    xref_rows = list(cl.xref(p_2n["claims"], p_2n["witnesses"], (), contras))
+    assert any(r[4] == "opposes" and r[-1] == contras[0]["text"] for r in xref_rows)
+
+    # Legacy inline snapshot still resolves
+    leg = list(cl.xref(
+        [{"id": "C1", "kind": "verdict", "status": "against", "text": "Benign", "support": [],
+          "oppose": [{"w": "W1", "role": "contradicts", "reason": "legacy inline"}],
+          "contradictions": ["legacy stated"]}],
+        [{"id": "W1", "obs": "O1", "source": "win", "t": 1764000000.0, "eps": ["E1"], "proof": "stored"}], (),
+    ))
+    assert any(r[-1] == "legacy inline" for r in leg)
+    assert any(r[-1] == "legacy stated" for r in leg)
+
+
+def test_immutable_hop_cells_linear_storage_and_a2_identity(tmp_path):
+    """Point 2: immutable _HopCell path sharing keeps Dijkstra & persistence O(N), preserves exact paths
+    even when a recurring node improves after its successor was accepted (audit A2), and reads legacy rows."""
+    import json
+    from voyager.analyzers.incident.temporal import links as t_links, model as t_model, persist as t_persist, principals
+
+    # Part A: 150-node chain persists O(N) cells, not O(N^2) copied hops, and reloads full paths identically
+    resolver = principals.PrincipalResolver()
+    n = 150
+    nodes = {
+        "n_anc": {"id": "n_anc", "typ": "ip", "label": "203.0.113.55"},
+        "n_a1": {"id": "n_a1", "typ": "account", "label": "CORP\\svc", "principal": "corp\\svc"},
+    }
+    for i in range(n):
+        nodes[f"n_h{i}"] = {"id": f"n_h{i}", "typ": "host", "label": f"node-{i:03d}.corp.example.com"}
+    obs = [
+        {"obs_id": "ANC", "kind": "anchor", "subject_typ": "ip", "subject_val": "203.0.113.55",
+         "target_typ": "ip", "target_val": "203.0.113.55", "t0": 1000.0, "t1": 1000.0,
+         "time_kind": "point", "outcome": "effect", "source": "win"},
+        {"obs_id": "EXP_0", "kind": "exploit", "subject_typ": "ip", "subject_val": "203.0.113.55",
+         "target_typ": "host", "target_val": "node-000.corp.example.com", "t0": 1100.0, "t1": 1100.0,
+         "time_kind": "point", "outcome": "effect", "source": "win"},
+    ]
+    meta = {"ANC": {"from_nid": "n_anc", "to_nid": "n_anc"}, "EXP_0": {"from_nid": "n_anc", "to_nid": "n_h0"}}
+    for i in range(n):
+        oid = f"CH_{i}"
+        t = 1200.0 + i * 20.0
+        obs.append({
+            "obs_id": oid, "kind": "execution", "subject_typ": "account", "subject_val": "CORP\\svc",
+            "target_typ": "host", "target_val": f"node-{i:03d}.corp.example.com", "t0": t, "t1": t,
+            "time_kind": "point", "outcome": "effect", "source": "win",
+        })
+        meta[oid] = {"from_nid": "n_a1", "to_nid": f"n_h{i}"}
+    links = t_links.causal_links(obs, meta, nodes, resolver, {}, "n_anc", "ANC")
+    m = t_model.build_temporal_model("ANC", obs, links=links, compromised_hosts={"node-000.corp.example.com": 1100.0})
+    assert not any(isinstance(h.get("hops"), list) and len(h["hops"]) > 1 for h in m["inference"]["hypotheses"].values())
+
+    db = tmp_path / "cells.db"
+    con = sqlite3.connect(db)
+    t_persist.evidence_schema(con)
+    with con:
+        t_persist.write_evidence(con, m)
+        legacy_hops = [{"from_obs": "EXP_0", "to_obs": "LEG_1", "edge_kind": "enables", "t0": 1200.0}]
+        con.execute(
+            "INSERT INTO ev_hypothesis VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("ANC->LEG_1", "ANC", "LEG_1", "confirmed", "shown by the logs", 1, json.dumps(legacy_hops), "", 0),
+        )
+    cell_count = con.execute("SELECT count(*) FROM ev_hop_cell").fetchone()[0]
+    con.close()
+    assert cell_count <= len(obs)
+
+    ro = t_persist.read_evidence_ro(db)
+    assert ro is not None
+    orig_last = list(m["inference"]["hypotheses"][f"CH_{n - 1}"]["hops"])
+    ro_last = list(ro["hypotheses"][f"CH_{n - 1}"]["hops"])
+    assert len(ro_last) == m["inference"]["hypotheses"][f"CH_{n - 1}"]["hop_count"]
+    assert ro_last == orig_last
+    assert ro["hypotheses"]["LEG_1"]["hops"] == legacy_hops
+
+    # Part B (Audit A2): recurring node R improves (better rank at same arrival t) AFTER successor S was accepted;
+    # S must keep hop_count == len(S["hops"]) == len(list(S["hops"])) both live and after reload.
+    obs_a2 = [
+        {"obs_id": "ANC", "kind": "anchor", "subject_typ": "ip", "subject_val": "203.0.113.1",
+         "target_typ": "ip", "target_val": "203.0.113.1", "t0": 100.0, "t1": 100.0, "time_kind": "point",
+         "outcome": "effect", "source": "win"},
+        {"obs_id": "P", "kind": "logon", "subject_typ": "account", "subject_val": "CORP\\a",
+         "target_typ": "host", "target_val": "h1", "t0": 110.0, "t1": 110.0, "time_kind": "point",
+         "outcome": "effect", "source": "win"},
+        {"obs_id": "E1", "kind": "execution", "subject_typ": "account", "subject_val": "CORP\\a",
+         "target_typ": "host", "target_val": "h1", "t0": 120.0, "t1": 120.0, "time_kind": "point",
+         "outcome": "effect", "source": "win"},
+        {"obs_id": "E2", "kind": "execution", "subject_typ": "account", "subject_val": "CORP\\a",
+         "target_typ": "host", "target_val": "h1", "t0": 130.0, "t1": 130.0, "time_kind": "point",
+         "outcome": "effect", "source": "win"},
+        {"obs_id": "R", "kind": "execution", "subject_typ": "account", "subject_val": "CORP\\a",
+         "target_typ": "host", "target_val": "h1", "t0": 150.0, "t1": 150.0, "time_kind": "point",
+         "outcome": "effect", "source": "win"},
+        {"obs_id": "S", "kind": "execution", "subject_typ": "account", "subject_val": "CORP\\a",
+         "target_typ": "host", "target_val": "h1", "t0": 160.0, "t1": 160.0, "time_kind": "point",
+         "outcome": "effect", "source": "win"},
+    ]
+    links_a2 = [
+        {"link_id": "L1", "from_obs": "ANC", "to_obs": "P", "edge_kind": "enables", "scope_kind": "credential",
+         "shared_entity": "account:corp\\a", "anchor_entry": True},
+        {"link_id": "L2", "from_obs": "P", "to_obs": "R", "edge_kind": "precedes", "scope_kind": "credential",
+         "shared_entity": "account:corp\\a"},
+        {"link_id": "L3", "from_obs": "P", "to_obs": "E1", "edge_kind": "enables", "scope_kind": "credential",
+         "shared_entity": "account:corp\\a"},
+        {"link_id": "L4", "from_obs": "E1", "to_obs": "E2", "edge_kind": "enables", "scope_kind": "credential",
+         "shared_entity": "account:corp\\a"},
+        {"link_id": "L5", "from_obs": "E2", "to_obs": "R", "edge_kind": "enables", "scope_kind": "credential",
+         "shared_entity": "account:corp\\a"},
+        {"link_id": "L6", "from_obs": "R", "to_obs": "S", "edge_kind": "enables", "scope_kind": "credential",
+         "shared_entity": "account:corp\\a"},
+    ]
+    m_a2 = t_model.build_temporal_model("ANC", obs_a2, links=links_a2)
+    hs = m_a2["inference"]["hypotheses"]["S"]
+    assert hs["hop_count"] == len(hs["hops"]) == len(list(hs["hops"]))
+    db2 = tmp_path / "a2.db"
+    con2 = sqlite3.connect(db2)
+    t_persist.evidence_schema(con2)
+    with con2:
+        t_persist.write_evidence(con2, m_a2)
+    con2.close()
+    ro2 = t_persist.read_evidence_ro(db2)
+    hs_ro = ro2["hypotheses"]["S"]
+    assert hs_ro["hop_count"] == len(hs_ro["hops"]) == len(list(hs_ro["hops"]))
+    assert list(hs_ro["hops"]) == list(hs["hops"])
 

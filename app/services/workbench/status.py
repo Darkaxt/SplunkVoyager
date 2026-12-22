@@ -39,6 +39,9 @@ def _mem_suffix(rec):
         la = rec.get("limit_analyzer")
         if isinstance(la, str) and memguard.safe_analyzer(la):
             parts.append(f"analyzer {la}")
+    lf = memguard.safe_frames(rec.get("limit_frames"))
+    if lf:
+        parts.append("at " + " <- ".join(lf))
     peak = rec.get("peak_rss_mb")
     if type(peak) is int and peak >= 0:
         parts.append(f"peak_rss_mb {peak}")
@@ -54,6 +57,9 @@ def _resources_line(rec):
     if not isinstance(rec, dict):
         return ""
     parts = []
+    lf = memguard.safe_frames(rec.get("limit_frames"))
+    if lf:
+        parts.append("at " + " <- ".join(lf))
     peak = rec.get("peak_rss_mb")
     if type(peak) is int and peak >= 0:
         parts.append(f"peak {peak} MB")
@@ -111,7 +117,8 @@ def _job_fields(record):
 def _status_fields(raw):
     """Keep only status fields; active jobs also need runner identity and manifest references for live progress."""
     keys = ("kind", "status", "started", "ended", "error_class", "created", "queued_at",
-            "peak_rss_mb", "limit_phase", "limit_analyzer", "cpu_s", "phase_rss_mb", "phase_cpu_s")
+            "peak_rss_mb", "limit_phase", "limit_analyzer", "limit_frames",
+            "cpu_s", "phase_rss_mb", "phase_cpu_s")
     record = {key: raw[key] for key in keys if key in raw}
     if raw.get("status") in BUSY:
         if raw.get('kind') == 'entities':

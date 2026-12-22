@@ -172,7 +172,14 @@ def save(ed, res, model, report_html=None, title=None, log=None, *, auth_project
     creds_clear = creds_payload(model, res, assessment=assess_for_creds)
     t_save = time.perf_counter()
     plog.emit("Workspace: masking & saving snapshot to mapper.db...", stage="Incident report: saving workspace")
-    mask_fn = lambda s: hide(cmask(mask(s)))
+    from functools import lru_cache
+
+    @lru_cache(maxsize=16384)
+    def _mask_short(s: str) -> str:
+        return hide(cmask(mask(s)))
+
+    def mask_fn(s: str) -> str:
+        return _mask_short(s) if len(s) <= 256 else hide(cmask(mask(s)))
     # Keys that may share references with res/model are copied; the large snapshot-owned trees (episodes, entities,
     # relations, etc.) are masked in place to avoid doubling snapshot peak RAM.
     shared_keys = frozenset({

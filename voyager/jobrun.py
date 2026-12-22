@@ -416,6 +416,11 @@ class Job:
                 extra["limit_phase"] = mg["limit_phase"]
             if mg.get("limit_analyzer"):
                 extra["limit_analyzer"] = mg["limit_analyzer"]
+            if isinstance(mg.get("limit_frames"), list):
+                from voyager import memguard as _mg
+                lf = _mg.safe_frames(mg["limit_frames"])
+                if lf:
+                    extra["limit_frames"] = lf
             if mg.get("limit_lowered") is True:
                 extra["limit_lowered"] = True
         return mg, extra

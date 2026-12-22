@@ -208,3 +208,74 @@ def test_guard_reports_active_scope_cpu_when_tripped():
     final = g.summary()
     assert final["phase_cpu_s"]["analyze:incident"] == pytest.approx(8.5, abs=0.1)
     assert final["phase_cpu_s"]["model"] == pytest.approx(6.0, abs=0.1)
+
+
+def test_memguard_captures_own_frames_and_rejects_unshipped_symbols():
+    """Point 3 (Audit A7): capture up to 5 innermost frames from shipped repo code as
+    module:function:line, and at publication accept ONLY modules shipped in the repo whose
+    function is actually defined in that file."""
+    import time
+    from app.services.workbench import status as wb_status
+    from voyager import memguard
+
+    # Real shipped symbol accepted
+    assert memguard.safe_frame("voyager.analyzers.incident.temporal.model:build_temporal_model:170") == (
+        "voyager.analyzers.incident.temporal.model:build_temporal_model:170"
+    )
+    # Paths, stdlib, invented module, and invented function in a real module are ALL rejected (A7)
+    assert memguard.safe_frame("C:/temp/secret/file.py:fn:10") == ""
+    assert memguard.safe_frame("os.path:join:42") == ""
+    assert memguard.safe_frame("voyager.invented_mod:fake_fn:10") == ""
+    assert memguard.safe_frame("voyager.analyzers.incident.temporal.model:not_a_real_function:10") == ""
+
+    # Watcher thread captures real shipped frames when memguard trips
+    high = [False]
+    tripped = []
+    with mock.patch.object(memguard, "_measure_bytes", side_effect=lambda: (600 if high[0] else 64) * 1048576):
+        g = memguard.MemoryGuard(
+            limit_mb=256,
+            poll_s=0.02,
+            inject_async=False,
+            on_limit=lambda *_: tripped.append(g.summary()),
+        )
+        with g:
+            with g.scope("snapshot", "chains"):
+                from voyager.analyzers.incident.temporal import model as _tm
+                orig_bhc = _tm.build_hop_context
+
+                def _slow_bhc(*a, **kw):
+                    high[0] = True
+                    deadline = time.monotonic() + 1.0
+                    while not tripped and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    return orig_bhc(*a, **kw)
+
+                with mock.patch.object(_tm, "build_hop_context", side_effect=_slow_bhc):
+                    _tm.build_temporal_model("ANC", [{"obs_id": "ANC", "t0": 1.0, "time_kind": "point"}], links=[])
+
+    assert tripped, "Expected watcher thread to trip MemoryGuard"
+    lf = tripped[0].get("limit_frames") or []
+    assert lf and len(lf) <= 5
+    assert any(f.startswith("voyager.analyzers.incident.temporal.model:build_temporal_model:") for f in lf)
+
+    # Status publication drops both paths AND invented identifier-shaped module/function pairs
+    rec = {
+        "limit_phase": "snapshot",
+        "limit_analyzer": "chains",
+        "peak_rss_mb": 6226,
+        "cpu_s": 318.2,
+        "limit_frames": [
+            "voyager.analyzers.incident.temporal.model:build_temporal_model:170",
+            "voyager.fake_module:fake_func:99",
+            "voyager.memguard:invented_symbol:12",
+            "C:/temp/leak/secret.py:oops:99",
+            "voyager.analyzers.incident.workspace.chains:_compute_compromise_chains:63",
+        ],
+    }
+    sf = wb_status._status_fields(dict(rec, kind="entities", status="failed", error_class="MemoryLimit"))
+    suffix = wb_status._mem_suffix(sf)
+    assert "voyager.analyzers.incident.temporal.model:build_temporal_model:170" in suffix
+    assert "voyager.analyzers.incident.workspace.chains:_compute_compromise_chains:63" in suffix
+    assert "fake_module" not in suffix
+    assert "invented_symbol" not in suffix
+    assert "secret.py" not in suffix

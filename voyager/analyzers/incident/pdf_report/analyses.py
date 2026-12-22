@@ -440,7 +440,7 @@ def _sec_indicators_and_scope(snap):
 def _sec_claims(snap, scrub):
     """E(h): every claim and what bears on it, the rows the workbook's Claims sheet holds (claims.xref)."""
     from voyager.analyzers.incident import claims as cl
-    rows = list(cl.xref(snap.get("claims"), snap.get("witnesses"), snap.get("gaps")))
+    rows = list(cl.xref(snap.get("claims"), snap.get("witnesses"), snap.get("gaps"), snap.get("contradictions")))
     if not rows:
         return "", 0
     cols = ["claim", "status", "claim text", "relation", "ref", "source", "time (UTC)", "proof or state", "why"]

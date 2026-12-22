@@ -93,7 +93,9 @@ def write_workbook(path, res, wins, ed, cmask=None, log=None, snap=None, logon_r
     ]
     if snap and snap.get("claims"):
         from voyager.analyzers.incident import claims as cl
-        sheets.append(("Claims", cl.XREF_COLS, cl.xref(snap["claims"], snap.get("witnesses"), snap.get("gaps"))))
+        sheets.append(("Claims", cl.XREF_COLS, cl.xref(
+            snap["claims"], snap.get("witnesses"), snap.get("gaps"), snap.get("contradictions"),
+        )))
     cmd_ev = (snap.get("command_evidence") if isinstance(snap, dict) else None) or (res.get("command_evidence") if isinstance(res, dict) else None)
     if cmd_ev and cmd_ev.get("groups"):
         from voyager.analyzers.incident import command_evidence as ce

@@ -165,8 +165,10 @@ class VerdictTest(unittest.TestCase):
         ben = next(c for c in out["claims"] if c["kind"] == "verdict" and c["exp"] == "EXP-b")
         self.assertEqual((comp["status"], comp["oppose"]), ("shown", []))
         self.assertEqual(comp["support"][0]["reason"], "logon with the password")
-        # the contradiction keeps no observation: it is stated, never backed by the rival's witnesses
-        self.assertEqual((ben["status"], ben["oppose"], ben["contradictions"]), ("against", [], ["observed exploitation"]))
+        # the contradiction keeps no observation: it is stated by id, never backed by the rival's witnesses
+        cm = {x["id"]: x["text"] for x in out["contradictions"]}
+        self.assertEqual((ben["status"], ben["oppose"], [cm[cid] for cid in ben["contradictions"]]),
+                         ("against", [], ["observed exploitation"]))
         self.assertEqual(len({w["id"] for w in out["witnesses"]}), len(out["witnesses"]))
 
     def test_eliminated_explanation_is_never_shown(self):
@@ -243,9 +245,11 @@ class ScopedContradictionTest(unittest.TestCase):
         out = _claims(ev, beh)
         comp = next(c for c in out["claims"] if c.get("exp") == "EXP-c")
         ben = next(c for c in out["claims"] if c.get("exp") == "EXP-b")
-        self.assertEqual([(e["role"], e["reason"]) for e in ben["oppose"]], [("contradicts", "logon after lockout")])
+        cm = {x["id"]: x["text"] for x in out["contradictions"]}
+        self.assertEqual([(e["role"], cm[e["contradiction"]]) for e in ben["oppose"]],
+                         [("contradicts", "logon after lockout")])
         self.assertEqual(ben["oppose"][0]["w"], comp["support"][0]["w"])        # one witness, both polarities
-        self.assertEqual(ben["contradictions"], ["stated only"])               # no witness kept: stated as such
+        self.assertEqual([cm[cid] for cid in ben["contradictions"]], ["stated only"])  # no witness kept: stated by id
 
 
 class CrossReferenceTest(unittest.TestCase):

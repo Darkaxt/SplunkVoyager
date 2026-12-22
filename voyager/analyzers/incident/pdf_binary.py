@@ -540,7 +540,7 @@ def build_pure_python_pdf(title: str, snap: dict, creds=None, marked=None,
         doc.new_page()
         doc.heading(f"{sec_num}. Claims and their evidence", kicker=f"Section {sec_num}")
         by_claim = {}                               # one pass of the shared rows (audit B2)
-        for r in cl.xref(snap["claims"], snap.get("witnesses"), snap.get("gaps")):
+        for r in cl.xref(snap["claims"], snap.get("witnesses"), snap.get("gaps"), snap.get("contradictions")):
             by_claim.setdefault(r[0], []).append(r)
         for c in snap["claims"]:                    # the claim once, then each thing that bears on it in full
             doc.paragraph(scrub(f"{c.get('id') or ''} ({c.get('status') or '-'}): {c.get('text') or ''}"),

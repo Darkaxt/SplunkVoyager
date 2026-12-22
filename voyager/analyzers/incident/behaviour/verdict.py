@@ -4,10 +4,30 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import datetime, timezone
 
 from voyager.analyzers.incident.behaviour.origins import _ep_sort_key, _stable_id
 from voyager.analyzers.incident.behaviour.thresholds import CALIBRATION_NOTE
 from voyager.analyzers.incident.behaviour.wording import _chain_lead_sentence, _facts_for_chain, _fmt_list_display
+
+_CITE_INLINE_LIMIT = 6
+
+
+def _format_ep_cite(eps: list[str], t0=None, t1=None) -> str:
+    """Human-readable episode citation: list names inline when small, else count + UTC date span."""
+    if not eps:
+        return ""
+    if len(eps) <= _CITE_INLINE_LIMIT:
+        return f" ({', '.join(eps)})"
+    span = ""
+    if t0 is not None and t1 is not None:
+        try:
+            d0 = datetime.fromtimestamp(float(t0), timezone.utc).strftime("%Y-%m-%d")
+            d1 = datetime.fromtimestamp(float(t1), timezone.utc).strftime("%Y-%m-%d")
+            span = f", on {d0} UTC" if d0 == d1 else f", {d0} to {d1} UTC"
+        except (TypeError, ValueError, OSError, OverflowError):
+            span = ""
+    return f" ({len(eps):,} episodes{span})"
 
 
 def _confidence_for(
@@ -322,6 +342,7 @@ def _explanation_rows(all_exps: list[dict], unlocked_post_lockout: list[dict]) -
                 "unlocked_post_lockout": unlocked_post_lockout if e["kind"] in ("compromise", "benign") else [],
                 "supporting_facts": list(e.get("supporting_facts") or ()),
                 "contradiction_obs": [list(x) for x in (e.get("contradiction_obs") or ())],
+                "contradiction_eps": [list(x) for x in (e.get("contradiction_eps") or ())],
             }, sort_keys=True),
         })
     return exp_rows
@@ -366,9 +387,11 @@ def explain(*, chain_objs: list[dict], beh_fact_records: list[dict], unlocked_po
     comp_contradictions: list[str] = []
     comp_missing: list[str] = []
     benign_contradictions: list[str] = []
-    # (h) each contradiction's own observations (same order as the texts; [] when it keeps none)
+    # (h) each contradiction's own observations & structured episode refs (same order as the texts)
     comp_contra_obs: list[list[str]] = []
+    comp_contra_eps: list[list[str]] = []
     benign_contra_obs: list[list[str]] = []
+    benign_contra_eps: list[list[str]] = []
 
     if unlocked_post_lockout and lead_chain is None:
         u0 = unlocked_post_lockout[0]
@@ -381,6 +404,7 @@ def explain(*, chain_objs: list[dict], beh_fact_records: list[dict], unlocked_po
             f"account {u0['account']} was unlocked{host_part}"
         )
         comp_contra_obs.append([str(x) for x in (u0.get("react_obs_id"), u0.get("logon_obs_id")) if x])
+        comp_contra_eps.append([])
     elif unlocked_post_lockout:
         u0 = unlocked_post_lockout[0]
         benign_notes.append(f"account {u0['account']} had a legitimate unlock before an earlier logon")
@@ -400,9 +424,9 @@ def explain(*, chain_objs: list[dict], beh_fact_records: list[dict], unlocked_po
         benign_notes.append("activity matches an established repeating schedule")
 
     # Contradictions for benign hypothesis: EVERY observed effect kind in lead_chain contradicts benign (B4),
-    # citing ALL effect episodes of lead_chain with zero [:4] cap (B3)!
+    # keeping ALL effect episodes in structured `contradiction_eps` (no cap) while keeping the sentence readable!
     if lead_chain is not None:
-        ep_cite = f" ({', '.join(comp_eps)})" if comp_eps else ""
+        ep_cite = _format_ep_cite(comp_eps, lead_chain.get("t0"), lead_chain.get("t1"))
         obs_of_kind: dict[str, list[str]] = {}
         for m in lead_chain["members"]:
             for k, ids in (m.get("obs_by_kind") or {}).items():
@@ -431,8 +455,10 @@ def explain(*, chain_objs: list[dict], beh_fact_records: list[dict], unlocked_po
                       ("exfil",), ("cred_exposed",)):
             if any(k in eff_kinds for k in kinds):
                 benign_contra_obs.append(_of(*kinds))
+                benign_contra_eps.append(list(comp_eps))
         if len(benign_contra_obs) < len(benign_contradictions):
             benign_contra_obs.append(_of(*eff_kinds))
+            benign_contra_eps.append(list(comp_eps))
 
     temporal_contradictions: list[str] = []
     revoked_cnt = sum(1 for h in hypotheses.values() if h.get("status") == "impossible_revoked")
@@ -440,6 +466,7 @@ def explain(*, chain_objs: list[dict], beh_fact_records: list[dict], unlocked_po
         temporal_contradictions.append("credential was reset or expired before attempted use")
         comp_contra_obs.append(sorted(str(h.get("target_id")) for h in hypotheses.values()
                                       if h.get("status") == "impossible_revoked" and h.get("target_id")))
+        comp_contra_eps.append([])
 
     benign_src_cnt = len(benign_sources)
 
@@ -473,6 +500,7 @@ def explain(*, chain_objs: list[dict], beh_fact_records: list[dict], unlocked_po
         "independent_sources": comp_src_cnt,
         "contradictions": comp_contradictions + temporal_contradictions,
         "contradiction_obs": comp_contra_obs,
+        "contradiction_eps": comp_contra_eps,
         "missing_prereqs": comp_missing,
         "supporting_eps": comp_eps,
         "supporting_obs": list(lead_chain["obs_ids"]) if lead_chain else [],
@@ -528,6 +556,7 @@ def explain(*, chain_objs: list[dict], beh_fact_records: list[dict], unlocked_po
         "independent_sources": benign_src_cnt,
         "contradictions": benign_contradictions,
         "contradiction_obs": benign_contra_obs,
+        "contradiction_eps": benign_contra_eps,
         "missing_prereqs": [],
         "supporting_eps": [],
         "supporting_obs": [u["react_obs_id"] for u in unlocked_post_lockout if u.get("react_obs_id")],

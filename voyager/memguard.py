@@ -8,11 +8,14 @@ Uses Python standard library only (`ctypes` on Windows, `/proc` or `resource` on
 """
 from __future__ import annotations
 
+import ast
 import ctypes
+import functools
 import gc
 import json
 import os
 import re
+import sys
 import threading
 import time
 from contextlib import contextmanager
@@ -31,6 +34,11 @@ ALLOWED_PHASES = frozenset({
     "model", "windows", "episodes", "render", "workbook", "analyze", "snapshot",
 })
 _ANALYZER_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+_OWN_ROOTS = ("voyager", "app", "payload_analyzer")
+_FRAME_RE = re.compile(
+    r"^(?:voyager|app|payload_analyzer)(?:\.[a-z_][a-z0-9_]{0,47}){0,8}:[A-Za-z_][A-Za-z0-9_]{0,63}:[1-9][0-9]{0,6}$"
+)
+_REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def safe_phase(phase: str) -> str:
@@ -41,6 +49,87 @@ def safe_phase(phase: str) -> str:
 def safe_analyzer(name: str) -> str:
     s = str(name or "").strip()
     return s if _ANALYZER_RE.fullmatch(s) else ""
+
+
+@functools.lru_cache(maxsize=256)
+def _shipped_functions(mod: str) -> frozenset[str]:
+    """Functions defined in shipped repository module `mod`, or empty if `mod` is not a shipped file."""
+    parts = mod.split(".")
+    if not parts or parts[0] not in _OWN_ROOTS:
+        return frozenset()
+    base = _REPO_ROOT.joinpath(*parts)
+    candidates = (base.with_suffix(".py"), base / "__init__.py")
+    target = next((p for p in candidates if p.is_file()), None)
+    if target is None:
+        return frozenset()
+    try:
+        resolved = target.resolve()
+        resolved.relative_to(_REPO_ROOT)
+        tree = ast.parse(resolved.read_text(encoding="utf-8", errors="ignore"))
+    except (OSError, ValueError, SyntaxError):
+        return frozenset()
+    return frozenset(
+        node.name for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    )
+
+
+def safe_frame(entry: object) -> str:
+    """Validate `module:function:line` against shipped repo files and functions defined in them (A7)."""
+    s = str(entry or "").strip()
+    if not _FRAME_RE.fullmatch(s):
+        return ""
+    mod, fn, _ = s.split(":", 2)
+    return s if fn in _shipped_functions(mod) else ""
+
+
+def safe_frames(entries: object, limit: int = 5) -> list[str]:
+    """Return up to `limit` strictly validated shipped `module:function:line` frames."""
+    if not isinstance(entries, (list, tuple)):
+        return []
+    out: list[str] = []
+    for item in entries:
+        f = safe_frame(item)
+        if f:
+            out.append(f)
+            if len(out) >= limit:
+                break
+    return out
+
+
+def _module_from_filename(filename: str) -> str:
+    if not filename:
+        return ""
+    try:
+        rel = Path(filename).resolve().relative_to(_REPO_ROOT)
+    except (OSError, ValueError):
+        return ""
+    parts = list(rel.parts)
+    if not parts or parts[0] not in _OWN_ROOTS or not parts[-1].endswith(".py"):
+        return ""
+    parts[-1] = parts[-1][:-3]
+    if parts[-1] == "__init__":
+        parts.pop()
+    return ".".join(parts)
+
+
+def capture_own_frames(tid: int | None = None, limit: int = 5) -> list[str]:
+    """Capture up to `limit` innermost stack frames of thread `tid` belonging to shipped repo code."""
+    target = threading.get_ident() if tid is None else tid
+    try:
+        frame = sys._current_frames().get(target)
+    except Exception:
+        return []
+    out: list[str] = []
+    while frame is not None and len(out) < limit:
+        code = frame.f_code
+        mod = _module_from_filename(code.co_filename)
+        if mod and mod != "voyager.memguard":
+            cand = safe_frame(f"{mod}:{code.co_name}:{frame.f_lineno}")
+            if cand:
+                out.append(cand)
+        frame = frame.f_back
+    return out
 
 
 class MemoryLimit(MemoryError):
@@ -368,6 +457,7 @@ class MemoryGuard:
         self.phase_cpu_s: dict[str, float] = {}
         self._scope_stack: list[tuple[str, float]] = []
         self.tripped: tuple[str, str, int, int] | None = None
+        self.trip_frames: list[str] = []
         self._tripped_at: float | None = None
 
     def refresh_limit(self) -> int:
@@ -397,11 +487,13 @@ class MemoryGuard:
         return used
 
     def _trip(self, used_mb: int) -> None:
+        frames = capture_own_frames(self._main_tid, limit=5)
         with self._lock:
             if self.tripped is not None:
                 return
             phase, analyzer = self.phase, self.analyzer
             self.tripped = (phase, analyzer, used_mb, self.limit_mb)
+            self.trip_frames = frames
             self._tripped_at = time.monotonic()
         if self.on_limit is not None:
             try:
@@ -423,10 +515,12 @@ class MemoryGuard:
             used = self.sample()
             if used > self.limit_bytes:
                 mb = int(used // 1048576)
+                frames = capture_own_frames(self._main_tid, limit=5)
                 with self._lock:
                     phase, analyzer = self.phase, self.analyzer
                     if self.tripped is None:
                         self.tripped = (phase, analyzer, mb, self.limit_mb)
+                        self.trip_frames = frames
                         self._tripped_at = time.monotonic()
                 if self.on_limit is not None:
                     try:
@@ -530,6 +624,9 @@ class MemoryGuard:
             if self.tripped is not None:
                 out["limit_phase"] = self.tripped[0]
                 out["limit_analyzer"] = self.tripped[1]
+                lf = safe_frames(self.trip_frames)
+                if lf:
+                    out["limit_frames"] = lf
             return out
 
     def write_sidecar(self, stage_file: str | Path | None) -> None:
