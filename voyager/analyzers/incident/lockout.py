@@ -1,0 +1,161 @@
+"""An account that is locked, disabled or whose password expired, and that something keeps trying.
+
+That is what an outdated saved password looks like: a service, a scheduled task, a mapped drive or a phone goes on
+with it after it stopped working. It is told as that only while the selected account's own logons agree with it from
+their first to their last: a burst of wrong passwords, a client that fails against many accounts, or a logon that
+succeeds from a new client while the account is refused each speak for guessing instead, and are never explained
+away."""
+from collections import Counter
+import re
+
+from voyager.analyzers.incident.fmt import when
+
+MIN_REFUSED = 5             # refusals of one account before it is told as something that keeps trying
+SPRAY = 3                   # accounts one client fails against besides the selected ones: not one saved password
+CRITERION = (f"at least {MIN_REFUSED} logons refused because the account was locked, disabled or expired; no burst of "
+             f"wrong passwords, no client of it failing against {SPRAY} or more other accounts, and no logon from a new "
+             f"client that worked between the first refusal and an unlock.")
+_ANY = "locked, disabled or expired"
+_STATE = {"locked": "locked", "expired": "with an expired password"}
+
+
+def state(e):
+    """Why a logon was refused whatever its password ("locked", "disabled", "with an expired password"), or None."""
+    meaning = str(e.get("meaning") or "").lower()
+    if "disabled/locked/expired" in meaning:      # one Kerberos answer for the three
+        return _ANY
+    if e.get("result") in _STATE:
+        return _STATE[e["result"]]
+    if "disabled" in meaning:
+        return "disabled"
+    return "with a password that must change" if "must change" in meaning else None
+
+
+def domain(e):
+    """The domain of a logon event's account: a Windows event's target; another source's is the system logged on to."""
+    return str(e.get("target") or "") if re.match(r"4[67]\d\d\b", str(e.get("code") or "")) else ""
+
+
+class Watch:
+    """The selected accounts' logons in time order, kept as counts per client."""
+
+    def __init__(self):
+        self.accounts = {}
+
+    def observe(self, e):
+        if e.get("t") is None or not e.get("account"):
+            return
+        a = self.accounts.setdefault((str(e["account"]).lower(), domain(e).lower()), {
+            "account": e["account"], "event": e, "refused": Counter(), "clients": {}, "ok": [], "wrong": 0,
+            "first": None, "last": None, "lockouts": []})
+        client = str(e.get("src_ip") or e.get("src_host") or "")
+        name = str(e.get("src_host") or "") if e.get("src_ip") else ""
+        if e["result"] == "success":
+            a["ok"].append((e["t"], client))
+            return
+        why = state(e)
+        if why is None:
+            a["wrong"] += e.get("result") == "invalid credentials"
+            return
+        if str(e.get("code") or "").startswith("4740"):        # the lockout itself, not a try
+            a["lockouts"].append((e["t"], client))
+            a["first"] = e["t"] if a["first"] is None else a["first"]
+            a["last"] = e["t"]
+            return
+        a["refused"][why] += 1
+        a["first"] = e["t"] if a["first"] is None else a["first"]
+        a["last"] = e["t"]
+        c = a["clients"].setdefault(client, {"n": 0, "name": name, "hosts": Counter(), "last": None, "gaps": Counter()})
+        c["n"] += 1
+        c["name"] = c["name"] or name
+        c["hosts"][str(e.get("target_host") or e.get("host") or "")] += 1
+        if c["last"] is not None and e["t"] > c["last"]:
+            gap = e["t"] - c["last"]
+            c["gaps"][round(gap / 60) * 60 if gap >= 90 else round(gap)] += 1
+        c["last"] = e["t"]
+
+
+def _every(c):
+    """", about every 5 min" when at least half of a client's tries come at one pace."""
+    if sum(c["gaps"].values()) < 3:
+        return ""
+    gap, n = c["gaps"].most_common(1)[0]
+    if gap <= 0 or 2 * n < sum(c["gaps"].values()):
+        return ""
+    return f", about every {gap} s" if gap < 90 else f", about every {round(gap / 60)} min" if gap < 5400 \
+        else f", about every {gap / 3600:.1f} h"
+
+
+def _against(a, others, unlocks, guessed):
+    """Why an account's refusals are not told as an outdated password, or ""."""
+    if a["account"].lower() in guessed:
+        return "a burst of wrong passwords"
+    if any(others.get(c, 0) >= SPRAY for c in a["clients"]):
+        return "a client that fails against many accounts"
+    known = {c for t, c in a["ok"] if t < a["first"]}
+    for t, c in a["ok"]:
+        if t > a["first"] and c not in known and not any(a["first"] <= u <= t for u in unlocks):
+            return "a logon from a new client while the account was refused"
+    return ""
+
+
+def explain(watch, lk_ctx, others, guessed):
+    """One record per selected account that something keeps trying though it is refused, in the order of its first
+    refusal: {"account", "first", "last", "refused", "text", "title"}. `others`: how many other accounts each client
+    failed against; `guessed`: the accounts a password-guessing step names (lowercased)."""
+    out = []
+    for a in watch.accounts.values():
+        n = sum(a["refused"].values())
+        if n < MIN_REFUSED:
+            continue
+        unlocks = sorted((lk_ctx or {}).get("reacts_by_principal", {}).get(lk_ctx["resolve_event"](a["event"]), ())) \
+            if lk_ctx else []
+        unlocks = [u[0] if isinstance(u, (tuple, list)) else u for u in unlocks]
+        if _against(a, others, unlocks, guessed):
+            continue
+        out.append({"account": a["account"], "first": a["first"], "last": a["last"], "refused": n,
+                    "title": "Outdated saved password", "text": _text(a, n, unlocks)})
+    return sorted(out, key=lambda r: r["first"])
+
+
+def _text(a, n, unlocks):
+    states = [s for s, _ in a["refused"].most_common()]
+    if len(states) > 1:                         # said better by the answers that tell the three apart
+        states = [s for s in states if s != _ANY] or states
+    told = states[0] if len(states) == 1 else ", ".join(states[:-1]) + " and " + states[-1]
+    clients = []
+    for ip, c in sorted(a["clients"].items(), key=lambda kv: -kv[1]["n"]):
+        who = f"{ip} ({c['name']})" if ip and c["name"] and c["name"] != ip else ip or "a client the logs do not name"
+        hosts = ", ".join(h for h, _ in c["hosts"].most_common() if h)
+        clients.append(f"{who}{' on ' + hosts if hosts else ''} ({c['n']:,}{_every(c)})")
+    before = [x for x in a["ok"] if x[0] < a["first"]]
+    after = [x for x in a["ok"] if x[0] > a["first"]]
+    s = (f"The account {a['account']} is {told}, and something keeps trying it: {n:,} refused logons from "
+         f"{when(a['first'])} to {when(a['last'])}, from {'; '.join(clients)}.")
+    if a["lockouts"]:
+        t, client = a["lockouts"][0]
+        s += f" It was locked at {when(t)}" + (f" by tries from {client}" if client else "") + "."
+    times = f"{len(before):,} time{'' if len(before) == 1 else 's'}" if before else "never"
+    s += (f" It logged on {times} before the first refusal and {len(after):,} after it, from clients it already used"
+          + (" or after an unlock" if unlocks else "") + "." if after else
+          f" It logged on {times} before the first refusal, and never since." if before else " None of its logons worked.")
+    if a["wrong"]:
+        s += f" {a['wrong']:,} other logon{'' if a['wrong'] == 1 else 's'} failed on a wrong password."
+    return s + (" This is how an outdated saved password behaves (a service, a scheduled task, a mapped drive); the "
+                "logs do not say which program sends it: look for it on those clients.")
+
+
+def lead(refused, cov):
+    """The verdict the records of explain() make: what replaces an undecided one."""
+    who = ", ".join(r["account"] for r in refused)
+    n = sum(r["refused"] for r in refused)
+    whole = (cov or {}).get("status") in ("complete", "verified_zero")
+    line = f"Outdated saved password: {who} is refused ({n:,} logons), and the same clients keep trying."
+    reason = "every logon of the account agrees with it" + ("" if whole else ", in the logs that could be read")
+    return {"verdict": "lead", "lead_line": line,
+            "lead": {"kind": "refused_account", "title": "Outdated saved password", "severity": "low",
+                     "confidence": "moderate", "confidence_reason": reason, "observed_effects": 0,
+                     "independent_sources": 1, "supporting_facts": [], "supporting_eps": []},
+            "status_line": f"Severity low \u00b7 confidence moderate ({reason}) \u00b7 coverage "
+                           f"{'complete' if whole else 'partial'}",
+            "contradictions": [], "missing_prereqs": []}

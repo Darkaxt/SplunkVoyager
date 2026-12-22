@@ -62,21 +62,23 @@ def _make_plog(log):
     return log if isinstance(log, _ProgressLog) else _ProgressLog(log)
 
 
-def _prepare_auth(ed, seeds, plog, started, handoff):
+def _prepare_auth(ed, seeds, plog, started, handoff, sel=None):
     from voyager.analyzers.auth import FactCollector, report, store
     from voyager.analyzers.auth.replay import FailureReplay
-    from voyager.analyzers.incident import coverage, logons, temporal
+    from voyager.analyzers.incident import coverage, lockout, logons, relevance, temporal
 
     import hashlib
     fingerprint = hashlib.sha256() if handoff is not None else None
-    projection = temporal._AuthProjection() if handoff is not None else None
+    projection = temporal._AuthProjection(sel or None) if handoff is not None else None
     locks = temporal._AuthLockoutCollector()
     facts = FactCollector() if handoff is not None else None
     n_ev = 0
     auth_err = ""
     with FailureReplay() as replay:
         findings = logons.StreamingSteps(replay, seeds)
+        watch = lockout.Watch()
         acct_hr, times, src_hosts = {}, {}, set()
+        names, others = {"accounts": set(), "hosts": set()}, {}     # every name read; who else failed per client
 
         def measured():
             nonlocal n_ev, auth_err
@@ -96,6 +98,18 @@ def _prepare_auth(ed, seeds, plog, started, handoff):
                     if n_ev % 50000 == 0:
                         plog.pulse("Incident report: reading auth events",
                                    f"Stage 2/7: {n_ev:,} auth events loaded ({plog.elapsed(started)})...", done=n_ev)
+                    if ev.get("account"):
+                        names["accounts"].add(str(ev["account"]).lower())
+                    for v in (ev.get("src_host"), ev.get("src_ip"), ev.get("host"), ev.get("target_host")):
+                        if v:
+                            names["hosts"].add(v)
+                    if sel and not relevance.auth_event(sel, ev):
+                        if ev["kind"] == "logon" and ev["result"] != "success" and ev.get("account"):
+                            others.setdefault(ev.get("src_ip") or ev.get("src_host") or "", set()).add(
+                                str(ev["account"]).lower())
+                        continue
+                    if sel.account(ev.get("account"), lockout.domain(ev)) if sel else False:
+                        watch.observe(ev)
                     if ev["kind"] == "logon":
                         findings.observe(ev)
                         if facts is not None:
@@ -133,7 +147,10 @@ def _prepare_auth(ed, seeds, plog, started, handoff):
     rows = logons.account_rows(an)
     data = {"analysis": an, "after": after, "rows": rows,
             "acct_hourly": {k: [[h, *c] for h, c in sorted(v.items())] for k, v in acct_hr.items()},
-            "times": times, "src_hosts": sorted(src_hosts)}
+            "times": times, "src_hosts": sorted(src_hosts), "names": names,
+            "refused": lockout.explain(watch, lk_ctx, {src: len(a) for src, a in others.items() if src},
+                                       {a.lower() for f in steps if f["rule"] == "auth.guessing"
+                                        for a in f["accounts"]})}
     cov = coverage.make("logons", eligible=n_ev, scanned=n_ev, skipped=0, failed=int(bool(auth_err)),
                         found=len(steps), reason=auth_err)
     plog.emit(f"Stage 2/7 done in {plog.elapsed(started)}: {n_ev:,} auth events ({an['logons']:,} logons, "
@@ -368,7 +385,7 @@ def prepare(ed, res=None, log=None, *, auth_handoff=None, memo=None):
     import copy
     from voyager import memguard
     from voyager.analyzers.anomalies import detect
-    from voyager.analyzers.incident import network, window
+    from voyager.analyzers.incident import network, relevance, window
     ed = Path(ed)
     plog = _make_plog(log)
     t1 = time.perf_counter()
@@ -397,8 +414,9 @@ def prepare(ed, res=None, log=None, *, auth_handoff=None, memo=None):
     t2 = time.perf_counter()
     plog.emit("Stage 2/7: loading authentication & logon events...", stage="Incident report: reading auth events")
     seeds = _seed_values(ed)
+    sel = relevance.Selected(relevance.selected(ed))
     with memguard.scope("auth"):
-        logon_steps, logon_cov, auth_facts, logon_data = _prepare_auth(ed, seeds, plog, t2, auth_handoff)
+        logon_steps, logon_cov, auth_facts, logon_data = _prepare_auth(ed, seeds, plog, t2, auth_handoff, sel)
     for i, f in enumerate(logon_steps):
         f["id"] = f"l{i + 1}"
         res["findings"].append(f)
@@ -407,7 +425,7 @@ def prepare(ed, res=None, log=None, *, auth_handoff=None, memo=None):
     plog.emit("Stage 2b/7: analyzing Kerberos & running module analyzers...", stage="Incident report: Kerberos & modules")
     try:
         with memguard.scope("kerberos"):
-            ka = _kerb.analyze_kerberos(ed)
+            ka = _kerb.analyze_kerberos(ed, own=sel or None)
         res["kerberos_analysis"] = ka
         k_steps = _kerb.findings_as_steps(ka)
         for i, f in enumerate(k_steps):
@@ -435,11 +453,16 @@ def prepare(ed, res=None, log=None, *, auth_handoff=None, memo=None):
     t3 = time.perf_counter()
     plog.emit("Stage 3/7: building attack model & extracting credentials...", stage="Incident report: model & credentials")
     with memguard.scope("model"):
+        relevance.apply(ed, res, sel)               # what the report is about; all of it follows from this
         model = build(res, seeds)
     from voyager import cred_seeds
     model["cred_seeds"] = cred_seeds.credential_values(ed)                   # Y2, Y3
     # each searched password as the report names it: a key entity episodes match by its value or label
     model["cred_labels"] = {v.lower(): cred_seeds.label(v, ed) for v in model["cred_seeds"]}
+    model["selected"] = sel or None                 # what every later reader of the store asks (relevance.py)
+    if sel:                                         # the selected values, and their own searched passwords
+        model["keys"] = sorted({v.lower() for v in sel.values}
+                               | {v.lower() for v in model["cred_seeds"] if v in sel.passwords})
     wins = model["context"]
     plog.emit(f"Stage 3/7 done in {plog.elapsed(t3)}: {len(model['steps']):,} steps, "
               f"{len(model.get('creds') or []):,} credentials, {len(wins):,} anomalous windows")
@@ -475,6 +498,6 @@ def prepare(ed, res=None, log=None, *, auth_handoff=None, memo=None):
     # named, so the finished window count is not left standing while the episodes are built
     plog.emit("Stage 4/7: building episodes...", stage="Incident report: episodes")
     with memguard.scope("episodes"):
-        model["episodes"] = episodes.build(res, model, seeds)                      # spec R5, R6: one episode model
+        model["episodes"] = episodes.build(res, model, model["keys"])                      # spec R5, R6: one episode model
     plog.emit(f"Stage 4/7 done in {plog.elapsed(t4)}: {len(model['episodes']['all']):,} episodes built")
     return res, model, wins, auth_facts

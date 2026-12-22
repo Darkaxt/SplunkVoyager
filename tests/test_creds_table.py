@@ -339,7 +339,7 @@ class DigestTest(unittest.TestCase):
             with part.open("a", encoding="utf-8") as f:
                 for m, raw in ((40, CURL), (41, AUDIT), (42, KEYLINE)):
                     f.write(json.dumps({"_time": iso(41, m), "host": "web-01", "index": "os", "sourcetype": "shell",
-                                        "_raw": raw}) + "\n")
+                                        "_raw": f"{raw} client=203.0.113.7"}) + "\n")
             ed = Path(t) / "case"
             stream_copy(src, ed)
             body = digest.build(ed, fake_pseudonym, "inv-0123456789")

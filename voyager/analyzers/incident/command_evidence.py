@@ -768,7 +768,7 @@ def _attach_explicit_summaries(state, explicit_meta):
     return explicit_links, linked_attempts_total, unresolved_attempts_total
 
 
-def build_command_evidence(ed, kerberos_analysis, out_eps=None, *, scrubber=None, cmask=None, proof_db=None) -> dict:
+def build_command_evidence(ed, kerberos_analysis, out_eps=None, *, scrubber=None, cmask=None, proof_db=None, own=None) -> dict:
     """Build the canonical Stage A command_evidence model and attach compact command_summary to each
     kerberos_analysis['explicit_targets'] row in place."""
     ka = kerberos_analysis if isinstance(kerberos_analysis, dict) else {}
@@ -791,15 +791,18 @@ def build_command_evidence(ed, kerberos_analysis, out_eps=None, *, scrubber=None
         "ex_same_event": {},
     }
 
+    def mine(stream):
+        return stream if own is None else (o for o in stream if own.command(o))
+
     for obs in _iter_explicit_observations(exps, explicit_meta, linked_refs):
         _ingest_observation(state, obs, active_scrubber)
     for row in exps:
         for proof in row.get("unmatched") or ():
             if proof.get("command"):
                 proof["command"] = decode_and_mask_command(proof["command"], active_scrubber, process=row.get("process"))["command_masked"]
-    for obs in _reconciled_actions(ed, linked_refs):
+    for obs in mine(_reconciled_actions(ed, linked_refs)):
         _ingest_observation(state, obs, active_scrubber)
-    for obs in _iter_linux_launches(ed):
+    for obs in mine(_iter_linux_launches(ed)):
         _ingest_observation(state, obs, active_scrubber)
     for obs in _iter_episode_commands(out_eps):
         _ingest_observation(state, obs, active_scrubber)

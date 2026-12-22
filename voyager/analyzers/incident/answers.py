@@ -384,6 +384,8 @@ def scope(res, model):
                                        "numbered E1..En in time order; a detection inside a change's window in the "
                                        "same source that shares an entity with it is part of that change's episode; "
                                        "a detection that matched the same events as an earlier one is part of its episode."))
+    if res.get("all_findings") and model.get("selected"):
+        out.append(("Criterion: What the report is about", episodes.CRITERION_OWN + "."))
     out.append(("Criterion: Links", episodes.CRITERION_LINK + "; " + episodes.CRITERION_HOST + "."))
     if model.get("keys"):
         out.append(("Criterion: Scenario", episodes.CRITERION_KEY + "."))

@@ -322,31 +322,23 @@ def _build_relations(out_eps, raw_creds, cred_key_map, logon_rows, http_analysis
                         count=r.get("events", 1), t0=r.get("t0"), t1=r.get("t1"),
                         summary=f"{c_lbl} for account {acc} in {srcs[0]}")
 
-    # 2. HTTP & Network Payload Analyzer attack links (Source IP -> Target Site)
+    # 2. HTTP & Network Payload Analyzer attack links (Source IP -> Target Site).
+    # An HTTP event without a source address has an unknown client and draws NO relation (never invent one from keys/source).
     for it in (http_analysis or {}).get("items") or []:
         stage = it.get("stage") or "probing"
         cat_lbl = it.get("category_label") or it.get("category") or "HTTP attack"
         lbl = f"{cat_lbl} ({stage})"
         rel_flag = stage != "probing"
         site = (it.get("site") or "").strip()
-        ips = list(it.get("source_ips") or [])
-        if not ips:
-            # Fall back to IP key entity if the HTTP log omitted client_ip
-            ips = [k for k in (keys or ()) if infer_type(k) == "ip"][:1]
+        ips = [str(ip).strip() for ip in (it.get("source_ips") or ()) if str(ip or "").strip() and str(ip).strip() != "-"]
         ep_list = list(it.get("episodes") or [])
         src_list = list(it.get("log_sources") or ([it.get("log_source")] if it.get("log_source") else []))
-        src0 = src_list[0] if src_list else ""
         if ips and site and site != "(unknown host)":
             for ip in ips:
                 add_rel("ip", ip, "host", site, lbl, "http", it.get("sev") or "medium",
                         relevant=rel_flag, ep_ids=ep_list, sources=src_list,
                         count=it.get("requests", 1), t0=it.get("t0"), t1=it.get("t1"),
                         summary=it.get("summary") or f"{lbl} on {site}{it.get('uri_path') or ''}")
-        elif site and site != "(unknown host)" and src0:
-            add_rel("source", src0, "host", site, lbl, "http", it.get("sev") or "medium",
-                    relevant=rel_flag, ep_ids=ep_list, sources=src_list,
-                    count=it.get("requests", 1), t0=it.get("t0"), t1=it.get("t1"),
-                    summary=it.get("summary") or f"{lbl} on {site}")
 
     # 3. Detected Episodes -> Direct Entity-to-Entity severity links
     for ep in out_eps:
@@ -364,11 +356,13 @@ def _build_relations(out_eps, raw_creds, cred_key_map, logon_rows, http_analysis
             short_lbl = f"{dets[0]} (+{len(dets) - 1})"
         emitted = 0
 
-        # 3a. Direct semantic pairs from interpreted event fields (no silent events[:40] cap)
+        # 3a. Direct semantic pairs from interpreted event fields (no silent events[:40] cap; never guess host[0] on multi-host episodes)
         seen_pairs = set()
+        ep_hosts_clean = [h for h in (ep.get("hosts") or ()) if h]
+        unambig_ep_host = ep_hosts_clean[0] if len(ep_hosts_clean) == 1 else ""
         for ev in (ep.get("events") or ()):
             flds = ev[4] if len(ev) > 4 and isinstance(ev[4], dict) else {}
-            ev_host = ev[1] or (ep.get("hosts") or [""])[0]
+            ev_host = ev[1] or unambig_ep_host
             subj = flds.get("subject_account") or flds.get("user") or ""
             tgt = flds.get("target_account") or flds.get("target_user") or ""
             sip = flds.get("src_ip") or flds.get("client_ip") or ""
@@ -416,7 +410,8 @@ def _build_relations(out_eps, raw_creds, cred_key_map, logon_rows, http_analysis
                     emitted += 1
 
         ep_cat = "detection" if dets else ("change" if ep["kind"] == "change" else "detection")
-        if emitted == 0 and ep_keys and ep_hosts:
+        # A17: never form a Cartesian product of multiple keys x multiple hosts/entities; only pair when unambiguous
+        if emitted == 0 and ep_keys and ep_hosts and (len(ep_keys) == 1 or len(ep_hosts) == 1):
             for k in ep_keys:
                 for h in ep_hosts:
                     if k.lower() != h.lower():
@@ -426,7 +421,7 @@ def _build_relations(out_eps, raw_creds, cred_key_map, logon_rows, http_analysis
                                 t0=ep["t"], t1=ep["t1"], summary=ep.get("summary") or "")
                         emitted += 1
 
-        if emitted == 0 and ep_keys and ep_ents:
+        if emitted == 0 and ep_keys and ep_ents and (len(ep_keys) == 1 or len(ep_ents) == 1):
             for k in ep_keys:
                 for ent in ep_ents:
                     if k.lower() != ent["value"].lower():
@@ -436,17 +431,10 @@ def _build_relations(out_eps, raw_creds, cred_key_map, logon_rows, http_analysis
                                 t0=ep["t"], t1=ep["t1"], summary=ep.get("summary") or "")
                         emitted += 1
 
-        # 3c. Source-level change fallback (spike / new source on one entity -> Log Source node)
-        if emitted == 0 and not ep.get("creds") and src:
-            actor_t, actor_v = None, None
-            if ep_keys:
-                actor_t, actor_v = infer_type(ep_keys[0]), ep_keys[0]
-            elif ep_hosts:
-                actor_t, actor_v = "host", ep_hosts[0]
-            elif ep_ents:
-                actor_t, actor_v = ep_ents[0]["typ"], ep_ents[0]["value"]
-            if actor_v:
-                add_rel(actor_t, actor_v, "source", src, short_lbl,
+        # 3c. Source-level change edge only for change episodes owned by explicit key entities (never invent an actor from host[0]/ents[0])
+        if emitted == 0 and ep.get("kind") == "change" and not ep.get("creds") and src and ep_keys:
+            for k in ep_keys:
+                add_rel(infer_type(k), k, "source", src, short_lbl,
                         ep_cat, sev,
                         relevant=is_rel, ep_id=eid, source=src, rules=ep_rules, count=ep.get("count", 1),
                         t0=ep["t"], t1=ep["t1"], summary=ep.get("summary") or "")
@@ -517,7 +505,7 @@ def _build_relations(out_eps, raw_creds, cred_key_map, logon_rows, http_analysis
             add_rel("ip", ch["src_ip"], "host", ch["host"], lbl, "logon", rsev,
                     relevant=(rsev in ("high", "medium")), ep_ids=ch.get("episodes") or [],
                     count=ch.get("execution_count", 1), t0=ch.get("t_logon"), t1=ch.get("t_logon"),
-                    summary=f"{ch.get('account') or 'account'} from {ch['src_ip']} ({ch.get('logon_type_label') or ch.get('logon_type')}) on {ch['host']}")
+                    summary=f"{ch.get('account') or 'unknown account'} from {ch['src_ip']} ({ch.get('logon_type_label') or ch.get('logon_type')}) on {ch['host']}")
 
     rows = sorted(by_key.values(), key=lambda x: (
         not x["hard"], sev_rank.get(x["sev"], 2), not x["relevant"], -x["count"], x["t0"] is None, x["t0"] or 0

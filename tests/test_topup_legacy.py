@@ -233,7 +233,7 @@ def test_eligible_retry_supersedes_only_unpublished_workbook(tmp_path, monkeypat
         if kw.get('waiting'):
             waiting.set()
 
-    def initial(args, case, folder, rec, halt):
+    def initial(args, case, folder, rec, halt, **_):
         rec.save(admitted=True)
         topup_unit.topup_gap(ed, ed / run, ['actions'], OLD_MEMBERS)
         return 'partial', None, 0

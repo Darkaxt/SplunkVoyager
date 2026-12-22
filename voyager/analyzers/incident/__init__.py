@@ -76,7 +76,7 @@ __all__ = ["actions", "_AFTER_MASK", "_AKID", "_amount", "ANALYZER", "_asset", "
 
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 118                      # Module 10: Firewall, IPS & Non-DNS Flows analyzer (network family)
+REPORT_VERSION = 119                      # the report is about the selected values (relevance.py)
 # What each bump applies to (voyager/report_scope.py): only investigations holding records it reads are written
 # again. EVERY bump adds its own entry here: "families" (the families whose records its change reads, an analyzer
 # built on them included), "network": True when it changes the network-run analysis, "unread": True when a family
@@ -146,6 +146,8 @@ REPORT_SCOPE = {
     118: {"families": {"network"}, "rebuild": True, "analyzer": "firewall",
           "module": "firewall, IPS and non-DNS flow activity", "stored_inputs": True,
           "refresh_analyzers": {"mail"}},
+    # what names no selected value is left out, and an account refused again and again is told as that
+    119: {"selected": True},
 }
 
 

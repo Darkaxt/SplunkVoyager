@@ -92,12 +92,31 @@ def collect_queries(observations: list[dict], steps: list[dict], episodes_list: 
         for ent_x in (ep_o.get("ents") or ()):
             if isinstance(ent_x, dict) and ent_x.get("value"):
                 active_lows.add(str(ent_x["value"]).strip().lower())
-        if ep_keys and ep_hosts:
-            _add_bq("entity", ep_keys[0], "host", ep_hosts[0], ep_t, ep_id, dur_s=ep_dur, kind_sigs=k_sigs, src_scope=ep_src)
-        elif ep_hosts:
+        # A17: avoid Cartesian product when multiple keys & multiple hosts appear on one episode;
+        # pair observed (entity, host) from events when available, else only pair unambiguous 1:N / N:1.
+        if ep_keys and ep_hosts and (len(ep_keys) == 1 or len(ep_hosts) == 1):
+            for k_ep in ep_keys:
+                for h_ep in ep_hosts:
+                    _add_bq("entity", k_ep, "host", h_ep, ep_t, ep_id, dur_s=ep_dur, kind_sigs=k_sigs, src_scope=ep_src)
+        elif ep_keys and ep_hosts:
+            seen_ep_p: set[tuple[str, str]] = set()
+            for ev in ep_o.get("events") or ():
+                if not isinstance(ev, (list, tuple)) or len(ev) < 5:
+                    continue
+                ev_h = str(ev[1] or "").strip()
+                flds = ev[4] if isinstance(ev[4], dict) else {}
+                ev_a = str(flds.get("target_user") or flds.get("subject_user") or flds.get("src_ip") or "").strip()
+                if ev_a and ev_h and (ev_a.lower(), ev_h.lower()) not in seen_ep_p:
+                    seen_ep_p.add((ev_a.lower(), ev_h.lower()))
+                    _add_bq("entity", ev_a, "host", ev_h, ep_t, ep_id, dur_s=ep_dur, kind_sigs=k_sigs, src_scope=ep_src)
+            if not seen_ep_p:
+                for k_ep in ep_keys:
+                    _add_bq("entity", k_ep, "", "", ep_t, ep_id, dur_s=ep_dur, kind_sigs=k_sigs, src_scope=ep_src)
+        elif len(ep_hosts) == 1:
             _add_bq("host", ep_hosts[0], "host", ep_hosts[0], ep_t, ep_id, dur_s=ep_dur, kind_sigs=k_sigs, src_scope=ep_src)
         elif ep_keys:
-            _add_bq("entity", ep_keys[0], "", "", ep_t, ep_id, dur_s=ep_dur, kind_sigs=k_sigs, src_scope=ep_src)
+            for k_ep in ep_keys:
+                _add_bq("entity", k_ep, "", "", ep_t, ep_id, dur_s=ep_dur, kind_sigs=k_sigs, src_scope=ep_src)
 
     # Also ensure hosts & IPs on steps are in active_lows for hub neighbour checks before chain linking
     for st in steps:

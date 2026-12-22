@@ -291,6 +291,11 @@ def incident_parts(ed, res, model, snap, base, snap_err=""):
     # Release 12: the logons' hosts and accounts, and every value an anomalous window names, as placeholders too
     hosts |= {r[1] for r in res["logons"]["rows"] if r[1]} | set(res["logons"].get("src_hosts") or ())
     accounts = {r[0].lower() for r in res["logons"]["rows"] if r[0]} | ws_accounts
+    # every name read, also of the activity the report leaves out: a kept event may still mention one
+    every = res.get("all_findings") or res.get("findings") or []
+    read = res["logons"].get("names") or {}
+    hosts |= set(read.get("hosts") or ()) | {h["host"] for h in res.get("hits") or () if h.get("host")}
+    accounts |= set(read.get("accounts") or ())
     common = digest._common()
     hosts = {h for h in hosts if str(h or "").strip().lower() not in common}
     firm = digest._firm(model.get("creds") or [], common)
@@ -311,7 +316,7 @@ def incident_parts(ed, res, model, snap, base, snap_err=""):
             for raw_sig in (s.get("sigs") or ()):
                 if digest._sanitize_ids_signature(raw_sig) == "a custom rule":
                     ids_custom_sigs.add(raw_sig)
-    for f in res.get("findings") or []:
+    for f in every:
         if f.get("rule") == "ids.alert" or f.get("cat") == "ids":
             t_f = str(f.get("title") or "")
             if ":" in t_f:
@@ -357,7 +362,7 @@ def incident_parts(ed, res, model, snap, base, snap_err=""):
         elif low_v not in common:
             firm.setdefault(low_v, t_v)
 
-    for src_steps in (res.get("findings") or (), (s.get("f") for s in model.get("steps") or ())):
+    for src_steps in (every, (s.get("f") for s in model.get("steps") or ())):
         for st_f in src_steps:
             if not isinstance(st_f, dict):
                 continue
@@ -393,7 +398,7 @@ def incident_parts(ed, res, model, snap, base, snap_err=""):
             insert_at = idx_ln
             break
     return {"lines": md_lines[:insert_at] + ([""] + ws_lines if ws_lines else []) + md_lines[insert_at:],
-            "sources": [[f["source"], f["idx"], f["st"]] for f in res["findings"]],
+            "sources": [[f["source"], f["idx"], f["st"]] for f in every],
             "series": list(res.get("series") or {}), "hosts": sorted(hosts, key=str), "accounts": sorted(accounts, key=str),
             "firm": firm, "extra": extra, "ids": sorted(ids_custom_sigs, key=len, reverse=True)}
 

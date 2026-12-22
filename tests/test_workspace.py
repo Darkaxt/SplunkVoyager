@@ -53,7 +53,7 @@ class StoreTest(unittest.TestCase):
             self.assertIn(f"### {n}: ", md)
         self.assertEqual(self.eps["E4"]["state"], "chain")
         self.assertEqual(self.eps["E4"]["group"], 0)                     # the most likely scenario
-        self.assertIsNone(self.eps["E9"]["group"])                       # no key entity takes part: unrelated
+        self.assertEqual(self.eps["E9"]["group"], 1)                     # the key entity's logons: another group
         self.assertEqual(self.eps["E7"]["state"], "unlinked")
         self.assertIsNone(self.eps["E7"]["group"])
         self.assertEqual(self.eps["E5"]["creds"], ["K1"])

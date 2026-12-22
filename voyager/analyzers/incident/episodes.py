@@ -50,6 +50,10 @@ CRITERION_CORR = (f"an episode shares one of its entities (other than the key en
                   f"sourcetype within {CORR_GAP // 60} minutes of it; that is told as shared, whatever either "
                   f"episode is (an entity and a time do not show that both saw the same fact); the same sourcetype in "
                   f"another index is that source repeating itself")
+CRITERION_OWN = ("the report is about the values the user selected: it tells the events that name one of them (an account "
+                 "of another domain is another account) or hold a password the logs disclose as theirs, never one that "
+                 "only shares their host, address, domain or time; every other "
+                 "detection in the same logs is counted, and listed in the workbook")
 CRITERION_KEY = ("the scenario is a linked group a key entity takes part in: a change of its behaviour, or a detection "
                  "whose events or entities name it (or a value expanded from it); a linked group no key entity takes "
                  "part in is unrelated activity")
@@ -369,7 +373,8 @@ def _name(v):
 
 class KeyEntities:
     """The key entities as typed identities (#119), the one place that decides whether a value names one: an account
-    by its user (exact, case-folded) and its domain when both sides name one (a side without a domain matches any);
+    by its user (exact, case-folded) and its domain when both sides name one (a side without a domain matches any; the
+    short name of a domain is that domain);
     an address by address equality; a host or any other entity by its normalised name. Text counts only through its
     tokens, read after the shared bounded decoder (encoded.views: URL escapes, Base64, at most twelve views); never a
     substring. Each match gives the key entities as the case names them. A leaked password searched as a credential
@@ -401,7 +406,8 @@ class KeyEntities:
 
     def account(self, v):
         user, dom = _account(v)
-        return {k for (ku, kd), k in self._accts if user and ku == user and (not kd or not dom or kd == dom)}
+        from voyager.cred_seeds import same_domain
+        return {k for (ku, kd), k in self._accts if user and ku == user and same_domain(kd, dom)}
 
     def address(self, v):
         ip = _ip(v)

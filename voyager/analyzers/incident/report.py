@@ -107,7 +107,7 @@ def _forest(res, model, ep):
         B.append(("p", story_p))
     if isinstance(beh, dict) and beh.get("lead_line"):
         lead = beh.get("lead") or {}
-        if story_p and beh.get("verdict") == "lead" and lead.get("kind") == "compromise":
+        if story_p and beh.get("verdict") == "lead" and lead.get("kind") in ("compromise", "refused_account"):
             # the story already tells the chain: the verdict alone, not the chain a second time
             B.append(("p", [("b", lead.get("title") or "Verdict"), ": " + (beh.get("status_line") or "")]))
         else:
@@ -143,8 +143,10 @@ def _forest(res, model, ep):
                        "in the episode table, by time."))
     else:                                       # R2: what the key entities' own evidence shows, nothing else
         own = [e for e in ep["all"] if e.get("keyed") and e["state"] == "unlinked"]
-        B.append(("p", "Initial access not established from the pulled logs: no linked episodes involve the key "
-                       "entities." + (" Their own episodes:" if own else "")))
+        B.append(("p", ("" if (res.get("logons") or {}).get("refused") else
+                        "Initial access not established from the pulled logs. ")
+                  + "No evidence links the key entities' episodes to each other."
+                  + (" In time order:" if own else "")))
         if own:
             B.append(("ol", [_line(e, tail=f" ({_sev_word(e)})", ctx_note=ep_ctx.get(e["n"], "")) for e in own]))
     if len(ep["groups"]) > 1:
@@ -154,6 +156,9 @@ def _forest(res, model, ep):
         B.append(("ul", [(f"{g[0]['n']} to {g[-1]['n']} ({_plural(len(g), 'episode')})",
                           [("ol", _group_lines(g, ep_ctx))])
                          for g in ep["groups"][1:]]))
+    from voyager.analyzers.incident import relevance
+    if left := relevance.left_out_line(res):    # said once, never listed: the workbook holds them
+        B += [("h", 3, "Other activity in the same logs", None), ("p", left)]
     if ep.get("unrelated"):                     # R2, R5: linked activity no key entity takes part in, once
         B += [("h", 3, "Unrelated activity", None),
               ("p", "Episodes linked to each other, but no key entity takes part in them."),

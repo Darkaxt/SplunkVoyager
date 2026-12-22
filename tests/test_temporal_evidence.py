@@ -614,7 +614,7 @@ class TemporalEvidenceModelTests(unittest.TestCase):
                 "target_host": "app01.example", "kind": "logon", "account": "CORP\\alice",
                 "target": "CORP", "code": "4624 0x0", "result": "success",
                 "meaning": "logon type 3", "ip": "198.51.100.77", "src_ip": "198.51.100.77",
-                "src_host": "", "os_user": "", "via": "NTLM", "raw": "",
+                "src_host": "", "os_user": "", "via": "NTLM", "raw": "forwarded for 203.0.113.7",
             }
             auth_lines.append(json.dumps([ts, f"k{idx_ev}", ev]))
         blob = zlib.compress("\n".join(auth_lines).encode("utf-8"))

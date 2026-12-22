@@ -90,12 +90,20 @@ def steps(logons, seeds=None, all_events=None, lockout_ctx=None):
                 peak, lo, hi = i - j + 1, j, i
         if peak < GUESS_MIN:
             continue
+        if _only_refused(fails[lo:hi + 1]):
+            continue
         burst = fails[lo:hi + 1]                 # the step is the burst; the source's other failures are told
         out.append(_guessing_finding(src, burst, len(fails), fails[0]["t"], fails[-1]["t"]))
     for a in after_failures(logons, all_events=all_events, lockout_ctx=lockout_ctx):
         out.append(_valid_finding(a))
     out.extend(_external_findings(logons, seeds))
     return sorted(out, key=lambda f: f["t0"])
+
+
+def _only_refused(burst):
+    """One account refused whatever its password (locked, disabled, expired) and tried again: nothing is guessed."""
+    from voyager.analyzers.incident import lockout
+    return len({e["account"] for e in burst}) == 1 and all(lockout.state(e) for e in burst)
 
 
 def _guessing_finding(src, burst, total, first, last):
@@ -248,7 +256,9 @@ class StreamingSteps:
                 if count > peak:
                     peak, lo, hi = count, recent[0][1], rowid
             if peak >= GUESS_MIN:
-                out.append(_guessing_finding(src, list(replay.guess_range(src, unnamed, lo, hi)), total, first, t))
+                burst = list(replay.guess_range(src, unnamed, lo, hi))
+                if not _only_refused(burst):
+                    out.append(_guessing_finding(src, burst, total, first, t))
 
         after = []
         for (acct, host), successes in sorted(self.candidates.items()):

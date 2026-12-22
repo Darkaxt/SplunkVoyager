@@ -37,7 +37,7 @@ REBUILD_MARK = "rebuild_mark.json"
 # entities/: cached analyzer compatibility check keyed to store state + selection + parser versions (#216)
 COMPAT_MARK = "compat_mark.json"
 _FACTS = {"families", "network", "unread", "legacy", "explicit", "account_use", "launch_proof", "scenario_keys", "commands",
-          "linked_wording"}
+          "linked_wording", "selected"}
 _KEYS = _FACTS | {"rebuild", "module", "analyzer", "evidence", "stored_inputs", "refresh_analyzers"}
 
 
@@ -53,13 +53,14 @@ def valid(scope):
         and isinstance(ra, (set, frozenset, list, tuple)) \
         and all(isinstance(a, str) and a for a in ra) \
         and all(isinstance(scope.get(k, False), bool) for k in ("network", "unread", "legacy", "explicit", "account_use", "launch_proof",
-                                                                "scenario_keys", "commands", "linked_wording",
+                                                                "scenario_keys", "commands", "linked_wording", "selected",
                                                                 "rebuild", "stored_inputs")) \
         and isinstance(scope.get("module", ""), str) and isinstance(scope.get("analyzer", ""), str) \
         and _evidence_ok(scope.get("evidence", {})) \
         and bool(scope.get("families") or scope.get("network") or scope.get("unread") or scope.get("legacy")
                  or scope.get("explicit") or scope.get("launch_proof") or scope.get("account_use")
-                 or scope.get("scenario_keys") or scope.get("commands") or scope.get("linked_wording"))
+                 or scope.get("scenario_keys") or scope.get("commands") or scope.get("linked_wording")
+                 or scope.get("selected"))
 
 
 def _evidence_ok(ev):
@@ -158,6 +159,8 @@ def span(stored, current, table):
             out["scenario_keys"] = True
         if scope.get("linked_wording"):
             out["linked_wording"] = True
+        if scope.get("selected"):
+            out["selected"] = True
     return out
 
 
@@ -564,6 +567,15 @@ def _has_analyzer_inputs(d, names):
         return None
 
 
+def _selected(d):
+    """Whether the case holds a value its user selected (None: not readable)."""
+    from voyager.analyzers.incident import relevance
+    try:
+        return bool(relevance.selected(Path(d) / "entities"))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return None
+
+
 def skips(d, stored, current, table):
     """True when the report written at version `stored` stays current at `current`: no bump in between applies to
     the records this case holds. Records the check (or trusts the mark of an unchanged case). Never raises: an
@@ -603,6 +615,8 @@ def skips(d, stored, current, table):
         if scope.get("scenario_keys") and _scenario_keys(d) is not False:
             return False
         if scope.get("linked_wording") and _linked_wording(d) is not False:
+            return False
+        if scope.get("selected") and _selected(d) is not False:
             return False
         if scope.get("analyzers") and _has_analyzer_inputs(d, scope["analyzers"]) is not False:
             return False

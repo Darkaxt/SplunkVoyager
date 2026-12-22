@@ -143,7 +143,7 @@ def _run_source(run):
     return s or "mapped logs"
 
 
-def _analyze_http_logs(ed):
+def _analyze_http_logs(ed, own=None):
     """Run Payload Analyzer's assessor + analyzer against all HTTP events in mapper.db."""
     cov_meta = {"eligible": 0, "scanned": 0, "skipped": 0, "failed": 0, "skipped_module": False, "reasons": []}
     try:
@@ -216,6 +216,8 @@ def _analyze_http_logs(ed):
         groups.clear()
 
     for log_src, t, host, raw in _iter_mapper_http_events(ed, errors=read_errors):
+        if own is not None and not own.own(raw, host):
+            continue
         try:
             parsed = _extract_http(raw, host_fallback=host)
         except Exception:
@@ -412,13 +414,13 @@ def _read_network_runs(inv_dir):
     return out, meta
 
 
-def match_http_logs(ed, episodes=None):
+def match_http_logs(ed, episodes=None, own=None):
     """Build the unified http_analysis structure for workspace.snapshot():
     combines Payload Analyzer matches from mapper.db HTTP logs and any network/*/attack.db runs,
     cross-linked with investigation episodes, with explicit streaming coverage accounting."""
     from voyager.analyzers.incident import coverage
     ed = Path(ed)
-    http_items, total_http, http_meta = _analyze_http_logs(ed)
+    http_items, total_http, http_meta = _analyze_http_logs(ed, own)
     net_items, net_meta = _read_network_runs(ed.parent)
     combined = http_items + net_items
 

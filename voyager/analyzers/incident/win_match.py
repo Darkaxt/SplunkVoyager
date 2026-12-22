@@ -193,7 +193,7 @@ def _is_remote_ip(ip: str) -> bool:
     return bool(s) and s not in ("-", "127.0.0.1", "::1", "0.0.0.0", "LOCAL")
 
 
-def match_windows_logs(ed=None, out_eps=None, *, raw_events=None, ps_analyzer=None) -> dict:
+def match_windows_logs(ed=None, out_eps=None, *, raw_events=None, ps_analyzer=None, own=None) -> dict:
     """Correlate Windows logons, process creations, PowerShell payloads, and AppLocker events.
 
     `raw_events` (optional iterable of `(source, t, host, raw, ep_id)`) lets unit tests invoke
@@ -230,7 +230,7 @@ def match_windows_logs(ed=None, out_eps=None, *, raw_events=None, ps_analyzer=No
             nonlocal total_win, win_t0, win_t1, al_total_count, al_blocked_count
             nonlocal process_events, ps_events, decoded_total
             for src, t, host, raw, ep_id in stream:
-                if not raw:
+                if not raw or (own is not None and not ep_id and not own.own(raw, host)):
                     continue
                 dkey = (ep_id + "|").encode("utf-8", "replace") + raw.encode("utf-8", "replace")
                 if not seen_raw.add_bytes(dkey):

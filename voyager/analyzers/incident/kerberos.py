@@ -747,8 +747,9 @@ def _link_launches(launches, pending, rows, cov=None):
             _gap(row, reason)
 
 
-def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None) -> dict:
-    """Stream all eligible auth telemetry in bounded memory with explicit coverage accounting."""
+def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None, own=None) -> dict:
+    """Stream all eligible auth telemetry in bounded memory with explicit coverage accounting. `own`: the selected
+    values (relevance.Selected): only their authentication events are read, with every process launch."""
     from voyager.analyzers.incident import coverage, evidence
     from voyager.analyzers.incident.win_match import _norm_host, _norm_pid
     from voyager.common import to_epoch
@@ -817,6 +818,11 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
             if eid not in EVENT_IDS and not has_hash and eid not in _LAUNCH_IDS and eid not in _END_IDS:
                 continue
             machine = f["computer"] or str(host or "")
+            if own is not None and (eid in EVENT_IDS or has_hash) and not (
+                    own.account(f["target_account"], f["target_domain"])
+                    or own.account(f["subject_account"], f["subject_domain"])
+                    or own.typed((), (f["src_ip"],), (machine,)) or own.names(raw_s)):
+                continue
             t_round = round(t_num, 1) if t_num is not None else None
             if src_flag == 2:
                 struct_key = (

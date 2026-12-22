@@ -642,28 +642,28 @@ class StageDBehaviourAndHypothesesTests(unittest.TestCase):
                 "target_host": "app01.example", "kind": "logon", "account": "CORP\\svc_v59",
                 "target": "CORP", "code": "4624 0x0", "result": "success", "meaning": "logon type 3",
                 "ip": "198.51.100.65", "src_ip": "198.51.100.65", "src_host": "", "os_user": "",
-                "via": "NTLM", "logon_id": "0x650", "raw": "",
+                "via": "NTLM", "logon_id": "0x650", "raw": "requested by CORP\\seed_v59",
             }),
             (base_t + 10.0, "v59_ok_10", {
                 "t": base_t + 10.0, "sourcetype": "win · sec", "host": "app01.example",
                 "target_host": "app01.example", "kind": "logon", "account": "CORP\\svc_v59",
                 "target": "CORP", "code": "4624 0x0", "result": "success", "meaning": "logon type 3",
                 "ip": "198.51.100.65", "src_ip": "198.51.100.65", "src_host": "", "os_user": "",
-                "via": "NTLM", "logon_id": "0x650", "raw": "",
+                "via": "NTLM", "logon_id": "0x650", "raw": "requested by CORP\\seed_v59",
             }),
             (base_t + 30.0, "v59_lock_30", {
                 "t": base_t + 30.0, "sourcetype": "win · sec", "host": "dc01.example",
                 "target_host": "dc01.example", "kind": "logon", "account": "CORP\\svc_v59",
                 "target": "CORP", "code": "4740 0x0", "result": "locked", "meaning": "account locked out",
                 "ip": "198.51.100.65", "src_ip": "198.51.100.65", "src_host": "", "os_user": "",
-                "via": "NTLM", "logon_id": "", "raw": "",
+                "via": "NTLM", "logon_id": "", "raw": "requested by CORP\\seed_v59",
             }),
             (base_t + 50.0, "v59_ok_50", {
                 "t": base_t + 50.0, "sourcetype": "win · sec", "host": "app01.example",
                 "target_host": "app01.example", "kind": "logon", "account": "CORP\\svc_v59",
                 "target": "CORP", "code": "4624 0x0", "result": "success", "meaning": "logon type 3",
                 "ip": "198.51.100.65", "src_ip": "198.51.100.65", "src_host": "", "os_user": "",
-                "via": "NTLM", "logon_id": "0x650", "raw": "",
+                "via": "NTLM", "logon_id": "0x650", "raw": "requested by CORP\\seed_v59",
             }),
         ]
         blob = zlib.compress("\n".join(json.dumps([t, k, e]) for t, k, e in rows).encode("utf-8"))
@@ -674,7 +674,7 @@ class StageDBehaviourAndHypothesesTests(unittest.TestCase):
             con.execute(
                 "INSERT INTO anom_hit (h, run, t, idx, st, host, rules, raw) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (b"v59_c1", "seeds/01_w/raw/win__sec", base_t + 20.0, "win", "sec", "web01.example",
-                 "leak.secret", "user=CORP\\svc_v59 password=V59StalePass99! host=web01.example"),
+                 "leak.secret", "user=CORP\\svc_v59 password=V59StalePass99! host=web01.example for=CORP\\seed_v59"),
             )
             con.execute("INSERT INTO pt VALUES (?, '', ?, ?, ?)",
                         ("seeds/01_w/raw/win__sec", len(rows), base_t, base_t + 50.0))

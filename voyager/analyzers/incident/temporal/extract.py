@@ -44,7 +44,8 @@ def extract_production_evidence(
     cred_key_low = set((cred_key_map or {}).keys())
     key_low_map = {str(k).lower(): str(k) for k in (keys or ()) if str(k).lower() not in cred_key_low}
 
-    db_scan = _scan_mapper_db_ro(ed, auth_projection=auth_projection)
+    own = (model or {}).get("selected")             # only the selected values' logons and account changes
+    db_scan = _scan_mapper_db_ro(ed, auth_projection=auth_projection, **({"own": own} if own is not None else {}))
     revocations: list[dict] = list(db_scan["revocations"])
     scan_errors = list(db_scan.get("errors") or ())
 
@@ -71,8 +72,9 @@ def extract_production_evidence(
     # Stream res["hits"] inline with zero-allocation regex precheck (no intermediate raw list!)
     if isinstance(res, dict) and res.get("hits"):
         fam_mod_ref: list = []
+        own_hits = res.get("own_hits")           # the events the report is about (None: all)
         for h_idx, h in enumerate(res.get("hits") or ()):
-            if not isinstance(h, dict):
+            if not isinstance(h, dict) or (own_hits is not None and h_idx not in own_hits):
                 continue
             src_h = f"{h.get('idx')} · {h.get('st')}" if h.get("idx") else str(h.get("st") or "audit")
             h_ref = str(h.get("id") or f"hit:{h_idx}")

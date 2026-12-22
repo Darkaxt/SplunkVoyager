@@ -109,10 +109,12 @@ def what_happened_narrative(res, model, snap, ep=None):
             return True
         return s.rsplit("\\", 1)[-1].split("@", 1)[0] == anchor_low.rsplit("\\", 1)[-1].split("@", 1)[0]
 
-    sentences = []
+    # an account something keeps trying though it is refused explains itself: that is the story
+    refused = ((res or {}).get("logons") or {}).get("refused") or ()
+    sentences = [r["text"] for r in refused]
 
     # (a) What happened to the key entity / anchor
-    if anchor:
+    if anchor and not refused:
         facts_a = []
         prof = next((p for p in profiles if _matches_anchor(p.get("account"))), None)
         if prof:
@@ -329,7 +331,7 @@ def what_happened_narrative(res, model, snap, ep=None):
         gaps.append("whether any data was taken out")
     if not any(inc.is_command_step(x) for x in found):
         gaps.append("whether any commands ran")
-    if gaps:
+    if gaps and not (refused and not groups):
         if len(gaps) == 1:
             g_txt = gaps[0]
         elif len(gaps) == 2:

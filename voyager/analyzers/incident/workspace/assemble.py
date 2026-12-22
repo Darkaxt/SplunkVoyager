@@ -245,7 +245,7 @@ def snapshot(res, model, title=None, ed=None, log=None, ev_out=None, *, auth_pro
         plog.emit("Workspace: matching HTTP & network payloads...", stage="Incident report: HTTP payloads")
         from voyager.analyzers.incident import http_match
         try:
-            http_analysis = http_match.match_http_logs(ed, out_eps)
+            http_analysis = http_match.match_http_logs(ed, out_eps, own=model.get("selected"))
         except Exception as exc:                         # noqa: BLE001 - record explicit failure
             http_analysis["coverage"] = coverage.make(
                 "http", failed=1, status="failed", reason=f"HTTP analysis failed ({type(exc).__name__})",
@@ -257,7 +257,7 @@ def snapshot(res, model, title=None, ed=None, log=None, ev_out=None, *, auth_pro
     plog.emit("Workspace: analyzing PowerShell & Windows execution logs...", stage="Incident report: PowerShell & Win")
     from voyager.analyzers.incident import win_match
     try:
-        windows_analysis = win_match.match_windows_logs(ed, out_eps)
+        windows_analysis = win_match.match_windows_logs(ed, out_eps, own=model.get("selected"))
     except Exception as exc:                             # noqa: BLE001 - record explicit failure
         windows_analysis = {
             "stats": {"total_windows_events": 0, "process_events": 0, "ps_events": 0, "ps_groups": 0,
@@ -292,7 +292,7 @@ def snapshot(res, model, title=None, ed=None, log=None, ev_out=None, *, auth_pro
             kerberos_analysis = cached_ka
         else:
             try:
-                kerberos_analysis = _kerb.analyze_kerberos(ed, out_eps)
+                kerberos_analysis = _kerb.analyze_kerberos(ed, out_eps, own=model.get("selected"))
             except Exception as exc:                     # noqa: BLE001 - record explicit failure
                 kerberos_analysis = _kerb.failed_result(exc)
         ks = kerberos_analysis.get("stats") or {}
@@ -329,6 +329,7 @@ def snapshot(res, model, title=None, ed=None, log=None, ev_out=None, *, auth_pro
         with _mg.scope("snapshot", "command_evidence"):
             command_evidence = _cmd_ev.build_command_evidence(
                 ed, kerberos_analysis, out_eps, scrubber=lambda s: _hide(_cmask(s)), proof_db=proof_db,
+                own=model.get("selected"),
             )
         if isinstance(res, dict):
             res["command_evidence"] = command_evidence
@@ -394,6 +395,10 @@ def snapshot(res, model, title=None, ed=None, log=None, ev_out=None, *, auth_pro
                 "obs_entity_meta": ev_holder_snap.get("obs_entity_meta") or {},
             },
         )
+    refused = (res.get("logons") or {}).get("refused") if isinstance(res, dict) else None
+    if refused and (beh_res["verdict"] != "lead" or (beh_res["lead"] or {}).get("kind") != "compromise"):
+        from voyager.analyzers.incident import lockout
+        beh_res = {**beh_res, **lockout.lead(refused, cov_map.get("logons"))}
     beh_summary = {
         "verdict": beh_res["verdict"],
         "lead": beh_res["lead"],

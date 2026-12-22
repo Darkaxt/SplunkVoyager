@@ -33,7 +33,7 @@ def build_one(src):
 
     def from_(addr, h, m, path):
         r = access(h, m, path)
-        return dict(r, _raw=r["_raw"].replace(IP, addr, 1))
+        return dict(r, _raw=r["_raw"].replace(IP, addr, 1) + f" via={IP}")      # the search finds what names the key
 
     rows = [from_(DRV, 30, i % 60, f"/catalog/{i}") for i in range(70)]
     rows.append(from_(DRV, 30, 50, "/item.php?id=2%27%20UNION%20SELECT%20name%20FROM%20accounts--"))
@@ -48,7 +48,7 @@ def build_one(src):
         return {"_time": iso(43, m)[:17] + f"{s:02d}" + iso(43, m)[19:], "host": "bastion-1", "index": "os",
                 "sourcetype": "linux_secure",
                 "_raw": f"Oct 21 19:{m:02d}:{s:02d} bastion-1 sshd[4242]: {word} password for jdoe from {GUESS} "
-                        f"port {50000 + m * 60 + s} ssh2"}
+                        f"port {50000 + m * 60 + s} ssh2 via={IP}"}
 
     logons = [ssh(i * 25 // 60, i * 25 % 60, "Failed") for i in range(12)] + [ssh(7, 0, "Accepted")]
     (d / "part-0001.jsonl").write_text("".join(json.dumps(r) + "\n" for r in logons), encoding="utf-8")
@@ -175,7 +175,7 @@ class OneReportTest(unittest.TestCase):
                 if r.startswith("| E")}
         self.assertIn("| in the scenario |", rows["E4"])
         # the guessing of another account from another address: no key entity takes part in it (stage F)
-        self.assertIn("| unrelated activity |", rows["E9"])
+        self.assertIn("| in another linked group |", rows["E9"])
 
     def test_what_happened_opens_with_the_story(self):
         top = self.part("md", "What happened")
@@ -222,7 +222,7 @@ class OneReportTest(unittest.TestCase):
         a = self.html_raw.index("<h2>What happened</h2>")
         top = self.html_raw[a:self.html_raw.index("<h2>", a + 4)]
         self.assertIn('<li data-ep="E4"><a href="#E4">E4</a> · ', top)          # the scenario
-        self.assertIn('<a href="#E9">E9</a>; high severity).', top)        # unrelated activity, one line
+        self.assertIn('<li data-ep="E9"><a href="#E9">E9</a> · ', top)          # another linked group
         self.assertIn('<li data-ep="E7"><a href="#E7">E7</a> · ', top)          # not linked
         self.assertIn('follows <a href="#E4">E4</a>', top)
         self.assertIn('credentials <a href="#cred-K1">K1</a>', top)
@@ -409,7 +409,7 @@ class DigestLogonsTest(unittest.TestCase):
             rows = [{"_time": iso(43, i)[:17] + "00" + iso(43, i)[19:], "host": "bastion-1", "index": "os",
                      "sourcetype": "linux_secure",
                      "_raw": f"Oct 21 19:{i:02d}:00 bastion-1 sshd[4242]: {'Accepted' if i == 12 else 'Failed'} "
-                             f"password for jd from gw7 port {50000 + i} ssh2"} for i in range(13)]
+                             f"password for jd from gw7 port {50000 + i} ssh2 via={IP}"} for i in range(13)]
             (d / "part-0001.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
             ed = Path(tmp) / "case"
             stream_copy(src, ed)

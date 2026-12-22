@@ -89,7 +89,8 @@ def _add_to_bucket(bmap: dict, bid: int, t: float, pref: str):
 class _AuthProjection:
     """The temporal auth facts, shared by prepare and standalone read-only snapshots."""
 
-    def __init__(self):
+    def __init__(self, own=None):
+        self.own = own                          # the selected values (relevance.Selected): only their events
         self.hosts, self.sources = {}, {}
         self.host_order, self.src_order = {}, {}
         self.revocations = []
@@ -102,6 +103,10 @@ class _AuthProjection:
             return
         self.has_rows = True
         t_val, ev_key, ev = item[:3]
+        if self.own is not None:
+            from voyager.analyzers.incident import relevance
+            if not relevance.auth_event(self.own, ev):
+                return
         order = (rank, seq)
         host_map, src_map, revs = self.hosts, self.sources, self.revocations
         t = float(t_val) if t_val is not None else None
@@ -179,7 +184,7 @@ class _AuthProjection:
         self.revocations.clear()
 
 
-def _scan_mapper_db_ro(ed: str | Path | None, auth_projection=None) -> dict:
+def _scan_mapper_db_ro(ed: str | Path | None, auth_projection=None, own=None) -> dict:
     """Read-only streaming scan of stored mapper.db rows (`auth_block`, `anom_hit`, `kind_ex` + `sample_ev`)
     using `?mode=ro` (ZERO DDL, ZERO writes).
 
@@ -220,7 +225,7 @@ def _scan_mapper_db_ro(ed: str | Path | None, auth_projection=None) -> dict:
             out["eligible"] += 1
             auth_err = False
             if auth_projection is None:
-                auth_projection = _AuthProjection()
+                auth_projection = _AuthProjection(own)
                 for rank, (blk_id, blob) in enumerate(con.execute("SELECT id, data FROM auth_block ORDER BY tmin, id")):
                     if not blob:
                         continue
@@ -246,6 +251,8 @@ def _scan_mapper_db_ro(ed: str | Path | None, auth_projection=None) -> dict:
             for rid, t_v, h_v, idx_v, st_v, raw_v in con.execute(
                 "SELECT rowid, t, host, idx, st, raw FROM anom_hit WHERE raw IS NOT NULL"
             ):
+                if own is not None and not own.own(raw_v, h_v):
+                    continue
                 _extract_rev_from_raw(
                     t_v, h_v, f"{idx_v} · {st_v}" if idx_v else str(st_v or ""), raw_v, out["revocations"],
                     fam_mod_ref, proof_ref=f"anom_hit:{rid}",
@@ -256,6 +263,8 @@ def _scan_mapper_db_ro(ed: str | Path | None, auth_projection=None) -> dict:
             for eid_v, t_v, raw_v in con.execute(
                 "SELECT DISTINCT e.id, e.t, e.raw FROM kind_ex x JOIN sample_ev e ON e.id = x.ev WHERE e.raw IS NOT NULL"
             ):
+                if own is not None and not own.own(raw_v):
+                    continue
                 _extract_rev_from_raw(
                     t_v, "", "", raw_v, out["revocations"], fam_mod_ref, proof_ref=f"sample_ev:{eid_v}",
                 )

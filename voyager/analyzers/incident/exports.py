@@ -79,9 +79,12 @@ def write_workbook(path, res, wins, ed, cmask=None, log=None, snap=None, logon_r
     from voyager.xlsx import write_xlsx
     from voyager.analyzers.incident import network
     plog = _make_plog(log)
+    every = res.get("all_findings") or res["findings"]     # what the report leaves out is listed here
     sheets = [
-        ("Findings", an_report.FINDING_COLS, an_report._finding_rows(res["findings"])),
-        ("Events", an_report.EVENT_COLS[:-1] + ["Masked event"], an_report._event_rows(res, display=_event_text)),
+        ("Findings", [*an_report.FINDING_COLS, "Relevance"], (
+            [*row, f.get("relevance") or "no value selected"]
+            for f, row in zip(every, an_report._finding_rows(every)))),
+        ("Events", an_report.EVENT_COLS[:-1] + ["Masked event"], an_report._event_rows({**res, "findings": every}, display=_event_text)),
         ("Anomalous windows", WINDOW_COLS, _window_rows(res, wins)),
         # every authentication event with its raw text, masked (spec R4)
         ("Logon events", auth_report.EVENT_COLS + ["raw"],

@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
-from test_anomalies import EXT, access, build_case, iso  # noqa: E402
+from test_anomalies import EXT, IP, access, build_case, iso  # noqa: E402
 from test_mapper_stream import stream_copy  # noqa: E402
 
 from voyager import analyzers  # noqa: E402
@@ -39,11 +39,11 @@ def build_chain(src):
     d.mkdir(parents=True)
     (d / "node.json").write_text(json.dumps({"index": "os", "sourcetype": "shell"}), encoding="utf-8")
     shell = [{"_time": iso(41, 30), "host": "web-01", "index": "os", "sourcetype": "shell",
-              "_raw": f"config db_password={SECRET} loaded"},
+              "_raw": f"config db_password={SECRET} loaded client={IP}"},
              {"_time": iso(42, 0), "host": "db-01", "index": "os", "sourcetype": "shell",
-              "_raw": f"{NOISE_A} curl -T /tmp/a.sql ftp://{EXT}/ {NOISE_B}"},
+              "_raw": f"{NOISE_A} curl -T /tmp/a.sql ftp://{EXT}/ {NOISE_B} client={IP}"},
              {"_time": iso(42, 10), "host": "db-01", "index": "os", "sourcetype": "shell",
-              "_raw": f"-----BEGIN RSA PRIVATE KEY----- {KEYDATA}"}]
+              "_raw": f"-----BEGIN RSA PRIVATE KEY----- {KEYDATA} client={IP}"}]
     (d / "part-0001.jsonl").write_text("".join(json.dumps(r) + "\n" for r in shell), encoding="utf-8")
 
 

@@ -184,7 +184,8 @@ def delete_entities(slug, values=None, include_creds=True, blacklist=None):
     from voyager import cred_seeds
     case, gone, stay, dirs, _, detach_groups = _entities_plan(d, None if values is None else set(values))
     if blacklist is not False:
-        cred_seeds.dismiss(ed, [s["value"].casefold() for s in gone if s.get("kind") == "explicit_account"])
+        cred_seeds.dismiss(ed, [name for s in gone if s.get("kind") == "explicit_account"
+                                for name in cred_seeds.account_names(s["value"])])
     if blacklist is True:
         cred_seeds.dismiss(ed, [s["value"] for s in gone])
     elif blacklist is False:

@@ -518,7 +518,7 @@ def test_routine_variants_are_spooled_and_workbook_stays_complete(tmp_path, monk
         for i in range(120):
             yield {'command': 'inventory --job ' + str(10000+i), 'command_fp': '', 'process': 'inventory',
                    'host': 'node.example.com', 'pid': str(100+i), 't': 100+i, 'event_t': None,
-                   'source': 'corp', 'ref': str(i), 'caller': '', 'supplied_identity': '', 'destination': '',
+                   'source': 'corp', 'ref': str(i), 'caller': 'alice', 'supplied_identity': '', 'destination': '',
                    'linked': False, 'explicit_id': '', 'count': 1, 'how': 'retained process launch'}
     monkeypatch.setattr(ce, '_reconciled_actions', commands)
     with proofs() as db:

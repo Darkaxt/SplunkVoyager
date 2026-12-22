@@ -82,9 +82,14 @@ def unmapped(ed):
 
 def account_unmapped(ed, name):
     """Whether the user removed an account, in any form its name is written in (with a domain, as an address)."""
-    from voyager.analyzers.incident.temporal.principals import _parse_account_parts
     gone = unmapped(ed)
-    return any(tag(v) in gone for v in (name, name.casefold(), _parse_account_parts(name)[0]) if v)
+    return any(tag(v) in gone for v in account_names(name))
+
+
+def account_names(name):
+    """An account as written, case-folded and bare."""
+    from voyager.analyzers.incident.temporal.principals import _parse_account_parts
+    return [v for v in dict.fromkeys((name, name.casefold(), _parse_account_parts(name)[0])) if v]
 
 
 def dismiss(ed, values):
@@ -149,7 +154,17 @@ def found(ed):
 _ACCOUNT_NAME = re.compile(r"(?!(?:[0-9A-Fa-f]{32,})$)(?:[^\\/:\s@]+\\)?[^\\/:\s@]+(?:@[^\\/:\s@]+)?")
 
 
-def _same_domain(a, b):
+def is_account(value, named=()):
+    """Whether a selected value is written as an account. A full host name ("srv01.corp.local") is none, unless
+    `named` (the accounts the logs name, lowercased) holds it."""
+    from voyager import pivot_graph
+    v = value.strip()
+    return bool(pivot_graph.ent_key_for_seed(v).split(":", 1)[0] in ("ioc", "email", "account")
+                and _ACCOUNT_NAME.fullmatch(v)
+                and (v.casefold() in named or not re.fullmatch(r"[\w-]+(?:\.[\w-]+){2,}", v)))
+
+
+def same_domain(a, b):
     """Equal, one not given, or the short name of the other ("corp", "corp.example.com")."""
     return not a or not b or a == b or (("." in a) != ("." in b) and a.split(".", 1)[0] == b.split(".", 1)[0])
 
@@ -160,20 +175,17 @@ def _of_a_selected_account(case, rows=()):
     of them, and the case grows without end (owner, 2026-12-22). A selected address, network name or file is no
     account: whose password it met is what such a case asks, so any is searched, as before. Neither is a full host
     name under an internal suffix ("srv01.corp.local"), unless a row names it as an account."""
-    from voyager import explicit_accounts, pivot_graph
+    from voyager import explicit_accounts
     case = {"seeds": [{**s, "slug": s.get("slug") or ""} for s in case.get("seeds", [])]}
     selected = [str(v) for v in explicit_accounts._roots(case)]
     named = {explicit_accounts._identity(str(r.get("account") or ""))[0] for r in rows}
-    if any(re.fullmatch(r"[\w-]+(?:\.[\w-]+){2,}", v.strip()) and v.strip().casefold() not in named for v in selected):
-        return lambda row: True
-    if not selected or not all(pivot_graph.ent_key_for_seed(v).split(":", 1)[0] in ("ioc", "email", "account")
-                               and _ACCOUNT_NAME.fullmatch(v.strip()) for v in selected):
+    if not selected or not all(is_account(v, named) for v in selected):
         return lambda row: True
     mine = [explicit_accounts._identity(v) for v in selected]
 
     def allowed(row):
         name, realm = explicit_accounts._identity(str(row.get("account") or ""))
-        return bool(name) and any(name == n and _same_domain(realm, r) for n, r in mine)
+        return bool(name) and any(name == n and same_domain(realm, r) for n, r in mine)
     return allowed
 
 

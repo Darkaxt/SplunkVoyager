@@ -155,6 +155,7 @@ class AutoHoldTest(unittest.TestCase):
         for form in ("svc_batch", "CORP\\svc_batch", "SVC_Batch@corp.example.com"):
             self.assertTrue(cred_seeds.account_unmapped(self.d / "entities", form), form)
         self.assertFalse(cred_seeds.account_unmapped(self.d / "entities", "svc_batch2"))
+        self.assertIn("svc_other", cred_seeds.account_names("CORP" + chr(92) + "svc_other"))
 
     def test_the_page_is_told_when_the_pause_changes(self):
         tag = self.c.get("/api/inv/case").headers.get("ETag")
