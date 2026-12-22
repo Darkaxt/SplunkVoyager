@@ -83,6 +83,14 @@ def safe_frame(entry: object) -> str:
     return s if fn in _shipped_functions(mod) else ""
 
 
+def _shaped_frames(entries: object, limit: int = 5) -> list[str]:
+    """Frames that only match the strict pattern: what a tripping process records. No file is read or parsed here,
+    as memory is short; `safe_frames` checks membership of our shipped code where the record is received."""
+    if not isinstance(entries, (list, tuple)):
+        return []
+    return [e for e in entries if isinstance(e, str) and _FRAME_RE.fullmatch(e)][:limit]
+
+
 def safe_frames(entries: object, limit: int = 5) -> list[str]:
     """Return up to `limit` strictly validated shipped `module:function:line` frames."""
     if not isinstance(entries, (list, tuple)):
@@ -125,8 +133,8 @@ def capture_own_frames(tid: int | None = None, limit: int = 5) -> list[str]:
         code = frame.f_code
         mod = _module_from_filename(code.co_filename)
         if mod and mod != "voyager.memguard":
-            cand = safe_frame(f"{mod}:{code.co_name}:{frame.f_lineno}")
-            if cand:
+            cand = f"{mod}:{code.co_name}:{frame.f_lineno}"
+            if _FRAME_RE.fullmatch(cand):
                 out.append(cand)
         frame = frame.f_back
     return out
@@ -486,15 +494,21 @@ class MemoryGuard:
                 self.peaks[key] = mb
         return used
 
+    def _note_frames(self) -> None:
+        """Best effort, only once the limit is in force: a failure here must never weaken it."""
+        try:
+            self.trip_frames = capture_own_frames(self._main_tid, limit=5)
+        except Exception:                       # MemoryError included
+            pass
+
     def _trip(self, used_mb: int) -> None:
-        frames = capture_own_frames(self._main_tid, limit=5)
         with self._lock:
             if self.tripped is not None:
                 return
             phase, analyzer = self.phase, self.analyzer
             self.tripped = (phase, analyzer, used_mb, self.limit_mb)
-            self.trip_frames = frames
             self._tripped_at = time.monotonic()
+        self._note_frames()
         if self.on_limit is not None:
             try:
                 self.on_limit(phase, analyzer, used_mb, self.limit_mb)
@@ -515,13 +529,14 @@ class MemoryGuard:
             used = self.sample()
             if used > self.limit_bytes:
                 mb = int(used // 1048576)
-                frames = capture_own_frames(self._main_tid, limit=5)
                 with self._lock:
                     phase, analyzer = self.phase, self.analyzer
-                    if self.tripped is None:
+                    first = self.tripped is None
+                    if first:
                         self.tripped = (phase, analyzer, mb, self.limit_mb)
-                        self.trip_frames = frames
                         self._tripped_at = time.monotonic()
+                if first:
+                    self._note_frames()
                 if self.on_limit is not None:
                     try:
                         self.on_limit(phase, analyzer, mb, self.limit_mb)
@@ -624,7 +639,7 @@ class MemoryGuard:
             if self.tripped is not None:
                 out["limit_phase"] = self.tripped[0]
                 out["limit_analyzer"] = self.tripped[1]
-                lf = safe_frames(self.trip_frames)
+                lf = _shaped_frames(self.trip_frames)
                 if lf:
                     out["limit_frames"] = lf
             return out

@@ -445,7 +445,7 @@ def test_command_correlation_linear_storage_and_shared_context_pool():
         assert ce["groups"][0]["assessment"]["context_reference_count"] == n_records
         assert len(ce["groups"][0]["correlation"]["context_references"]) == n_records
         compact(ce)
-        assert "context_refs" in ce and "context_index" in ce
+        assert "context_refs" in ce and "context_postings" in ce
         return len(json.dumps(ce))
 
     b_small = _run(50, 200)
@@ -453,3 +453,125 @@ def test_command_correlation_linear_storage_and_shared_context_pool():
     # 2x G and 2x R would be ~4x under O(G * R); under O(G + R) it must be < 2.5x
     assert b_large / b_small < 2.5, f"Expected linear O(G+R) growth, got {b_small} -> {b_large} ({b_large / b_small:.2f}x)"
 
+
+def _cmd_group(gid, **kw):
+    v = {"variant_id": "V" + gid, "linked": True, "caller": kw.get("caller", ""),
+         "supplied_identity": kw.get("supplied", ""), "destination": kw.get("dest", ""),
+         "command_masked": kw.get("command", ""),
+         "instances": [{"instance_id": "I" + gid, "event_t": 100.0, "launch_t": 100.0, "how": "confirmed"}]}
+    return {"group_id": gid, "host": kw.get("host", "ws1"), "destination": kw.get("dest", ""), "linked": True,
+            "caller": kw.get("caller", ""), "supplied_identities": [kw.get("supplied", "")], "attempts": 1,
+            "process_instances": 1, "suspicious_variants": 0, "scan_incomplete": False, "first_t": 100.0,
+            "last_t": 100.0, "variants": [v]}
+
+
+def _js_matches(ce, g):
+    """The dock's own resolver, cut from its source and run under Node."""
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    import pytest
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    src = (Path(__file__).resolve().parents[1] / "app/static/js/workspace/dock-creds.js").read_text(encoding="utf-8")
+    body = src[src.index("const resolveMatches = () => {"):src.index("const matches = resolveMatches();")]
+    code = (f"const ce = {json.dumps(ce)}; const g = {json.dumps(g)}; const corr = g.correlation;\n{body}\n"
+            "console.log(JSON.stringify(resolveMatches()));")
+    return json.loads(subprocess.run([node, "-"], input=code, capture_output=True, text=True, check=True,
+                                     encoding="utf-8").stdout)
+
+
+def test_postings_survive_values_masked_to_the_same_text():
+    """#300: two values that mask to one label keep their own records, in Python and in the dock."""
+    from voyager import cred_seeds
+    from voyager.analyzers.incident import command_assessment as ca, command_correlation as cc
+    from voyager.analyzers.incident.command_spool import compact
+    groups = [_cmd_group("G1", command="tool http://a.example.com/one"),
+              _cmd_group("G2", command="tool http://a.example.com/two")]
+    http = {"items": [{"id": "R0", "url": "http://a.example.com/one"}, {"id": "R1", "url": "http://a.example.com/two"}]}
+    ce = {"groups": groups}
+    ca.assess_command_evidence(ce, cc.correlate_command_evidence(ce, http_analysis=http))
+    compact(ce)
+    ce = cred_seeds.mask_data(ce, lambda s: s.replace("/one", "/****").replace("/two", "/****"))
+    for g, ref in zip(ce["groups"], ("R0", "R1")):
+        assert [m["ref_id"] for m in cc.resolve_matches(ce, g)] == [ref]
+        assert [m["ref_id"] for m in _js_matches(ce, g)] == [ref]
+
+
+def test_first_row_of_a_logical_record_decides():
+    """#301: an earlier context row of the same (source, ref) keeps the record a context reference, listed once."""
+    from voyager.analyzers.incident import command_assessment as ca, command_correlation as cc
+    from voyager.analyzers.incident.command_spool import compact
+
+    def run(rows):
+        idx_rows = list(rows)
+        real = cc._temporal_records
+        cc._temporal_records = lambda _m: iter(idx_rows)
+        try:
+            ce = {"groups": [_cmd_group("G1", caller="alice", supplied="svc", dest="srv1")]}
+            ca.assess_command_evidence(ce, cc.correlate_command_evidence(ce))
+        finally:
+            cc._temporal_records = real
+        live = list(ce["groups"][0]["correlation"]["matches"])
+        compact(ce)
+        g = ce["groups"][0]
+        assert cc.resolve_matches(ce, g) == live
+        assert _js_matches(ce, g) == live
+        return [(m["ref_id"], m["relation_kind"]) for m in live], g["correlation"]["context_reference_count"]
+
+    ctx = ({("account", "alice")}, {"ref_id": "R", "source": "s", "title": "s", "relation_kind": "context_reference",
+                                   "occurrences": [(90.0, 90.0, 1)]})
+    eff = ({("account", "svc")}, {"ref_id": "R", "source": "s", "title": "s", "relation_kind": "observed_effect",
+                                 "hosts": ["srv1"], "accounts": ["svc"], "occurrences": [(100.0, 100.0, 1)]})
+    assert run([ctx, eff]) == ([("R", "context_reference")], 1)
+    assert run([eff]) == ([("R", "observed_effect")], 0)
+
+
+def test_evidence_is_read_from_one_generation_and_fails_closed(tmp_path, monkeypatch):
+    """#304: a report saved while the evidence is read never mixes in; a missing cell is no evidence."""
+    import sqlite3
+    from voyager.analyzers.incident.temporal import persist
+    from voyager.analyzers.incident.temporal.model import _HopCell, _LazyHops
+
+    def save(db, reason):
+        cell = _HopCell({"from_obs": "A", "to_obs": "B", "reason": reason}, None)
+        con = sqlite3.connect(db)
+        con.executescript(persist.EV_SCHEMA if hasattr(persist, "EV_SCHEMA") else persist._SCHEMA)
+        persist.write_evidence(con, {"observations": [], "links": [], "inference": {"hypotheses": {
+            "B": {"hyp_id": "A->B", "anchor_id": "A", "target_id": "B", "status": "confirmed", "hop_count": 1,
+                  "hops": _LazyHops(cell), "status_text": reason}}}})
+        con.commit()
+        con.close()
+    db = tmp_path / "mapper.db"
+    save(db, "old")
+    con = sqlite3.connect(db)
+    con.execute("PRAGMA journal_mode=WAL")
+    con.close()
+    real, done = persist._HopCell, []
+
+    def cell_then_save(hop, prev):
+        if not done:
+            done.append(1)
+            monkeypatch.setattr(persist, "_HopCell", real)
+            save(db, "new")
+        return real(hop, prev)
+    monkeypatch.setattr(persist, "_HopCell", cell_then_save)
+    h = persist.read_evidence_ro(db)["hypotheses"]["B"]
+    assert done and (h["status_text"], h["hops"][0]["reason"]) == ("old", "old")
+    con = sqlite3.connect(db)
+    con.execute("DELETE FROM ev_hop_cell")
+    con.commit()
+    con.close()
+    assert persist.read_evidence_ro(db) is None
+
+
+def test_compaction_counts_the_hop_cells():
+    import sqlite3
+    from voyager.storage_compact import parity
+    con = sqlite3.connect(":memory:")
+    con.execute("CREATE TABLE ev_hop_cell (cell_id INTEGER)")
+    con.execute("INSERT INTO ev_hop_cell VALUES (1)")
+    assert parity._invariant_counts(con, {"ev_hop_cell"}) == {"ev_hop_cell": 1}

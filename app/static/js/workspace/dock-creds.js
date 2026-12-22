@@ -474,25 +474,19 @@
           const resolveMatches = () => {
             const rawMatches = corr.matches || [];
             const pool = ce.context_refs;
-            const cidx = ce.context_index;
-            if (!Array.isArray(pool) || !cidx || typeof cidx !== "object") return rawMatches;
-            const byKey = new Map();
-            for (const m of rawMatches) byKey.set((m.source || "") + "\0" + (m.ref_id || ""), m);
+            const postings = ce.context_postings;
+            if (!Array.isArray(pool) || !Array.isArray(postings)) return rawMatches;
+            const byKey = new Map((corr.match_keys || []).map((k, i) => [k, rawMatches[i]]));
             const seen = new Set();
             const out = [];
             const t0 = g.first_t;
             const t1 = (g.last_t != null) ? g.last_t : t0;
             for (const o of (corr.observables || [])) {
-              const byVal = cidx[o.type];
-              const cids = byVal && byVal[o.value];
-              if (!Array.isArray(cids)) continue;
-              for (const cid of cids) {
-                if (seen.has(cid)) continue;
-                seen.add(cid);
+              for (const cid of (postings[o.posting] || [])) {
                 const rec = pool[cid];
-                if (!rec) continue;
-                const rk = (rec.source || "") + "\0" + (rec.ref_id || "");
-                const upgraded = byKey.get(rk);
+                if (!rec || seen.has(rec.key)) continue;
+                seen.add(rec.key);
+                const upgraded = byKey.get(rec.key);
                 if (upgraded) {
                   out.push(upgraded);
                 } else {
@@ -507,10 +501,6 @@
                   });
                 }
               }
-            }
-            for (const m of rawMatches) {
-              const rk = (m.source || "") + "\0" + (m.ref_id || "");
-              if (!out.includes(m) && !seen.has(rk)) out.push(m);
             }
             return out;
           };

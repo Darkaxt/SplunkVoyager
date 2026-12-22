@@ -279,3 +279,29 @@ def test_memguard_captures_own_frames_and_rejects_unshipped_symbols():
     assert "fake_module" not in suffix
     assert "invented_symbol" not in suffix
     assert "secret.py" not in suffix
+
+
+def test_a_failing_frame_capture_never_weakens_the_limit(monkeypatch):
+    """#303: the limit is in force first; nothing is parsed while tripping; both trip paths survive a MemoryError."""
+    from types import SimpleNamespace
+
+    from voyager import memguard
+
+    def boom(*_a, **_k):
+        raise MemoryError
+    monkeypatch.setattr(memguard, "ast", SimpleNamespace(parse=boom))
+    for capture in (memguard.capture_own_frames, boom):
+        monkeypatch.setattr(memguard, "capture_own_frames", capture)
+        told, injected = [], []
+        monkeypatch.setattr(memguard, "_inject_exception", lambda tid, exc: injected.append(exc) or True)
+        g = memguard.MemoryGuard(limit_mb=1, on_limit=lambda *_: told.append(g.summary()))
+        g._trip(5)
+        assert g.tripped and g._tripped_at is not None and told and injected == [memguard.MemoryLimit]
+        g = memguard.MemoryGuard(limit_mb=1, on_limit=lambda *_: told.append(1))
+        try:
+            g.check()
+        except memguard.MemoryLimit:
+            pass
+        else:
+            raise AssertionError("the limit did not stop the work")
+        assert g.tripped and g._tripped_at is not None and len(told) == 2

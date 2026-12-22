@@ -244,9 +244,7 @@ def _contexts(out_eps, kerberos_analysis, http_analysis, windows_analysis, logon
 def build_evidence_index(out_eps=None, *, ev_model=None, kerberos_analysis=None, http_analysis=None,
                          windows_analysis=None, assessment=None, model=None, logon_rows=None):
     by_key = defaultdict(list)
-    key_ids = defaultdict(list)
-    key_sets = defaultdict(set)
-    key_seen_src = defaultdict(set)
+    key_first = defaultdict(dict)       # (type, value) -> {logical record: its first row}, in record order
     records = []
     auth_records = []
     rec_key_to_kid = {}
@@ -269,10 +267,7 @@ def build_evidence_index(out_eps=None, *, ev_model=None, kerberos_analysis=None,
             if typ and value and value != "unknown":
                 k = (typ, value)
                 by_key[k].append(rec)
-                if rk not in key_seen_src[k]:
-                    key_seen_src[k].add(rk)
-                    key_ids[k].append(rec_id)
-                    key_sets[k].add(rec_id)
+                key_first[k].setdefault(kid, rec_id)
 
     for keys, rec in _temporal_records(ev_model):
         add(keys, rec)
@@ -294,8 +289,7 @@ def build_evidence_index(out_eps=None, *, ev_model=None, kerberos_analysis=None,
             exposures[acct] = {"t0": t, "ref": ref or "K?"}
     return {
         "by_key": by_key,
-        "key_ids": key_ids,
-        "key_sets": key_sets,
+        "key_first": key_first,
         "records": records,
         "auth_records": auth_records,
         "exposures": exposures,
@@ -375,23 +369,23 @@ def _temporal_rel(first, inst_times):
     return "before" if first < inst_times[0] else "after" if first > inst_times[-1] else "during"
 
 
-def _iter_resolved_matches(context_refs, context_index, observables, inst_times, non_ctx_by_key, *, only_context=False):
+def _iter_resolved_matches(context_refs, postings, observables, inst_times, non_ctx_by_key, *, only_context=False):
+    """A group's matches in observable, then record order; the first row of a logical record (`key`) stands for it.
+    Observables name their posting list by id: their values may be masked, to the same text, before this is read."""
     seen = set()
-    emitted = set()
     for o in observables:
-        cids = (context_index.get(o["type"]) or {}).get(o["value"])
-        if not cids:
+        pid = o.get("posting")
+        if pid is None:
             continue
-        for cid in cids:
+        for cid in postings[pid]:
             rec = context_refs[cid]
-            rk = (rec["source"], rec["ref_id"])
-            if rk in seen:
+            kid = rec["key"]
+            if kid in seen:
                 continue
-            seen.add(rk)
-            upgraded = non_ctx_by_key.get(rk)
+            seen.add(kid)
+            upgraded = non_ctx_by_key.get(kid)
             if upgraded is not None:
                 if not only_context:
-                    emitted.add(rk)
                     yield upgraded
             else:
                 yield dict(
@@ -404,10 +398,6 @@ def _iter_resolved_matches(context_refs, context_index, observables, inst_times,
                     relation_kind="context_reference",
                     temporal_relation=_temporal_rel(rec["t"], inst_times),
                 )
-    if not only_context:
-        for rk, m in non_ctx_by_key.items():
-            if rk not in emitted:
-                yield m
 
 
 class _LazyMatches:
@@ -498,10 +488,10 @@ def resolve_matches(command_evidence: dict, group: dict) -> list:
     if isinstance(raw_matches, _LazyMatches):
         return raw_matches._materialize()
     pool = (command_evidence or {}).get("context_refs")
-    cidx = (command_evidence or {}).get("context_index")
-    if not isinstance(pool, list) or not isinstance(cidx, dict):
+    cidx = (command_evidence or {}).get("context_postings")
+    if not isinstance(pool, list) or not isinstance(cidx, list):
         return list(raw_matches or ())
-    non_ctx = {(m.get("source") or "", m.get("ref_id") or ""): m for m in (raw_matches or ()) if isinstance(m, dict)}
+    non_ctx = dict(zip(corr.get("match_keys") or (), raw_matches or ()))
     return list(_iter_resolved_matches(
         pool, cidx, corr.get("observables") or (), _group_instance_times(group or {}), non_ctx,
     ))
@@ -540,8 +530,9 @@ def correlate_command_evidence(
         return _correlate_groups(groups, idx, process_context, db, command_evidence=command_evidence)
 
 
-def _group_non_ctx_matches(g, obs_all, g_matched, records, key_sets):
-    """Build individual dicts only for non-context_reference rows (observed_effect / failure)."""
+def _group_non_ctx_matches(g, obs_all, g_matched, records, key_first):
+    """Build individual dicts only for non-context_reference rows (observed_effect / failure), by logical record.
+    A row counts only when it is the first of its logical record in observable, then record order."""
     non_ctx_by_key = {}
     failures = set()
     failure_instances = set()
@@ -559,23 +550,21 @@ def _group_non_ctx_matches(g, obs_all, g_matched, records, key_sets):
             continue
         first_o, first_idx = None, -1
         for oi, o in enumerate(obs_all):
-            ks = key_sets.get((o["type"], o["value"]))
-            if ks and rec_id in ks:
-                first_o, first_idx = o, oi
+            first = (key_first.get((o["type"], o["value"])) or {}).get(rec["_kid"])
+            if first is not None:
+                if first == rec_id:
+                    first_o, first_idx = o, oi
                 break
         if first_o is not None:
             hit_order.append((first_idx, rec_id, rec, first_o, hits, acct, host, kind))
     hit_order.sort(key=lambda x: (x[0], x[1]))
     for _oi, _rid, rec, o, hits, acct, host, kind in hit_order:
-        rk = (rec["source"], rec["ref_id"])
-        if rk in non_ctx_by_key:
-            continue
         if kind == "failure":
             for t, iid in hits:
                 failures.add((acct, host, t))
                 if iid:
                     failure_instances.add(iid)
-        non_ctx_by_key[rk] = dict(
+        non_ctx_by_key[rec["_kid"]] = dict(
             ref_id=rec["ref_id"], source=rec["source"], title=rec["title"],
             matched_type=o["type"], matched_value=o["value"], from_decoded=o["from_decoded"],
             relation_kind=kind, temporal_relation="at or after attempt",
@@ -587,29 +576,23 @@ def _correlate_groups(groups, idx, process_context, db, command_evidence=None):
     _attempt_index(db, groups)
     matched_by_group = _precompute_unique_attempts(db, idx["auth_records"])
     records = idx["records"]
-    key_ids = idx["key_ids"]
-    key_sets = idx["key_sets"]
+    key_first = idx["key_first"]
     by_group = {}
     proc_ctx = process_context if isinstance(process_context, dict) else {}
 
     # Shared O(R) pool of immutable context records and per-key posting lists (only keys hit by >=1 group).
     context_refs = []
     rec_id_to_cid = {}
-    context_index = {}
-    key_kid_sets = {}
+    postings = []
+    posting_of = {}
     union_count_cache = {}
 
-    def _ensure_key(typ, val):
-        k = (typ, val)
-        by_val = context_index.get(typ)
-        if by_val is not None and val in by_val:
-            return
-        rids = key_ids.get(k)
-        if not rids:
-            return
+    def _posting(k):
+        pid = posting_of.get(k)
+        if pid is not None:
+            return pid
         cids = []
-        kids = set()
-        for rid in rids:
+        for rid in key_first[k].values():
             cid = rec_id_to_cid.get(rid)
             if cid is None:
                 rec = records[rid]
@@ -621,11 +604,12 @@ def _correlate_groups(groups, idx, process_context, db, command_evidence=None):
                     "source": rec["source"],
                     "title": rec["title"],
                     "t": first,
+                    "key": rec["_kid"],
                 })
             cids.append(cid)
-            kids.add(records[rid]["_kid"])
-        context_index.setdefault(typ, {})[val] = cids
-        key_kid_sets[k] = kids
+        pid = posting_of[k] = len(postings)
+        postings.append(cids)
+        return pid
 
     def _union_count(active_keys):
         if not active_keys:
@@ -633,13 +617,12 @@ def _correlate_groups(groups, idx, process_context, db, command_evidence=None):
         cnt = union_count_cache.get(active_keys)
         if cnt is not None:
             return cnt
-        if len(active_keys) == 1:
-            cnt = len(key_kid_sets[next(iter(active_keys))])
-        else:
-            merged = set()
-            for k in active_keys:
-                merged.update(key_kid_sets[k])
-            cnt = len(merged)
+        largest = max((key_first[k] for k in active_keys), key=len)
+        extra = set()
+        for k in active_keys:
+            if key_first[k] is not largest:
+                extra.update(kid for kid in key_first[k] if kid not in largest)
+        cnt = len(largest) + len(extra)
         union_count_cache[active_keys] = cnt
         return cnt
 
@@ -660,14 +643,14 @@ def _correlate_groups(groups, idx, process_context, db, command_evidence=None):
         active_keys_list = []
         for o in obs_all:
             k = (o["type"], o["value"])
-            if k in key_sets:
-                _ensure_key(o["type"], o["value"])
+            if k in key_first:
+                o["posting"] = _posting(k)
                 active_keys_list.append(k)
         active_keys = frozenset(active_keys_list)
         total_unique = _union_count(active_keys)
 
         non_ctx_by_key, fail_count, failure_times, failure_inst_list = _group_non_ctx_matches(
-            g, obs_all, matched_by_group.get(g_id), records, key_sets,
+            g, obs_all, matched_by_group.get(g_id), records, key_first,
         )
         ctx_count = max(0, total_unique - len(non_ctx_by_key))
         observed_effects = [m for m in non_ctx_by_key.values() if m["relation_kind"] == "observed_effect"]
@@ -708,9 +691,10 @@ def _correlate_groups(groups, idx, process_context, db, command_evidence=None):
         gc = {
             "group_id": g_id,
             "observables": obs_all,
-            "matches": _LazyMatches(context_refs, context_index, obs_all, inst_times, non_ctx_by_key, total_unique),
+            "matches": _LazyMatches(context_refs, postings, obs_all, inst_times, non_ctx_by_key, total_unique),
+            "match_keys": list(non_ctx_by_key),
             "observed_effects": observed_effects,
-            "context_references": _LazyContextRefs(context_refs, context_index, obs_all, inst_times, non_ctx_by_key, ctx_count),
+            "context_references": _LazyContextRefs(context_refs, postings, obs_all, inst_times, non_ctx_by_key, ctx_count),
             "context_reference_count": ctx_count,
             "exposure_relation": exposure_relation,
             "earliest_exposure_t": earliest_exp,
@@ -726,12 +710,12 @@ def _correlate_groups(groups, idx, process_context, db, command_evidence=None):
 
     if isinstance(command_evidence, dict):
         command_evidence["context_refs"] = context_refs
-        command_evidence["context_index"] = context_index
+        command_evidence["context_postings"] = postings
     return {
         "version": 1,
         "by_group": by_group,
         "context_refs": context_refs,
-        "context_index": context_index,
+        "context_postings": postings,
     }
 
 

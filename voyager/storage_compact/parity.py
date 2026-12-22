@@ -16,7 +16,7 @@ def _invariant_counts(con: sqlite3.Connection, tables: set[str]) -> dict:
     dedup keys, kinds, auth event rows, or temporal evidence ev_* tables)."""
     out = {}
     for tbl in ("anom_hit", "seen", "co_seen", "kind", "ent", "pt", "dir_bin", "dir_stats", "ent_kind_bin", "seq_bin",
-                "ev_obs", "ev_obs_occ", "ev_alias", "ev_link", "ev_hypothesis",
+                "ev_obs", "ev_obs_occ", "ev_alias", "ev_link", "ev_hypothesis", "ev_hop_cell",
                 "ev_behaviour", "ev_origin", "ev_explanation", "an_obs", "an_evidence", "an_cov", "an_win",
                 "an_gap", "topup_rev"):
         if tbl in tables:

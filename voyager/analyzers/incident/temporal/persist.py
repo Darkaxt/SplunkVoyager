@@ -218,7 +218,8 @@ def read_evidence_ro(db_path: str | Path) -> dict | None:
         return None
     con = None
     try:
-        con = sqlite3.connect(f"file:{dbp.as_posix()}?mode=ro", uri=True, timeout=5.0)
+        con = sqlite3.connect(f"file:{dbp.as_posix()}?mode=ro", uri=True, timeout=5.0, isolation_level=None)
+        con.execute("BEGIN")            # one snapshot: a report saved meanwhile never mixes with what is read here
         tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if not set(EV_TABLES).issubset(tables):
             return None
@@ -253,10 +254,9 @@ def read_evidence_ro(db_path: str | Path) -> dict | None:
             for cid, prev_id, hop_json in con.execute(
                 "SELECT cell_id, prev_id, hop_json FROM ev_hop_cell ORDER BY cell_id"
             ):
-                cells[int(cid)] = _HopCell(
-                    json.loads(hop_json),
-                    cells.get(int(prev_id)) if prev_id is not None else None,
-                )
+                if prev_id is not None and prev_id not in cells:
+                    return None
+                cells[cid] = _HopCell(json.loads(hop_json), cells[prev_id] if prev_id is not None else None)
         hyps = {}
         for r in con.execute("SELECT * FROM ev_hypothesis"):
             h = dict(zip(
@@ -266,8 +266,10 @@ def read_evidence_ro(db_path: str | Path) -> dict | None:
             ))
             raw_hops = json.loads(h.pop("hops_json") or "[]")
             if isinstance(raw_hops, dict) and raw_hops.get("v") == 3:
-                cid = raw_hops.get("cell")
-                h["hops"] = _LazyHops(cells.get(int(cid)) if isinstance(cid, int) else None)
+                cell = cells.get(raw_hops.get("cell"))
+                if cell is None:                    # a broken row is no evidence, never a shorter path
+                    return None
+                h["hops"] = _LazyHops(cell)
             else:
                 h["hops"] = raw_hops if isinstance(raw_hops, list) else []
             h["incomplete"] = bool(h["incomplete"])
