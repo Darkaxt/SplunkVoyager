@@ -7,7 +7,7 @@ from voyager import voyager_settings
 from voyager import rebuild
 from app.config import logger
 from .core import PY
-from . import core as _core, jobs as _jobs
+from . import core as _core, jobs as _jobs, reports as _reports
 
 
 def sources_data_dir():
@@ -302,6 +302,11 @@ def digest_tick(log=None, *, only=None, deferred=None):
                             continue
                         if not (ed / "mapper.db").is_file():
                             delivery.note(st, ps, 'no-store')
+                            continue
+                        if _reports.report_due(d):         # it would only analyse the case again beside the report
+                            delivery.note(st, ps, 'report-due')
+                            if deferred is not None:
+                                deferred.add(d.name)
                             continue
                         key = f"digest:{d.name}"
                         try:

@@ -653,21 +653,21 @@ class TickTest(unittest.TestCase):
 
         ed = self.wb.core.INV_ROOT / "case-a" / "entities"
         report = ed / "incident_report.html"
-        report.write_text('<meta name="voyager-report" content="78">' + ' ' * 512, encoding="utf-8")
+        report.write_text(f'<meta name="voyager-report" content="{incident.REPORT_VERSION}">' + ' ' * 512, encoding="utf-8")
         commit = "1" * 40
         with patch.object(updater, "running_version", return_value={"sha": commit}) as version:
             assert self.wb.digest_tick() == 1
             (partial,) = self.outbox()
             with closing(open_sources(self.data)) as st:
-                assert "Standalone report HTML: version 78; complete no." in st.entry(partial["id"])["body"]
+                assert f"Standalone report HTML: version {incident.REPORT_VERSION}; complete no." in st.entry(partial["id"])["body"]
             self.finish()
-            report.write_text('<meta name="voyager-report" content="78">' + ' ' * 512 + '</html>', encoding="utf-8")
+            report.write_text(f'<meta name="voyager-report" content="{incident.REPORT_VERSION}">' + ' ' * 512 + '</html>', encoding="utf-8")
             assert self.wb.digest_tick() == 1, "completing the stored report must queue a digest"
             (entry,) = self.outbox()
             with closing(open_sources(self.data)) as st:
                 body = st.entry(entry["id"])["body"]
             assert f"Digest builder: app commit {commit}; report version {incident.REPORT_VERSION}." in body
-            assert "Standalone report HTML: version 78; complete yes." in body
+            assert f"Standalone report HTML: version {incident.REPORT_VERSION}; complete yes." in body
             assert "Local refresh: generation agreement, collection revision and ranges unknown." in body
             self.finish()
 
@@ -684,7 +684,11 @@ class TickTest(unittest.TestCase):
                 assert self.wb.digest_tick() == 0
                 build.assert_not_called()
             with patch.object(incident, "REPORT_VERSION", incident.REPORT_VERSION + 1):
-                assert self.wb.digest_tick() == 1, "a new report renderer must publish"
+                later = set()
+                assert self.wb.digest_tick(deferred=later) == 0 and later == {"case-a"}, "it waits for the new report"
+                report.write_text(f'<meta name="voyager-report" content="{incident.REPORT_VERSION}">' + ' ' * 512 + '</html>',
+                                  encoding="utf-8")
+                assert self.wb.digest_tick() == 1, "the new report must publish"
 
     def test_unstamped_html_cannot_be_a_complete_standalone_report(self):
         from voyager.analyzers.incident import workspace

@@ -18,18 +18,19 @@ _HOST_PIVOT_V_KINDS = frozenset({"cred_exposed", "cred_access", "execution", "ex
 
 class Search:
     """What one search is done with: `settled(obs_id)` once no other way to an observation can better it. A hub's group
-    whose every target is settled is not looked at again, so a search costs its targets, not sources x groups."""
+    whose every target is settled is not looked at again, so a search costs its targets, not sources x groups. `base`: a
+    search whose settled targets are settled for this one too."""
 
-    __slots__ = ("settled", "_open")
+    __slots__ = ("settled", "_open", "_base")
 
-    def __init__(self, settled):
-        self.settled, self._open = settled, {}
+    def __init__(self, settled, base=None):
+        self.settled, self._open, self._base = settled, {}, base
 
-    def groups(self, hub):
-        """The hub's groups that still hold an unsettled target."""
+    def _left(self, hub):
+        """[[a group that still holds an unsettled target, where the first one is]]."""
         still = self._open.get(id(hub))
         if still is None:
-            still = [[g, 0] for g in hub.groups]
+            still = [list(x) for x in self._base._left(hub)] if self._base is not None else [[g, 0] for g in hub.groups]
         left = []
         for item in still:
             (vt, _, vu, _), i = item
@@ -40,7 +41,11 @@ class Search:
                 item[1] = i
                 left.append(item)
         self._open[id(hub)] = left
-        return [item[0] for item in left]
+        return left
+
+    def groups(self, hub):
+        """The hub's groups that still hold an unsettled target."""
+        return [item[0] for item in self._left(hub)]
 
 
 class Hub:

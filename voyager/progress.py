@@ -2,6 +2,7 @@
 writes its current stage there, and the investigation page shows it beside the time spent in the step.
 
 Without the variable (a step run by hand) stage() does nothing. Writing never fails the step."""
+import contextlib
 from contextvars import ContextVar
 import json
 import os
@@ -15,6 +16,19 @@ _last = [None]                  # (path, text, done, total) last written: a loop
 
 
 report_check = ContextVar('report_check', default=None)
+
+
+@contextlib.contextmanager
+def waiting(text):
+    """The step waits for something outside it: said in place of what it was doing, which is said again after."""
+    was = _last[0]
+    was = was if was and was[0] == env(ENV) else None
+    stage(text, *(was[2:] if was else ()))
+    try:
+        yield
+    finally:
+        if was:
+            stage(*was[1:])
 
 
 def checkpoint():

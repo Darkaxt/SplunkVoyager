@@ -321,6 +321,33 @@ def first_time(ctx: dict, obs_id: str) -> float:
     return got
 
 
+class Covered:
+    """What earlier searches of one adjacency have been through: from an observation one of them reached no later,
+    everything there is to reach was reached by it. That holds because an earlier arrival can go wherever a later one
+    can, except across a password reset or an account's deletion, and from an event reached through another record of it
+    before its host was compromised: a search that met either covers nothing."""
+
+    def __init__(self, ctx):
+        self.at: dict[str, float] = {}
+        self._ctx = ctx
+        self._ended = ctx["rev_ctx"]["pw_resets"].keys() | ctx["rev_ctx"]["acct_deletes"].keys()
+        self.search = Search(lambda v_id: self.at.get(v_id, _NEVER) <= first_time(ctx, v_id))
+
+    def add(self, reached: dict[str, float]):
+        accts, comp, obs = self._ctx["accts_by_obs"], self._ctx["comp_host_t"], self._ctx["obs_by_id"]
+        if self._ended and any(not self._ended.isdisjoint(accts.get(o) or ()) for o in reached):
+            return
+        if any(t < first_time(self._ctx, o) and any(comp.get(h, t) > t for h in _obs_hosts(obs[o], self._ctx["alias_map"]))
+               for o, t in reached.items()):
+            return
+        for o, t in reached.items():
+            if t < self.at.get(o, _NEVER):
+                self.at[o] = t
+
+
+_NEVER = float("inf")
+
+
 def reachable_from(
     starts: list[tuple[str, float]],
     gated_adj,
@@ -328,12 +355,14 @@ def reachable_from(
     *,
     same_origin_peers: dict[str, tuple[str, ...]] | None = None,
     max_expansions: int | None = None,
+    covered: Covered | None = None,
 ) -> dict[str, float]:
     """Exact earliest-arrival time-respecting traversal using the single shared `hop_status`.
 
     Propagates `u_arr_t = t_next` at every hop so a recurring node reached at a later occurrence
     can NEVER jump backward through an earlier occurrence. Returns `{obs_id: earliest_arr_t}` for
-    every observation reachable via a witnessed time-respecting path from `starts`.
+    every observation reachable via a witnessed time-respecting path from `starts`; with `covered`, without what only
+    those earlier searches' observations lead to.
     """
     obs_by_id = ctx["obs_by_id"]
     best_t: dict[str, float] = {}
@@ -349,16 +378,17 @@ def reachable_from(
     def settled(v_id):
         """Whether an observation is already reached at its first time, or by the time the search is at (it only moves
         forward): no other way there is earlier."""
-        got = best_t.get(v_id)
-        return got is not None and (got <= arr_t or got <= first_time(ctx, v_id))
+        got = min(best_t.get(v_id, _NEVER), before.get(v_id, _NEVER))
+        return got <= arr_t or got <= first_time(ctx, v_id)
 
+    before = covered.at if covered is not None else {}
     arr_t = float("-inf")
-    search = Search(settled)
+    search = Search(settled, covered.search if covered is not None else None)
     expansions = 0
     told: set[int] = set()
     while pq:
         arr_t, u_id = heapq.heappop(pq)
-        if arr_t > best_t.get(u_id, float("inf")):
+        if arr_t > best_t.get(u_id, float("inf")) or before.get(u_id, _NEVER) <= arr_t:
             continue
         if max_expansions is not None and expansions >= int(max_expansions):
             break
@@ -387,4 +417,6 @@ def reachable_from(
             if nxt_t < best_t.get(v_id, float("inf")):
                 best_t[v_id] = nxt_t
                 heapq.heappush(pq, (nxt_t, v_id))
+    if covered is not None:
+        covered.add(best_t)
     return best_t

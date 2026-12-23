@@ -54,7 +54,7 @@ from voyager.analyzers.incident.temporal.validity import (  # noqa: F401
     _pair_clock_skew, _check_revocation_at, _eval_hop_time,
 )
 from voyager.analyzers.incident.temporal.traversal import (  # noqa: F401
-    _link_scope, build_hop_context, hop_gate_ok, hop_status, build_gated_adj, reachable_from,
+    _link_scope, build_hop_context, hop_gate_ok, hop_status, build_gated_adj, reachable_from, Covered,
 )
 from voyager.analyzers.incident.temporal.model import (  # noqa: F401
     build_temporal_model,
@@ -93,7 +93,7 @@ __all__ = [
     "_stable_obs_id", "compact_occurrences", "_canon_ent_str", "_canon_val", "_obs_host_context", "_obs_accounts",
     "_obs_hosts", "_obs_occurrences_with_proof", "_obs_occurrences", "_is_successful_logon_obs", "_first_obs_t",
     "_norm_session_id", "_pair_clock_skew", "_check_revocation_at", "_eval_hop_time", "_link_scope",
-    "build_hop_context", "hop_gate_ok", "hop_status", "build_gated_adj", "reachable_from", "build_temporal_model",
+    "build_hop_context", "hop_gate_ok", "hop_status", "build_gated_adj", "reachable_from", "Covered", "build_temporal_model",
     "_extract_rev_from_raw", "_add_to_bucket", "_AuthProjection", "_scan_mapper_db_ro", "_AuthWitnessResolver",
     "_make_auth_witness_resolver", "_preferred_spelling", "auth_observations", "causal_links", "written_out",
     "extract_production_evidence", "EV_TABLES", "EV_SCHEMA", "persist_evidence", "evidence_schema",

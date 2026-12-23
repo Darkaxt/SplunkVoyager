@@ -202,6 +202,18 @@ def _report_current(d, evaluate=True, *, stamp=None):
     return report_scope.skips(d, version, incident.REPORT_VERSION, incident.REPORT_SCOPE)
 
 
+def report_due(d):
+    """Whether the case's report is about to be written again: it is there, but not what this version would write, and
+    its automatic tries are not used up. (One cut short is told as that.)"""
+    from voyager import updater
+    from voyager.analyzers import incident
+    from voyager.analyzers.incident import workspace
+    version, complete, _ = workspace.report_file_stamp(Path(d) / "entities")
+    if version is None or not complete or _report_current(d, evaluate=False):
+        return False
+    return not _report_retry_budget(d, incident.REPORT_VERSION, _rev(d), updater.running_build())["exhausted"]
+
+
 def _rebuild_status(d):
     """The rebuild this case still needs for a new module: {"version", "module", "job", "state", "error"} (job and
     live state of the rebuild the owner started for it, if any); None when none is needed. Driven by the record

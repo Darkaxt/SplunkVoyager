@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import heapq
 import itertools
+import sys
 from collections import defaultdict
 from operator import itemgetter
 
@@ -45,14 +46,22 @@ def _ranges(con, tables, max_cut, subjects, covered):
     return parts
 
 
-def _rows(con, part, cut):
+def _rows(con, part, cut, known):
     if len(part) == 3:
         # Legacy key ends in (sig, b): only the current range needs a file-backed sort.
-        return con.execute("SELECT b, sig FROM ent_kind_bin WHERE run = ? AND tag = ? AND low = ? "
-                           "AND b < ? AND n > 0 AND sig != '' ORDER BY b", (*part, cut))
-    return con.execute("SELECT x.b, s.sig FROM seq_bin x JOIN seq_sig s ON s.id = x.sig "
-                       "WHERE x.pair = ? AND x.low = ? AND x.b < ? AND x.n > 0 AND s.sig != '' ORDER BY x.b",
-                       (*part, cut))
+        for b, sig in con.execute("SELECT b, sig FROM ent_kind_bin WHERE run = ? AND tag = ? AND low = ? "
+                                  "AND b < ? AND n > 0 AND sig != '' ORDER BY b", (*part, cut)):
+            yield b, kinds.same(sig)
+        return
+    text = con.cursor()
+    for b, sid in con.execute("SELECT b, sig FROM seq_bin WHERE pair = ? AND low = ? AND b < ? AND n > 0 ORDER BY b",
+                              (*part, cut)):
+        same = known.get(sid)
+        if same is None:
+            row = text.execute("SELECT sig FROM seq_sig WHERE id = ?", (sid,)).fetchone()
+            same = known[sid] = sys.intern(kinds.same(row[0])) if row and row[0] else ""
+        if same:
+            yield b, same
 
 
 def _matches(scope, run, label):
@@ -86,7 +95,7 @@ def _fold(rows, entity, run, cuts, questions, out):
         while ci < len(cuts) and cuts[ci] <= minute:
             answer(cuts[ci])
             ci += 1
-        current = {kinds.same(sig) for _, sig in group}
+        current = {sig for _, sig in group}
         if previous:
             count += 1
             if questions:
@@ -116,6 +125,7 @@ def scan(con, tables, active_lows, sorted_cuts, queries, labels, covered, out):
     con.execute("PRAGMA temp_store = FILE")
     con.execute("BEGIN")  # coverage, names and the two kinds of ranges belong to one snapshot
     parts = _ranges(con, tables, sorted_cuts[-1], subjects, covered)
+    known: dict[int, str] = {}                      # a stored kind -> what it is
     for (entity, run), ranges in parts.items():
         questions = defaultdict(list)
         cuts = sorted_cuts
@@ -126,6 +136,6 @@ def scan(con, tables, active_lows, sorted_cuts, queries, labels, covered, out):
             if not questions:
                 continue
             cuts = sorted(questions)
-        streams = [_rows(con, part, cuts[-1]) for part in ranges]
+        streams = [_rows(con, part, cuts[-1], known) for part in ranges]
         _fold(heapq.merge(*streams, key=itemgetter(0)), entity, run, cuts, questions, out)
     con.execute("COMMIT")

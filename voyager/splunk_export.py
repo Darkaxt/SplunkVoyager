@@ -189,6 +189,11 @@ class Splunk:
 
     def reauth_wait(self, reason):
         """Block until a working session is available again (cookies refreshed in DB/env)."""
+        from voyager import progress
+        with progress.waiting("Waiting for a Splunk sign-in: reload a Splunk page in the browser"):
+            self._reauth_wait(reason)
+
+    def _reauth_wait(self, reason):
         log(f"Splunk session not usable ({reason}).")
         log("  -> Reload any Splunk page in your browser (SplunkVoyager running), or refresh SPLUNK_COOKIE "
             "and restart. Waiting; checking every 30s...")

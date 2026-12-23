@@ -55,7 +55,7 @@ def progress(key):
 _RUN = uuid.uuid4().hex  # The app builds digests; the separate poster owns its own progress.
 _TRANSIENT = {'building', 'starting', 'poster-busy', 'busy'}
 
-BUILD = {'archived', 'busy', 'no-store', 'building', 'changed', 'build-error', 'build-io', 'build-db',
+BUILD = {'archived', 'busy', 'report-due', 'no-store', 'building', 'changed', 'build-error', 'build-io', 'build-db',
          'build-memory', 'no-body', 'unchanged', 'queued', 'duplicate', 'queue-error', 'poster-busy', 'starting'}
 POST = {'running', 'complete', 'locked', 'no-token', 'no-repo', 'error', 'stopped'}
 

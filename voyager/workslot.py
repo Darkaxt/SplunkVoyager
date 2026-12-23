@@ -641,6 +641,12 @@ def heavy_slot(
         _release_claimed_slot(fd)
 
 
+def anyone_waiting(root: str | Path | None = None) -> bool:
+    """Whether any heavy work is queued for the slot."""
+    sroot = slot_dir(root)
+    return _queue_path(sroot).is_file() and bool(_read_queue(sroot)["waiters"])
+
+
 def user_waiting(root: str | Path | None = None) -> bool:
     """True when at least one live user-priority (priority == 0) waiter is queued for the heavy slot."""
     sroot = slot_dir(root)

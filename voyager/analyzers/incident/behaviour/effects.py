@@ -680,6 +680,7 @@ def effect_chains(effect_by_origin: dict, obs_by_id: dict, non_anchor_adj: dict,
 
     chains_by_root: dict[int, list[dict]] = {}
     claimed_eff: set[int] = set()
+    covered = temporal.Covered(hop_ctx)              # what a claimed chain went through leads to nothing unclaimed
     for idx_e, rec in enumerate(effect_list):
         if idx_e in claimed_eff:
             continue
@@ -691,7 +692,8 @@ def effect_chains(effect_by_origin: dict, obs_by_id: dict, non_anchor_adj: dict,
             if st_m is not None:
                 starts_e.append((oid_m, st_m))
         reach_e = (
-            temporal.reachable_from(starts_e, non_anchor_adj, hop_ctx, same_origin_peers=same_origin_peers)
+            temporal.reachable_from(starts_e, non_anchor_adj, hop_ctx, same_origin_peers=same_origin_peers,
+                                    covered=covered)
             if starts_e
             else {}
         )

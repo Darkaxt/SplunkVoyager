@@ -213,9 +213,25 @@ def analyze_parts(ed, res, base):
         return incident_parts(ed, res, model, snap, base, snap_err)
 
 
+def _stop(proc):
+    """End our own analysis process and what it started."""
+    try:
+        import psutil
+        for child in psutil.Process(proc.pid).children(recursive=True):
+            try:
+                child.kill()
+            except psutil.Error:
+                pass
+    except Exception:  # noqa: BLE001 - gone already, or no psutil: the process itself is ended below
+        pass
+    proc.kill()
+    proc.wait(30)
+
+
 def run_child(ed: Path, base) -> tuple[dict | None, str | None]:
     """Run fallback incident analysis in a memguard-protected child process so a ceiling breach never kills
-    the app server process and is recorded cleanly. Non-blocking on the global heavy slot: raises
+    the app server process and is recorded cleanly. It stops as soon as any other heavy work waits for the slot (a
+    report must never wait hours for its copy); the digest is tried again later. Non-blocking on the slot: raises
     workslot.SlotBusy when heavy work is already running so digest_tick defers without holding result_access."""
     from voyager import updater, workslot
     ed = Path(ed)
@@ -241,7 +257,18 @@ def run_child(ed: Path, base) -> tuple[dict | None, str | None]:
             if os.name == "nt":
                 kw["creationflags"] = 0x08000000 | 0x00004000
             try:
-                proc = subprocess.run(argv, check=False, **kw)
+                proc = subprocess.Popen(argv, **kw)
+                try:
+                    while proc.poll() is None:
+                        if workslot.anyone_waiting(inv.parent):      # it is the last work that may hold up another
+                            raise workslot.SlotBusy("The digest gives way to other heavy work")
+                        try:
+                            proc.wait(2)
+                        except subprocess.TimeoutExpired:
+                            pass
+                finally:
+                    if proc.poll() is None:
+                        _stop(proc)
                 rc = proc.returncode
             except OSError as exc:
                 err_cls = safe_err_class(type(exc).__name__)

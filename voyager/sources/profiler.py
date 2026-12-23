@@ -344,6 +344,7 @@ def _main(argv=None, log=print):
             progress.stage("Profiling sourcetypes", i - 1, len(todo))
             log(f"[{i}/{len(todo)}] {store.pseudonym('sourcetype', st)}")
             r = profile_one(a, work, store, st, names, extra, log)
+            progress.stage("Profiling sourcetypes", i, len(todo))     # done, before it is sent
             counts[r] = counts.get(r, 0) + 1
             if r == "pending":                  # each report leaves as soon as it is made, not after the whole run
                 github.post_after_job(a, log)

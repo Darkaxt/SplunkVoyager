@@ -42,7 +42,7 @@ def opaque(sig):
     return _opaque(sig)
 
 
-_NAMED = re.compile(r"""([\w.:-]+)["']?\s*[=:>]\s*["'\[]*[^"'<>\s,;]*""" + KEY)
+_NAMED = re.compile(r"""(?<![\w.:-])([\w.:-]{1,80})["']?\s*[=:>]\s*["'\[]*[^"'<>\s,;&=]*+""" + KEY)
 
 
 _OUTCOME = re.compile(r"(?i)\b(success|failure|failed|denied|blocked)\b")
