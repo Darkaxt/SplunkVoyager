@@ -324,8 +324,8 @@ def first_time(ctx: dict, obs_id: str) -> float:
 class Covered:
     """What earlier searches of one adjacency have been through: from an observation one of them reached no later,
     everything there is to reach was reached by it. That holds because an earlier arrival can go wherever a later one
-    can, except across a password reset or an account's deletion, and from an event reached through another record of it
-    before its host was compromised: a search that met either covers nothing."""
+    can, except across a password reset or an account's deletion (a search that met one covers nothing) and from an event
+    on a host that is compromised only later (that event is not covered)."""
 
     def __init__(self, ctx):
         self.at: dict[str, float] = {}
@@ -337,11 +337,9 @@ class Covered:
         accts, comp, obs = self._ctx["accts_by_obs"], self._ctx["comp_host_t"], self._ctx["obs_by_id"]
         if self._ended and any(not self._ended.isdisjoint(accts.get(o) or ()) for o in reached):
             return
-        if any(t < first_time(self._ctx, o) and any(comp.get(h, t) > t for h in _obs_hosts(obs[o], self._ctx["alias_map"]))
-               for o, t in reached.items()):
-            return
         for o, t in reached.items():
-            if t < self.at.get(o, _NEVER):
+            if t < self.at.get(o, _NEVER) and not any(
+                    comp.get(h, t) > t for h in _obs_hosts(obs[o], self._ctx["alias_map"])):
                 self.at[o] = t
 
 

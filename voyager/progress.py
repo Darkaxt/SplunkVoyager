@@ -27,8 +27,8 @@ def waiting(text):
     try:
         yield
     finally:
-        if was:
-            stage(*was[1:])
+        if _last[0] and _last[0][:2] == (env(ENV), text[:200]):       # another thread may have said more since
+            stage(*(was[1:] if was else ("",)))
 
 
 def checkpoint():

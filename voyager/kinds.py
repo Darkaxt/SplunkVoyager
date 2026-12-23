@@ -21,6 +21,9 @@ _HEX = re.compile(r"\b(?=[0-9a-fA-F-]*\d)[0-9a-fA-F]{8,}(?:-[0-9a-fA-F]{4,})*\b"
 _NUM = re.compile(r"\d+")
 # a Windows event id says what the event is (4624 a logon, 4625 a failed one): it stays in the kind (spec R2)
 _EID = re.compile(r"(?i)(\b(?:eventcode|eventid|event_id|event\.code)[\"']?\s*[=:>]\s*[\"']?)(\d{1,5})\b")
+# so do the codes that say how it went and how the logon was made
+_KEPT = re.compile(r"(?i)(\b(?:eventcode|eventid|event_id|event\.code|(?:sub)?status|logon[ _]?type|(?:failure|result)code)"
+                   r"[\"']?\s*[=:>]\s*[\"']?)(0x[0-9a-f]{1,8}|\d{1,5})\b")
 
 
 # a long unbroken value, as it is written or with its numbers already replaced (a kind kept by an earlier version)
@@ -45,19 +48,24 @@ def opaque(sig):
 _NAMED = re.compile(r"""(?<![\w.:-])([\w.:-]{1,80})["']?\s*[=:>]\s*["'\[]*[^"'<>\s,;&=]*+""" + KEY)
 
 
-_OUTCOME = re.compile(r"(?i)\b(success|failure|failed|denied|blocked)\b")
+# what tells two events of one id apart: how it went, what it did, the programs it names and the codes it gives
+_OUTCOME = re.compile(r"(?i)\baudit[ _]?(success|failure)\b")
+_SAYS = re.compile(r"""(?i)(?<![\w])((?:sub_?)?status|result|outcome|action|operation|logon[ _]?type|(?:failure|result)_?code)"""
+                   r"""["']?\s*[=:>]\s*["']?((?:<n>|[\w-]){1,40})""")
+_PROGRAM = re.compile(r"(?i)([\w-]{1,60}\.(?:exe|com|dll|msi|ps1|bat|cmd|vbs|js|hta|py|sh|jar))\b")
 
 
 @functools.lru_cache(maxsize=20_000)
 def same(sig):
-    """What makes two kinds the same event: its id, who writes it, whether it says it worked and the fields that name
-    the key entity; without an id, its message."""
+    """What makes two kinds the same event: its id, who writes it, what it says it did and how it went, the programs it
+    names and the fields that name the key entity; without an id, its message."""
     sig = _opaque(sig)
     m = _EID.search(sig)
     if m is None:
         return sig
     writer = sig[:m.start()] if m.start() <= 300 else ""
-    said = {w.lower() for w in _OUTCOME.findall(sig)}
+    said = ({w.lower() for w in _OUTCOME.findall(sig)} | {f"{k}={v}".lower() for k, v in _SAYS.findall(sig)}
+            | {p.lower() for p in _PROGRAM.findall(sig)})
     return f"{writer}{m.group(0)} {' '.join(sorted(said))} {' '.join(sorted(set(_NAMED.findall(sig))))}"
 
 
@@ -82,7 +90,7 @@ def template(raw, keys, pat=None):
     s = _QUERY.sub(lambda m: m.group(0) if m.group(2) == KEY else m.group(1) + "<v>", s)
     s = _opaque(_HEX.sub("<hex>", s))
     out, last = [], 0
-    for m in _EID.finditer(s):
+    for m in _KEPT.finditer(s):
         out += [_NUM.sub("<n>", s[last:m.end(1)]), m.group(2)]
         last = m.end()
     return "".join(out) + _NUM.sub("<n>", s[last:])

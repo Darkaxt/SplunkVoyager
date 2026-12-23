@@ -305,6 +305,7 @@ def digest_tick(log=None, *, only=None, deferred=None):
                             continue
                         if _reports.report_due(d):         # it would only analyse the case again beside the report
                             delivery.note(st, ps, 'report-due')
+                            _reports.refresh_report_async(d.name, include_creds=False)
                             if deferred is not None:
                                 deferred.add(d.name)
                             continue

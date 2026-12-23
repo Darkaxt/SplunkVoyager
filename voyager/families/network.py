@@ -132,7 +132,7 @@ class Network(Family):
               "src_packets", "dest_packets", "duration_ns", "duration_seconds", "conn_state", "conn_history",
               "level", "outcome")
     identity_fields = ("src_ip", "dest_ip", "user")
-    text_labels = frozenset({"connection endpoints", "address policy", "DNS query", "session flow"})
+    text_labels = frozenset({"connection endpoints", "address policy", "DNS query", "session flow", "BIND channel"})
     aliases = {
         "src_ip": ["src_ip", "src", "source_ip", "srcip", "src_addr", "saddr", "source.ip", "id.orig_h",
                    "source-address"],

@@ -106,6 +106,33 @@ class ChainsTest(unittest.TestCase):
         got = temporal.reachable_from([("A", 1000.0)], adj, ctx, same_origin_peers={"A": ("A", "B"), "B": ("A", "B")})
         self.assertEqual(got, {"A": 1000.0, "B": 9000.0, "AFTER": 9500.0})
 
+    def test_a_logon_seen_before_and_after_its_host_fell_still_leads_on(self):
+        """The first search stops at the logon, as the host was not compromised yet; the second goes on from it."""
+        from unittest import mock
+        from voyager.analyzers.incident import temporal
+        from voyager.analyzers.incident.behaviour import effects
+
+        def ev(oid, kind, t, acct, host, **kw):
+            return {"obs_id": oid, "kind": kind, "subject_typ": "account", "subject_val": acct, "target_typ": "host",
+                    "target_val": host, "t0": t, "t1": t, "outcome": "effect", "source": "win", "host": host, **kw}
+        obs = [ev("R", "execution", 50.0, "a", "x.example.com"), ev("E", "execution", 400.0, "a", "y.example.com"),
+               ev("V", "execution", 600.0, "b", "h.example.com"),
+               ev("U", "logon", 100.0, "a", "h.example.com", time_kind="recurring", occurrences=[(100.0, 100.0, 1), (500.0, 500.0, 1)])]
+        ctx = temporal.build_hop_context(obs, compromised_hosts={"h.example.com": 300.0})
+        link = {"edge_kind": "enables"}
+        links = [dict(link, from_obs=x, to_obs="U", scope_kind="credential", shared_entity="account:a") for x in "RE"] + [
+            dict(link, from_obs="U", to_obs="V", scope_kind="host", shared_entity="host:h.example.com")]
+        adj = temporal.build_gated_adj(links, ctx["obs_by_id"], ctx, exclude_anchor=True)
+        by = {x: {"origin_id": x, "obs_ids": [x], "obs_start_t": {x: t}, "t0": t} for x, t in (("R", 50.0), ("E", 400.0), ("V", 600.0))}
+
+        def chains():
+            return [[x["origin_id"] for x in v] for v in effects.effect_chains(by, ctx["obs_by_id"], adj, ctx).values()]
+        full = temporal.reachable_from
+        with mock.patch.object(temporal, "reachable_from", side_effect=lambda *a, covered=None, **k: full(*a, **k)):
+            want = chains()
+        self.assertEqual(want, [["R"], ["E", "V"]])
+        self.assertEqual(chains(), want)
+
     def test_searches_that_share_what_they_covered_give_the_chains_of_full_ones(self):
         from unittest import mock
         from voyager.analyzers.incident import temporal
@@ -257,6 +284,30 @@ class KindsOfEventsTest(unittest.TestCase):
             return kinds.same(kinds.template(f"EventID=4776 Keywords='Audit {word}' TargetUserName='{user}' {extra}", ["alice"]))
         self.assertNotEqual(rec("Success"), rec("Failure"))
         self.assertEqual(rec("Success", extra="Port=1"), rec("Success", extra="Port=2 Note=x"))
+
+    def test_events_of_one_id_that_did_different_things_are_different_kinds(self):
+        from voyager import kinds
+
+        def same(text):
+            return kinds.same(kinds.template(text, ["alice"]))
+        run = "EventID=4688 SubjectUserName='alice' NewProcessName='C:\\Windows\\System32\\{}' CommandLine='{}'"
+        logon = "<EventID>4624</EventID><Data Name='TargetUserName'>alice</Data><Data Name='LogonType'>{}</Data>"
+        check = "<EventID>4776</EventID><Data Name='TargetUserName'>alice</Data><Data Name='Status'>{}</Data>"
+        for a, b in ((run.format("notepad.exe", "notepad.exe a.txt"), run.format("cmd.exe", "cmd.exe /c x")),
+                     (logon.format(3), logon.format(10)), (check.format("0x0"), check.format("0xc000006a")),
+                     ("event_id=1 action=read user=alice", "event_id=1 action=delete user=alice")):
+            self.assertNotEqual(same(a), same(b), a)
+        self.assertEqual(same(run.format("notepad.exe", "notepad.exe a.txt")), same(run.format("notepad.exe", "notepad.exe b.txt")))
+        self.assertEqual(same("event_id=1 action=read path=/srv/blocked/a user=alice"),
+                         same("event_id=1 action=read path=/srv/open/a user=alice"))
+
+    def test_a_kind_is_read_in_a_moment_however_long_its_line(self):
+        import time
+        from voyager import kinds
+        for text in ("ab.cd:" * 30000, "a=b&" * 30000, "Ab1" * 60000, "a:" * 60000 + "<key>", "status=" * 20000, "x-" * 60000 + ".exe"):
+            t0 = time.perf_counter()
+            kinds.same("EventID=1 " + text)
+            self.assertLess(time.perf_counter() - t0, 1.0, text[:12])
 
     def test_a_rule_whose_titles_name_what_it_found_is_told_once(self):
         from voyager.analyzers.incident import relevance
