@@ -91,6 +91,21 @@ class ChainsTest(unittest.TestCase):
             meta[o["obs_id"]] = {"from_nid": node(*sub), "to_nid": node(*tgt)}
         return obs, meta, nodes
 
+    def test_another_record_of_an_event_leads_to_nothing_before_it(self):
+        """Two records of one event, days apart: from the first, the second is reached when it was written, not before."""
+        from voyager.analyzers.incident import temporal
+        def ran(oid, t, host, acct):
+            return {"obs_id": oid, "kind": "execution", "subject_typ": "account", "subject_val": acct, "target_typ": "host",
+                    "target_val": host, "t0": t, "t1": t, "outcome": "effect", "source": "win", "host": host}
+        obs = [ran("A", 1000.0, "h1.example.com", "a"), ran("B", 9000.0, "h2.example.com", "b"),
+               ran("BETWEEN", 5000.0, "h2.example.com", "b"), ran("AFTER", 9500.0, "h2.example.com", "b")]
+        ctx = temporal.build_hop_context(obs)
+        links = [{"from_obs": "B", "to_obs": x, "edge_kind": "enables", "scope_kind": "credential", "shared_entity": "account:b"}
+                 for x in ("BETWEEN", "AFTER")]
+        adj = temporal.build_gated_adj(links, ctx["obs_by_id"], ctx, exclude_anchor=True)
+        got = temporal.reachable_from([("A", 1000.0)], adj, ctx, same_origin_peers={"A": ("A", "B"), "B": ("A", "B")})
+        self.assertEqual(got, {"A": 1000.0, "B": 9000.0, "AFTER": 9500.0})
+
     def test_searches_that_share_what_they_covered_give_the_chains_of_full_ones(self):
         from unittest import mock
         from voyager.analyzers.incident import temporal

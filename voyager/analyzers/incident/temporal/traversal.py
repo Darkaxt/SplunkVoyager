@@ -401,9 +401,12 @@ def reachable_from(
         if group and id(group) not in told:              # its first member reached is the earliest: once is enough
             told.add(id(group))
             for sib_id in group:
-                if sib_id in obs_by_id and arr_t < best_t.get(sib_id, float("inf")):
-                    best_t[sib_id] = arr_t
-                    heapq.heappush(pq, (arr_t, sib_id))
+                if sib_id not in obs_by_id:
+                    continue
+                sib_t = max(arr_t, first_time(ctx, sib_id))      # never before the record itself: what came between is not its
+                if sib_t < best_t.get(sib_id, _NEVER):
+                    best_t[sib_id] = sib_t
+                    heapq.heappush(pq, (sib_t, sib_id))
         for lk in gated_adj.get(u_id, (), search, gate=False):
             if lk.get("anchor_entry"):
                 continue
