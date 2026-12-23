@@ -1,5 +1,6 @@
 """A case about an ordinary administrator whose account the sign-in server locked out: the report is about the
 lockout, and the account's daily work is neither a list of detections nor a compromise. Invented fixtures only."""
+import base64
 import json
 import sys
 import unittest
@@ -102,6 +103,47 @@ class OrdinaryAccountTest(Case):
     def test_guessing_before_a_logon_is_still_high(self):
         *_, ep, md = self.report(["jdoe"], daily_work() + mistyped(T0 + 49 * HOUR, 15))
         self.assertIn("Logon after failed attempts", self.titles(ep))
+
+    def test_each_locked_account_has_its_own_count(self):
+        def times(acct, n):
+            return [lockout(T0 + 50 * HOUR + i * 20, acct, ip="198.51.100.7" if acct == "jdoe" else "198.51.100.8")
+                    for i in range(n)]
+        kate = {1: times("kate", 30)}
+        *_, md = self.report(["jdoe", "kate"], daily_work() + times("jdoe", 50), others=kate)
+        self.assertIn("refused 50 sign-ins of jdoe as locked out", md)
+        self.assertIn("refused 30 sign-ins of kate as locked out", md)
+        self.assertEqual({r["account"]: r["refused"] for r in self.res["logons"]["refused"]}, {"jdoe": 50, "kate": 30})
+        # an account the app added by itself is not what the case is about, though its notices look the same
+        *_, md = self.report(["jdoe", {"value": "kate", "expanded": True}],
+                             daily_work() + times("jdoe", 50), others=kate)
+        self.assertEqual({r["account"]: r["refused"] for r in self.res["logons"]["refused"]}, {"jdoe": 50})
+        # the server's own search returns both accounts' in one count: whose each was is not made up
+        both = [lockout(T0 + 50 * HOUR + i * 1200 + 2 * HOUR * (a == "kate"), a)
+                for a in ("jdoe", "kate") for i in range(6)]
+        *_, md = self.report(["login-01.corp.example", "jdoe", "kate"], both)
+        self.assertEqual({r["account"]: r["refused"] for r in self.res["logons"]["refused"]}, {"jdoe and kate": 12})
+        self.assertIn("The count may hold other accounts of this case.", md)
+
+    def test_a_guessed_password_is_neither_ordinary_nor_an_expired_one(self):
+        burst = mistyped(T0 + 49 * HOUR, 15)
+        for rows, failed in ((burst, 15), (burst + lockouts(), 15), (mistyped(T0 + 49 * HOUR, 60)[:-1], 60)):
+            with self.subTest(events=len(rows)):
+                *_, md = self.report(["jdoe"], daily_work() + rows)
+                self.assertNotIn("No evidence of compromise", md)
+                self.assertNotIn("fits an outdated or expired password", md)
+                if failed == 15:
+                    self.assertNotEqual((self.snap["behaviour"]["lead"] or {}).get("kind"), "refused_account")
+                    self.assertIn("Severity high", self.snap["behaviour"]["status_line"])
+
+    def test_a_remote_shell_is_told_and_makes_no_compromise(self):
+        def shell(t, text, lid):
+            return _win_4688(T0 + t, APP, "jdoe", "0x1b0", "0x10", lid, text)
+        clock = base64.b64encode("Get-Date".encode("utf-16-le")).decode()
+        *_, ep, md = self.report(["jdoe"], daily_work() + [
+            shell(49 * HOUR, f"powershell -w hidden -enc {clock}", "0x99"),
+            shell(49 * HOUR + 60, "powershell -c \"Enter-PSSession -ComputerName srv-03.corp.example\"", "0x99")])
+        self.assertTrue([t for t in self.titles(ep) if "PowerShell" in t], self.titles(ep))
+        self.assertNotIn("ompromise activity", md)
 
     def test_a_real_attack_is_still_one(self):
         shell = _win_4688(T0 + 49 * HOUR, APP, "jdoe", "0x1b0", "0x10", "0x99",

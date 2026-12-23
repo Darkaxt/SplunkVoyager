@@ -21,8 +21,9 @@ def web(t, text, host=WEB):
 
 
 class Case(unittest.TestCase):
-    def report(self, seeds, rows, found=()):
-        """(res, model, episodes, report text) of a case with these seeds and events."""
+    def report(self, seeds, rows, found=(), others=None):
+        """(res, model, episodes, report text) of a case with these seeds and events: `rows` is what the first seed's
+        search returned, `others` {seed number: what its own did}."""
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.ed = ed = Path(tmp.name) / "case" / "entities"
@@ -34,10 +35,11 @@ class Case(unittest.TestCase):
         if found:
             (ed / "credentials_found.json").write_text(json.dumps(list(found)), encoding="utf-8")
         by = {}
-        for r in rows:
-            by.setdefault((r["index"], r["sourcetype"]), []).append(r)
-        for (idx, st), rs in by.items():
-            _ingest_raw(ed, f"seeds/00_x/raw/{idx}__{st.replace(':', '_')}", idx, st, rs, case)
+        for i, theirs in {0: rows, **(others or {})}.items():
+            for r in theirs:
+                by.setdefault((i, r["index"], r["sourcetype"]), []).append(r)
+        for (i, idx, st), rs in by.items():
+            _ingest_raw(ed, f"seeds/0{i}_x/raw/{idx}__{st.replace(':', '_')}", idx, st, rs, case)
         self.res, self.model, self.wins, ep, self.snap, md = _run_pipeline(ed, title="Case")
         return self.res, self.model, ep, md
 

@@ -107,7 +107,7 @@ def chain_summaries(chains_by_root: dict[int, list[dict]], beh_fact_records: lis
         c_sources = {m["ind_src"] for m in attack}
         c_eps = sorted({ep_x for m in members for ep_x in m["eps"]}, key=_ep_sort_key)
         c_obs_ids = [oid_x for m in members for oid_x in m["obs_ids"]]
-        c_kinds = sorted({k for m in members for k in m["kinds"]})
+        c_kinds = sorted({k for m in attack for k in m["kinds"]})
         c_accts_canon = {a for m in members for a in m["accts_canon"]}
         c_hosts_canon = {h for m in members for h in m["hosts_canon"]}
         c_ips_canon = {ip for m in members for ip in m["ips_canon"]}
@@ -115,7 +115,7 @@ def chain_summaries(chains_by_root: dict[int, list[dict]], beh_fact_records: lis
         seen_ca: set[str] = set()
         c_hosts: list[str] = []
         seen_ch: set[str] = set()
-        for m in members:
+        for m in attack:                    # the sentence names what the attack touched, not where daily work ran
             for a_d in m["accts_disp"]:
                 if a_d.lower() not in seen_ca:
                     seen_ca.add(a_d.lower())
@@ -124,7 +124,7 @@ def chain_summaries(chains_by_root: dict[int, list[dict]], beh_fact_records: lis
                 if h_d.lower() not in seen_ch:
                     seen_ch.add(h_d.lower())
                     c_hosts.append(h_d)
-        c_t0 = min((m["t0"] for m in members if m["t0"] is not None), default=float("inf"))
+        c_t0 = min((m["t0"] for m in attack if m["t0"] is not None), default=float("inf"))
         c_obs_cnt = len(attack)             # strictly deduplicated by origin_id!
         c_src_cnt = len(c_sources)          # strictly within this one chain!
         c_sev = "high" if any(k in ("exploit", "execution", "compromise_logon", "used_after_reset", "exfil", "cred_access") for k in c_kinds) else top_sev

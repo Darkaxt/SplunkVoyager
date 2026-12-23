@@ -154,7 +154,7 @@ def _prepare_auth(ed, seeds, plog, started, handoff, sel=None):
             "refused": lockout.explain(watch, lk_ctx, {src: len(a) for src, a in others.items() if src},
                                        {a.lower() for f in steps if f["rule"] == "auth.guessing" and f.get("own", True)
                                         for a in f["accounts"]})
-            + signin_lock.records(signin_lock.notices(ed, sel), watch)}
+            + signin_lock.records(signin_lock.notices(ed, sel), watch, steps)}
     cov = coverage.make("logons", eligible=n_ev, scanned=n_ev, skipped=0, failed=int(bool(auth_err)),
                         found=len(steps), reason=auth_err)
     plog.emit(f"Stage 2/7 done in {plog.elapsed(started)}: {n_ev:,} auth events ({an['logons']:,} logons, "

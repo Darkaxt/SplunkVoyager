@@ -169,12 +169,26 @@ def _text(a, n, unlocks, lock):
                 "logs do not say which program sends it: look for it on those clients.")
 
 
+def guesses(accounts, findings):
+    """The detections of a guessed password (many wrong ones, or a logon after them) against one of these accounts."""
+    from voyager.analyzers.incident.episodes import KeyEntities
+    km = KeyEntities(accounts)
+    return [f for f in findings or () if f.get("own", True) and f.get("sev") != "low"
+            and f["rule"] in ("auth.guessing", "auth.valid") and any(km.account(a) for a in f.get("accounts") or ())]
+
+
 def leads(refused, findings):
-    """Whether the records of explain() may make the verdict: not while another selected account's logons show guessing
-    or a logon after failed attempts."""
-    told = {r["account"].lower() for r in refused}
-    return bool(refused) and all(told & {str(a).lower() for a in f.get("accounts") or ()} for f in findings or ()
-                                 if f.get("own") and f.get("sev") != "low" and f["rule"] in ("auth.guessing", "auth.valid"))
+    """Whether the refused accounts may make the verdict: not while another selected account's logons show guessing or
+    a logon after failed attempts, nor while the account's own do so strongly. (An outdated saved password is only
+    told when the account's logons agree with it, so nothing of its own speaks against it.)"""
+    def of(rows):
+        return [a for r in rows for a in r.get("accounts") or (r["account"],)]
+    told = {id(f) for f in guesses(of(refused), findings)}
+    if not refused or any(id(f) not in told for f in findings or () if f.get("own") and f.get("sev") != "low"
+                          and f["rule"] in ("auth.guessing", "auth.valid")):
+        return False
+    unsure = of(r for r in refused if r["title"] != "Outdated saved password")
+    return not any(f["sev"] == "high" for f in guesses(unsure, findings))
 
 
 def lead(refused, cov):

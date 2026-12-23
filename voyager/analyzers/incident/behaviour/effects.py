@@ -225,8 +225,16 @@ def shows_attack(kind: str, o: dict) -> bool:
         return any(temporal._seen_channel(g.get("where")) == "sent" for g in step.get("patterns") or ())
     if f:
         return str(f.get("sev") or "").lower() == "high" and rule not in _DUAL_USE
-    rules = set(o.get("rules") or ())
-    return not rules or not rules <= _DUAL_USE | {"web.cmd"}
+    rules = set(o.get("rules") or ())               # a relation's: its detections, whose severity it does not say
+    return not rules or not rules <= _DUAL_USE | {"web.cmd", "ps.discovery"}
+
+
+def attack_step(s):
+    """Whether a detection of the account's own is evidence of an attack: a guessed password is no effect of one."""
+    f = s.get("f") or {}
+    if f.get("rule") in ("auth.guessing", "auth.valid"):
+        return f.get("sev") != "low"
+    return shows_attack("execution", {"step": s})
 
 
 def _register_effect_origin(effect_by_origin: dict[str, dict], links: dict, o: dict, eff_kind: str,

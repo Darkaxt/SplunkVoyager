@@ -177,6 +177,12 @@ def _sources_graph(res, out_eps, ents, http_analysis):
     return rows
 
 
+# what a PowerShell command does -> the rule that says so
+_PS_RULES = {"encoded_payload": "ps.encoded", "download_cradle": "ps.cradle", "defense_evasion": "ps.evasion",
+             "credential_access": "ps.creds", "lateral_movement": "ps.lateral", "persistence": "ps.persistence",
+             "discovery": "ps.discovery"}
+
+
 def _build_relations(out_eps, raw_creds, cred_key_map, logon_rows, http_analysis, keys, label_to_cred=None, cmd_ids_links=None, assessment=None, windows_analysis=None):
     """Build direct semantic Entity -> Entity links (with severity, episodes, sources, and User <-> Password
     hard identity links) so detected events render as severity-colored links rather than extra graph nodes."""
@@ -405,7 +411,7 @@ def _build_relations(out_eps, raw_creds, cred_key_map, logon_rows, http_analysis
             for h in ep_hosts:
                 for re_ent in remote_ents:
                     add_rel("host", h, re_ent["typ"], re_ent["value"], short_lbl, "exfil", sev,
-                            relevant=is_rel, ep_id=eid, source=src, count=ep.get("count", 1),
+                            relevant=is_rel, ep_id=eid, source=src, rules=ep_rules, count=ep.get("count", 1),
                             t0=ep["t"], t1=ep["t1"], summary=ep.get("summary") or "")
                     emitted += 1
 
@@ -481,19 +487,20 @@ def _build_relations(out_eps, raw_creds, cred_key_map, logon_rows, http_analysis
         rsev = "high" if gsev == "high" else "medium"
         lbl = "PowerShell: " + ((g.get("categories") or ["payload"])[0].replace("_", " "))
         summ = g.get("summary") or lbl
+        g_rules = [_PS_RULES[c] for c in g.get("categories") or () if c in _PS_RULES]
         g_hosts = g.get("hosts") or []
         g_accts = g.get("accounts") or []
         g_eps = g.get("episodes") or []
         for h in g_hosts:
             for a in g_accts:
                 add_rel("account", a, "host", h, lbl, "detection", rsev,
-                        relevant=True, ep_ids=g_eps, count=g.get("count", 1),
+                        relevant=True, ep_ids=g_eps, rules=g_rules, count=g.get("count", 1),
                         t0=g.get("t0"), t1=g.get("t1"), summary=summ)
             iocs = g.get("iocs") or {}
             for tgt_val in (iocs.get("urls") or []) + (iocs.get("hosts") or []) + (iocs.get("ips") or []):
                 if tgt_val and tgt_val.lower() != h.lower():
                     add_rel("host", h, infer_type(tgt_val), tgt_val, lbl, "exfil", rsev,
-                            relevant=True, ep_ids=g_eps, count=g.get("count", 1),
+                            relevant=True, ep_ids=g_eps, rules=g_rules, count=g.get("count", 1),
                             t0=g.get("t0"), t1=g.get("t1"), summary=summ)
     for ch in (win_an.get("logon_chains") or ()):
         csev = ch.get("max_sev") or "info"
