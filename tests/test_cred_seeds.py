@@ -679,6 +679,29 @@ class WorkbenchTest(unittest.TestCase):
             for run, rule in [("run-a", "Read"), ("run-b", "Copy"), ("run-c", "Download")]:
                 self.assertIn(f"{run}: Extraction ({rule})", row["meta"])
 
+    def test_address_review_knows_the_selected_value_in_its_other_spellings(self):
+        from voyager import blocklist
+        bl = blocklist.Blocklist("")
+        for selected, field, value, shared in (
+                ("alice@example.com", "user", "EXAMPLE\\alice", True),
+                ("alice@example.com", "target_account", "alice", True),
+                ("alice", "user", "alice@example.com", True),
+                ("alice@example.com", "user", "alice@example.net", False),
+                ("alice@example.com", "user", "malice", False),
+                ("192.0.2.50", "src_ip", "::ffff:192.0.2.50", True),
+                ("2001:db8::5", "src_ip", "2001:0db8:0000:0000:0000:0000:0000:0005", True),
+                ("192.0.2.50", "src_ip", "192.0.2.50:443", True),
+                ("192.0.2.50", "src_ip", "192.0.2.5", False),
+                ("web01.example.com", "host", "WEB01", True)):
+            with self.subTest(selected=selected, value=value):
+                write(self.ed / "case.json", {"seeds": [{"value": selected}]})
+                write(self.ed / "workspace.json", {
+                    "episodes": [{"id": "E1", "events": [[1, "", "", "", {field: value, "dst_ip": "198.51.100.9"}]]}],
+                    "http_analysis": {"items": [{"stage": "extraction", "category_label": "Read",
+                                                 "source_ips": ["198.51.100.9"]}]}})
+                rows = {r["value"]: r for r in self.wb.suggested_entities(self.d, bl=bl)}
+                self.assertEqual(rows["198.51.100.9"]["same_event"], shared)
+
     def test_suggested_entities_aggregates_high_signal_ips_and_excludes_low_signal_and_blocklisted(self):
         import sqlite3
         from voyager import attack_store, blocklist
@@ -708,6 +731,10 @@ class WorkbenchTest(unittest.TestCase):
         ])
         con.commit()
         con.close()
+
+        def alert(signature, priority, src):
+            return json.dumps({"event_type": "alert", "src_ip": src, "dest_ip": "10.0.0.5",
+                               "alert": {"signature": signature, "severity": priority}})
         # 2. workspace.json: HTTP extraction IP, high IDS IP, Kerberos attack IP (and low-sev / probing excluded)
         write(self.ed / "workspace.json", {
             "http_analysis": {"items": [
@@ -717,10 +744,11 @@ class WorkbenchTest(unittest.TestCase):
                  "source_ips": ["198.51.100.22"]},
             ]},
             "episodes": [
-                {"cat": "ids", "rules": ["ids.alert"], "sev": "high", "title": "ET EXPLOIT Alert", "count": 2,
-                 "addresses": ["198.51.100.31"]},
-                {"cat": "ids", "rules": ["ids.alert"], "sev": "low", "title": "ET INFO Scan", "count": 5,
-                 "addresses": ["198.51.100.32"]},
+                {"id": "E1", "cats": ["ids", "http"], "sev": "high", "count": 9,
+                 "events": [[1, "", alert("ET EXPLOIT Alert", 1, "198.51.100.31"), "", {}],
+                            [2, "", "GET /a from 198.51.100.33", "", {"client_ip": "198.51.100.33"}]]},
+                {"id": "E2", "cats": ["ids", "http"], "sev": "high", "count": 5,     # high for something else
+                 "events": [[1, "", alert("ET INFO Scan", 3, "198.51.100.32"), "", {}]]},
             ],
             "kerberos_analysis": {"findings": [
                 {"rule": "kerb.kerberoast", "severity": "high", "title": "Kerberoasting (RC4)", "count": 3,
@@ -739,6 +767,8 @@ class WorkbenchTest(unittest.TestCase):
         self.assertNotIn("198.51.100.12", vals)  # probing excluded
         self.assertNotIn("198.51.100.22", vals)  # enumeration excluded
         self.assertNotIn("198.51.100.32", vals)  # low IDS excluded
+        self.assertIn("Report · IDS alert E1: ET EXPLOIT Alert", vals["198.51.100.31"]["meta"])
+        self.assertNotIn("198.51.100.33", vals)  # another event of the same episode, not the alert's
         self.assertNotIn("203.0.113.9", vals)    # already mapped
         self.assertNotIn("192.0.2.99", vals)     # blocklisted
         # Discarding an attacker IP removes it from future suggestions

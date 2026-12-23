@@ -365,11 +365,13 @@ def _ip(v):
     if s[:1] not in _IP_START or not ("." in s or ":" in s):        # most words of a text: no parser is asked
         return None
     try:
-        return ipaddress.ip_address(s)
+        ip = ipaddress.ip_address(s)
     except ValueError:
         return None
+    return getattr(ip, "ipv4_mapped", None) or ip                   # ::ffff:192.0.2.1 is 192.0.2.1
 
 
+_WITH_PORT = re.compile(r"\s*(?:\[([^\]]+)\]|([\d.]+)):\d{1,5}\s*")
 _IP_START = frozenset("0123456789abcdefABCDEF:")
 TOKENS = 100_000                                    # words whose answer is kept: a log repeats its words
 
@@ -422,6 +424,8 @@ class KeyEntities:
 
     def address(self, v):
         ip = _ip(v)
+        if ip is None and (m := _WITH_PORT.fullmatch(str(v or ""))):
+            ip = _ip(m[1] or m[2])
         return set(self._ips.get(ip, ())) if ip is not None else set()
 
     def name(self, v):

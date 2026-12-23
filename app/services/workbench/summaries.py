@@ -364,13 +364,15 @@ def _shared_events(case, ws, candidates):
     """One witness per address from the already loaded snapshot, not an episode-level join."""
     if not candidates or not case.get("seeds"):
         return {}
+    from voyager.analyzers.incident.relevance import Selected
     from voyager.explicit_accounts import _roots
-    roots = {str(v).strip().casefold() for v in _roots(case) if str(v).strip()}
+    sel = Selected([str(v).strip() for v in _roots(case) if str(v).strip()])
     matches = {}
-    if not roots:
+    if not sel:
         return matches
     addresses = ("client_ip", "src_ip", "dst_ip", "src", "dst")
-    identities = ("user", "target_user", "subject_account", "target_account", "host", "workstation", "http_host")
+    accounts = ("user", "target_user", "subject_account", "target_account")
+    hosts = ("host", "workstation", "http_host")
     for ep in ws.get("episodes") or ():
         if not isinstance(ep, dict):
             continue
@@ -381,16 +383,13 @@ def _shared_events(case, ws, candidates):
                 fields, host = row[4], row[1]
             else:
                 continue
-            if not any(fields.get(k) for k in addresses):
+            ips = [fields[k] for k in addresses if fields.get(k)]
+            seen = {ip for ip in map(_valid_ip, ips) if ip in candidates} - matches.keys()
+            if not seen or not sel.typed([fields[k] for k in accounts if fields.get(k)], ips,
+                                         [host, *(fields[k] for k in hosts if fields.get(k))]):
                 continue
-            if str(host or "").strip().casefold() not in roots and not any(
-                    str(fields[k]).strip().casefold() in roots for k in identities + addresses if fields.get(k)):
-                continue
-            for key in addresses:
-                if fields.get(key):
-                    ip = _valid_ip(fields[key])
-                    if ip in candidates:
-                        matches.setdefault(ip, ep.get("id"))
+            for ip in seen:
+                matches[ip] = ep.get("id")
             if len(matches) == len(candidates):
                 return matches
     return matches
@@ -492,6 +491,7 @@ def suggested_entities(d, bl=None):
     if not isinstance(ws, dict):
         ws = _read(ed / "workspace.json", {}) or {}
     if isinstance(ws, dict):
+        from voyager.analyzers.anomalies.rules import ids_alert
         # 2b. HTTP payload analysis (exploitation & extraction from HTTP logs / network runs)
         for it in ((ws.get("http_analysis") or {}).get("items") or ()):
             stage = str(it.get("stage") or "").lower()
@@ -507,22 +507,18 @@ def suggested_entities(d, bl=None):
                 add_ip(ip, src_lbl, f"{stage.capitalize()} ({cat})", sev="high",
                        rank=4 if stage == "exploitation" else 3, count=reqs)
 
-        # 2c. High-severity IDS / Suricata alert source IPs
+        # 2c. Addresses of high-severity IDS alerts, read from each alert's own text: an episode can hold others
         for ep in (ws.get("episodes") or ()):
             if not isinstance(ep, dict):
                 continue
-            rules = set(ep.get("rules") or ())
-            is_ids = ep.get("cat") == "ids" or "ids.alert" in rules
-            if not is_ids or str(ep.get("sev") or "").lower() != "high":
+            if "ids" not in (ep.get("cats") or ()):
                 continue
-            sig_lbl = str(ep.get("title") or "High severity alert")
-            ips = list(ep.get("addresses") or ())
-            for ev in (ep.get("events") or ()):
-                if isinstance(ev, dict) and ev.get("src"):
-                    ips.append(ev["src"])
             source = "Report · IDS alert" + (f" {ep['id']}" if ep.get("id") else "")
-            for ip in ips:
-                add_ip(ip, source, sig_lbl, sev="high", rank=3, count=int(ep.get("count") or 1))
+            for row in (ep.get("events") or ()):
+                alert = ids_alert(row[2]) if isinstance(row, (list, tuple)) and len(row) > 2 else None
+                if alert and alert["sev"] == "high":
+                    for ip in (alert["src"], alert["dst"]):
+                        add_ip(ip, source, alert["signature"], sev="high", rank=3, count=1)
 
         # 2d. Kerberos & Windows auth attack source IPs (high/medium findings)
         for f in ((ws.get("kerberos_analysis") or {}).get("findings") or ()):

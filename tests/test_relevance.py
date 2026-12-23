@@ -132,6 +132,18 @@ class RelevanceTest(Case):
                 ("CORP\\jdoe", lock, True), ("2001:db8::1", "src=2001:0db8:0:0:0:0:0:1", True)):
             self.assertEqual(Selected([value]).names(text), {value} if yes else set(), (value, text))
 
+    def test_an_address_is_one_however_a_log_writes_it(self):
+        from voyager.analyzers.incident.relevance import Selected
+        sel = Selected(["192.0.2.50", "2001:db8::5"])
+        for text in ("::ffff:192.0.2.50", "::ffff:c000:232", "192.0.2.50:443", "[::ffff:192.0.2.50]:443"):
+            self.assertEqual(sel.typed((), (text,)), {"192.0.2.50"}, text)
+        self.assertEqual(sel.typed((), ("[2001:db8::5]:443",)), {"2001:db8::5"})
+        for text in ("192.0.2.5", "192.0.2.5:0443", "::ffff:192.0.2.5", "192.0.2.50:", "192.0.2.50:x"):
+            self.assertEqual(sel.typed((), (text,)), set(), text)
+        self.assertEqual(sel.names("connection from ::ffff:192.0.2.50 port 5000"), {"192.0.2.50"})
+        self.assertEqual(Selected(["192.0.2.50"]).names("from ::ffff:192.0.2.50 port 5000"), {"192.0.2.50"})
+        self.assertEqual(Selected(["::ffff:192.0.2.50"]).names("from 192.0.2.50 port 5000"), {"::ffff:192.0.2.50"})
+
     def test_a_longer_name_is_another_name(self):
         _, _, ep, _ = self.report(["alice"], [
             _win_4688(T0, APP, "alice2", "0x20", "0x10", "0x98", "cmd.exe /c whoami /priv"),
