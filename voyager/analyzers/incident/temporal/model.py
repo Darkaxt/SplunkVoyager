@@ -175,10 +175,14 @@ def build_temporal_model(
         pq: list[tuple[float, int, int, str, _HopCell | None]] = [(anc_t0, 0, 0, anc_id, None)]
         expansions = 0
 
+        arr_t = anc_t0
+
         def settled(v_id):
-            """Reached at its first time, by what was seen, at most one hop from the start: nothing betters that."""
+            """Reached before the time the search is at (it only moves forward), or at its first time, by what was
+            seen, at most one hop from the start: nothing betters that."""
             got = best_state.get(v_id)
-            return got is not None and got[1] == 0 and got[2] <= 1 and got[0] <= first_time(hop_ctx, v_id)
+            return got is not None and (got[0] < arr_t or (
+                got[1] == 0 and got[2] <= 1 and got[0] <= first_time(hop_ctx, v_id)))
 
         search = Search(settled)
         while pq:
@@ -200,8 +204,8 @@ def build_temporal_model(
                     continue
                 prev_v = best_state.get(v_id)
                 if prev_v is not None:
-                    if prev_v[1] == 0 and prev_v[2] <= hops + 1 and prev_v[0] <= first_time(hop_ctx, v_id) \
-                            and not lk.get("anchor_entry"):
+                    if not lk.get("anchor_entry") and prev_v[:3] <= (
+                            max(arr_t, first_time(hop_ctx, v_id)), rank if lk["edge_kind"] == "enables" else 1, hops + 1):
                         continue                         # as early, as sure and as short as this link could be
                     # Ancestors are always in best_state with (t, rank, hops) <= (arr_t, rank, hops);
                     # skip O(1) when v cannot be improved and witness_resolver cannot emit "incomplete".

@@ -347,10 +347,12 @@ def reachable_from(
             heapq.heappush(pq, (st_f, s_id))
 
     def settled(v_id):
-        """Whether an observation is already reached at its first time: no other way there is earlier."""
+        """Whether an observation is already reached at its first time, or by the time the search is at (it only moves
+        forward): no other way there is earlier."""
         got = best_t.get(v_id)
-        return got is not None and got <= first_time(ctx, v_id)
+        return got is not None and (got <= arr_t or got <= first_time(ctx, v_id))
 
+    arr_t = float("-inf")
     search = Search(settled)
     expansions = 0
     told: set[int] = set()
