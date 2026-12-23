@@ -60,7 +60,7 @@ def build_hop_context(
         oid = str(raw_o.get("obs_id") or "").strip()
         if not oid:
             continue
-        obs_by_id[oid] = dict(raw_o, obs_id=oid)
+        obs_by_id[oid] = raw_o if raw_o["obs_id"] == oid else dict(raw_o, obs_id=oid)
 
     resolver = PrincipalResolver(explicit_aliases=alias_rows)
     for o in obs_by_id.values():

@@ -66,6 +66,57 @@ class HubTest(unittest.TestCase):
         self.assertEqual((len(peers), len({id(g) for g in peers.values()})), (5000, 1))
 
 
+class ChainsTest(unittest.TestCase):
+    def graph(self, r):
+        nodes, obs, meta = {"anc": {"typ": "ip", "label": "203.0.113.7"}}, [], {}
+
+        def node(t, v):
+            nodes.setdefault(t + v, {"typ": t, "label": v, **({"principal": v} if t == "account" else {})})
+            return t + v
+        hosts, accts = [f"h{i}.example.com" for i in range(r.choice((1, 3, 8)))], [f"u{i}" for i in range(r.choice((2, 6, 20)))]
+        kinds = ["execution", "exploit", "logon", "cred_exposed", "cred_access", "compromise_logon"] + ["revocation"] * (r.random() < .4)
+        for i in range(r.randrange(10, 90)):
+            k, t, h, a = r.choice(kinds), float(r.randrange(20000)), r.choice(hosts), r.choice(accts)
+            sub, tgt = ((("ip", f"198.51.100.{r.randrange(5)}"), ("host", h)) if k == "exploit" else
+                        (("host", h), ("account", a)) if k == "cred_exposed" else (("account", a), ("host", h)))
+            o = {"obs_id": f"O{i}", "kind": k, "subject_typ": sub[0], "subject_val": sub[1], "target_typ": tgt[0],
+                 "target_val": tgt[1], "t0": t, "t1": t, "outcome": r.choice(("effect", "effect", "effect", "failed")),
+                 "source": r.choice("wx"), "host": h}
+            if k == "revocation":
+                o["revocation_kind"] = r.choice(("password_reset", "account_lockout", "account_deleted"))
+            if k in ("logon", "execution") and r.random() < .4:
+                ts = sorted({t, *(float(r.randrange(20000)) for _ in range(4))})
+                o.update(time_kind="recurring", t0=ts[0], t1=ts[-1], occurrences=[(x, x, 1) for x in ts])
+            obs.append(o)
+            meta[o["obs_id"]] = {"from_nid": node(*sub), "to_nid": node(*tgt)}
+        return obs, meta, nodes
+
+    def test_searches_that_share_what_they_covered_give_the_chains_of_full_ones(self):
+        from unittest import mock
+        from voyager.analyzers.incident import temporal
+        from voyager.analyzers.incident.behaviour import effects
+        r, full, joined = random.Random(11), temporal.reachable_from, 0
+        for _ in range(150):
+            obs, meta, nodes = self.graph(r)
+            links = t_links.causal_links(obs, meta, nodes, principals.PrincipalResolver(), {}, "anc", "ANC")
+            ctx = temporal.build_hop_context(obs)
+            adj = temporal.build_gated_adj(links, ctx["obs_by_id"], ctx, exclude_anchor=True)
+            eff = [o for o in obs if o["kind"] in ("execution", "exploit", "cred_access", "compromise_logon") and o["outcome"] == "effect"]
+            r.shuffle(eff)
+            by = {}
+            while eff:                                   # one event, or a few records of the same one
+                ts = {o["obs_id"]: o["t0"] for o in (eff.pop() for _ in range(min(len(eff), r.choice((1, 1, 1, 3)))))}
+                by[next(iter(ts))] = {"origin_id": next(iter(ts)), "obs_ids": list(ts), "obs_start_t": ts, "t0": min(ts.values())}
+
+            def chains():
+                return {k: [x["origin_id"] for x in v] for k, v in effects.effect_chains(by, ctx["obs_by_id"], adj, ctx).items()}
+            got = chains()
+            with mock.patch.object(temporal, "reachable_from", side_effect=lambda *a, covered=None, **k: full(*a, **k)):
+                self.assertEqual(got, chains())
+            joined += sum(len(v) > 1 for v in got.values())
+        self.assertGreater(joined, 100)
+
+
 class SpreadTest(unittest.TestCase):
     def test_the_running_median_and_deviation_are_the_plain_ones(self):
         from voyager.analyzers.incident.behaviour.bins import _Spread

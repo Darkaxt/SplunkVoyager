@@ -348,6 +348,7 @@ def snapshot(res, model, title=None, ed=None, log=None, ev_out=None, *, auth_pro
                 ed=ed, http_analysis=http_analysis, windows_analysis=windows_analysis,
                 kerberos_analysis=kerberos_analysis, ev_out=ev_holder_snap, auth_projection=auth_projection,
             )
+        del init_rels                                # built again once the tiers are final
         ev_cov = ev_holder_snap.get("coverage")
         if isinstance(ev_cov, dict):
             cov_map["temporal_evidence"] = ev_cov
