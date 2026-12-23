@@ -134,6 +134,69 @@ def _bulk_examples(con, have, runs, win_specs, win_rows, needed_sigs):
     return {k: (t, raw_by_ev.get(ev)) for k, (t, ev) in chosen.items()}
 
 
+def _folded(con, runs, q, win_specs):
+    """Per window, {what the event is: [events, first, last, the kind most of them have, how many, {kinds}]}."""
+    # Single linear scan of kind_bin across the source's full window span
+    min_t0 = min(t0 for _, t0, _ in win_specs)
+    max_t1 = max(t1 for _, _, t1 in win_specs)
+    hr_map = {}
+    wide_wins = []
+    for wi, (_, t0, t1) in enumerate(win_specs):
+        if t1 - t0 > HOUR * 24 * 365:
+            wide_wins.append(wi)
+        else:
+            h0, h1 = int(t0 // HOUR), int(t1 // HOUR)
+            for h in range(h0, h1 + 1):
+                hr_map.setdefault(h, []).append(wi)
+
+    # {what the event is: [events, first, last, the sig most of them have, how many, {sigs}]}: a kind stored
+    # with a value that is new at every event is one row per event, so each is folded as it is read
+    agg = [{} for _ in win_specs]
+    here = {}                                  # window -> events of the sig being read
+
+    def told(sig, key):
+        for wi, n in here.items():
+            slot = agg[wi][key]
+            slot[5].add(hash(sig))
+            if n > slot[4] or (n == slot[4] and sig < slot[3]):
+                slot[3], slot[4] = sig, n
+        here.clear()
+
+    def count(wi, key, b, n):
+        here[wi] = here.get(wi, 0) + n
+        slot = agg[wi].get(key)
+        if slot is None:
+            agg[wi][key] = [n, b, b, "", 0, set()]
+        else:
+            slot[0] += n
+            slot[1], slot[2] = min(slot[1], b), max(slot[2], b)
+
+    at = key = None
+    for run, tag, sig, b, n in con.execute(
+        f"SELECT run, tag, sig, b, n FROM kind_bin WHERE run IN ({q}) AND b BETWEEN ? AND ? "
+        "ORDER BY run, tag, sig",
+        (*runs, min_t0, max_t1),
+    ):
+        if (run, tag, sig) != at:
+            if at is not None:
+                told(at[2], key)
+            at, key = (run, tag, sig), kinds_of.same(sig)
+        cands = hr_map.get(int(b // HOUR))
+        if cands:
+            for wi in cands:
+                _, t0, t1 = win_specs[wi]
+                if t0 <= b <= t1:
+                    count(wi, key, b, n)
+        if wide_wins:
+            for wi in wide_wins:
+                _, t0, t1 = win_specs[wi]
+                if t0 <= b <= t1:
+                    count(wi, key, b, n)
+    if at is not None:
+        told(at[2], key)
+    return agg
+
+
 def kinds(ed, windows, on_progress=None):
     """Z2: {key: [{sig, n, first, last, t, raw}]} for windows [(key, idx, st, t0, t1)]: the kinds of the key
     entities' events the pulls of the window's source counted in it (in time order), each with its first event as
@@ -192,65 +255,7 @@ def kinds(ed, windows, on_progress=None):
                         on_progress(done, total)
                 continue
 
-            # Single linear scan of kind_bin across the source's full window span
-            min_t0 = min(t0 for _, t0, _ in win_specs)
-            max_t1 = max(t1 for _, _, t1 in win_specs)
-            hr_map = {}
-            wide_wins = []
-            for wi, (_, t0, t1) in enumerate(win_specs):
-                if t1 - t0 > HOUR * 24 * 365:
-                    wide_wins.append(wi)
-                else:
-                    h0, h1 = int(t0 // HOUR), int(t1 // HOUR)
-                    for h in range(h0, h1 + 1):
-                        hr_map.setdefault(h, []).append(wi)
-
-            # {what the event is: [events, first, last, the sig most of them have, how many, {sigs}]}: a kind stored
-            # with a value that is new at every event is one row per event, so each is folded as it is read
-            agg = [{} for _ in win_specs]
-            here = {}                                  # window -> events of the sig being read
-
-            def told(sig, key):
-                for wi, n in here.items():
-                    slot = agg[wi][key]
-                    slot[5].add(hash(sig))
-                    if n > slot[4] or (n == slot[4] and sig < slot[3]):
-                        slot[3], slot[4] = sig, n
-                here.clear()
-
-            def count(wi, key, b, n):
-                here[wi] = here.get(wi, 0) + n
-                slot = agg[wi].get(key)
-                if slot is None:
-                    agg[wi][key] = [n, b, b, "", 0, set()]
-                else:
-                    slot[0] += n
-                    slot[1], slot[2] = min(slot[1], b), max(slot[2], b)
-
-            at = key = None
-            for run, tag, sig, b, n in con.execute(
-                f"SELECT run, tag, sig, b, n FROM kind_bin WHERE run IN ({q}) AND b BETWEEN ? AND ? "
-                "ORDER BY run, tag, sig",
-                (*runs, min_t0, max_t1),
-            ):
-                if (run, tag, sig) != at:
-                    if at is not None:
-                        told(at[2], key)
-                    at, key = (run, tag, sig), kinds_of.same(sig)
-                cands = hr_map.get(int(b // HOUR))
-                if cands:
-                    for wi in cands:
-                        _, t0, t1 = win_specs[wi]
-                        if t0 <= b <= t1:
-                            count(wi, key, b, n)
-                if wide_wins:
-                    for wi in wide_wins:
-                        _, t0, t1 = win_specs[wi]
-                        if t0 <= b <= t1:
-                            count(wi, key, b, n)
-            if at is not None:
-                told(at[2], key)
-
+            agg = _folded(con, runs, q, win_specs)
             win_rows, forms = [], {}
             needed_sigs = set()
             for wi, d_agg in enumerate(agg):
