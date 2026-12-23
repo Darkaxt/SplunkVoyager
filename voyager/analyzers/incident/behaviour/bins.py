@@ -15,13 +15,37 @@ from voyager.analyzers.incident.behaviour.thresholds import (
     RARE_PEER_MIN_COUNT,
 )
 
-def _median_mad(values: list[float]) -> tuple[float, float]:
-    if not values:
-        return 0.0, 0.0
-    med = float(statistics.median(values))
-    devs = [abs(v - med) for v in values]
-    mad = float(statistics.median(devs)) if devs else 0.0
-    return med, mad
+class _Spread:
+    """The median and the median absolute deviation of a set of counts that grow one at a time, kept sorted: asked at
+    every minute of a period, they cost what changed since the last one, not a sort of every entity."""
+
+    def __init__(self):
+        self.of: dict[str, int] = {}
+        self._sorted: list[int] = []
+
+    def add(self, name: str, n: int):
+        old = self.of.get(name)
+        if old is not None:
+            del self._sorted[bisect.bisect_left(self._sorted, old)]
+        self.of[name] = new = (old or 0) + n
+        bisect.insort(self._sorted, new)
+
+    def median_mad(self) -> tuple[float, float]:
+        s, n = self._sorted, len(self._sorted)
+        med = float(statistics.median((s[(n - 1) // 2], s[n // 2])))
+        return med, float(statistics.median((self._deviation(med, (n - 1) // 2), self._deviation(med, n // 2))))
+
+    def _deviation(self, med: float, k: int) -> float:
+        """The k-th smallest distance from `med`: of the k + 1 nearest counts, which are side by side, the farthest."""
+        s = self._sorted
+        lo, hi = 0, len(s) - k - 1                   # the start of those k + 1 counts
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if med - s[mid] > s[mid + k + 1] - med:
+                lo = mid + 1
+            else:
+                hi = mid
+        return max(abs(s[lo] - med), abs(s[lo + k] - med))
 
 
 def _sparse_median_mad(nonzero_vals: list[float], total_n: int) -> tuple[float, float]:
@@ -234,15 +258,15 @@ def _scan_bins_ro(
             # Streaming prefix-sum over cutoffs (frees each delta slot immediately)
             peer_stats = out["peer_stats"]
             for tl, t_slots in peer_deltas.items():
-                running: dict[str, int] = {}
+                running = _Spread()
                 for ci in range(n_cuts):
                     delta = t_slots[ci]
                     t_slots[ci] = {}
                     for ll, add_n in delta.items():
-                        running[ll] = running.get(ll, 0) + add_n
-                    cnt = len(running)
+                        running.add(ll, add_n)
+                    cnt = len(running.of)
                     if cnt >= RARE_PEER_MIN_COUNT:
-                        med, mad = _median_mad([float(v) for v in running.values()])
+                        med, mad = running.median_mad()
                     else:
                         med, mad = 0.0, 0.0
                     peer_stats[(tl, sorted_cuts[ci])] = (cnt, med, mad)

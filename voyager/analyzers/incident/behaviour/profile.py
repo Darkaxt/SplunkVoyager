@@ -2,6 +2,8 @@
 bins (`ev_behaviour` rows, episode context, supporting facts)."""
 from __future__ import annotations
 
+import bisect
+import functools
 import json
 from collections import defaultdict
 
@@ -187,6 +189,27 @@ def profile_queries(beh_queries: list[tuple], bin_scan: dict, compromised_hosts:
     dir_pair_bins = bin_scan["dir_pair_bins"]
     sequence_flags = bin_scan["sequence_flags"]
 
+    bins_of: dict[str, list[tuple[str, dict[int, int]]]] = {}
+    for (kt, kl), bmap in act_ent_bins.items():
+        bins_of.setdefault(kl, []).append((kt, bmap))
+
+    @functools.lru_cache(maxsize=None)
+    def neighbour_times(low):
+        return sorted(co_first.get(low, {}).values())
+
+    def neighbours_before(low, cut):
+        """How many other values were seen with this one before a time."""
+        return bisect.bisect_left(neighbour_times(low), cut)
+
+    @functools.lru_cache(maxsize=None)
+    def received(low):
+        """The times of the events sent to a value, and how many there were up to each."""
+        times, total = [], [0]
+        for b_x, n in sorted(dir_dst_counts.get(low, {}).items()):
+            times.append(b_x)
+            total.append(total[-1] + n)
+        return times, total
+
     beh_rows: list[dict] = []
     episode_context: dict[str, str] = {}
     periodic_entities: set[str] = set()
@@ -200,8 +223,8 @@ def profile_queries(beh_queries: list[tuple], bin_scan: dict, compromised_hosts:
 
         # Gather strictly-prior bins (b < b_cut!) for primary entity (and target host if present)
         prior_map: dict[int, int] = {}
-        for (kt, kl), bmap in act_ent_bins.items():
-            if kl == el and (e_typ in ("entity", "") or kt == e_typ):
+        for kt, bmap in bins_of.get(el, ()):
+            if e_typ in ("entity", "") or kt == e_typ:
                 for bi, ni in bmap.items():
                     if bi < b_cut:
                         prior_map[bi] = prior_map.get(bi, 0) + ni
@@ -215,13 +238,13 @@ def profile_queries(beh_queries: list[tuple], bin_scan: dict, compromised_hosts:
         is_novel_pair = False
         cross_community = False
         if tl and tl != el:
-            nb_e = {nb for nb, fb in co_first.get(el, {}).items() if fb < b_cut}
-            nb_t = {nb for nb, fb in co_first.get(tl, {}).items() if fb < b_cut}
-            if nb_e or nb_t:
-                is_novel_pair = (tl not in nb_e)
-                if is_novel_pair and len(nb_e) >= COMMUNITY_MIN_SHARED_NEIGHBOURS and len(nb_t) >= COMMUNITY_MIN_SHARED_NEIGHBOURS:
-                    shared_nb = nb_e & nb_t
-                    if len(shared_nb) < COMMUNITY_MIN_SHARED_NEIGHBOURS:
+            n_e, n_t = neighbours_before(el, b_cut), neighbours_before(tl, b_cut)
+            if n_e or n_t:
+                is_novel_pair = not co_first.get(el, {}).get(tl, b_cut) < b_cut
+                if is_novel_pair and n_e >= COMMUNITY_MIN_SHARED_NEIGHBOURS and n_t >= COMMUNITY_MIN_SHARED_NEIGHBOURS:
+                    few, many = sorted((co_first[el], co_first[tl]), key=len)
+                    shared = sum(1 for nb, fb in few.items() if fb < b_cut and many.get(nb, b_cut) < b_cut)
+                    if shared < COMMUNITY_MIN_SHARED_NEIGHBOURS:
                         cross_community = True
             elif has_baseline:
                 is_novel_pair = True
@@ -254,9 +277,10 @@ def profile_queries(beh_queries: list[tuple], bin_scan: dict, compromised_hosts:
         role_change = False
         role_measured = False
         if tl and tl != el:
-            prior_src_tgts = {d for d, fb in dir_src_first.get(el, {}).items() if fb < b_cut}
-            prior_dst_srcs = {s for s, fb in dir_dst_first.get(el, {}).items() if fb < b_cut}
-            prior_dst_ev_n = sum(n for b_x, n in dir_dst_counts.get(el, {}).items() if b_x < b_cut)
+            prior_src_tgts = any(fb < b_cut for fb in dir_src_first.get(el, {}).values())
+            prior_dst_srcs = any(fb < b_cut for fb in dir_dst_first.get(el, {}).values())
+            got_t, got_n = received(el)
+            prior_dst_ev_n = got_n[bisect.bisect_left(got_t, b_cut)]
             if prior_src_tgts or prior_dst_srcs:
                 role_measured = True
             # Destination-only -> initiator flip (canonical src/dst role fields only)
@@ -308,10 +332,10 @@ def profile_queries(beh_queries: list[tuple], bin_scan: dict, compromised_hosts:
             })
 
         # Hub regime check (Adjustment #1: a hub WITH a prior compromise before ft is NOT 'shared_infra'!)
-        target_prior_nbs = {nb for nb, fb in co_first.get(tl or el, {}).items() if fb < b_cut}
+        target_prior_nbs = neighbours_before(tl or el, b_cut)
         target_comp_t = compromised_hosts.get(tl) if tl else compromised_hosts.get(el)
         has_prior_comp = (target_comp_t is not None and target_comp_t < ft)
-        if len(target_prior_nbs) >= HUB_MIN_PRIOR_NEIGHBOURS:
+        if target_prior_nbs >= HUB_MIN_PRIOR_NEIGHBOURS:
             regime = "compromised_hub" if has_prior_comp else "shared_infra"
         elif role_change:
             regime = "role_change"
@@ -359,7 +383,7 @@ def profile_queries(beh_queries: list[tuple], bin_scan: dict, compromised_hosts:
                 "ep_ref": ep_ref,
                 "has_baseline": has_baseline,
                 "is_novel_pair": is_novel_pair,
-                "prior_neighbours": len(target_prior_nbs),
+                "prior_neighbours": target_prior_nbs,
                 "has_prior_compromise": has_prior_comp,
                 "role_change": role_change,
                 "role_measured": role_measured,
