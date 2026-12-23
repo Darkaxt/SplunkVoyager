@@ -387,9 +387,9 @@ class EndToEndTest(unittest.TestCase):
             with c.get(api + "/export") as r:          # closed: an open download keeps the zip locked (Windows)
                 self.assertEqual(r.status_code, 200)
             entities = got["entities"]
-            # Leaked passwords are offered for confirmation, not searched automatically.
-            self.assertEqual([s["value"] for s in entities["seeds"]], ["203.0.113.7"])
-            self.assertIn("Summer2026!", {s["value"] for s in entities["suggested"] if s["kind"] == "credential"})
+            # leaked passwords are searched on their own, never offered as suggestions
+            self.assertEqual([s["value"] for s in entities["seeds"]], ["203.0.113.7", "Summer2026!", "W1nter#Pass"])
+            self.assertNotIn("Summer2026!", {s["value"] for s in entities["suggested"]})
             self.assertFalse((wb.inv_dir(inv["slug"]) / "entities" / "graph.html").exists())   # R13: no graph build
             # re-analyse the finished export (as after updating Payload Analyzer): no Splunk step
             rep = wb.inv_dir(inv["slug"]) / "network" / jn / "report.html"

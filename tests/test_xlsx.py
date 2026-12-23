@@ -207,7 +207,7 @@ class ExportsTest(unittest.TestCase):
 
     def sql_xlsx(self, q):
         from app.routes import workbench as rw
-        with mock.patch.object(rw, "_run_dir", return_value=self.nd):
+        with mock.patch.object(rw.wb.core, "inv_dir", return_value=self.nd.parents[1]):
             return self.c.post("/api/inv/case/network/j1/map/sql.xlsx", json={"sql": q}, headers=self.h)
 
     def test_sql_export_has_every_row(self):

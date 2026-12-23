@@ -175,8 +175,11 @@ class BoundedCompactionTests(unittest.TestCase):
                 mock.patch.object(sqlite3, "connect", side_effect=spy):
             res = sc.compact_investigation(inv)
         self.assertFalse(res["failed"], res["reason"])
-        # "" is SQLite's own private temporary database (the report's coverage scratch), never a copy of a file
-        names = {Path(t.split("?")[0].replace("file:", "")).name for t in made if t}
+        # "" is SQLite's own private temporary database (the report's coverage scratch), never a copy of a file; a
+        # module's own scratch database is outside the investigation
+        names = {p.name for p in (Path(t.split("?")[0].replace("file:", "")) for t in made if t)
+                 if p.is_relative_to(inv)}
+        self.assertIn("mapper.db", names)
         self.assertLessEqual(names, {"mapper.db", "mapper.undo.db"}, made)
         self.assertGreater(res["mapper"]["peak_extra_bytes"], 0)
         self.assertLessEqual(res["mapper"]["peak_extra_bytes"], res["mapper"]["budget_bytes"])

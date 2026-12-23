@@ -136,7 +136,7 @@ def test_process_only_entity_follows_the_real_search(tmp_path, monkeypatch, outc
     assert 'searching 1/2' in during[0]
     item, text = row()
     if outcome == 'failure':
-        assert 'failed' in text and 'synthetic interruption' in text
+        assert item['done'] == 1 and 'pending' in text      # its finished window is kept, the rest is searched again
     else:
         assert item['done'] == 2 and item['starts'] == int(outcome == 'found')
         assert ('found 1 start' if outcome == 'found' else 'nothing found') in text
@@ -187,7 +187,7 @@ def test_progress_reader_does_not_abort_or_repeat_an_export(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize('code', [5, 32, 87])
-def test_old_progress_failure_recovers_only_uncommitted_windows_once(tmp_path, monkeypatch, code):
+def test_a_failure_after_progress_searches_only_the_windows_left(tmp_path, monkeypatch, code):
     d, ed, sp, jid = _queue(tmp_path, monkeypatch)
     path = topup.home(d, jid) / topup.RECORD
     sp.events = []
@@ -198,10 +198,7 @@ def test_old_progress_failure_recovers_only_uncommitted_windows_once(tmp_path, m
     with closing(sqlite3.connect(ed / 'mapper.db')) as con:
         saved, = con.execute("SELECT earliest,latest FROM pull_window WHERE run LIKE '%/origins/%'").fetchall()
     retry = reports.refresh_report(d.name, include_creds=False)
-    if code == 87:
-        assert retry is None
-        return
-    assert retry and jobrun.read(d / 'jobs' / retry / 'job.json')['meta']['resume_of'] == jid
+    assert retry
     with mock.patch.object(sp, 'create', wraps=sp.create) as create:
         assert _run_topup(d, retry) == 0
     call, = create.call_args_list
