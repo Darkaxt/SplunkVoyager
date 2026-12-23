@@ -1046,11 +1046,11 @@ class StageDBehaviourAndHypothesesTests(unittest.TestCase):
           - REPORT_VERSION >= 61 (stored v60 rejected).
           - Error in _unpulled surfaces as incomplete coverage (never silently returns 0).
           - Account 'entity' query uses 'account' peer cohort from ent_bin (not 'host' peers).
-          - digest._incident calls workspace.snapshot at most once per digest."""
+          - the digest's own analysis calls workspace.snapshot once."""
         from voyager import mapper_store
         from voyager.analyzers import incident
         from voyager.analyzers.incident import behaviour, workspace as ws_mod
-        from voyager.sources import digest
+        from voyager.sources import digest_fallback
 
         self.assertGreaterEqual(incident.REPORT_VERSION, 61)
 
@@ -1096,12 +1096,13 @@ class StageDBehaviourAndHypothesesTests(unittest.TestCase):
         self.assertEqual(out_m["behaviour"][0]["is_rare"], 1,
                          f"acct_big (50 vs 4 peers at 5) must be rare against account cohort: {out_m['behaviour'][0]}")
 
-        # 3) digest._incident calls workspace.snapshot AT MOST ONCE even when snapshot raises!
+        # 3) the digest's own analysis calls workspace.snapshot once, also when it raises, and says so
         with mock.patch.object(incident, "prepare", return_value=({"findings": [], "logons": {"rows": []}}, {"steps": [], "creds": [], "keys": [], "context": []}, [], [])), \
-                mock.patch.object(incident, "markdown", return_value="## What happened"), \
+                mock.patch.object(incident, "markdown", return_value="# Report\n\n## What happened"), \
                 mock.patch.object(ws_mod, "snapshot", side_effect=RuntimeError("boom")) as m_snap:
-            digest._incident(ed, {}, lambda s: s, lambda k: "S1", 0.0, None)
-        self.assertEqual(m_snap.call_count, 1, f"digest._incident called workspace.snapshot {m_snap.call_count} times (must be <= 1!)")
+            parts = digest_fallback.analyze_parts(ed, {}, 0.0)
+        self.assertEqual(m_snap.call_count, 1, f"the digest's own analysis called workspace.snapshot {m_snap.call_count} times")
+        self.assertIn("RuntimeError in snapshot", "\n".join(parts["lines"]))
 
     def test_16_1891_unified_principal_unlock_decision_and_cross_domain_counter_case(self):
         """18.91 (REPORT_VERSION 62): ONE unlock decision, ONE PrincipalResolver identity across

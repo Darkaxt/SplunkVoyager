@@ -2,6 +2,8 @@
 the gated hop context, post-reset weighing and witnessed time-respecting chains (no union-find over edges)."""
 from __future__ import annotations
 
+import functools
+import heapq
 from collections import defaultdict
 from itertools import chain as itertools_chain
 
@@ -266,13 +268,17 @@ def _register_effect_origin(effect_by_origin: dict[str, dict], links: dict, o: d
             "t0": ot0,
             "t1": ot1,
             "obs_list": [o],
+            # what is already in the lists above: an origin may take in thousands of observations
+            "told": {(eff_kind, oid_k), *(("a", a.lower()) for a in accts_disp), *(("h", h.lower()) for h in hosts_disp)},
         }
     else:
         rec["kinds"].add(eff_kind)
-        if oid_k and oid_k not in rec["obs_ids"]:
+        told = rec["told"]
+        if oid_k and oid_k not in rec["obs_start_t"]:
             rec["obs_ids"].append(oid_k)
         by_k = rec["obs_by_kind"].setdefault(eff_kind, [])
-        if oid_k and oid_k not in by_k:
+        if oid_k and (eff_kind, oid_k) not in told:
+            told.add((eff_kind, oid_k))
             by_k.append(oid_k)
         if oid_k and (oid_k not in rec["obs_start_t"] or (ot0 is not None and (rec["obs_start_t"][oid_k] is None or ot0 < rec["obs_start_t"][oid_k]))):
             rec["obs_start_t"][oid_k] = ot0
@@ -282,11 +288,13 @@ def _register_effect_origin(effect_by_origin: dict[str, dict], links: dict, o: d
                 rec["ep_groups"].add(ep_group_by_id[e])
         rec["accts_canon"].update(accts_c)
         for a_d in accts_disp:
-            if a_d.lower() not in {x.lower() for x in rec["accts_disp"]}:
+            if ("a", a_d.lower()) not in told:
+                told.add(("a", a_d.lower()))
                 rec["accts_disp"].append(a_d)
         rec["hosts_canon"].update(hosts_c)
         for h_d in hosts_disp:
-            if h_d.lower() not in {x.lower() for x in rec["hosts_disp"]}:
+            if ("h", h_d.lower()) not in told:
+                told.add(("h", h_d.lower()))
                 rec["hosts_disp"].append(h_d)
         rec["ips_canon"].update(ips_c)
         if ot0 is not None and (rec["t0"] is None or ot0 < rec["t0"]):
@@ -302,9 +310,15 @@ def hop_context(ev_model: dict | None, observations: list[dict], alias_rows: lis
     every link through `temporal.hop_status`."""
     max_cut_all = max(cutoffs) if cutoffs else 0
 
+    @functools.lru_cache(maxsize=None)
+    def hub_from(ent_l):
+        """The time a value's HUB_MIN_PRIOR_NEIGHBOURS-th neighbour was first seen: it is a hub after it."""
+        times = heapq.nsmallest(HUB_MIN_PRIOR_NEIGHBOURS, co_first.get(ent_l, {}).values())
+        return times[-1] if len(times) == HUB_MIN_PRIOR_NEIGHBOURS else float("inf")
+
     def _hub_before(ent_l: str, t_ref: float | None) -> bool:
         b_c = int(t_ref // 60) * 60 if t_ref is not None else max_cut_all
-        return sum(1 for fb in co_first.get(ent_l, {}).values() if fb < b_c) >= HUB_MIN_PRIOR_NEIGHBOURS
+        return hub_from(ent_l) < b_c
 
     base_hop_ctx = (ev_model or {}).get("hop_ctx")
     if isinstance(base_hop_ctx, dict) and "comp_host_t" in base_hop_ctx:

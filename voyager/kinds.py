@@ -45,16 +45,20 @@ def opaque(sig):
 _NAMED = re.compile(r"""([\w.:-]+)["']?\s*[=:>]\s*["'\[]*[^"'<>\s,;]*""" + KEY)
 
 
+_OUTCOME = re.compile(r"(?i)\b(success|failure|failed|denied|blocked)\b")
+
+
 @functools.lru_cache(maxsize=20_000)
 def same(sig):
-    """What makes two kinds the same event: its id, who writes it and the fields that name the key entity; without an
-    id, its message."""
+    """What makes two kinds the same event: its id, who writes it, whether it says it worked and the fields that name
+    the key entity; without an id, its message."""
     sig = _opaque(sig)
     m = _EID.search(sig)
     if m is None:
         return sig
     writer = sig[:m.start()] if m.start() <= 300 else ""
-    return f"{writer}{m.group(0)} {' '.join(sorted(set(_NAMED.findall(sig))))}"
+    said = {w.lower() for w in _OUTCOME.findall(sig)}
+    return f"{writer}{m.group(0)} {' '.join(sorted(said))} {' '.join(sorted(set(_NAMED.findall(sig))))}"
 
 
 def compile_keys(keys):

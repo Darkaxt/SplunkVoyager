@@ -185,6 +185,13 @@ class KindsOfEventsTest(unittest.TestCase):
                      "java.lang.IllegalStateException: connectionPoolExhausted", "svc-backup-weekly-full-2026"):
             self.assertNotIn("<id>", kinds.template(text, []), text)
 
+    def test_a_success_and_a_failure_of_one_event_id_are_two_kinds(self):
+        from voyager import kinds
+        def rec(word, user="alice", extra=""):
+            return kinds.same(kinds.template(f"EventID=4776 Keywords='Audit {word}' TargetUserName='{user}' {extra}", ["alice"]))
+        self.assertNotEqual(rec("Success"), rec("Failure"))
+        self.assertEqual(rec("Success", extra="Port=1"), rec("Success", extra="Port=2 Note=x"))
+
     def test_a_rule_whose_titles_name_what_it_found_is_told_once(self):
         from voyager.analyzers.incident import relevance
         def step(rule, title, module=None):
