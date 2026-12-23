@@ -8,6 +8,7 @@ from voyager.analyzers.incident.workspace.chains import _compute_compromise_chai
 from voyager.analyzers.incident.workspace.commands import _correlate_commands_and_ids
 from voyager.analyzers.incident.workspace.episode_view import (
     _all_indicators, _ep_headline, _ep_summary, _structured_actions, _structured_detections, _structured_kinds)
+from voyager.analyzers.incident.workspace.event_rows import EventStore
 from voyager.analyzers.incident.workspace.interpret import _interpret_event
 from voyager.analyzers.incident.workspace.labels import _is_k_placeholder, infer_type, keys_named
 from voyager.analyzers.incident.workspace.narrative import what_happened_narrative
@@ -103,6 +104,7 @@ def snapshot(res, model, title=None, ed=None, log=None, ev_out=None, *, auth_pro
             x["sev"] = e["sev"]
         x["count"] += int(count_add or 0)
 
+    event_store = EventStore()
     for e in ep["all"]:
         f = e["obj"]["f"]
         steps = episodes.steps_of(e)
@@ -144,16 +146,8 @@ def snapshot(res, model, title=None, ed=None, log=None, ev_out=None, *, auth_pro
         why = (f"{e['what']}; {inc._context_detail(f)}" if e["kind"] == "change" else str(f.get("criterion") or "")).rstrip("; ")
         # raw + interpreted events behind this episode's detections
         headline = _ep_headline(e, res)
-        raw_events = []
-        seen_ev = set()
-        for s in steps:
-            for t, h, raw in s["events"]:
-                ev_key = (t, h, raw)
-                if ev_key not in seen_ev:
-                    seen_ev.add(ev_key)
-                    interp_sum, interp_fields = _interpret_event(raw, h or "", headline)
-                    raw_events.append([t, h or "", raw, interp_sum, interp_fields])
-        raw_events.sort(key=lambda r: (r[0] is None, r[0] or 0))
+        raw_events = event_store.add([t, h or "", raw, *_interpret_event(raw, h or "", headline)]
+                                     for s in steps for t, h, raw in s["events"])
         out_eps.append({
             "id": e["n"], "key": episode_key(e), "t": e["t"], "t1": e["t1"], "source": e["source"],
             "kind": e["kind"], "what": e["what"], "headline": headline,

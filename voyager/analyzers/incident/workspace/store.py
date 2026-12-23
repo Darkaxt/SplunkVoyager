@@ -10,6 +10,7 @@ import zlib
 from pathlib import Path
 
 from voyager.analyzers.incident.workspace.assemble import snapshot
+from voyager.analyzers.incident.workspace.event_rows import as_json
 from voyager.analyzers.incident.workspace.relations import creds_payload
 
 
@@ -80,7 +81,7 @@ def _parts(value, size):
             yield "".join(buf)
         return
     buf, n = [], 0
-    for token in json.JSONEncoder(separators=(",", ":")).iterencode(value):
+    for token in json.JSONEncoder(separators=(",", ":"), default=as_json).iterencode(value):
         if n + len(token) > size and buf:
             yield "".join(buf)
             buf, n = [], 0

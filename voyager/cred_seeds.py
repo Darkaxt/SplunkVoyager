@@ -443,9 +443,12 @@ def mask_data(obj, mask):
 
 
 def mask_data_in_place(obj, mask):
-    """Mask every string of a JSON-like structure (keys too) in place, avoiding deep copies of large structures."""
+    """Mask every string of a JSON-like structure (keys too) in place, avoiding deep copies of large structures. Rows
+    kept on disk (workspace/event_rows.py) are masked as they are read."""
     if isinstance(obj, str):
         return mask(obj)
+    if hasattr(obj, "masked"):
+        return obj.masked(mask)
     if isinstance(obj, list):
         for i, x in enumerate(obj):
             obj[i] = mask(x) if isinstance(x, str) else mask_data_in_place(x, mask)

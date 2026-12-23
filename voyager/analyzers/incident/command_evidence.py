@@ -477,7 +477,8 @@ def _iter_episode_commands(out_eps):
     for ep in (out_eps or ()):
         ep_hosts = [str(h).strip() for h in (ep.get("hosts") or ()) if h]
         ep_src = str(ep.get("source") or "episode")
-        for i, ev in enumerate(ep.get("events") or ()):
+        events = ep.get("events") or ()
+        for i, ev in enumerate(events.editable() if hasattr(events, "editable") else events):
             t_ev = ev[0] if len(ev) > 0 else ep.get("t")
             h_ev = ev[1] if len(ev) > 1 and ev[1] else (ep_hosts[0] if ep_hosts else "")
             flds = ev[4] if len(ev) > 4 and isinstance(ev[4], dict) else {}
