@@ -2,8 +2,9 @@
 60-second bins (ent_bin), with its events in and outside the window. A driver is a value with at least DRIVER_MIN
 events in the window at an hourly rate at least DRIVER_RATIO times its rate per active hour outside it in the same
 source; a value never seen outside counts at any rate. The investigated values are never drivers: every event of a
-pull holds them. Aggregated in SQL, one query per window: nothing per event is held in memory."""
+pull holds them. Each source is read once, value by value: nothing per event is held in memory."""
 import bisect
+import itertools
 import json
 import sqlite3
 from pathlib import Path
@@ -320,55 +321,83 @@ def _example(con, have, runs, sig, t0, t1):
     return {"t": row[0], "raw": row[1]} if row else {"t": None, "raw": None}
 
 
+def _activity(con, runs):
+    """Every value the pulls of one source caught, once: (typ, low, as written, its 60-second bins in time order, their
+    events). One event under several tags (a group pull's values) is counted once: the most of any tag per bin; pulls
+    of the same source keep each event once (the mapper's seen table)."""
+    q = ",".join("?" * len(runs))
+    written = con.execute(f"SELECT typ, low, max(val) FROM ent WHERE run IN ({q}) GROUP BY typ, low ORDER BY typ, low", runs)
+    at = next(written, None)
+    rows = con.execute(
+        f"SELECT typ, low, b, sum(n) FROM (SELECT typ, low, b, max(n) AS n FROM ent_bin WHERE run IN ({q}) "
+        "GROUP BY run, typ, low, b) GROUP BY typ, low, b ORDER BY typ, low, b", runs)
+    for (typ, low), group in itertools.groupby(rows, key=lambda r: r[:2]):
+        while at is not None and at[:2] < (typ, low):
+            at = next(written, None)
+        bins, counts = [], []
+        for _, _, b, n in group:
+            bins.append(b)
+            counts.append(n)
+        yield typ, low, at[2] if at is not None and at[:2] == (typ, low) else None, bins, counts
+
+
 def contents(ed, windows, seeds, on_progress=None):
     """{key: {"values": [{typ, value, inn, out, out_hours, first, driver, new}], "drivers": [...], "others": n,
-    "new": n}} for windows [(key, idx, st, t0, t1)]. Values in time order of their first event, drivers first."""
+    "new": n}} for windows [(key, idx, st, t0, t1)]. Values in time order of their first event, drivers first. A
+    source's activity is read once for all its windows: a read for each took hours with a thousand of them."""
+    from voyager import pivot_graph as pg
     db = Path(ed) / "mapper.db"
-    out = {}
     if not db.is_file() or not windows:
-        return out
+        return {}
     con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
     try:
         have = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         if not {"ent", "ent_bin"} <= have:
-            return out
-        src = _sources(con, ed)
-        total = len(windows)
-        for pos, (key, idx, st, t0, t1) in enumerate(windows, 1):
-            if on_progress:
-                on_progress(pos, total)
-            runs = sorted(r for r, s in src.items() if s == (idx, st))
-            if not runs or t0 is None or t1 is None:
-                continue
-            marks = ",".join(f"?{i + 3}" for i in range(len(runs)))     # ?1, ?2: the window's bounds
-            # one event under several tags (a group pull's values) is counted once: the most of any tag per bin;
-            # pulls of the same source keep each event once (the mapper's seen table)
-            # the display value (as written, not lowered) of the window's own values only, through the map's
-            # (run, tag, typ, low) key: a source's whole map is never read per window
-            rows = con.execute(
-                f"""SELECT typ, low, inn, outn, outh, first,
-                           (SELECT max(val) FROM ent WHERE run IN ({marks}) AND ent.typ = w.typ AND ent.low = w.low)
-                    FROM (SELECT typ, low, sum(CASE WHEN b BETWEEN ?1 AND ?2 THEN n ELSE 0 END) AS inn,
-                                 sum(CASE WHEN b BETWEEN ?1 AND ?2 THEN 0 ELSE n END) AS outn,
-                                 count(DISTINCT CASE WHEN b BETWEEN ?1 AND ?2 THEN NULL ELSE b / {HOUR} END) AS outh,
-                                 min(b) AS first
-                          FROM (SELECT typ, low, b, max(n) AS n FROM ent_bin WHERE run IN ({marks})
-                                GROUP BY run, typ, low, b)
-                          GROUP BY typ, low HAVING inn > 0) AS w""", (t0, t1, *runs)).fetchall()
-            from voyager import pivot_graph as _pg
-            hours = (t1 - t0 + 1) / HOUR
-            vals = []
-            for typ, low, inn, outn, outh, first, val in rows:
-                if low in seeds or not _pg.valid_entity(typ, val or low):
+            return {}
+        con.execute("PRAGMA temp_store = FILE")
+        src, runs_of = _sources(con, ed), {}
+        for r, s in src.items():
+            runs_of.setdefault(s, []).append(r)
+        found, of_source = {}, {}
+        for key, idx, st, t0, t1 in windows:
+            if (idx, st) in runs_of and t0 is not None and t1 is not None:
+                found[key] = []
+                of_source.setdefault((idx, st), []).append((found[key], t0, t1))
+        done = len(windows) - sum(map(len, of_source.values()))
+        for source, wins in of_source.items():
+            for n_read, (typ, low, val, bins, counts) in enumerate(_activity(con, sorted(runs_of[source]))):
+                if on_progress and not n_read % 5000:
+                    on_progress(done, len(windows))
+                if low in seeds or not pg.valid_entity(typ, val or low):
                     continue
-                vals.append({"typ": typ, "value": val or low, "inn": inn, "out": outn,
-                             "out_hours": outh, "first": first, "new": first >= t0,
-                             "driver": is_driver(inn, hours, outn, outh)})
-            vals.sort(key=lambda v: (not v["driver"], -v["inn"] if v["driver"] else 0, v["first"], v["typ"],
-                                     v["value"]))
-            drivers = [v for v in vals if v["driver"]]
-            out[key] = {"values": vals, "drivers": drivers, "others": len(vals) - len(drivers),
-                        "new": sum(1 for v in vals if v["new"] and not v["driver"])}
+                events = list(itertools.accumulate(counts, initial=0))
+                hours = list(itertools.accumulate(
+                    (not i or b // HOUR != bins[i - 1] // HOUR for i, b in enumerate(bins)), initial=0))
+                for vals, t0, t1 in wins:
+                    if bins[0] > t1 or bins[-1] < t0:
+                        continue
+                    lo, hi = bisect.bisect_left(bins, t0), bisect.bisect_right(bins, t1)
+                    inn = events[hi] - events[lo]
+                    if inn <= 0:
+                        continue
+                    outn = events[-1] - inn
+                    # the active hours outside: those before and those after, an hour on both sides once
+                    outh = hours[lo] + hours[-1] - hours[hi]
+                    if hi < len(bins) and bins[hi - 1] // HOUR == bins[hi] // HOUR and not (
+                            lo and bins[lo - 1] // HOUR == bins[hi] // HOUR):
+                        outh += 1
+                    vals.append({"typ": typ, "value": val or low, "inn": inn, "out": outn, "out_hours": outh,
+                                 "first": bins[0], "new": bins[0] >= t0,
+                                 "driver": is_driver(inn, (t1 - t0 + 1) / HOUR, outn, outh)})
+            done += len(wins)
+            if on_progress:
+                on_progress(done, len(windows))
     finally:
         con.close()
+    out = {}
+    for key, vals in found.items():
+        vals.sort(key=lambda v: (not v["driver"], -v["inn"] if v["driver"] else 0, v["first"], v["typ"], v["value"]))
+        drivers = [v for v in vals if v["driver"]]
+        out[key] = {"values": vals, "drivers": drivers, "others": len(vals) - len(drivers),
+                    "new": sum(1 for v in vals if v["new"] and not v["driver"])}
     return out

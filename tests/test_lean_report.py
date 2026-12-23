@@ -159,6 +159,56 @@ class ChainsTest(unittest.TestCase):
         self.assertGreater(joined, 100)
 
 
+class WindowDriversTest(unittest.TestCase):
+    def test_a_sources_activity_is_read_once_for_all_its_windows(self):
+        """With 1,190 windows a read for each took the report about an hour; the counts are those of a plain count."""
+        import sqlite3
+        import tempfile
+        from voyager import mapper_store
+        from voyager.analyzers.incident import window
+        r, t = random.Random(4), 1_760_000_400 // 3600 * 3600
+        with tempfile.TemporaryDirectory() as tmp:
+            con = sqlite3.connect(Path(tmp) / "mapper.db")
+            con.executescript(mapper_store.SCHEMA)
+            con.execute("CREATE TABLE anom_run (run TEXT PRIMARY KEY, idx TEXT, st TEXT)")
+            seen = {}                                        # (value) -> {bin: events}, one event under two tags once
+            for run in ("seeds/a/raw/i__s", "seeds/b/raw/i__s"):
+                con.execute("INSERT INTO anom_run VALUES (?, 'i', 's')", (run,))
+                for e in range(12):
+                    v, once = f"Srv-{e}.example.com", {}
+                    for tag in r.choice((("",), ("0", "1"))):
+                        con.execute("INSERT INTO ent (run, tag, typ, low, val, n) VALUES (?,?,'host',?,?,1)", (run, tag, v.lower(), v))
+                        for b in {t + 60 * r.randrange(300) for _ in range(r.randrange(1, 15))}:
+                            n = r.randrange(1, 30)
+                            con.execute("INSERT INTO ent_bin VALUES (?,?,'host',?,?,?)", (run, tag, v.lower(), b, n))
+                            once[b] = max(once.get(b, 0), n)
+                    for b, n in once.items():
+                        bins = seen.setdefault(v, {})
+                        bins[b] = bins.get(b, 0) + n
+            con.commit()
+            con.close()
+            wins = [(f"d{i}", "i", "s", a, a + r.choice((59, 600, 3599, 9000)))
+                    for i, a in enumerate(t + r.randrange(18000) for _ in range(40))]
+            asked, real = [], sqlite3.connect
+
+            def connect(*a, **k):
+                c = real(*a, **k)
+                c.set_trace_callback(asked.append)
+                return c
+            from unittest import mock
+            with mock.patch.object(window.sqlite3, "connect", side_effect=connect):
+                got = window.contents(tmp, wins, {"srv-0.example.com"})
+        self.assertEqual(sum("FROM ent_bin" in q for q in asked), 1)
+        for key, _, _, t0, t1 in wins:
+            want = {}
+            for v, bins in seen.items():
+                inn = sum(n for b, n in bins.items() if t0 <= b <= t1)
+                if inn and v != "Srv-0.example.com":
+                    out = {b: n for b, n in bins.items() if not t0 <= b <= t1}
+                    want[v] = (inn, sum(out.values()), len({b // 3600 for b in out}), min(bins) >= t0)
+            self.assertEqual({v["value"]: (v["inn"], v["out"], v["out_hours"], v["new"]) for v in got[key]["values"]}, want)
+
+
 class UnreadLogonsTest(unittest.TestCase):
     def test_a_hop_whose_logons_cannot_be_read_is_never_told_as_happened_before(self):
         """An observation reached another way first is still asked for: "not finished" must not become "before"."""

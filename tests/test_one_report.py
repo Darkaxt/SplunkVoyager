@@ -302,7 +302,7 @@ class OneReportTest(unittest.TestCase):
 
     # review fixes
     def test_window_values_are_named_from_the_windows_own_rows(self):
-        """The display values come with each window's own values, not from a scan of the source's whole map."""
+        """The display values come with the source's own activity: its map is read once, never again for each window."""
         import sqlite3 as real
 
         from voyager.analyzers.incident import window
@@ -316,12 +316,12 @@ class OneReportTest(unittest.TestCase):
         from unittest import mock
         from voyager.analyzers import incident
         res, model, wins, _ = incident.prepare(self.ed)
-        keys = [(w["f"]["id"], w["f"]["idx"], w["f"]["st"], w["f"]["t0"], w["f"]["t1"]) for w in wins]
+        keys = [(w["f"]["id"], w["f"]["idx"], w["f"]["st"], w["f"]["t0"], w["f"]["t1"]) for w in wins] * 3
         with mock.patch.object(window.sqlite3, "connect", connect):
             got = window.contents(self.ed, keys, set())
         self.assertTrue(any(v["value"] == DRV for c in got.values() for v in c["drivers"]))
-        alone = [q for q in seen if "max(val)" in q and "ent_bin" not in q]     # the source's whole map, per window
-        self.assertEqual(alone, [])
+        for what in ("max(val)", "FROM ent_bin"):
+            self.assertEqual(sum(what in q for q in seen), len({k[1:3] for k in keys}))
 
     def test_incident_does_not_scan_all_auth_blocks_again_for_temporal_evidence(self):
         import sqlite3
