@@ -475,13 +475,14 @@ def witnessed_adjacency(ev_model: dict | None, obs_by_id: dict, hop_ctx: dict, h
     return non_anchor_adj, accepted_hop_arrivals
 
 
-def _build_same_origin_peers(effect_by_origin: dict[str, dict]) -> dict[str, list[str]]:
-    peers: dict[str, list[str]] = {}
+def _build_same_origin_peers(effect_by_origin: dict[str, dict]) -> dict[str, tuple[str, ...]]:
+    """Each observation's origin group, itself included: one tuple shared by its members (an origin may hold tens of
+    thousands, and a list each is their square)."""
+    peers: dict[str, tuple[str, ...]] = {}
     for rec in effect_by_origin.values():
-        oids_m = rec["obs_ids"]
-        if len(oids_m) > 1:
-            for oid_i in oids_m:
-                peers[oid_i] = [x for x in oids_m if x != oid_i]
+        group = tuple(rec["obs_ids"])
+        if len(group) > 1:
+            peers.update(dict.fromkeys(group, group))
     return peers
 
 

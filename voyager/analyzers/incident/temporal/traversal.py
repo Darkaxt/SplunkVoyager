@@ -134,6 +134,10 @@ def build_hop_context(
                     if o1 > o0:
                         lst.append(o1)
 
+    for k in ("pw_resets", "acct_deletes", "temp_blocks", "reactivations", "token_revs", "succ_logons"):
+        for times in rev_ctx[k].values():
+            times.sort()                             # looked up by bisection at every hop
+
     comp_host_t: dict[str, float] = {}
     for hk, ht in (compromised_hosts or {}).items():
         if ht is not None:
@@ -311,7 +315,7 @@ def reachable_from(
     gated_adj,
     ctx: dict,
     *,
-    same_origin_peers: dict[str, list[str]] | None = None,
+    same_origin_peers: dict[str, tuple[str, ...]] | None = None,
     max_expansions: int | None = None,
 ) -> dict[str, float]:
     """Exact earliest-arrival time-respecting traversal using the single shared `hop_status`.
@@ -332,6 +336,7 @@ def reachable_from(
             heapq.heappush(pq, (st_f, s_id))
 
     expansions = 0
+    told: set[int] = set()
     while pq:
         arr_t, u_id = heapq.heappop(pq)
         if arr_t > best_t.get(u_id, float("inf")):
@@ -343,8 +348,10 @@ def reachable_from(
         if u_obs is None:
             continue
         # Co-origin observations represent the exact same underlying event (same canonical origin_id)
-        if same_origin_peers:
-            for sib_id in same_origin_peers.get(u_id, ()):
+        group = same_origin_peers.get(u_id, ()) if same_origin_peers else ()
+        if group and id(group) not in told:              # its first member reached is the earliest: once is enough
+            told.add(id(group))
+            for sib_id in group:
                 if sib_id in obs_by_id and arr_t < best_t.get(sib_id, float("inf")):
                     best_t[sib_id] = arr_t
                     heapq.heappush(pq, (arr_t, sib_id))

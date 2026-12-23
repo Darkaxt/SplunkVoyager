@@ -2,6 +2,8 @@
 witness time."""
 from __future__ import annotations
 
+import bisect
+
 from voyager.analyzers.incident.temporal.observations import _is_successful_logon_obs, _obs_occurrences
 from voyager.analyzers.incident.temporal.vocab import (
     _PASSWORD_RESET_KINDS, _TEMP_BLOCK_KINDS, _TOKEN_SESSION_REV_KINDS, DEFAULT_SOURCE_CLOCK_SKEW_S,
@@ -25,6 +27,19 @@ def _pair_clock_skew(u: dict, v: dict) -> tuple[float, float, float]:
     u_skew = max(0.0, float(u["clock_skew_s"])) if u.get("clock_skew_s") is not None else DEFAULT_SOURCE_CLOCK_SKEW_S
     v_skew = max(0.0, float(v["clock_skew_s"])) if v.get("clock_skew_s") is not None else DEFAULT_SOURCE_CLOCK_SKEW_S
     return u_skew, v_skew, u_skew + v_skew
+
+
+def _any_in(times, t0, t1):
+    """Whether any of these times (sorted) is in [t0, t1]."""
+    i = bisect.bisect_left(times, t0)
+    return i < len(times) and times[i] <= t1
+
+
+def _ended(times, since, u_skew, limit):
+    """Whether any of these times (sorted) is at or after `since` and, with the clock's doubt, before `limit`: the
+    first one from `since` on is."""
+    i = bisect.bisect_left(times, since)
+    return i < len(times) and limit > times[i] + u_skew
 
 
 def _check_revocation_at(
@@ -76,10 +91,8 @@ def _check_revocation_at(
                 lifted = False
                 if rev_ctx and u_accts:
                     for acct in u_accts:
-                        if any(rev_t <= tr <= v_t0 + v_skew for tr in rev_ctx["reactivations"].get(acct, ())):
-                            lifted = True
-                            break
-                        if any(rev_t <= tok <= v_t0 + v_skew for tok in rev_ctx["succ_logons"].get(acct, ())):
+                        if any(_any_in(rev_ctx[k].get(acct, ()), rev_t, v_t0 + v_skew)
+                               for k in ("reactivations", "succ_logons")):
                             lifted = True
                             break
                 if not lifted and not (v_succ_logon and same_principal):
@@ -104,38 +117,31 @@ def _check_revocation_at(
         if not shared_accts:
             return ""
         for acct in shared_accts:
-            for t_del in rev_ctx["acct_deletes"].get(acct, ()):
-                if t_del >= u_ref_t and (v_t0 - v_skew) > (t_del + u_skew):
-                    return "revoked"
-            for t_res in rev_ctx["pw_resets"].get(acct, ()):
-                if t_res >= u_ref_t and (v_t0 - v_skew) > (t_res + u_skew):
-                    return "revoked"
+            if any(_ended(rev_ctx[k].get(acct, ()), u_ref_t, u_skew, v_t0 - v_skew)
+                   for k in ("acct_deletes", "pw_resets")):
+                return "revoked"
         return ""
     if u_t0 is None:
         return ""
 
     for acct in u_accts:
         # 3a. Account deletion invalidates password/credential permanently
-        for t_del in rev_ctx["acct_deletes"].get(acct, ()):
-            if t_del >= u_t0 and (v_t0 - v_skew) > (t_del + u_skew):
-                return "revoked"
+        if _ended(rev_ctx["acct_deletes"].get(acct, ()), u_t0, u_skew, v_t0 - v_skew):
+            return "revoked"
 
         # 3b. Password reset/change invalidates exposed password; later successful logon of same principal
         #     is surfaced explicitly as 'used_after_reset' (attacker persistence signal).
         if u_cred_kind != "token":
-            for t_res in rev_ctx["pw_resets"].get(acct, ()):
-                if t_res >= u_t0 and (v_t0 - v_skew) > (t_res + u_skew):
-                    if v_succ_logon and acct in v_accts:
-                        return "used_after_reset"
-                    return "revoked"
+            if _ended(rev_ctx["pw_resets"].get(acct, ()), u_t0, u_skew, v_t0 - v_skew):
+                return "used_after_reset" if v_succ_logon and acct in v_accts else "revoked"
 
-            # 3c. Temporary lockout / disable blocks ONLY until unlock/enable OR any later successful logon
-            for t_blk in rev_ctx["temp_blocks"].get(acct, ()):
-                if t_blk >= u_t0 and (v_t0 - v_skew) > (t_blk + u_skew):
-                    has_react = any(t_blk <= tr <= v_t0 + v_skew for tr in rev_ctx["reactivations"].get(acct, ()))
-                    has_succ = any(t_blk <= tok <= v_t0 + v_skew for tok in rev_ctx["succ_logons"].get(acct, ()))
-                    if not has_react and not has_succ:
-                        return "revoked"
+            # 3c. Temporary lockout / disable blocks ONLY until unlock/enable OR any later successful logon: the last
+            #     one before `v` decides, as what lifts it lifts every earlier one
+            blocks = rev_ctx["temp_blocks"].get(acct, ())
+            i = bisect.bisect_left(blocks, v_t0 - v_skew, key=lambda t: t + u_skew) - 1
+            if i >= 0 and blocks[i] >= u_t0 and not any(
+                    _any_in(rev_ctx[k].get(acct, ()), blocks[i], v_t0 + v_skew) for k in ("reactivations", "succ_logons")):
+                return "revoked"
         else:
             # 3d. Token/session revoke or expiry applies ONLY to token/session credentials (never passwords)
             for t_tr, tr_sess in rev_ctx["token_revs"].get(acct, ()):
