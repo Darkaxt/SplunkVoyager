@@ -194,15 +194,16 @@ def leads(refused, findings):
 def lead(refused, cov):
     """The verdict the records of explain() make: what replaces an undecided one."""
     who = ", ".join(r["account"] for r in refused)
+    be = "are" if len({a for r in refused for a in r.get("accounts") or (r["account"],)}) > 1 else "is"
     n = sum(r["refused"] for r in refused)
     whole = (cov or {}).get("status") in ("complete", "verified_zero")
     if all(r["title"] == "Outdated saved password" for r in refused):
         title, sev = "Outdated saved password", "low"
-        line = f"{title}: {who} is refused ({n:,} logons), and the same clients keep trying."
+        line = f"{title}: {who} {be} refused ({n:,} logons), and the same clients keep trying."
         reason = "every logon of the account agrees with it" + ("" if whole else ", in the logs that could be read")
     else:                                       # whose tries they were, the sign-in server does not say
         title, sev = "Account locked out", "medium"
-        line = f"{title}: {who} is refused ({n:,} sign-ins)."
+        line = f"{title}: {who} {be} refused ({n:,} sign-ins)."
         reason = "the refusals are recorded, who made the tries is not"
     return {"verdict": "lead", "lead_line": line,
             "lead": {"kind": "refused_account", "title": title, "severity": sev,

@@ -151,6 +151,17 @@ class OrdinaryAccountTest(Case):
         self.report(["jdoe"], daily_work() + [shell])
         self.assertEqual(self.snap["behaviour"]["lead"]["kind"], "compromise")
 
+    def test_a_longer_name_that_holds_the_accounts_is_somebody_else(self):
+        for other in ("adm-jdoe", "jdoe.adm", "a.jdoe@corp.example", "jdoe-admin"):
+            for xml in (True, False):
+                with self.subTest(other=other, xml=xml):
+                    rows = daily_work() + [lockout(T0 + 50 * HOUR + i * 20, other, xml=xml) for i in range(80)]
+                    self.assertNotIn("as locked out", self.report(["jdoe"], rows)[3])
+        *_, md = self.report(["jdoe"], daily_work()
+                             + [lockout(T0 + 50 * HOUR + i * 20, "jdoe") for i in range(50)]
+                             + [lockout(T0 + 50 * HOUR + i * 20 + 5, "adm-jdoe") for i in range(80)])
+        self.assertIn("refused 50 sign-ins of jdoe as locked out", md)
+
     def test_a_notice_about_somebody_else_is_not_the_accounts(self):
         *_, md = self.report(["jdoe"], daily_work() + [lockout(T0 + 50 * HOUR + i * 20, "kate") for i in range(50)])
         self.assertNotIn("sign-in server refused", md)

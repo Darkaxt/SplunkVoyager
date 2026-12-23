@@ -34,7 +34,7 @@ def notices(ed, sel):
         return out
     from voyager import common, cred_seeds, mapper_store
     case = common.read_json(Path(ed) / "case.json", {}) or {}
-    several = sum(cred_seeds.is_account(str(s.get("value") or "")) for s in case.get("seeds") or ()) > 1
+    several = len(sel.accounts) > 1
     con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
     try:
         have = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
@@ -53,9 +53,9 @@ def notices(ed, sel):
             searched = mapper_store.pull_tags(ed, Path(ed) / run, {"seeds": [tag] if tag else []}, case).get(tag) or ""
             named = [min(sel.account(f.get("UserId")), default="") for f in told]
             mine = min(sel.account(searched), default="") if cred_seeds.is_account(searched) else ""
-            if cred_seeds.is_account(searched) and not mine and not any(named):
-                continue                            # an account the app added by itself
-            who = tuple(sorted({mine, *named} - {""}))
+            # the examples say whose the notices are (a search for jdoe also returns adm-jdoe's); the account searched
+            # stands in only when none of them can be read
+            who = tuple(sorted(set(named) - {""} if any(f.get("UserId") for f in told) else {mine} - {""}))
             if not who:
                 continue
             a = out.setdefault(who, {"minutes": Counter(), "clients": {}, "wrong": 0, "mixed": False})
