@@ -52,17 +52,23 @@ _NAMED = re.compile(r"""(?<![\w.:-])([\w.:-]{1,80})["']?\s*[=:>]\s*["'\[]*[^"'<>
 _OUTCOME = re.compile(r"(?i)\baudit[ _]?(success|failure)\b")
 _SAYS = re.compile(r"""(?i)(?<![\w])((?:sub_?)?status|result|outcome|action|operation|logon[ _]?type|(?:failure|result)_?code)"""
                    r"""["']?\s*[=:>]\s*["']?((?:<n>|[\w-]){1,40})""")
-_PROGRAM = re.compile(r"(?i)((?:<(?:id|n)>|[\w-]){1,60}\.(?:exe|dll|msi|ps1|bat|cmd|vbs|hta|py|sh|jar))\b")
+_PROGRAM = re.compile(r"(?i)(?<![\w>-])((?:<(?:id|n)>|[\w-]){1,60}\.(?:exe|dll|msi|ps1|bat|cmd|vbs|hta|py|sh|jar))\b")
 _URL = re.compile(r"\b\w{2,12}://(?:<\w+>|[^\s\"'<>])+")
-_TEMP = re.compile(r"(?i)([\\/](?:te?mp|temporary[ ]?files)[\\/])(?:<(?:n|id|hex)>|[\w-]){1,80}(?=\.\w{1,5}\b)")
+_TEMP = re.compile(r"(?i)([\\/](?:te?mp|temporary[ ]?files)[\\/])((?:<(?:n|id|hex)>|[\w.-]){1,120})(?=\.\w{1,5}\b)")
+_TMP_HEX = re.compile(r"(?i)~?tmp(?:<(?:n|hex)>|[a-f])+")
 _TOKEN = re.compile(r"(?:<n>|[A-Za-z]){4,}")
 
 
 def _steady(text):
-    """A program or a command without what is new at every run: a file made up in a temporary folder, a name that keeps
-    changing between letters and numbers."""
-    text = _TEMP.sub(r"\1<id>", text)
-    return _TOKEN.sub(lambda m: "<id>" if "<n>" in m.group(0) and len(_CLASS.findall(m.group(0))) >= 4 else m.group(0), text)
+    """A program or a command without what is new at every run: a name that keeps changing between letters and numbers,
+    and all of a file name in a temporary folder that has such a part. A plain name stays, wherever it runs from."""
+    def made_up(word):
+        return "<n>" in word and len(_CLASS.findall(word)) >= 4
+
+    def in_temp(m):
+        parts = re.split(r"[._-]", m.group(2))
+        return m.group(1) + ("<id>" if any(made_up(p) or _TMP_HEX.fullmatch(p) for p in parts) else m.group(2))
+    return _TOKEN.sub(lambda m: "<id>" if made_up(m.group(0)) else m.group(0), _TEMP.sub(in_temp, text))
 
 
 _TOLD = r"(?:<(?:n|id|hex|ip|v|time|email|key)>|[^<{}]){{0,400}}"

@@ -159,6 +159,22 @@ class ChainsTest(unittest.TestCase):
         self.assertGreater(joined, 100)
 
 
+class KeyWordsTest(unittest.TestCase):
+    def test_a_text_is_searched_without_asking_the_address_parser_for_every_word(self):
+        from unittest import mock
+        from voyager.analyzers.incident import episodes
+        km = episodes.KeyEntities(["CORP\\alice", "192.0.2.7", "2001:db8::7", "app-01.example.com"])
+        words = " ".join(f"field{i}=value{i % 50} level=info count={i}" for i in range(3000))
+        with mock.patch.object(episodes.ipaddress, "ip_address", wraps=episodes.ipaddress.ip_address) as asked:
+            self.assertEqual(km.text(words), set())
+            self.assertLess(asked.call_count, 10)
+        for text, want in (("from [2001:DB8:0::7]:443 to x", {"2001:db8::7"}), ("user=corp\\ALICE.", {"CORP\\alice"}),
+                           ("192.0.2.7:53 app-01.example.com.", {"192.0.2.7", "app-01.example.com"}), ("OTHER\\alice", set()),
+                           ("192.0.2.70 xapp-01.example.com", set())):
+            for _ in range(2):                               # asked again, the kept answer is the same
+                self.assertEqual(km.text(text), want, text)
+
+
 class WindowDriversTest(unittest.TestCase):
     def test_a_sources_activity_is_read_once_for_all_its_windows(self):
         """With 1,190 windows a read for each took the report about an hour; the counts are those of a plain count."""
@@ -406,9 +422,11 @@ class KindsOfEventsTest(unittest.TestCase):
             "one-off argument": lambda: f"EventID=4688 SubjectUserName='alice' CommandLine='sync.exe --run {word(12)}'"}
         for what, make in makes.items():
             self.assertLess(len({kinds.same(kinds.template(make(), ["alice"])) for _ in range(200)}), 60, what)
-        for a, b in (("python3.exe", "mimic2.exe"), ("sha256sum.exe", "md5sum.exe")):
-            self.assertNotEqual(*(kinds.same(kinds.template(f"EventID=4688 User='alice' NewProcessName='C:\\x\\{p}'", ["alice"]))
-                                  for p in (a, b)))
+        for a, b in (("python3.exe", "mimic2.exe"), ("sha256sum.exe", "md5sum.exe"), ("updater.exe", "dumper.exe"),
+                     ("setup64.exe", "procdump64a.exe")):
+            for folder in ("C:\\x", "C:\\Windows\\Temp"):
+                self.assertNotEqual(*(kinds.same(kinds.template(
+                    f"EventID=4688 User='alice' NewProcessName='{folder}\\{p}' CommandLine='{folder}\\{p}'", ["alice"])) for p in (a, b)))
 
     def test_a_kind_is_read_in_a_moment_however_long_its_line(self):
         import time

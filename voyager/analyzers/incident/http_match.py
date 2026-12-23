@@ -104,24 +104,18 @@ def _iter_mapper_http_events(ed, errors=None):
                     src = " · ".join(x for x in (idx, st) if x) or "http"
                     yield src, t, host or "", raw
 
-            # 2. kind_ex + kind_fam joined with sample_ev (covers hourly representative HTTP events)
-            if {"sample_ev", "kind_ex"}.issubset(have):
-                q = "SELECT DISTINCT k.run, e.t, e.raw FROM kind_ex k JOIN sample_ev e ON e.id = k.ev ORDER BY e.t"
-                for run, t, raw in con.execute(q):
-                    if not raw:
-                        continue
-                    if not seen.add_bytes(raw.encode("utf-8", "replace")):
-                        continue
-                    yield _run_source(run), t, "", raw
-
-            # 3. Remaining sample_ev rows
+            # 2. every kept sample event, once: with the pull whose kind it is an example of, when it is one
             if "sample_ev" in have:
-                for t, raw in con.execute("SELECT t, raw FROM sample_ev ORDER BY t"):
+                runs, name = {}, {}
+                if "kind_ex" in have:
+                    for ev, run in con.execute("SELECT DISTINCT ev, run FROM kind_ex ORDER BY run"):
+                        runs.setdefault(ev, name.setdefault(run, run))
+                for ev, t, raw in con.execute("SELECT id, t, raw FROM sample_ev"):
                     if not raw:
                         continue
                     if not seen.add_bytes(raw.encode("utf-8", "replace")):
                         continue
-                    yield "mapped logs", t, "", raw
+                    yield _run_source(runs[ev]) if ev in runs else "mapped logs", t, "", raw
     except sqlite3.Error as exc:
         if errors is not None:
             errors.append(f"mapper.db read failed ({type(exc).__name__})")

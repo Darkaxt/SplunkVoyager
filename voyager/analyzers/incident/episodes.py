@@ -361,10 +361,17 @@ def _account(v):
 
 
 def _ip(v):
+    s = str(v or "").strip().strip("[]")
+    if s[:1] not in _IP_START or not ("." in s or ":" in s):        # most words of a text: no parser is asked
+        return None
     try:
-        return ipaddress.ip_address(str(v or "").strip().strip("[]"))
+        return ipaddress.ip_address(s)
     except ValueError:
         return None
+
+
+_IP_START = frozenset("0123456789abcdefABCDEF:")
+TOKENS = 100_000                                    # words whose answer is kept: a log repeats its words
 
 
 def _name(v):
@@ -385,6 +392,7 @@ class KeyEntities:
     def __init__(self, keys, labels=None):
         self.keys = list(dict.fromkeys(str(k).strip() for k in keys or () if str(k or "").strip()))
         self._ips, self._accts, self._names = {}, [], {}
+        self._tokens = {}
         self._label = {}                            # a password key -> its label
         self._creds = {}                            # a password's value or label, case-folded -> its keys
         for v, lab in (labels or {}).items():
@@ -400,12 +408,15 @@ class KeyEntities:
                 continue
             self._accts.append((_account(k), k))
             self._names.setdefault(_name(k), set()).add(k)
+        self._users = {u for (u, _), _ in self._accts}
 
     def __bool__(self):
         return bool(self.keys)
 
     def account(self, v):
         user, dom = _account(v)
+        if user not in self._users:
+            return set()
         from voyager.cred_seeds import same_domain
         return {k for (ku, kd), k in self._accts if user and ku == user and same_domain(kd, dom)}
 
@@ -436,6 +447,14 @@ class KeyEntities:
     def token(self, tok):
         """An untyped token of text: an address, else (split at ":", as in user:alice or host:port) an account or a
         name."""
+        got = self._tokens.get(tok)
+        if got is None:
+            if len(self._tokens) >= TOKENS:
+                self._tokens.clear()
+            got = self._tokens[tok] = frozenset(self._token(tok))
+        return got
+
+    def _token(self, tok):
         out = set()
         for part in ([tok] if _ip(tok) is not None else tok.split(":")):
             part = part.strip(".")
