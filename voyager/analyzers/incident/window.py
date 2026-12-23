@@ -365,6 +365,8 @@ def contents(ed, windows, seeds, on_progress=None):
                 of_source.setdefault((idx, st), []).append((found[key], t0, t1))
         done = len(windows) - sum(map(len, of_source.values()))
         for source, wins in of_source.items():
+            wins.sort(key=lambda w: w[1])            # by their start: a value asks only those that can hold it
+            starts, longest = [w[1] for w in wins], max(w[2] - w[1] for w in wins)
             for n_read, (typ, low, val, bins, counts) in enumerate(_activity(con, sorted(runs_of[source]))):
                 if on_progress and not n_read % 5000:
                     on_progress(done, len(windows))
@@ -373,8 +375,8 @@ def contents(ed, windows, seeds, on_progress=None):
                 events = list(itertools.accumulate(counts, initial=0))
                 hours = list(itertools.accumulate(
                     (not i or b // HOUR != bins[i - 1] // HOUR for i, b in enumerate(bins)), initial=0))
-                for vals, t0, t1 in wins:
-                    if bins[0] > t1 or bins[-1] < t0:
+                for vals, t0, t1 in wins[bisect.bisect_left(starts, bins[0] - longest):bisect.bisect_right(starts, bins[-1])]:
+                    if bins[0] > t1:
                         continue
                     lo, hi = bisect.bisect_left(bins, t0), bisect.bisect_right(bins, t1)
                     inn = events[hi] - events[lo]

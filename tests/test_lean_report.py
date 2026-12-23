@@ -389,11 +389,32 @@ class KindsOfEventsTest(unittest.TestCase):
         self.assertEqual(same("event_id=1 action=read path=/srv/blocked/a user=alice"),
                          same("event_id=1 action=read path=/srv/open/a user=alice"))
 
+    def test_what_is_new_at_every_run_makes_no_new_kind(self):
+        from voyager import kinds
+        r = random.Random(2)
+        some = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789"
+
+        def word(n, chars=some):
+            return "".join(r.choice(chars) for _ in range(n))
+        makes = {
+            "sites": lambda: f"id event_id=5 user=alice site={word(9, some[24:48])}.com status=200",
+            "script urls": lambda: f"event_id=5 user=alice url=https://example.org/a/{word(9)}.js status=200",
+            "temporary file": lambda: "EventID=4688 SubjectUserName='alice' NewProcessName='C:\\Tools\\sync.exe' "
+                                      f"CommandLine='sync.exe D:\\Work\\Temp\\tmp{word(4, '0123456789ABCDEF')}.tmp'",
+            "policy test": lambda: "EventID=4688 SubjectUserName='alice' NewProcessName='C:\\Windows\\Temp\\"
+                                   f"{word(8)}.{word(3)}.ps1' CommandLine='powershell.exe'",
+            "one-off argument": lambda: f"EventID=4688 SubjectUserName='alice' CommandLine='sync.exe --run {word(12)}'"}
+        for what, make in makes.items():
+            self.assertLess(len({kinds.same(kinds.template(make(), ["alice"])) for _ in range(200)}), 60, what)
+        for a, b in (("python3.exe", "mimic2.exe"), ("sha256sum.exe", "md5sum.exe")):
+            self.assertNotEqual(*(kinds.same(kinds.template(f"EventID=4688 User='alice' NewProcessName='C:\\x\\{p}'", ["alice"]))
+                                  for p in (a, b)))
+
     def test_a_kind_is_read_in_a_moment_however_long_its_line(self):
         import time
         from voyager import kinds
         for text in ("ab.cd:" * 30000, "a=b&" * 30000, "Ab1" * 60000, "a:" * 60000 + "<key>", "status=" * 20000, "x-" * 60000 + ".exe",
-                     "CommandLine='" * 10000, "CommandLine=" + "a " * 60000):
+                     "/tmp/" + "a<n>" * 30000, "http://" * 20000, "ab.py" * 30000, "CommandLine='" * 10000, "CommandLine=" + "a " * 60000):
             t0 = time.perf_counter()
             kinds.same("EventID=1 " + text)
             self.assertLess(time.perf_counter() - t0, 1.0, text[:12])

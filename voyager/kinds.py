@@ -45,14 +45,24 @@ def opaque(sig):
     return _opaque(sig)
 
 
-_NAMED = re.compile(r"""(?<![\w.:-])([\w.:-]{1,80})["']?\s*[=:>]\s*["'\[]*[^"'<>\s,;&=]*+""" + KEY)
+_NAMED = re.compile(r"""(?<![\w.:-])([\w.:-]{1,80})["']?\s*[=:>]\s*["'\[]*[^"'<>\s,;&=]{0,200}+""" + KEY)
 
 
 # what tells two events of one id apart: how it went, what it did, the programs it names and the codes it gives
 _OUTCOME = re.compile(r"(?i)\baudit[ _]?(success|failure)\b")
 _SAYS = re.compile(r"""(?i)(?<![\w])((?:sub_?)?status|result|outcome|action|operation|logon[ _]?type|(?:failure|result)_?code)"""
                    r"""["']?\s*[=:>]\s*["']?((?:<n>|[\w-]){1,40})""")
-_PROGRAM = re.compile(r"(?i)([\w-]{1,60}\.(?:exe|com|dll|msi|ps1|bat|cmd|vbs|js|hta|py|sh|jar))\b")
+_PROGRAM = re.compile(r"(?i)((?:<(?:id|n)>|[\w-]){1,60}\.(?:exe|dll|msi|ps1|bat|cmd|vbs|hta|py|sh|jar))\b")
+_URL = re.compile(r"\b\w{2,12}://(?:<\w+>|[^\s\"'<>])+")
+_TEMP = re.compile(r"(?i)([\\/](?:te?mp|temporary[ ]?files)[\\/])(?:<(?:n|id|hex)>|[\w-]){1,80}(?=\.\w{1,5}\b)")
+_TOKEN = re.compile(r"(?:<n>|[A-Za-z]){4,}")
+
+
+def _steady(text):
+    """A program or a command without what is new at every run: a file made up in a temporary folder, a name that keeps
+    changing between letters and numbers."""
+    text = _TEMP.sub(r"\1<id>", text)
+    return _TOKEN.sub(lambda m: "<id>" if "<n>" in m.group(0) and len(_CLASS.findall(m.group(0))) >= 4 else m.group(0), text)
 
 
 _TOLD = r"(?:<(?:n|id|hex|ip|v|time|email|key)>|[^<{}]){{0,400}}"
@@ -70,8 +80,8 @@ def same(sig):
         return sig
     writer = sig[:m.start()] if m.start() <= 300 else ""
     said = ({w.lower() for w in _OUTCOME.findall(sig)} | {f"{k}={v}".lower() for k, v in _SAYS.findall(sig)}
-            | {p.lower() for p in _PROGRAM.findall(sig)}
-            | {" ".join("".join(c).split()).lower() for c in _COMMAND.findall(sig)})
+            | {p.lower() for p in _PROGRAM.findall(_steady(_URL.sub("<url>", sig)))}
+            | {" ".join(_steady("".join(c)).split()).lower() for c in _COMMAND.findall(sig)})
     return f"{writer}{m.group(0)} {' '.join(sorted(said))} {' '.join(sorted(set(_NAMED.findall(sig))))}"
 
 
