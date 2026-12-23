@@ -295,8 +295,9 @@ class _AuthWitnessResolver:
         never treat an unreadable bucket as `ok`.
     """
 
-    def __init__(self, db_path: Path, resolver: PrincipalResolver):
+    def __init__(self, db_path: Path, resolver: PrincipalResolver, read_before: bool = False):
         self.db_path = db_path
+        self.read_before = read_before
         self.resolver = resolver
         self.errors: list[str] = []
         self._cache: dict[tuple[str, float, float], dict] = {}
@@ -361,7 +362,10 @@ class _AuthWitnessResolver:
 
     @property
     def complete(self) -> bool:
-        """Whether every stored logon could be read: no answer of this resolver is "incomplete" then."""
+        """Whether every stored logon could be read: no answer of this resolver is "incomplete" then. Known without
+        reading them again when the logon analysis of this report read them all."""
+        if self.read_before and self._index is None:
+            return True
         self._index or self._read_all()
         return not self._unread
 
@@ -426,7 +430,7 @@ class _AuthWitnessResolver:
         return self.resolve_events(obs, o0, o1)
 
 
-def _make_auth_witness_resolver(ed: str | Path | None, resolver: PrincipalResolver):
+def _make_auth_witness_resolver(ed: str | Path | None, resolver: PrincipalResolver, read_before: bool = False):
     """Build a lazy, cached, read-only exact-timestamp witness resolver over `auth_block`
     for fixed 60s buckets with `count > 2` when an arrival falls strictly inside `(o0, o1)`."""
     if not ed:
@@ -434,4 +438,4 @@ def _make_auth_witness_resolver(ed: str | Path | None, resolver: PrincipalResolv
     dbp = Path(ed) / "mapper.db"
     if not dbp.is_file():
         return None
-    return _AuthWitnessResolver(dbp, resolver)
+    return _AuthWitnessResolver(dbp, resolver, read_before)

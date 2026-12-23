@@ -185,7 +185,9 @@ def build_temporal_model(
                 got[1] == 0 and got[2] <= 1 and got[0] <= first_time(hop_ctx, v_id)))
 
         # a hop whose stored logons cannot be read must be asked, whatever its target: "not finished" is an answer
-        prune = witness_resolver is None or getattr(witness_resolver, "complete", False)
+        prune = (witness_resolver is None
+                 or not any(n > 2 and o0 < o1 for o in obs_by_id.values() for o0, o1, n in _obs_occurrences(o))
+                 or getattr(witness_resolver, "complete", False))
         search = Search(settled) if prune else None
         while pq:
             arr_t, rank, hops, u_id, cell = heapq.heappop(pq)

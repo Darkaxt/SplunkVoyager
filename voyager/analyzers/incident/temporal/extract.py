@@ -381,7 +381,8 @@ def extract_production_evidence(
     # 3. Uncapped, scoped per-event auth observations from `auth_block` (Findings 1, 2, 3), OR fallback
     #    to `account_profiles` ONLY when `auth_block` is absent (unit fixtures without stored mapper.db).
     has_auth_block = bool(db_scan.get("has_auth_block"))
-    witness_resolver = _make_auth_witness_resolver(ed, resolver) if has_auth_block else None
+    # the logon analysis hands its facts over only when it read every stored logon
+    witness_resolver = _make_auth_witness_resolver(ed, resolver, auth_projection is not None) if has_auth_block else None
 
     unlocked_post_lockout, read_errors = auth_observations(
         db_scan, account_profiles, has_auth_block=has_auth_block, resolver=resolver, nodes=nodes,
