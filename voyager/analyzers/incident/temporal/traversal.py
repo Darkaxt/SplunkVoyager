@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import heapq
 
-from voyager.analyzers.incident.temporal.links import Links, written_out
+from voyager.analyzers.incident.temporal.links import Links, Search, written_out
 from voyager.analyzers.incident.temporal.observations import (
     _canon_ent_str, _canon_val, _first_obs_t, _is_successful_logon_obs, _obs_accounts, _obs_host_context,
     _obs_hosts, _obs_occurrences,
@@ -266,14 +266,15 @@ class Adjacency:
     def add(self, u_id: str, lk: dict):
         self.rows.setdefault(u_id, []).append(lk)
 
-    def get(self, u_id, default=(), settled=None):
+    def get(self, u_id, default=(), search=None, gate=True):
+        """`gate` False: for a caller that asks `hop_status`, which holds the gate."""
         yield from self.rows.get(u_id, default)
         u = self._obs.get(u_id)
         if u is None or self._blocked(u_id, u):
             return
-        for lk in self._links.of_hub(u_id, settled):
+        for lk in self._links.of_hub(u_id, search):
             v = self._obs.get(lk["to_obs"])
-            if v is not None and hop_gate_ok(u, v, lk, self._ctx, check_hub_time=False)[0]:
+            if v is not None and (not gate or hop_gate_ok(u, v, lk, self._ctx, check_hub_time=False)[0]):
                 yield lk
 
 
@@ -310,6 +311,16 @@ def build_gated_adj(
     return Adjacency(gated_adj, links if isinstance(links, Links) else Links([]), ctx, obs_by_id, is_anchor)
 
 
+def first_time(ctx: dict, obs_id: str) -> float:
+    """An observation's first known time (before every time when it has none), kept: a search asks it at each link."""
+    known = ctx.setdefault("first_t", {})
+    got = known.get(obs_id)
+    if got is None:
+        t = _first_obs_t(ctx["obs_by_id"][obs_id])
+        got = known[obs_id] = float("-inf") if t is None else t
+    return got
+
+
 def reachable_from(
     starts: list[tuple[str, float]],
     gated_adj,
@@ -335,17 +346,12 @@ def reachable_from(
             best_t[s_id] = st_f
             heapq.heappush(pq, (st_f, s_id))
 
-    first_t = ctx.setdefault("first_t", {})
-
     def settled(v_id):
         """Whether an observation is already reached at its first time: no other way there is earlier."""
         got = best_t.get(v_id)
-        if got is None:
-            return False
-        if v_id not in first_t:
-            first_t[v_id] = _first_obs_t(obs_by_id[v_id])
-        return first_t[v_id] is not None and got <= first_t[v_id]
+        return got is not None and got <= first_time(ctx, v_id)
 
+    search = Search(settled)
     expansions = 0
     told: set[int] = set()
     while pq:
@@ -366,7 +372,7 @@ def reachable_from(
                 if sib_id in obs_by_id and arr_t < best_t.get(sib_id, float("inf")):
                     best_t[sib_id] = arr_t
                     heapq.heappush(pq, (arr_t, sib_id))
-        for lk in gated_adj.get(u_id, (), settled):
+        for lk in gated_adj.get(u_id, (), search, gate=False):
             if lk.get("anchor_entry"):
                 continue
             v_id = str(lk.get("to_obs") or "")

@@ -5,11 +5,11 @@ from __future__ import annotations
 import heapq
 
 from voyager import memguard
-from voyager.analyzers.incident.temporal.links import Links, link_id
+from voyager.analyzers.incident.temporal.links import Links, Search, link_id
 from voyager.analyzers.incident.temporal.observations import (
     _is_successful_logon_obs, _obs_hosts, _obs_occurrences,
 )
-from voyager.analyzers.incident.temporal.traversal import build_gated_adj, build_hop_context, hop_status
+from voyager.analyzers.incident.temporal.traversal import build_gated_adj, build_hop_context, first_time, hop_status
 from voyager.analyzers.incident.temporal.vocab import _PASSWORD_RESET_KINDS, STATUS_TEXT
 
 
@@ -143,13 +143,14 @@ def build_temporal_model(
     from collections import deque
     gated_reach: set[str] = {anchor["obs_id"]}
     q_r = deque([anchor["obs_id"]])
+    reach = Search(gated_reach.__contains__)
     bfs_steps = 0
     while q_r:
         cur = q_r.popleft()
         bfs_steps += 1
         if bfs_steps % 4096 == 0:
             memguard.check()
-        for lk in gated_adj.get(cur, ()):
+        for lk in gated_adj.get(cur, (), reach):
             nxt = str(lk["to_obs"])
             if nxt not in gated_reach:
                 gated_reach.add(nxt)
@@ -173,6 +174,13 @@ def build_temporal_model(
         best_state[anc_id] = (anc_t0, 0, 0, None)
         pq: list[tuple[float, int, int, str, _HopCell | None]] = [(anc_t0, 0, 0, anc_id, None)]
         expansions = 0
+
+        def settled(v_id):
+            """Reached at its first time, by what was seen, at most one hop from the start: nothing betters that."""
+            got = best_state.get(v_id)
+            return got is not None and got[1] == 0 and got[2] <= 1 and got[0] <= first_time(hop_ctx, v_id)
+
+        search = Search(settled)
         while pq:
             arr_t, rank, hops, u_id, cell = heapq.heappop(pq)
             cur_best = best_state.get(u_id)
@@ -186,12 +194,15 @@ def build_temporal_model(
             if expansions % 4096 == 0:
                 memguard.check()
             u = obs_by_id[u_id]
-            for lk in gated_adj.get(u_id, ()):
+            for lk in gated_adj.get(u_id, (), search, gate=False):
                 v_id = str(lk["to_obs"])
                 if v_id == anc_id or v_id == u_id:
                     continue
                 prev_v = best_state.get(v_id)
                 if prev_v is not None:
+                    if prev_v[1] == 0 and prev_v[2] <= hops + 1 and prev_v[0] <= first_time(hop_ctx, v_id) \
+                            and not lk.get("anchor_entry"):
+                        continue                         # as early, as sure and as short as this link could be
                     # Ancestors are always in best_state with (t, rank, hops) <= (arr_t, rank, hops);
                     # skip O(1) when v cannot be improved and witness_resolver cannot emit "incomplete".
                     if witness_resolver is None and (prev_v[0], prev_v[1], prev_v[2]) <= (arr_t, rank, hops):

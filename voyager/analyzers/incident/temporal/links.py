@@ -16,6 +16,33 @@ _SMALL_PAIR_LIMIT = 64
 _HOST_PIVOT_V_KINDS = frozenset({"cred_exposed", "cred_access", "execution", "exploit", "logon", "compromise_logon"})
 
 
+class Search:
+    """What one search is done with: `settled(obs_id)` once no other way to an observation can better it. A hub's group
+    whose every target is settled is not looked at again, so a search costs its targets, not sources x groups."""
+
+    __slots__ = ("settled", "_open")
+
+    def __init__(self, settled):
+        self.settled, self._open = settled, {}
+
+    def groups(self, hub):
+        """The hub's groups that still hold an unsettled target."""
+        still = self._open.get(id(hub))
+        if still is None:
+            still = [[g, 0] for g in hub.groups]
+        left = []
+        for item in still:
+            (vt, _, vu, _), i = item
+            n = len(vt)
+            while i < n + len(vu) and self.settled((vt[i][1] if i < n else vu[i - n])["obs_id"]):
+                i += 1
+            if i < n + len(vu):
+                item[1] = i
+                left.append(item)
+        self._open[id(hub)] = left
+        return [item[0] for item in left]
+
+
 class Hub:
     """A busy host or account whose links are not written out: each source observation reaches, in every group of
     targets, the first one after it (and the few others `_targets` names). Written out they are sources x groups; here
@@ -28,16 +55,16 @@ class Hub:
         self.us = us                                 # obs_id -> (the source observation, its edge kind, the reason)
         self.groups = groups                         # (its timed targets in order, their times, untimed, cutoffs)
 
-    def links(self, u_id, settled=None):
-        """An observation's links, without the ones to a target that is `settled`."""
+    def links(self, u_id, search=None):
+        """An observation's links, without the ones to a target the search has settled."""
         u, ek, reason = self.us[u_id]
-        seen = {u_id}
-        for vt, v_ts, vu, cutoffs in self.groups:
-            for v in _targets(u, vt, v_ts, vu, cutoffs):
+        seen, tu = {u_id}, _first_obs_t(u)
+        for vt, v_ts, vu, cutoffs in self.groups if search is None else search.groups(self):
+            for v in _targets(u, tu, vt, v_ts, vu, cutoffs):
                 v_id = v["obs_id"]
                 if v_id not in seen:
                     seen.add(v_id)
-                    if settled is not None and settled(v_id):
+                    if search is not None and search.settled(v_id):
                         continue
                     yield {"from_obs": u_id, "to_obs": v_id, "edge_kind": ek, "scope_kind": self.scope_kind,
                            "shared_entity": self.shared, "reason": str(v.get("summary") or reason),
@@ -58,10 +85,10 @@ class Links:
         self.hub_of = {u_id: h for h in hubs for u_id in h.us}
         self._told = {(lk["from_obs"], lk["to_obs"], lk["edge_kind"]) for lk in rows if lk["from_obs"] in self.hub_of}
 
-    def of_hub(self, u_id, settled=None):
+    def of_hub(self, u_id, search=None):
         """An observation's links that are not written out."""
         h = self.hub_of.get(u_id)
-        for lk in h.links(u_id, settled) if h is not None else ():
+        for lk in h.links(u_id, search) if h is not None else ():
             if (u_id, lk["to_obs"], lk["edge_kind"]) not in self._told:
                 yield lk
 
@@ -128,13 +155,12 @@ def _chain_sorted(group: list[dict], emit_fn, *, scope_kind: str, shared_ent: st
                 str(group[0].get("summary") or reason), t0=group[0].get("t0"), t1=group[0].get("t1"))
 
 
-def _targets(u: dict, v_timed: list[tuple[float, dict]], v_ts: list[float], v_untimed: list[dict],
+def _targets(u: dict, tu: float | None, v_timed: list[tuple[float, dict]], v_ts: list[float], v_untimed: list[dict],
              extra_cutoffs: tuple[float, ...] = ()):
-    """The observations of a time-sorted group one source observation `u` links to, found in O(log K):
+    """The observations of a time-sorted group one source observation `u` (first at `tu`) links to, in O(log K):
     earliest v >= t_u (+ skew-cleared successor), earliest v < t_u (for impossible_before),
     earliest v >= revoked_at (for used_after_reset), earliest v >= each extra cutoff (e.g. account
     revocations on host pivots), and first untimed v."""
-    tu = _first_obs_t(u)
     if v_timed:
         if tu is None:
             yield v_timed[0][1]
