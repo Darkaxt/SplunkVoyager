@@ -266,12 +266,12 @@ class Adjacency:
     def add(self, u_id: str, lk: dict):
         self.rows.setdefault(u_id, []).append(lk)
 
-    def get(self, u_id, default=()):
+    def get(self, u_id, default=(), settled=None):
         yield from self.rows.get(u_id, default)
         u = self._obs.get(u_id)
         if u is None or self._blocked(u_id, u):
             return
-        for lk in self._links.of_hub(u_id):
+        for lk in self._links.of_hub(u_id, settled):
             v = self._obs.get(lk["to_obs"])
             if v is not None and hop_gate_ok(u, v, lk, self._ctx, check_hub_time=False)[0]:
                 yield lk
@@ -335,6 +335,17 @@ def reachable_from(
             best_t[s_id] = st_f
             heapq.heappush(pq, (st_f, s_id))
 
+    first_t = ctx.setdefault("first_t", {})
+
+    def settled(v_id):
+        """Whether an observation is already reached at its first time: no other way there is earlier."""
+        got = best_t.get(v_id)
+        if got is None:
+            return False
+        if v_id not in first_t:
+            first_t[v_id] = _first_obs_t(obs_by_id[v_id])
+        return first_t[v_id] is not None and got <= first_t[v_id]
+
     expansions = 0
     told: set[int] = set()
     while pq:
@@ -355,12 +366,12 @@ def reachable_from(
                 if sib_id in obs_by_id and arr_t < best_t.get(sib_id, float("inf")):
                     best_t[sib_id] = arr_t
                     heapq.heappush(pq, (arr_t, sib_id))
-        for lk in gated_adj.get(u_id, ()):
+        for lk in gated_adj.get(u_id, (), settled):
             if lk.get("anchor_entry"):
                 continue
             v_id = str(lk.get("to_obs") or "")
             v_obs = obs_by_id.get(v_id)
-            if v_obs is None:
+            if v_obs is None or settled(v_id):
                 continue
             st_h, nxt_t = hop_status(u_obs, v_obs, lk, ctx, u_arr_t=arr_t)
             if st_h != "ok" or nxt_t is None:

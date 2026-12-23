@@ -28,7 +28,8 @@ class Hub:
         self.us = us                                 # obs_id -> (the source observation, its edge kind, the reason)
         self.groups = groups                         # (its timed targets in order, their times, untimed, cutoffs)
 
-    def links(self, u_id):
+    def links(self, u_id, settled=None):
+        """An observation's links, without the ones to a target that is `settled`."""
         u, ek, reason = self.us[u_id]
         seen = {u_id}
         for vt, v_ts, vu, cutoffs in self.groups:
@@ -36,6 +37,8 @@ class Hub:
                 v_id = v["obs_id"]
                 if v_id not in seen:
                     seen.add(v_id)
+                    if settled is not None and settled(v_id):
+                        continue
                     yield {"from_obs": u_id, "to_obs": v_id, "edge_kind": ek, "scope_kind": self.scope_kind,
                            "shared_entity": self.shared, "reason": str(v.get("summary") or reason),
                            "t0": v.get("t0"), "t1": v.get("t1"), "anchor_entry": False}
@@ -55,10 +58,10 @@ class Links:
         self.hub_of = {u_id: h for h in hubs for u_id in h.us}
         self._told = {(lk["from_obs"], lk["to_obs"], lk["edge_kind"]) for lk in rows if lk["from_obs"] in self.hub_of}
 
-    def of_hub(self, u_id):
+    def of_hub(self, u_id, settled=None):
         """An observation's links that are not written out."""
         h = self.hub_of.get(u_id)
-        for lk in h.links(u_id) if h is not None else ():
+        for lk in h.links(u_id, settled) if h is not None else ():
             if (u_id, lk["to_obs"], lk["edge_kind"]) not in self._told:
                 yield lk
 

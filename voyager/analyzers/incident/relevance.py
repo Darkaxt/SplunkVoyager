@@ -14,6 +14,7 @@ import re
 
 _PLAIN = re.compile(r"[\w.\-@\\$:]+")
 UNRELATED = "unrelated"
+JUDGED = 400_000                                    # events whose answer is kept (about 40 MB)
 
 
 def selected(ed):
@@ -60,6 +61,7 @@ class Selected:
         self._v6 = any(_ip(v) is not None and ":" in v for v in self.values)      # one address, many spellings
         self.accounts = {v for v in self.values if cred_seeds.is_account(v)}
         self.passwords = {}                         # a password disclosed as a selected account's -> the account
+        self._judged, self._judged_with = {}, 0     # event -> whether it is a selected value's
 
     def __bool__(self):
         return bool(self.values)
@@ -131,14 +133,25 @@ class Selected:
     def uses_password(self, raw):
         """The disclosed password an event holds whole, or None."""
         from voyager.analyzers.anomalies import encoded
+        views = list(encoded.views(str(raw or ""))) if self.passwords else ()
         for p in self.passwords:
-            if any(_holds(view, p) for view in encoded.views(str(raw or ""))):
+            if any(p in view and _holds(view, p) for view in views):
                 return p
         return None
 
     def own(self, raw, host=""):
-        """Whether an event is a selected value's."""
-        return bool(self.names(raw, host)) or self.uses_password(raw) is not None
+        """Whether an event is a selected value's. Every reader of the store asks it of the same events, so the answer
+        is kept (by the event's hash), until another password is learned."""
+        if self._judged_with != len(self.passwords):
+            self._judged, self._judged_with = {}, len(self.passwords)
+        key = hash((host or "", str(raw or "")))
+        got = self._judged.get(key)
+        if got is None:
+            got = bool(self.names(raw, host)) or self.uses_password(raw) is not None
+            if len(self._judged) >= JUDGED:
+                self._judged.clear()
+            self._judged[key] = got
+        return got
 
     def command(self, obs):
         """Whether a command run is: by its user, the account it was given, its machine, or its own text."""

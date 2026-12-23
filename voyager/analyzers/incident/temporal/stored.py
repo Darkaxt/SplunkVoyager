@@ -281,6 +281,9 @@ def _scan_mapper_db_ro(ed: str | Path | None, auth_projection=None, own=None) ->
     return out
 
 
+LOGON_OBS = frozenset({"logon", "logon_source", "kerberos", "compromise_logon"})     # what the logon blocks can hold
+
+
 class _AuthWitnessResolver:
     """Lazy, cached, strictly read-only exact-witness resolver over `auth_block`.
 
@@ -297,6 +300,64 @@ class _AuthWitnessResolver:
         self.resolver = resolver
         self.errors: list[str] = []
         self._cache: dict[tuple[str, float, float], dict] = {}
+        self._index: sqlite3.Connection | None = None
+        self._unread: list[tuple[float | None, float | None, str]] = []
+
+    def _read_all(self):
+        """Every stored logon event by its time, in a private temporary database: one read of the blocks answers every
+        bucket asked for. What could not be read is kept with the time it covers (`_unread`)."""
+        idx = self._index = sqlite3.connect("", isolation_level=None)
+        for pragma in ("journal_mode=OFF", "synchronous=OFF", "temp_store=FILE", "cache_size=-4096"):
+            idx.execute(f"PRAGMA {pragma}")
+        idx.execute("CREATE TABLE ev (t REAL, src TEXT, kind TEXT, out TEXT, sess TEXT, sid TEXT, host TEXT, ip TEXT, "
+                    "acct TEXT, dom TEXT, full_host TEXT, full_sid TEXT, pref TEXT)")
+        idx.execute("BEGIN")
+        con = None
+        try:
+            con = sqlite3.connect(f"file:{self.db_path.as_posix()}?mode=ro", uri=True, timeout=5.0)
+            for blk_id, lo, hi, blob in con.execute("SELECT id, tmin, tmax, data FROM auth_block ORDER BY tmin, id"):
+                if not blob:
+                    continue
+                try:
+                    lines = zlib.decompress(blob).decode("utf-8", errors="replace").splitlines()
+                except (zlib.error, OSError, ValueError) as exc:
+                    self._unread.append((lo, hi, f"auth_block witness: {type(exc).__name__}"))
+                    continue
+                idx.executemany(f"INSERT INTO ev VALUES ({','.join('?' * 13)})", self._rows(blk_id, lo, hi, lines))
+        except sqlite3.Error as exc:
+            self._unread.append((None, None, f"auth_block witness: {type(exc).__name__}"))
+        finally:
+            if con is not None:
+                con.close()
+        idx.execute("CREATE INDEX ev_t ON ev (sess, sid, t)")
+        return idx
+
+    def _rows(self, blk_id, lo, hi, lines):
+        for ln in lines:
+            if not ln:
+                continue
+            try:
+                item = json.loads(ln)
+            except ValueError as exc:
+                self._unread.append((lo, hi, f"auth_block witness JSON: {type(exc).__name__}"))
+                continue
+            if not isinstance(item, list) or len(item) < 3 or not isinstance(item[2], dict) or item[0] is None:
+                continue
+            t_v, ev_key, ev = item[:3]
+            st_n = str(ev.get("sourcetype") or "auth").strip()
+            res_l = str(ev.get("result") or "").strip().lower()
+            code_s = str(ev.get("code") or "").strip()
+            ev_k = str(ev.get("kind") or "logon").strip().lower()
+            if ev_k not in ("logon", "kerberos") and _auth_revocation(
+                    st_n, code_s.split(" ", 1)[0] if code_s else "", res_l, str(ev.get("meaning") or ""), ev_k):
+                continue
+            host = str(ev.get("target_host") or ev.get("host") or "").strip()
+            sid = str(ev.get("sid") or ev.get("target_sid") or ev.get("subject_sid") or "").strip()
+            yield (float(t_v), st_n, ev_k, OUTCOME_EFFECT if res_l == "success" else OUTCOME_FAILED,
+                   _norm_session_id(ev.get("logon_id") or ev.get("session_id")).lower(), sid.lower(), host.lower(),
+                   str(ev.get("ip") or ev.get("src_ip") or "").strip().lower(), str(ev.get("account") or "").strip(),
+                   str(ev.get("target") or ev.get("domain") or "").strip(), host, sid,
+                   f"auth:{ev_key}" if ev_key else f"auth_block:{blk_id}:{t_v}")
 
     def _record_error(self, msg: str) -> str:
         if msg not in self.errors:
@@ -310,6 +371,8 @@ class _AuthWitnessResolver:
             return self._cache[ck]
         obs_kind = str(obs.get("kind") or "").strip().lower()
         obs_ev_kind = str(obs.get("event_kind") or "").strip().lower()
+        if not obs_ev_kind and obs_kind not in LOGON_OBS:
+            return {"events": [], "times": [], "incomplete": False, "error": ""}     # a command is in no logon block
         if not obs_ev_kind:
             if obs_kind == "kerberos":
                 obs_ev_kind = "kerberos"
@@ -328,90 +391,21 @@ class _AuthWitnessResolver:
         acct_raw = str(obs.get("target_val") if is_src_obs else obs.get("subject_val") or "").strip()
         want_prin = self.resolver.resolve(acct_raw, domain=obs_dom, host=obs_host, sid=obs_sid)
 
+        idx = self._index or self._read_all()
+        incomplete, err_msg = False, ""
+        for lo, hi, what in self._unread:
+            if (hi is None or hi >= o0) and (lo is None or lo <= o1):
+                incomplete, err_msg = True, self._record_error(f"stored evidence could not be fully read ({what})")
         events: list[tuple[float, str]] = []
-        incomplete = False
-        err_msg = ""
-        con = None
-        try:
-            con = sqlite3.connect(f"file:{self.db_path.as_posix()}?mode=ro", uri=True, timeout=5.0)
-            for blk_id, blob in con.execute(
-                "SELECT id, data FROM auth_block WHERE tmax >= ? AND tmin <= ? ORDER BY tmin, id",
-                (float(o0), float(o1)),
-            ):
-                if not blob:
-                    continue
-                try:
-                    lines = zlib.decompress(blob).decode("utf-8", errors="replace").splitlines()
-                except (zlib.error, OSError, ValueError) as exc:
-                    incomplete = True
-                    err_msg = self._record_error(
-                        f"stored evidence could not be fully read (auth_block witness: {type(exc).__name__})"
-                    )
-                    continue
-                for ln in lines:
-                    if not ln:
-                        continue
-                    try:
-                        item = json.loads(ln)
-                        if not isinstance(item, list) or len(item) < 3 or not isinstance(item[2], dict):
-                            continue
-                        t_v, ev_key, ev = item[0], item[1], item[2]
-                    except ValueError as exc:
-                        incomplete = True
-                        err_msg = self._record_error(
-                            f"stored evidence could not be fully read (auth_block witness JSON: {type(exc).__name__})"
-                        )
-                        continue
-                    if t_v is None:
-                        continue
-                    ft = float(t_v)
-                    if ft < o0 or ft > o1:
-                        continue
-                    st_n = str(ev.get("sourcetype") or "auth").strip()
-                    if obs_src and st_n != obs_src:
-                        continue
-                    res_l = str(ev.get("result") or "").strip().lower()
-                    code_s = str(ev.get("code") or "").strip()
-                    eid = code_s.split(" ", 1)[0] if code_s else ""
-                    ev_k = str(ev.get("kind") or "logon").strip().lower()
-                    if res_l != "success" or eid in _REV_EIDS or ev_k not in ("logon", "kerberos"):
-                        if ev_k not in ("logon", "kerberos") and _auth_revocation(
-                            st_n, eid, res_l, str(ev.get("meaning") or ""), ev_k,
-                        ):
-                            continue
-                    if obs_ev_kind and ev_k != obs_ev_kind:
-                        continue
-                    ev_out = OUTCOME_EFFECT if res_l == "success" else OUTCOME_FAILED
-                    if obs_out and ev_out != obs_out:
-                        continue
-                    if _norm_session_id(ev.get("logon_id") or ev.get("session_id")).lower() != obs_sess:
-                        continue
-                    ev_sid = str(ev.get("sid") or ev.get("target_sid") or ev.get("subject_sid") or "").strip()
-                    if ev_sid.lower() != obs_sid:
-                        continue
-                    if not is_src_obs:
-                        h_v = str(ev.get("target_host") or ev.get("host") or "").strip().lower()
-                        if obs_host and h_v != obs_host:
-                            continue
-                    else:
-                        ip_v = str(ev.get("ip") or ev.get("src_ip") or "").strip().lower()
-                        if want_ip and ip_v != want_ip:
-                            continue
-                    ev_acct = str(ev.get("account") or "").strip()
-                    ev_dom = str(ev.get("target") or ev.get("domain") or "").strip()
-                    ev_h = str(ev.get("target_host") or ev.get("host") or "").strip()
-                    if want_prin and self.resolver.resolve(ev_acct, domain=ev_dom, host=ev_h, sid=ev_sid) != want_prin:
-                        continue
-                    pref = f"auth:{ev_key}" if ev_key else f"auth_block:{blk_id}:{t_v}"
-                    events.append((ft, pref))
-        except sqlite3.Error as exc:
-            incomplete = True
-            err_msg = self._record_error(
-                f"stored evidence could not be fully read (auth_block witness: {type(exc).__name__})"
-            )
-        finally:
-            if con is not None:
-                con.close()
+        for ft, st_n, ev_k, ev_out, h_v, ip_v, ev_acct, ev_dom, ev_h, ev_sid, pref in idx.execute(
+                "SELECT t, src, kind, out, host, ip, acct, dom, full_host, full_sid, pref FROM ev "
+                "WHERE t >= ? AND t <= ? AND sess = ? AND sid = ?", (float(o0), float(o1), obs_sess, obs_sid)):
+            if ((obs_src and st_n != obs_src) or (obs_ev_kind and ev_k != obs_ev_kind) or (obs_out and ev_out != obs_out)
+                    or (is_src_obs and want_ip and ip_v != want_ip) or (not is_src_obs and obs_host and h_v != obs_host)):
+                continue
+            if want_prin and self.resolver.resolve(ev_acct, domain=ev_dom, host=ev_h, sid=ev_sid) != want_prin:
+                continue
+            events.append((ft, pref))
         events.sort(key=lambda x: (x[0], x[1]))
         res = {
             "events": events,

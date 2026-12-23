@@ -1,4 +1,5 @@
 """Accounts: spellings of one identity, their activity in the stored logs and their profiles."""
+import heapq
 import json
 import re
 import sqlite3
@@ -59,6 +60,25 @@ def _mask_excerpt(raw, limit=360):
     from voyager.analyzers.anomalies import rules
     s = re.sub(r"\s+", " ", inc.mask(rules._text(str(raw or "")))).strip()
     return (s[:limit - 1] + "…") if len(s) > limit else s
+
+
+_QUOTED = re.compile(r'"((?:[^"\\]|\\.)*)"')
+
+
+def _kinds_naming(con, names):
+    """{name: the 40 most frequent event kinds whose parsed fields hold it}, from one read of the kinds: thousands of
+    accounts each looking through all of them is what made a big case slow."""
+    best = {}
+    try:
+        for i, (run, tag, sig, n, fields) in enumerate(con.execute(
+                "SELECT f.run, f.tag, f.sig, COALESCE(k.n, 1), f.fields FROM kind_fam f "
+                "LEFT JOIN kind k ON k.run = f.run AND k.tag = f.tag AND k.sig = f.sig WHERE f.fields IS NOT NULL")):
+            for name in names.intersection(_QUOTED.findall(fields.lower())):
+                top = best.setdefault(name, [])
+                (heapq.heappush if len(top) < 40 else heapq.heappushpop)(top, (n, -i, (run, tag, sig)))
+    except sqlite3.Error:
+        return {}
+    return {name: [key for _, _, key in sorted(top, reverse=True)] for name, top in best.items()}
 
 
 def _query_account_activity(ed, profiles_by_low):
@@ -125,6 +145,9 @@ def _query_account_activity(ed, profiles_by_low):
             if len(b) >= 3:
                 als.add(b)
             acct_aliases[k] = sorted(als)
+
+        named = _kinds_naming(con, {al for als in acct_aliases.values() for al in als if len(al) >= 3}) \
+            if {"kind", "sample_ev", "kind_fam"} <= have else {}
 
         for k, prof in profiles_by_low.items():
             als = acct_aliases[k]
@@ -267,23 +290,20 @@ def _query_account_activity(ed, profiles_by_low):
                 # 2b. Any kind_fam row across all runs whose parsed fields name this account
                 if "kind_fam" in have:
                     for al in als:
-                        if len(al) < 3:
-                            continue
-                        try:
-                            frows = con.execute(
-                                "SELECT f.run, f.sig, COALESCE(k.n, 1), k.tmin, k.tmax, "
-                                "COALESCE(f.fam,''), COALESCE(f.role,''), COALESCE(f.action,''), COALESCE(f.fields,''), "
-                                "COALESCE(e.raw,'') "
-                                "FROM kind_fam f "
-                                "LEFT JOIN kind k ON k.run = f.run AND k.tag = f.tag AND k.sig = f.sig "
-                                "LEFT JOIN sample_ev e ON e.id = k.ev "
-                                "WHERE LOWER(f.fields) LIKE ? ORDER BY COALESCE(k.n, 1) DESC LIMIT 40",
-                                (f'%"{al}"%',),
-                            ).fetchall()
-                        except sqlite3.Error:
-                            frows = []
-                        for r_t in frows:
-                            add_action(*r_t)
+                        for key in named.get(al, ()):
+                            try:
+                                r_t = con.execute(
+                                    "SELECT f.run, f.sig, COALESCE(k.n, 1), k.tmin, k.tmax, "
+                                    "COALESCE(f.fam,''), COALESCE(f.role,''), COALESCE(f.action,''), "
+                                    "COALESCE(f.fields,''), COALESCE(e.raw,'') "
+                                    "FROM kind_fam f "
+                                    "LEFT JOIN kind k ON k.run = f.run AND k.tag = f.tag AND k.sig = f.sig "
+                                    "LEFT JOIN sample_ev e ON e.id = k.ev "
+                                    "WHERE f.run = ? AND f.tag = ? AND f.sig = ?", key).fetchone()
+                            except sqlite3.Error:
+                                break
+                            if r_t:
+                                add_action(*r_t)
 
             # Prioritize non-logon actions first so "what the account checked/did" is immediately visible!
             ranked_acts = sorted(
