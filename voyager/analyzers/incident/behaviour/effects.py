@@ -206,6 +206,29 @@ def _obs_eps_of(o: dict, obs_entity_meta: dict) -> list[str]:
     return out_e
 
 
+# Tools and changes administrators use every day: worth telling, but no sign of an attack by themselves.
+_DUAL_USE = frozenset({"ps.lateral", "win.account", "win.group", "secrets.grant", "linux.privilege", "unix.sudo",
+                       "cloud.api_change", "cloud.saas_change", "leak.secret", "leak.token", "leak.key"})
+
+
+def shows_attack(kind: str, o: dict) -> bool:
+    """Whether an effect is evidence of an attack, not only something the account did. A process, a task or a logon
+    may extend a chain an attack is in, and never makes one."""
+    if kind == "cred_exposed":                      # a password in a log: its use is judged by what it did
+        return False
+    if kind != "execution":
+        return True
+    step = o.get("step") or {}
+    f = step.get("f") or {}
+    rule = str(f.get("rule") or "").lower()
+    if rule == "web.cmd":                           # a shell command that ran: whether a request had sent it
+        return any(temporal._seen_channel(g.get("where")) == "sent" for g in step.get("patterns") or ())
+    if f:
+        return str(f.get("sev") or "").lower() == "high" and rule not in _DUAL_USE
+    rules = set(o.get("rules") or ())
+    return not rules or not rules <= _DUAL_USE | {"web.cmd"}
+
+
 def _register_effect_origin(effect_by_origin: dict[str, dict], links: dict, o: dict, eff_kind: str,
                             ind_src: str, orig_id: str):
     """Count `o` once under its origin: kinds, observations, episodes and canonical accounts, hosts and
@@ -255,6 +278,7 @@ def _register_effect_origin(effect_by_origin: dict[str, dict], links: dict, o: d
             "origin_id": orig_id,
             "ind_src": ind_src,
             "kinds": {eff_kind},
+            "attack": shows_attack(eff_kind, o),
             "obs_ids": [oid_k] if oid_k else [],
             "obs_by_kind": {eff_kind: [oid_k] if oid_k else []},     # (h) which observation shows which kind
             "obs_start_t": ({oid_k: ot0} if oid_k else {}),
@@ -273,6 +297,7 @@ def _register_effect_origin(effect_by_origin: dict[str, dict], links: dict, o: d
         }
     else:
         rec["kinds"].add(eff_kind)
+        rec["attack"] = rec["attack"] or shows_attack(eff_kind, o)
         told = rec["told"]
         if oid_k and oid_k not in rec["obs_start_t"]:
             rec["obs_ids"].append(oid_k)
@@ -603,6 +628,7 @@ def weigh_post_reset(post_reset_uses: list[dict], *, observations: list[dict], o
             reach_pru
             and any(
                 rec["ind_src"] != pru_src
+                and rec["attack"]
                 and bool(rec["kinds"] - {"used_after_reset", "cred_exposed"})
                 and any(m_oid in reach_pru for m_oid in rec["obs_ids"])
                 for rec in effect_by_origin.values()

@@ -1,7 +1,7 @@
 """An episode said in one line (the scenario, the lists) and the inline references it carries: episode and credential
 ids as links, the entities that link it, what confirms it."""
 from voyager.analyzers.incident.evidence import mask
-from voyager.analyzers.incident.fmt import _natural, when
+from voyager.analyzers.incident.fmt import _natural, _plural, when
 
 
 def _linking_ents(e):
@@ -126,10 +126,16 @@ def _confirms(e):
     return [ok for i, ok in dict((id(o), (o, k)) for o, k in e["corr"]).items() if i not in linked]
 
 
-def _corroboration(o, k):
-    """Another source's episode holding one of e's entities in time: it shares the entity, whatever either episode
-    is (an entity and a time do not show that both saw the same fact, so nothing here is told as confirmation)."""
-    return [f"shares {mask(o['ents'][k])} with ", _ref(o["n"]), f" in {o['source']}"]
+def _corroboration(e):
+    """The episodes of other sources holding one of e's entities in time, one phrase per entity: the one, or how many.
+    They share the entity, whatever either is (an entity and a time do not show that both saw the same fact, so
+    nothing here is told as confirmation)."""
+    by = {}
+    for o, k in _confirms(e):
+        by.setdefault(mask(o["ents"][k]), []).append(o)
+    return [[f"shares {v} with ", _ref(eps[0]["n"]), f" in {eps[0]['source']}"] if len(eps) == 1 else
+            [f"{v} is also in {len(eps):,} episodes of {_plural(len({o['source'] for o in eps}), 'other source')}"]
+            for v, eps in by.items()]
 
 
 def _ref(n, cred=False):
@@ -174,8 +180,8 @@ def _line(e, inside=True, tail="", ctx_note=""):
         if over:
             out += ["; overlapping windows with "] + _id_links([(o["n"], f", linked by {mask(e['ents'][_via(o, e)])}")
                                                                 for o in over])
-    for o, k in _confirms(e):
-        out += ["; "] + _corroboration(o, k)
+    for told in _corroboration(e):
+        out += ["; "] + told
     if ctx_note:
         out.append(f"; {ctx_note}")
     return (out + [tail + "."], [], {"data-ep": e["n"]})

@@ -720,8 +720,8 @@ class TracingModuleTests(_TracingCase):
                 self.setUp()
                 self.pull([ev(edge, dt=0, form=form, st="app:edge"),
                            ev(back, dt=0, form=form, st="app:backend")])
-                _, model, *_ = collect.prepare(self.ed)
-                steps = [s for s in model["steps"] if (s.get("f") or {}).get("rule") == "tracing.chain"]
+                res, *_ = collect.prepare(self.ed)       # daily work is no step: every row is in all_findings
+                steps = [{"f": f} for f in res["all_findings"] if f["rule"] == "tracing.chain"]
                 self.assertEqual(len(steps), 1)
                 self.assertEqual(steps[0]["f"].get("outcome"), "unclear")
                 self.assertTrue(incident._is_unconfirmed_attempt(steps[0]))

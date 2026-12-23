@@ -164,7 +164,7 @@ class KindTest(unittest.TestCase):
         b = kinds.template(win(4625, TargetUserName=USER, LogonType=3), [USER])
         self.assertNotEqual(a, b)
         self.assertIn("EventCode=4624", a)
-        self.assertIn("LogonType=<n>", a)
+        self.assertIn("LogonType=3", a)                 # what kind of logon it was is part of it too
         x = kinds.template('{"EventID": 4688, "pid": 4242}', [USER])
         self.assertEqual(x, '{"EventID": 4688, "pid": <n>}')
 

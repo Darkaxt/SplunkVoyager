@@ -176,11 +176,9 @@ class StoryTest(_Case):
                                   rf"svc-ops@example.net in main · {IDP}\n")
             # the Windows rules' own hit of the same record and the module's finding are one episode
             self.assertIn("   - alice added bob to group example-operators on dc.example.net (", got)
-            self.assertIn("   - alice logged on with special privileges on dc.example.net (", got)
-            self.assertIn("detail: SeBackupPrivilege, SeRestorePrivilege", got)
+            self.assertNotIn("special privileges", got)      # an administrator's logon is counted, never a detection
             # a shared record's payload is shown once (under the rule's hit) and counted once
-            self.assertEqual(got.count("- evidence: 1 distinct payload."), 2)
-            self.assertNotIn("; 2 events; ", got.split("logged on with special")[0].rsplit("### ", 1)[1])
+            self.assertEqual(got.count("- evidence: 1 distinct payload."), 1)
             self.assertIn("alice@example.net changed 1 secret under example/ (Credential access (T1552);", got)
             # a role or group membership granted is account manipulation, never a web shell's persistence
             self.assertIn("granted role example-operator to svc-ops@example.net (Account manipulation (T1098);", got)
@@ -422,10 +420,8 @@ class AuditRoundTest(_Case):
     def test_75_an_episode_counts_each_distinct_record_once(self):
         logon = (10, WIN, json.dumps({"winlog": {"event_id": 4624, "computer_name": "dc.example.net", "event_data": {
             "TargetUserName": "alice", "TargetLogonId": "0x2345", "ElevatedToken": "Yes"}}}))
-        got = self.blocks(self.md_of([special(10), logon]))
-        self.assertIn("; 2 events; ", got)
-        got = self.blocks(self.md_of([special(10)]))
-        self.assertIn("; 1 event; ", got)
+        self.assertIn("told as detections: 2 administrator logons on 1 host.", self.md_of([special(10), logon]))
+        self.assertIn("told as detections: 1 administrator logon on 1 host.", self.md_of([special(10)]))
 
 
 class AuditRound2Test(_Case):

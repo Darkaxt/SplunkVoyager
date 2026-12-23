@@ -14,6 +14,7 @@ import re
 
 _PLAIN = re.compile(r"[\w.\-@\\$:]+")
 UNRELATED = "unrelated"
+ORDINARY = "ordinary activity"
 JUDGED = 400_000                                    # events whose answer is kept (about 40 MB)
 
 
@@ -183,6 +184,46 @@ def _own_events(sel, hits):
     return why
 
 
+def ordinary(f):
+    """Whether a detection only records daily work: a request followed from one service to the next, an administrator's
+    logon, a password mistyped before a logon. Each is counted (ordinary_line), never told as a detection."""
+    return f["rule"] in ("tracing.chain", "tracing.failure", "secrets.special", "win.privileges") or (
+        f["rule"] == "auth.valid" and f.get("sev") == "low")
+
+
+def _count_ordinary(findings):
+    c = {"requests": 0, "failing": 0, "secrets.special": 0, "win.privileges": 0, "hosts": set(), "mistyped": 0}
+    for f in findings:
+        if f["rule"].startswith("tracing."):
+            c["requests"] += 1
+            c["failing"] += f["rule"] == "tracing.failure"
+        elif f["rule"] in ("secrets.special", "win.privileges"):      # two readings of the same records
+            c[f["rule"]] += f.get("count") or 1
+            c["hosts"].update(str(h).casefold() for h in f.get("hosts") or ())
+        else:
+            c["mistyped"] += 1
+    return {**c, "hosts": len(c["hosts"]), "admin": max(c.pop("secrets.special"), c.pop("win.privileges"))}
+
+
+def ordinary_line(res):
+    """The one paragraph on the daily work the detections recorded, or ""."""
+    c = res.get("ordinary") or {}
+    if not c:
+        return ""
+    from voyager.analyzers.incident.fmt import _plural
+    parts = []
+    if c["requests"]:
+        parts.append(f"{_plural(c['requests'], 'application request')} followed from one service to another"
+                     + (f", {c['failing']:,} of them failing" if c["failing"] else ""))
+    if c["admin"]:
+        parts.append(_plural(c["admin"], "administrator logon")
+                     + (f" on {_plural(c['hosts'], 'host')}" if c["hosts"] else ""))
+    if c["mistyped"]:
+        parts.append(f"{_plural(c['mistyped'], 'logon')} after a few failed ones")
+    return ("Ordinary activity, counted here and not told as detections: " + "; ".join(parts)
+            + ". The workbook lists every one.")
+
+
 def _narrow(f, kept, hits):
     """A detection with only its kept events: its count, times and hosts are theirs."""
     ts = [hits[i]["t"] for i in kept if hits[i].get("t") is not None]
@@ -267,9 +308,9 @@ def apply(ed, res, sel):
     (None: all of them)."""
     from voyager import cred_seeds
     hits, every = res.get("hits") or (), res["findings"]
-    res["all_findings"], res["own_hits"], res["left_out"] = every, None, {}
+    res["all_findings"], res["own_hits"], res["left_out"], res["ordinary"] = every, None, {}, {}
     if not sel:
-        return
+        return _set_ordinary_aside(res)
     why = _own_events(sel, hits)
     labels = {cred_seeds.label(v, ed).casefold() for v in cred_seeds.credential_values(ed) if v in sel.passwords}
     kept, left = [], Counter()
@@ -285,6 +326,19 @@ def apply(ed, res, sel):
     res["own_hits"] = frozenset(why)
     res["left_out"] = dict(left.most_common())
     res["keys"] = list(sel.values)
+    _set_ordinary_aside(res)
+
+
+def _set_ordinary_aside(res):
+    aside = [f for f in res["findings"] if ordinary(f)]
+    if not aside:
+        return
+    res["findings"] = [f for f in res["findings"] if not ordinary(f)]
+    res["ordinary"] = _count_ordinary(aside)
+    aside = {id(f) for f in aside}
+    for f in res["all_findings"]:
+        if id(f) in aside:
+            f["relevance"] = ORDINARY
 
 
 def left_out_passwords(res, values):

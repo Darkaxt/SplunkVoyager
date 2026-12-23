@@ -562,6 +562,8 @@ def extract_production_evidence(
         else:
             obs_k, obs_out = "context", OUTCOME_INFO
 
+        det_rules = sorted({str(x).strip().lower() for x in (*(r.get("rules") or ()), r.get("rule") or "")
+                            if str(x or "").strip()}) if obs_k == "execution" else []
         rel_ck = "token" if any(w in lbl_l for w in ("token", "jwt", "session", "cookie", "bearer")) else "password"
         rel_sess = _norm_session_id(r.get("session_id"))
         if obs_k == "cred_exposed" and nodes[v_nid]["typ"] == "account":
@@ -592,6 +594,7 @@ def extract_production_evidence(
             "session_id": rel_sess,
             "outcome": obs_out,
             "summary": lbl,
+            **({"rules": det_rules} if det_rules else {}),
         }, from_nid=u_nid, to_nid=v_nid, episodes=eps_r)
 
     for ck, accts in sorted(cred_key_accounts.items()):

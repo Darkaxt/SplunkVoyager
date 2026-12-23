@@ -76,7 +76,7 @@ __all__ = ["actions", "_AFTER_MASK", "_AKID", "_amount", "ANALYZER", "_asset", "
 
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 122                      # events of one id that did different things are different kinds
+REPORT_VERSION = 123                      # daily work is counted, a sign-in server's lockouts open the report
 # What each bump applies to (voyager/report_scope.py): only investigations holding records it reads are written
 # again. EVERY bump adds its own entry here: "families" (the families whose records its change reads, an analyzer
 # built on them included), "network": True when it changes the network-run analysis, "unread": True when a family
@@ -153,6 +153,7 @@ REPORT_SCOPE = {
     # chains through records of one event kept apart in time; a success and a failure are two kinds of event
     121: "all",
     122: "all",
+    123: "all",
 }
 
 

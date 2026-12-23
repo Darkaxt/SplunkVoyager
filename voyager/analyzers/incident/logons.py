@@ -145,8 +145,18 @@ def _guessing_finding(src, burst, total, first, last):
                         accts, [src] if src != "(unknown)" else [])
 
 
+def _after_severity(a):
+    """How much a logon after failed ones says: high after a lockout nobody lifted, after a burst of tries or from
+    outside; a user who mistyped a password a few times is no detection (relevance.ORDINARY)."""
+    fails = [e["t"] for e in a["events"][:-1]]
+    if a.get("unmitigated_lockout") or _is_external_ip(a["events"][-1].get("src_ip")) or any(
+            t1 - t0 <= GUESS_WINDOW for t0, t1 in zip(fails, fails[GUESS_MIN - 1:])):
+        return "high"
+    return "medium" if len(fails) >= GUESS_MIN else "low"
+
+
 def _valid_finding(a):
-    return _finding("auth.valid", "Logon after failed attempts", "high", VALID_CRITERION, a["events"], a["t"],
+    return _finding("auth.valid", "Logon after failed attempts", _after_severity(a), VALID_CRITERION, a["events"], a["t"],
                         a["t"], 1, f"{a['account']} on {a['host'] or 'an unnamed host'} from {a['src']} after "
                                    f"{_plural(a['failed'], 'failed attempt')}"
                                    + ("; after a lockout" if a.get("unmitigated_lockout")

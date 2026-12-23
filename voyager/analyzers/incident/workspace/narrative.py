@@ -58,6 +58,15 @@ def _chronology(scen, mask, steps_of, in_time_order):
     return " -> ".join(s + (f" ({n} times)" if n > 1 else "") for s, n in runs)
 
 
+def _made_of(scen, mask, steps_of):
+    """What linked episodes are, each kind once with how often, in the order they first appear."""
+    n = {}
+    for e in scen:
+        if told := _told(e, mask, steps_of):
+            n[told] = n.get(told, 0) + 1
+    return "; ".join(t + (f" ({c} times)" if c > 1 else "") for t, c in n.items())
+
+
 def what_happened_narrative(res, model, snap, ep=None):
     """Build a concise 2-4 sentence plain-language 'What happened' summary strictly from computed facts
     (generic wording, zero source-specific phrasing).
@@ -120,7 +129,9 @@ def what_happened_narrative(res, model, snap, ep=None):
         if prof:
             if prof.get("after_lock"):
                 facts_a.append("account lockout followed by a successful logon")
-            elif prof.get("after_failures"):
+            elif prof.get("after_failures") and any(
+                    f.get("rule") == "auth.valid" and any(_matches_anchor(a) for a in f.get("accounts") or ())
+                    for f in (res or {}).get("findings") or ()):        # a few typing errors are no finding
                 facts_a.append(f"a successful logon after {int(prof.get('bad') or 0):,} failed attempts")
             elif prof.get("locked"):
                 facts_a.append(f"{int(prof['locked']):,} account lockout event(s)")
@@ -180,7 +191,6 @@ def what_happened_narrative(res, model, snap, ep=None):
         numbers = [int(ref[1:]) for ref in refs]
         consecutive = all(b == a + 1 for a, b in zip(numbers, numbers[1:]))
         span_refs = f"{refs[0]}–{refs[-1]}" if len(refs) > 1 and consecutive else ", ".join(refs)
-        chain_desc = _chronology(scen, inc.mask, ep_mod.steps_of, ep_mod.in_time_order) or "linked activity"
         beh = (res or {}).get("behaviour") or {}
         # established only by evidence of THIS activity: a compromise lead whose supporting episodes are in it, or an
         # entry verified here by an observed effect; a lead resting elsewhere or severity alone does not promote it
@@ -188,6 +198,10 @@ def what_happened_narrative(res, model, snap, ep=None):
         established = scen_has_entry or (
             beh.get("verdict") == "lead" and lead_b.get("kind") == "compromise"
             and bool({str(x) for x in (lead_b.get("supporting_eps") or ())} & {str(e.get("n")) for e in scen}))
+        # what may be an attack is told in its order; daily work by what it is made of, its episodes are listed below
+        daily = beh.get("verdict") == "benign" or lead_b.get("kind") == "refused_account"
+        chain_desc = (_made_of(scen, inc.mask, ep_mod.steps_of) if daily and not established
+                      else _chronology(scen, inc.mask, ep_mod.steps_of, ep_mod.in_time_order)) or "linked activity"
         # #120: the key entities that take part come from the episode model (keyed_by), the one place that decides it;
         # episodes from before it fall back to matching the anchor
         if any("keyed_by" in e for e in scen):

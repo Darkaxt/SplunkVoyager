@@ -100,7 +100,11 @@ def chain_summaries(chains_by_root: dict[int, list[dict]], beh_fact_records: lis
     """One summary per chain (every metric and supporting fact scoped to that chain), strongest first."""
     chain_objs: list[dict] = []
     for _root, members in chains_by_root.items():
-        c_sources = {m["ind_src"] for m in members}
+        # what an attack shows is counted; ordinary actions linked to it are members, and alone they are no chain
+        attack = [m for m in members if m.get("attack", True)]
+        if not attack:
+            continue
+        c_sources = {m["ind_src"] for m in attack}
         c_eps = sorted({ep_x for m in members for ep_x in m["eps"]}, key=_ep_sort_key)
         c_obs_ids = [oid_x for m in members for oid_x in m["obs_ids"]]
         c_kinds = sorted({k for m in members for k in m["kinds"]})
@@ -121,7 +125,7 @@ def chain_summaries(chains_by_root: dict[int, list[dict]], beh_fact_records: lis
                     seen_ch.add(h_d.lower())
                     c_hosts.append(h_d)
         c_t0 = min((m["t0"] for m in members if m["t0"] is not None), default=float("inf"))
-        c_obs_cnt = len(members)            # strictly deduplicated by origin_id!
+        c_obs_cnt = len(attack)             # strictly deduplicated by origin_id!
         c_src_cnt = len(c_sources)          # strictly within this one chain!
         c_sev = "high" if any(k in ("exploit", "execution", "compromise_logon", "used_after_reset", "exfil", "cred_access") for k in c_kinds) else top_sev
         c_title = (
@@ -372,8 +376,9 @@ def explain(*, chain_objs: list[dict], beh_fact_records: list[dict], unlocked_po
             attempt_only_obs: list[dict], standalone_post_reset: list[dict], maintenance_post_reset: list[dict],
             periodic_entities: set, hypotheses: dict, downstream_of: dict, benign_effects: int, benign_sources: set,
             benign_notes: list[str], steps: list[dict], top_sev: str, cov_word: str, cov_reason: str,
-            cov_incomplete: bool, critical_gap: str = "", keyed_eps: set | None = None, keys=()) -> dict:
-    """Compromise against benign (contradictions and missing prerequisites scoped to the lead chain), the other chains
+            cov_incomplete: bool, critical_gap: str = "", keyed_eps: set | None = None, keys=(),
+            ordinary_only: bool = False) -> dict:
+    """`ordinary_only`: effects were seen and none shows an attack. Compromise against benign (contradictions and missing prerequisites scoped to the lead chain), the other chains
     as unrelated, post-reset recovery kept when not eliminated, the lead and status lines and the explanation rows."""
     lead_chain, unrelated_chains = lead_and_unrelated(chain_objs, keyed_eps, keys)
 
@@ -571,7 +576,15 @@ def explain(*, chain_objs: list[dict], beh_fact_records: list[dict], unlocked_po
     candidates = [exp_comp, exp_benign]
     verdict, lead, alternatives = _rank(candidates)
 
-    if verdict == "unknown":
+    if verdict == "unknown" and ordinary_only and not (attempt_only_obs or standalone_post_reset or revoked_cnt
+                                                       or benign_contradictions or comp_contradictions):
+        verdict, lead, alternatives = "benign", exp_benign, []
+        exp_benign["verdict"], exp_comp["verdict"] = "lead", "unsupported"
+        exp_benign["confidence"], exp_benign["confidence_reason"] = "limited", "no attack was seen in the logs read"
+        lead_line = ("No evidence of compromise: what the logs show is ordinary activity (logons, processes, "
+                     "administration), and none of it is an attack by itself.")
+        lead_sev, lead_conf, lead_conf_reason = "low", "limited", exp_benign["confidence_reason"]
+    elif verdict == "unknown":
         a_lbl = exp_comp["title"].lower()
         b_lbl = exp_benign["title"].lower()
         if standalone_post_reset:

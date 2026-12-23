@@ -7,6 +7,7 @@ from voyager.analyzers.incident.evidence import _bare, _channel, _step_channel
 from voyager.analyzers.incident.fmt import _amount, _natural, _nums, _plural, _span, _where, fresh_counts, gap, when
 from voyager.analyzers.incident.model import episodes_of
 from voyager.analyzers.incident.phases import PHASE
+from voyager.analyzers.incident import signin_lock
 
 
 # how a command was seen, from where its evidence sat: (key, verb for many events, verb for one)
@@ -412,8 +413,8 @@ def scope(res, model):
 
 
 def _sources_read(res, model):
-    """The profiled sources, and any a detection came from (a source read without an hourly series still was)."""
-    return set(res.get("series") or {}) | {s["f"]["source"] for s in model["steps"] + model["context"]
+    """The profiled and the pulled sources, and any a detection came from (a network run's)."""
+    return set(res.get("series") or {}) | set(res.get("pulled") or ()) | {s["f"]["source"] for s in model["steps"] + model["context"]
                                            if s["f"].get("source") and s["f"].get("cat") != "logon"}
 
 
@@ -460,7 +461,10 @@ def logon_line(lg, steps):
             f"{_plural(len({a['account'] for a in an['accounts']}), 'account')} from "
             f"{_plural(len(an['sources']), 'source')}")
     locked = sorted({a["account"] for a in an["accounts"] if a["locked"]})
-    text += f"; locked: {', '.join(locked)}" if locked else "; no account was locked"
+    outside = sorted({r["account"] for r in lg.get("refused") or () if r["title"] == signin_lock.TITLE})
+    if outside:
+        text += f"; locked out at the sign-in server: {', '.join(outside)}"
+    text += f"; locked: {', '.join(locked)}" if locked else "" if outside else "; no account was locked"
     for a in lg["after"]:
         st = next((x for x in steps if x["f"]["rule"] == "auth.valid" and x["f"]["t0"] == a["t"]
                    and a["account"] in x["f"]["accounts"]), None)

@@ -157,8 +157,9 @@ def _forest(res, model, ep):
                           [("ol", _group_lines(g, ep_ctx))])
                          for g in ep["groups"][1:]]))
     from voyager.analyzers.incident import relevance
-    if left := relevance.left_out_line(res):    # said once, never listed: the workbook holds them
-        B += [("h", 3, "Other activity in the same logs", None), ("p", left)]
+    # said once, never listed: the workbook holds them
+    if told := [x for x in (relevance.ordinary_line(res), relevance.left_out_line(res)) if x]:
+        B += [("h", 3, "Other activity in the same logs", None), *(("p", x) for x in told)]
     if ep.get("unrelated"):                     # R2, R5: linked activity no key entity takes part in, once
         B += [("h", 3, "Unrelated activity", None),
               ("p", "Episodes linked to each other, but no key entity takes part in them."),

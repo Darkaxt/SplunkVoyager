@@ -174,7 +174,7 @@ def leads(refused, findings):
     or a logon after failed attempts."""
     told = {r["account"].lower() for r in refused}
     return bool(refused) and all(told & {str(a).lower() for a in f.get("accounts") or ()} for f in findings or ()
-                                 if f.get("own") and f["rule"] in ("auth.guessing", "auth.valid"))
+                                 if f.get("own") and f.get("sev") != "low" and f["rule"] in ("auth.guessing", "auth.valid"))
 
 
 def lead(refused, cov):
@@ -182,12 +182,18 @@ def lead(refused, cov):
     who = ", ".join(r["account"] for r in refused)
     n = sum(r["refused"] for r in refused)
     whole = (cov or {}).get("status") in ("complete", "verified_zero")
-    line = f"Outdated saved password: {who} is refused ({n:,} logons), and the same clients keep trying."
-    reason = "every logon of the account agrees with it" + ("" if whole else ", in the logs that could be read")
+    if all(r["title"] == "Outdated saved password" for r in refused):
+        title, sev = "Outdated saved password", "low"
+        line = f"{title}: {who} is refused ({n:,} logons), and the same clients keep trying."
+        reason = "every logon of the account agrees with it" + ("" if whole else ", in the logs that could be read")
+    else:                                       # whose tries they were, the sign-in server does not say
+        title, sev = "Account locked out", "medium"
+        line = f"{title}: {who} is refused ({n:,} sign-ins)."
+        reason = "the refusals are recorded, who made the tries is not"
     return {"verdict": "lead", "lead_line": line,
-            "lead": {"kind": "refused_account", "title": "Outdated saved password", "severity": "low",
+            "lead": {"kind": "refused_account", "title": title, "severity": sev,
                      "confidence": "moderate", "confidence_reason": reason, "observed_effects": 0,
                      "independent_sources": 1, "supporting_facts": [], "supporting_eps": []},
-            "status_line": f"Severity low \u00b7 confidence moderate ({reason}) \u00b7 coverage "
+            "status_line": f"Severity {sev} \u00b7 confidence moderate ({reason}) \u00b7 coverage "
                            f"{'complete' if whole else 'partial'}",
             "contradictions": [], "missing_prereqs": []}

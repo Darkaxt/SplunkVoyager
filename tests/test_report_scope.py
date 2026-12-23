@@ -307,8 +307,8 @@ class ScopedRegeneration(unittest.TestCase):
         self.assertEqual(self.background(), ["case-context", "case-password", "case-unknown", "case-window"])
 
     def test_the_legacy_and_explicit_facts_and_their_span(self):
-        self.assertEqual(VERSION, 122)
-        self.assertEqual((SCOPE[121], SCOPE[122]), ("all", "all"))
+        self.assertEqual(VERSION, 123)
+        self.assertEqual((SCOPE[121], SCOPE[122], SCOPE[123]), ("all", "all", "all"))
         self.assertEqual(SCOPE[120], "all")                 # any case may list a kind of event more than once
         self.assertEqual(SCOPE[119], {"selected": True})    # a case with a selected value is told again
         self.assertEqual(SCOPE[118]["families"], {"network"})

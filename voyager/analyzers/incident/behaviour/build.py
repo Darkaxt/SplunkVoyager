@@ -88,6 +88,7 @@ def build_behaviour_and_hypotheses(
         keyed_eps=({str(e.get("id")) for e in episodes_list if e.get("keyed")}
                    if any("keyed" in e for e in episodes_list) else None),
         keys=list((model or {}).get("keys") or ()),
+        ordinary_only=bool(effect_by_origin) and not any(m["attack"] for m in effect_by_origin.values()),
     )
     return {
         "verdict": out["verdict"],
