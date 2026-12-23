@@ -2,6 +2,7 @@
 search both the chain model and behaviour use."""
 from __future__ import annotations
 
+import bisect
 import heapq
 
 from voyager.analyzers.incident.temporal.links import Links, Search, written_out
@@ -13,6 +14,7 @@ from voyager.analyzers.incident.temporal.principals import PrincipalResolver
 from voyager.analyzers.incident.temporal.validity import _eval_hop_time
 from voyager.analyzers.incident.temporal.vocab import (
     _COMPROMISE_KINDS, _PASSWORD_RESET_KINDS, _REACTIVATION_KINDS, _TEMP_BLOCK_KINDS, _TOKEN_SESSION_REV_KINDS,
+    DEFAULT_SOURCE_CLOCK_SKEW_S,
     INFERENCE_EDGE_KINDS, NON_ENABLING_OUTCOMES, OUTCOME_EFFECT, OUTCOME_INFO, VALID_PRECEDES_SCOPES,
     revocation_kind_from_fields,
 )
@@ -321,6 +323,50 @@ def first_time(ctx: dict, obs_id: str) -> float:
     return got
 
 
+def known_times(ctx: dict, obs_id: str) -> tuple[list[float], list[tuple[float, float]]] | None:
+    """(the times an observation was seen at, in order; the spans whose inner times only the store holds, apart and in
+    order), kept; None for one of unknown time."""
+    known = ctx.setdefault("known_t", {})
+    if obs_id in known:
+        return known[obs_id]
+    o = ctx["obs_by_id"][obs_id]
+    occs = [] if first_time(ctx, obs_id) == -_NEVER else _obs_occurrences(o)
+    spans: list[tuple[float, float]] = []
+    for t0, t1, n in occs:
+        if n > 2 and t0 < t1:
+            if spans and t0 <= spans[-1][1]:
+                spans[-1] = (spans[-1][0], max(spans[-1][1], t1))
+            else:
+                spans.append((t0, t1))
+    ends = {t for t0, t1, _ in occs for t in (t0, t1)} | {float(o[k]) for k in ("t0", "t1") if o.get(k) is not None}
+    known[obs_id] = got = (sorted(ends), spans) if occs else None
+    return got
+
+
+def next_time(ctx: dict, obs_id: str, t: float) -> float:
+    """The earliest a link followed from `t` on can land on an observation (never, when all it was seen at is over)."""
+    got = known_times(ctx, obs_id)
+    if got is None:
+        return t
+    times, spans = got
+    i = bisect.bisect_right(spans, (t, _NEVER)) - 1
+    if i >= 0 and spans[i][1] >= t:
+        return t
+    i = bisect.bisect_left(times, t)
+    return times[i] if i < len(times) else _NEVER
+
+
+def gone(ctx: dict, obs_id: str, t: float) -> bool:
+    """Whether an observation was over before `t`, whatever the clocks' doubt: every link followed from `t` on comes
+    too late for it."""
+    doubt = ctx.get("doubt")
+    if doubt is None:
+        doubt = ctx["doubt"] = 2 * max([DEFAULT_SOURCE_CLOCK_SKEW_S] + [
+            float(o["clock_skew_s"]) for o in ctx["obs_by_id"].values() if o.get("clock_skew_s") is not None])
+    got = known_times(ctx, obs_id)
+    return got is not None and got[0][-1] < t - doubt
+
+
 class Covered:
     """What earlier searches of one adjacency have been through: from an observation one of them reached no later,
     everything there is to reach was reached by it. That holds because an earlier arrival can go wherever a later one
@@ -374,10 +420,12 @@ def reachable_from(
             heapq.heappush(pq, (st_f, s_id))
 
     def settled(v_id):
-        """Whether an observation is already reached at its first time, or by the time the search is at (it only moves
-        forward): no other way there is earlier."""
+        """Whether an observation is already reached at its first time or at its next one, or over: the search only moves
+        forward, so no other way there is earlier."""
         got = min(best_t.get(v_id, _NEVER), before.get(v_id, _NEVER))
-        return got <= arr_t or got <= first_time(ctx, v_id)
+        if got == _NEVER:
+            return gone(ctx, v_id, arr_t)
+        return got <= arr_t or got <= first_time(ctx, v_id) or got <= next_time(ctx, v_id, arr_t)
 
     before = covered.at if covered is not None else {}
     arr_t = float("-inf")

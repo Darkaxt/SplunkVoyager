@@ -17,6 +17,7 @@ Examples
 """
 import argparse
 import csv
+import functools
 import importlib.util
 import glob
 import hashlib
@@ -2185,9 +2186,16 @@ def user_option_analysis(text):
     [(start, end), ...] covering ONLY the exact exempted numeric/placeholder value spans (e.g. `1000` in
     `--user=1000:1000`, `REDACTED` in `--user=alice:REDACTED`) for the generic user-field detector (#96)."""
     text = str(text or "")
-    low = text.lower()
-    if "-u" not in low and "--user" not in low:
+    if "-u" not in text and "-U" not in text:
         return [], []
+    spans, exempt = _user_options(text)
+    return list(spans), list(exempt)
+
+
+@functools.lru_cache(maxsize=4)
+def _user_options(text):
+    """`user_option_analysis` of a text that may hold an option; one text is asked for its secrets, then for what is
+    exempt."""
     json_spans, json_occs, json_exempt = _json_user_option_spans(text) if '"' in text else ([], [], [])
     token_spans, token_occs, token_exempt = _scan_user_options_recursive(text, depth=0)
     legacy_spans = _legacy_user_option_spans(text)

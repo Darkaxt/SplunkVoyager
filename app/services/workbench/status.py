@@ -190,6 +190,7 @@ _REPORT_STEPS = {
     'model & credentials': 'model', 'window drivers': 'drivers', 'window event kinds': 'kinds', 'episodes': 'episodes',
     'rendering HTML/MD': 'render', 'workspace analyzers': 'workspace', 'HTTP payloads': 'http',
     'PowerShell & Win': 'execution', 'Kerberos & Auth': 'kerberos', 'accounts & graph': 'accounts',
+    'evidence chains': 'chains', 'command links': 'commands', 'behaviour': 'behaviour',
     'saving workspace': 'saving', 'writing workbook': 'workbook', 'done': 'publishing',
 }
 

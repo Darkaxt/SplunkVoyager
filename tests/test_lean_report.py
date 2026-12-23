@@ -478,3 +478,15 @@ class KindsOfEventsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_an_event_seen_several_times_is_landed_on_at_its_next_known_time():
+    from voyager.analyzers.incident.temporal import traversal as tr
+    obs = [{"obs_id": "a", "time_kind": "recurring", "t0": 100.0, "t1": 9000.0,
+            "occurrences": [(100.0, 100.0, 1), (500.0, 900.0, 5), (9000.0, 9000.0, 1)]},
+           {"obs_id": "b", "time_kind": "unknown"}]
+    ctx = {"obs_by_id": {o["obs_id"]: o for o in obs}}
+    assert [tr.next_time(ctx, "a", t) for t in (0.0, 101.0, 600.0, 901.0, 9001.0)] == [
+        100.0, 500.0, 600.0, 9000.0, float("inf")]          # inside a counted span only the store knows the times
+    assert tr.next_time(ctx, "b", 7.0) == 7.0
+    assert not tr.gone(ctx, "a", 9001.0) and tr.gone(ctx, "a", 1e6) and not tr.gone(ctx, "b", 1e6)

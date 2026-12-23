@@ -342,6 +342,7 @@ def snapshot(res, model, title=None, ed=None, log=None, ev_out=None, *, auth_pro
                                          label_to_cred=label_to_cred, cmd_ids_links=cmd_ids_links, assessment=assessment,
                                          windows_analysis=windows_analysis)
         ev_holder_snap = ev_out if isinstance(ev_out, dict) else {}
+        plog.emit("Workspace: following what leads to what...", stage="Incident report: evidence chains")
         with _mg.scope("snapshot", "chains"):
             assessment["chains"] = _compute_compromise_chains(
                 res, model, init_rels, account_profiles, assessment, keys, cred_key_map=cred_key_map,
@@ -360,6 +361,7 @@ def snapshot(res, model, title=None, ed=None, log=None, ev_out=None, *, auth_pro
             command_correlation as _cmd_corr,
             process_lineage as _proc_lin,
         )
+        plog.emit("Workspace: matching commands with their processes...", stage="Incident report: command links")
         with _mg.scope("snapshot", "cmd_correlation"):
             _cmd_corrs = _cmd_corr.correlate_command_evidence(
                 command_evidence, proof_db=proof_db,
@@ -382,6 +384,7 @@ def snapshot(res, model, title=None, ed=None, log=None, ev_out=None, *, auth_pro
         compact(command_evidence)
     # Stage D: causal behavioural profiling, independent origins, and explainable competing hypotheses
     from voyager.analyzers.incident import behaviour as _beh
+    plog.emit("Workspace: comparing with earlier behaviour...", stage="Incident report: behaviour")
     with _mg.scope("snapshot", "behaviour"):
         beh_res = _beh.build_behaviour_and_hypotheses(
             ed, res, model, ev_holder_snap.get("ev_model"),

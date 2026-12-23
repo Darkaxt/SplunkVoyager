@@ -9,7 +9,9 @@ from voyager.analyzers.incident.temporal.links import Links, Search, link_id
 from voyager.analyzers.incident.temporal.observations import (
     _is_successful_logon_obs, _obs_hosts, _obs_occurrences,
 )
-from voyager.analyzers.incident.temporal.traversal import build_gated_adj, build_hop_context, first_time, hop_status
+from voyager.analyzers.incident.temporal.traversal import (
+    build_gated_adj, build_hop_context, gone, hop_status, next_time,
+)
 from voyager.analyzers.incident.temporal.vocab import _PASSWORD_RESET_KINDS, STATUS_TEXT
 
 
@@ -178,11 +180,12 @@ def build_temporal_model(
         arr_t = anc_t0
 
         def settled(v_id):
-            """Reached before the time the search is at (it only moves forward), or at its first time, by what was
-            seen, at most one hop from the start: nothing betters that."""
+            """Reached before the time the search is at (it only moves forward), or at its next known time, by what was
+            seen, at most one hop from the start: nothing betters that. Or over, and never reached."""
             got = best_state.get(v_id)
-            return got is not None and (got[0] < arr_t or (
-                got[1] == 0 and got[2] <= 1 and got[0] <= first_time(hop_ctx, v_id)))
+            if got is None:
+                return gone(hop_ctx, v_id, arr_t)
+            return got[0] < arr_t or (got[1] == 0 and got[2] <= 1 and got[0] <= next_time(hop_ctx, v_id, arr_t))
 
         # a hop whose stored logons cannot be read must be asked, whatever its target: "not finished" is an answer
         prune = (witness_resolver is None
@@ -209,7 +212,7 @@ def build_temporal_model(
                 prev_v = best_state.get(v_id)
                 if prev_v is not None:
                     if prune and not lk.get("anchor_entry") and prev_v[:3] <= (
-                            max(arr_t, first_time(hop_ctx, v_id)), rank if lk["edge_kind"] == "enables" else 1, hops + 1):
+                            next_time(hop_ctx, v_id, arr_t), rank if lk["edge_kind"] == "enables" else 1, hops + 1):
                         continue                         # as early, as sure and as short as this link could be
                     # Ancestors are always in best_state with (t, rank, hops) <= (arr_t, rank, hops);
                     # skip O(1) when v cannot be improved and witness_resolver cannot emit "incomplete".

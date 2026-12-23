@@ -1,4 +1,5 @@
 """Accounts: spellings of one identity, their activity in the stored logs and their profiles."""
+import functools
 import heapq
 import json
 import re
@@ -93,6 +94,12 @@ def _query_account_activity(ed, profiles_by_low):
     if not db.is_file():
         return
     from voyager.analyzers.incident import window
+
+    @functools.lru_cache(maxsize=4096)
+    def shown(raw):
+        """(a sample as it is shown, what it says): the accounts of one source share most of them."""
+        masked = _mask_excerpt(raw, 360)
+        return masked, _interpret_event(masked)[0] or ""
 
     # Map any account that is itself a mapped seed in case.json -> its (run_prefix, tag) scopes
     seed_scopes = {}
@@ -213,12 +220,11 @@ def _query_account_activity(ed, profiles_by_low):
                             for st_t, sraw in srows:
                                 if len(d["samples"]) >= 3:
                                     break
-                                masked = _mask_excerpt(sraw, 360)
+                                masked, says = shown(sraw)
                                 if not masked or masked in seen_snip:
                                     continue
                                 seen_snip.add(masked)
-                                sum_txt, _ = _interpret_event(masked)
-                                d["samples"].append([st_t, sum_txt or "", masked])
+                                d["samples"].append([st_t, says, masked])
                 prof["activity_sources"] = [
                     {"source": d["source"], "events": d["events"], "t0": d["t0"], "t1": d["t1"], "samples": d["samples"]}
                     for d in ranked_srcs
@@ -255,10 +261,7 @@ def _query_account_activity(ed, profiles_by_low):
                             cur["_obj_seen"].add(ov.lower())
                             cur["objects"].append(f"{of}={ov[:90]}")
                 if sample_raw and not cur["sample_raw"]:
-                    masked = _mask_excerpt(sample_raw, 360)
-                    cur["sample_raw"] = masked
-                    sum_txt, _ = _interpret_event(masked)
-                    cur["summary"] = sum_txt or ""
+                    cur["sample_raw"], cur["summary"] = shown(sample_raw)
 
             if {"kind", "sample_ev"} <= have:
                 # 2a. Seed's own runs: exact event kinds & actions for this account
