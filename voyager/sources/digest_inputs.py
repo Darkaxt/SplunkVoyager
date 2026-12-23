@@ -21,10 +21,19 @@ def mark(ed):
     return out
 
 
+def about(res):
+    """The detections (`res`, once relevance.apply has said which are about the selected values) the digest lists, and
+    how many it leaves out: as in the report, those are only counted."""
+    every = [f for f in res['all_findings'] if str(f.get('id') or '').startswith('d')]
+    kept = {**res, 'findings': [f for f in res['findings'] if str(f.get('id') or '').startswith('d')]}
+    return kept, sum(f['relevance'] == 'unrelated' for f in every) if res.get('own_hits') is not None else 0
+
+
 def projection(res):
-    # Before other analyzers append their findings. Only the original detections supply templates.
+    # Only the original detections supply templates.
+    res, left = about(res)
     fields = ('id', 'idx', 'st', 'sev', 'rule', 'cat', 'title', 'criterion', 'count', 't0', 't1', 'hits')
-    return {'period': res.get('period'), 'refs': [hit.get('ref') for hit in res['hits']],
+    return {'period': res.get('period'), 'refs': [hit.get('ref') for hit in res['hits']], 'left': left,
             'findings': [{k: row[k] for k in fields if k in row} for row in res['findings']]}
 
 
@@ -66,10 +75,14 @@ def detections(ed, parts, base_of):
     from voyager.analyzers.anomalies import detect
     delivery.stage('detections')
     saved = (parts or {}).get('detections')
-    if isinstance(saved, dict) and saved.get('mark') == mark(ed) and saved.get('findings') is not None:
+    if isinstance(saved, dict) and saved.get('mark') == mark(ed) and saved.get('findings') is not None and 'left' in saved:
         if all(isinstance(h, str) and len(h) == 24 for h in saved.get('refs', ())) and base_of(saved) == parts['base']:
             return saved
-    return detect.analyse(ed)
+    from voyager.analyzers.incident import relevance
+    res = detect.analyse(ed)
+    relevance.apply(ed, res, relevance.Selected(relevance.selected(ed)))
+    kept, left = about(res)
+    return {**kept, 'left': left}
 
 
 def pairs(con, keys):

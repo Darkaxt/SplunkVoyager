@@ -399,9 +399,6 @@ def prepare(ed, res=None, log=None, *, auth_handoff=None, memo=None):
                 memo["detect"] = detect.analyse(ed)
             res = copy.deepcopy(memo["detect"])
         res = dict(res or detect.analyse(ed))
-        if auth_handoff is not None:
-            from voyager.sources import digest_inputs
-            auth_handoff['detections'] = digest_inputs.projection(res)
         net_f = network.findings(ed.parent)
     res["findings"] = list(res["findings"]) + net_f      # K3: the network analysis runs
     plog.emit(f"Stage 1/7 done in {plog.elapsed(t1)}: {len(res['findings']):,} findings "
@@ -460,6 +457,9 @@ def prepare(ed, res=None, log=None, *, auth_handoff=None, memo=None):
     plog.emit("Stage 3/7: building attack model & extracting credentials...", stage="Incident report: model & credentials")
     with memguard.scope("model"):
         relevance.apply(ed, res, sel)               # what the report is about; all of it follows from this
+        if auth_handoff is not None:
+            from voyager.sources import digest_inputs
+            auth_handoff['detections'] = digest_inputs.projection(res)
         model = build(res, seeds)
     from voyager import cred_seeds
     model["cred_seeds"] = cred_seeds.credential_values(ed)                   # Y2, Y3

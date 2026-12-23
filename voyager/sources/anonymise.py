@@ -7,6 +7,7 @@ name of the sample; `anonymised_body` refuses (raises `Blocked`) on any hit.
 """
 from __future__ import annotations
 
+import functools
 import json
 import os
 import re
@@ -113,8 +114,12 @@ class ValueSet:
         self.db = sqlite3.connect(str(self.path) if self.path else "")
         self.db.execute("PRAGMA journal_mode=OFF")
         self.db.execute("PRAGMA synchronous=OFF")
+        self.db.execute("PRAGMA cache_size=-32768")
         self.db.execute("CREATE TABLE v (s TEXT PRIMARY KEY) WITHOUT ROWID")
         self._buf: list = []
+        self._asked: dict = {}               # a text's words repeat: what was looked up is kept, up to ASKED words
+
+    ASKED = 300_000
 
     def add(self, value: str):
         s = str(value).strip().lower()
@@ -131,18 +136,25 @@ class ValueSet:
         if self._buf:
             self.db.executemany("INSERT OR IGNORE INTO v VALUES (?)", self._buf)
             self._buf = []
+            self._asked.clear()
 
     def __contains__(self, s) -> bool:
-        self._flush()
-        return self.db.execute("SELECT 1 FROM v WHERE s=?", (str(s).lower(),)).fetchone() is not None
+        return any(True for _ in self.hits((str(s).lower(),)))
 
     def hits(self, items):
         """The lowercased `items` that are values, looked up 500 at a time."""
         self._flush()
         items = list(items)
-        for i in range(0, len(items), 500):
-            b = items[i:i + 500]
-            yield from (r[0] for r in self.db.execute(f"SELECT s FROM v WHERE s IN ({','.join('?' * len(b))})", b))
+        new = [x for x in dict.fromkeys(items) if x not in self._asked]
+        if len(self._asked) + len(new) > self.ASKED:
+            self._asked.clear()
+            new = list(dict.fromkeys(items))
+        for i in range(0, len(new), 500):
+            b = new[i:i + 500]
+            self._asked.update(dict.fromkeys(b, False))
+            self._asked.update((r[0], True) for r in self.db.execute(
+                f"SELECT s FROM v WHERE s IN ({','.join('?' * len(b))})", b))
+        yield from [x for x in dict.fromkeys(items) if self._asked[x]]
 
     def close(self):
         self.db.close()
@@ -414,6 +426,7 @@ _LETTERS = re.compile(r"[^\W\d_]+")
 _TEMPLATE_NUM = re.compile(r"^[^\w]*(?:\d{1,3}%|\d{1,3}(?:,\d{3})+)[^\w]*$")
 
 
+@functools.lru_cache(maxsize=100_000)
 def _vocabulary(c: str) -> bool:
     """The body's own text: no digit (except template percentages/counts), and every run of letters a word the
     template writes or a generic key word (`---`, `<!--`, `limit.`, `(lengths`). Such a run tells nothing about a

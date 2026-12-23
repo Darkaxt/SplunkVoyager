@@ -23,7 +23,7 @@ from voyager.sources.command_summary import _command_evidence_lines
 from voyager.sources.anonymise import ValueSet, _checked_names, _found, key_ok
 from voyager.sources.shape import KEEP_CLOSE, KEEP_OPEN, keywords, normalize, pieces, segments, token
 
-VERSION = 40                                      # live unread counts alongside saved coverage
+VERSION = 41                                      # only the detections about the selected values are listed
 
 # Fixed OS, protocol and report-template words that must never be replaced as a host/entity placeholder.
 _TEMPLATE_WORDS = frozenset({
@@ -199,6 +199,7 @@ class _Masker:
         self.name_segs = frozenset(seg for nm in names for seg in segments(nm) if len(seg) >= 3
                                    and seg not in keywords())
         self._seed_index = None
+        self._pieces = {}
 
     def placeholder(self, typ, low):
         if low in self.seed_of:
@@ -214,6 +215,15 @@ class _Masker:
         return self.ent[k]
 
     def _shown(self, kind, x):
+        """A piece of an event as it may leave; the pieces repeat, so the answers are kept."""
+        got = self._pieces.get((kind, x))
+        if got is None:
+            if len(self._pieces) >= 100_000:
+                self._pieces.clear()
+            got = self._pieces[kind, x] = self._show(kind, x)
+        return list(got)
+
+    def _show(self, kind, x):
         if kind == "k":
             return ["k", x if key_ok(x, self.banned, set(), self.name_segs) else "<key>"]
         if kind == "w" and (x.lower() in self.banned or any(s in self.name_segs for s in segments(x))):
@@ -372,6 +382,8 @@ def build(ed, pseudonym, inv_ps: str, report=None):
         # per source: entity types, family read share and templates of the kept sample events
         delivery.stage('samples')
         rows, samples = [], []
+        from voyager.analyzers.incident import relevance
+        sel = relevance.Selected(relevance.selected(ed))
         for k in sorted(set(stage1) | set(src_runs), key=lambda k: (-pulled[k], -stage1[k], src_name(k))):
             runs = src_runs.get(k, [])
             q = ",".join("?" * len(runs))
@@ -381,9 +393,13 @@ def build(ed, pseudonym, inv_ps: str, report=None):
             if runs:
                 for (raw,) in con.execute(f"SELECT raw FROM sample_ev WHERE id IN (SELECT ev FROM ent_sample WHERE "
                                           f"run IN ({q})) ORDER BY t, id", runs):
-                    t = masker.template(raw)
-                    tmpl[t] += 1
-                    fams[t[1]] += 1
+                    if sel and not sel.own(raw):         # another's event tells its source's format, not its content
+                        fam, _ = families.read({"_raw": raw})
+                        fams[fam.name if fam is not None else "none"] += 1
+                    else:
+                        t = masker.template(raw)
+                        tmpl[t] += 1
+                        fams[t[1]] += 1
                     n_ev += 1
             share = ", ".join(f"{f} {n}/{n_ev}" for f, n in sorted(fams.items(), key=lambda kv: (-kv[1], kv[0])))
             rows.append(f"| {src_name(k)} | {stage1[k]} | {pulled[k]} | {share or '-'} | "
@@ -399,6 +415,9 @@ def build(ed, pseudonym, inv_ps: str, report=None):
 
         if res and res.get("findings"):
             out += ["", "### Detections", ""]
+            if res.get("left"):
+                out += [f"{res['left']:,} other detections in the same logs are not about the selected values and are "
+                        "only counted.", ""]
             delivery.stage('templates')
             templates = digest_inputs.templates(con, res, masker)
             for f in res["findings"]:
@@ -435,7 +454,8 @@ def build(ed, pseudonym, inv_ps: str, report=None):
             else:
                 out += report_lines
         if samples:
-            out += ["", "### Samples", "", "The kept sample events of each source as templates: values masked, the "
+            out += ["", "### Samples", "", "The kept sample events of each source that are about the selected values, as "
+                    "templates: values masked, the "
                     "mapped values and extracted entities as their placeholders, with the family that read each and "
                     "the canonical fields it filled. Identical templates are counted together."] + samples
         out = _share_templates(out)
