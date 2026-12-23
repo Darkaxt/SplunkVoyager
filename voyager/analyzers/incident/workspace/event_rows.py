@@ -64,14 +64,16 @@ class EventRows:
         return list(self) == list(other)
 
     def editable(self):
-        """Each row for a reader that may change it; the change is kept once the reader asks for the next."""
+        """Each row for a reader that may change it; the change is kept once the reader asks for the next, or stops."""
         for key, row in self._rows():
             before = json.dumps(row)
-            yield row
-            after = json.dumps(row)
-            if after != before:
-                self._store.con.execute(
-                    "UPDATE ev SET row = ? WHERE ep = ? AND untimed = ? AND t = ? AND seq = ?", (after, *key))
+            try:
+                yield row
+            finally:
+                after = json.dumps(row)
+                if after != before:
+                    self._store.con.execute(
+                        "UPDATE ev SET row = ? WHERE ep = ? AND untimed = ? AND t = ? AND seq = ?", (after, *key))
 
     def masked(self, mask):
         return EventRows(self._store, self._ep, self._n, (*self._masks, mask))

@@ -433,6 +433,8 @@ def mask_data(obj, mask):
     """Every string of a JSON-like structure (keys too) through mask."""
     if isinstance(obj, str):
         return mask(obj)
+    if hasattr(obj, "masked"):
+        return obj.masked(mask)
     if isinstance(obj, list):
         return [mask_data(x, mask) for x in obj]
     if isinstance(obj, tuple):

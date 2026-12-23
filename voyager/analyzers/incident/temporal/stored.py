@@ -359,6 +359,12 @@ class _AuthWitnessResolver:
                    str(ev.get("target") or ev.get("domain") or "").strip(), host, sid,
                    f"auth:{ev_key}" if ev_key else f"auth_block:{blk_id}:{t_v}")
 
+    @property
+    def complete(self) -> bool:
+        """Whether every stored logon could be read: no answer of this resolver is "incomplete" then."""
+        self._index or self._read_all()
+        return not self._unread
+
     def _record_error(self, msg: str) -> str:
         if msg not in self.errors:
             self.errors.append(msg)

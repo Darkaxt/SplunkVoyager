@@ -184,7 +184,9 @@ def build_temporal_model(
             return got is not None and (got[0] < arr_t or (
                 got[1] == 0 and got[2] <= 1 and got[0] <= first_time(hop_ctx, v_id)))
 
-        search = Search(settled)
+        # a hop whose stored logons cannot be read must be asked, whatever its target: "not finished" is an answer
+        prune = witness_resolver is None or getattr(witness_resolver, "complete", False)
+        search = Search(settled) if prune else None
         while pq:
             arr_t, rank, hops, u_id, cell = heapq.heappop(pq)
             cur_best = best_state.get(u_id)
@@ -204,7 +206,7 @@ def build_temporal_model(
                     continue
                 prev_v = best_state.get(v_id)
                 if prev_v is not None:
-                    if not lk.get("anchor_entry") and prev_v[:3] <= (
+                    if prune and not lk.get("anchor_entry") and prev_v[:3] <= (
                             max(arr_t, first_time(hop_ctx, v_id)), rank if lk["edge_kind"] == "enables" else 1, hops + 1):
                         continue                         # as early, as sure and as short as this link could be
                     # Ancestors are always in best_state with (t, rank, hops) <= (arr_t, rank, hops);

@@ -159,6 +159,33 @@ class ChainsTest(unittest.TestCase):
         self.assertGreater(joined, 100)
 
 
+class UnreadLogonsTest(unittest.TestCase):
+    def test_a_hop_whose_logons_cannot_be_read_is_never_told_as_happened_before(self):
+        """An observation reached another way first is still asked for: "not finished" must not become "before"."""
+        def model(resolver):
+            obs = [{"obs_id": "ANC", "kind": "anchor", "t0": 0.0, "outcome": "effect", "subject_typ": "account", "subject_val": "a",
+                    "target_typ": "account", "target_val": "a", "source": "w"}]
+            for oid, t in (("A", 100.0), ("B", 200.0)):
+                obs.append({"obs_id": oid, "kind": "execution", "t0": t, "t1": t, "outcome": "effect", "subject_typ": "account",
+                            "subject_val": "a", "target_typ": "host", "target_val": "h.example.com", "source": "w"})
+            obs.append(dict(obs[-1], obs_id="L", kind="logon", time_kind="recurring", t0=90.0, t1=150.0,
+                            occurrences=[(90.0, 150.0, 5)]))
+            links = [{"from_obs": u, "to_obs": v, "edge_kind": "enables", "scope_kind": "credential", "shared_entity": "account:a"}
+                     for u, v in (("ANC", "A"), ("ANC", "L"), ("ANC", "B"), ("A", "L"))]
+            return t_model.build_temporal_model("ANC", obs, links=links, witness_resolver=resolver)["inference"]["search_incomplete"]
+
+        class Resolver:
+            errors = []
+
+            def __init__(self, complete):
+                self.complete = complete
+
+            def __call__(self, obs, o0, o1):
+                return {"times": [120.0]} if self.complete else {"incomplete": True}
+        self.assertTrue(model(Resolver(False)))
+        self.assertFalse(model(Resolver(True)))
+
+
 class SpreadTest(unittest.TestCase):
     def test_the_running_median_and_deviation_are_the_plain_ones(self):
         from voyager.analyzers.incident.behaviour.bins import _Spread
@@ -188,6 +215,13 @@ class EventRowsTest(unittest.TestCase):
         self.assertNotIn("Orchard77", out)
         self.assertIn("pw=[K1]", out)
         self.assertIn("Orchard77", ev[0][2])          # masked for who asks, the row itself is kept
+        from voyager import cred_seeds
+        for walk in (cred_seeds.mask_data, cred_seeds.mask_data_in_place):
+            self.assertNotIn("Orchard77", json.dumps(walk({"events": ev}, lambda s: s.replace("Orchard77", "[K1]")), default=as_json))
+        for r in ev.editable():                       # a reader that stops at the row it changed
+            r[3] = "changed"
+            break
+        self.assertEqual(ev[0][3], "changed")
 
 
 class LeakCheckTest(unittest.TestCase):
@@ -295,16 +329,21 @@ class KindsOfEventsTest(unittest.TestCase):
         check = "<EventID>4776</EventID><Data Name='TargetUserName'>alice</Data><Data Name='Status'>{}</Data>"
         for a, b in ((run.format("notepad.exe", "notepad.exe a.txt"), run.format("cmd.exe", "cmd.exe /c x")),
                      (logon.format(3), logon.format(10)), (check.format("0x0"), check.format("0xc000006a")),
-                     ("event_id=1 action=read user=alice", "event_id=1 action=delete user=alice")):
+                     ("event_id=1 action=read user=alice", "event_id=1 action=delete user=alice"),
+                     (run.format("powershell.exe", "powershell.exe -File job.ps1"),
+                      run.format("powershell.exe", "powershell.exe -w hidden -enc SQBFAFgAIAAoAG4AZQB3AC0AbwBiAGoAZQBjAHQAKQA=")),
+                     ("<EventID>1</EventID><Data Name='CommandLine'>tar -c a</Data><Data Name='User'>alice</Data>",
+                      "<EventID>1</EventID><Data Name='CommandLine'>tar -x a</Data><Data Name='User'>alice</Data>")):
             self.assertNotEqual(same(a), same(b), a)
-        self.assertEqual(same(run.format("notepad.exe", "notepad.exe a.txt")), same(run.format("notepad.exe", "notepad.exe b.txt")))
+        self.assertEqual(same(run.format("sync.exe", "sync.exe -n 12 -t 0f3a9c51d2e4")), same(run.format("sync.exe", "sync.exe -n 7 -t 77aa01b2c3d4")))
         self.assertEqual(same("event_id=1 action=read path=/srv/blocked/a user=alice"),
                          same("event_id=1 action=read path=/srv/open/a user=alice"))
 
     def test_a_kind_is_read_in_a_moment_however_long_its_line(self):
         import time
         from voyager import kinds
-        for text in ("ab.cd:" * 30000, "a=b&" * 30000, "Ab1" * 60000, "a:" * 60000 + "<key>", "status=" * 20000, "x-" * 60000 + ".exe"):
+        for text in ("ab.cd:" * 30000, "a=b&" * 30000, "Ab1" * 60000, "a:" * 60000 + "<key>", "status=" * 20000, "x-" * 60000 + ".exe",
+                     "CommandLine='" * 10000, "CommandLine=" + "a " * 60000):
             t0 = time.perf_counter()
             kinds.same("EventID=1 " + text)
             self.assertLess(time.perf_counter() - t0, 1.0, text[:12])

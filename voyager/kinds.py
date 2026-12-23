@@ -55,17 +55,23 @@ _SAYS = re.compile(r"""(?i)(?<![\w])((?:sub_?)?status|result|outcome|action|oper
 _PROGRAM = re.compile(r"(?i)([\w-]{1,60}\.(?:exe|com|dll|msi|ps1|bat|cmd|vbs|js|hta|py|sh|jar))\b")
 
 
+_TOLD = r"(?:<(?:n|id|hex|ip|v|time|email|key)>|[^<{}]){{0,400}}"
+_COMMAND = re.compile(r"""(?i)(?<![\w])(?:process)?(?:command[ _]?line|script[ _]?block[ _]?text)["']?\s*[=:>]\s*"""
+                      rf"""(?:'({_TOLD.format("'")})|"({_TOLD.format('"')})|({_TOLD.format('')}))""")
+
+
 @functools.lru_cache(maxsize=20_000)
 def same(sig):
     """What makes two kinds the same event: its id, who writes it, what it says it did and how it went, the programs it
-    names and the fields that name the key entity; without an id, its message."""
+    names, the command it ran and the fields that name the key entity; without an id, its message."""
     sig = _opaque(sig)
     m = _EID.search(sig)
     if m is None:
         return sig
     writer = sig[:m.start()] if m.start() <= 300 else ""
     said = ({w.lower() for w in _OUTCOME.findall(sig)} | {f"{k}={v}".lower() for k, v in _SAYS.findall(sig)}
-            | {p.lower() for p in _PROGRAM.findall(sig)})
+            | {p.lower() for p in _PROGRAM.findall(sig)}
+            | {" ".join("".join(c).split()).lower() for c in _COMMAND.findall(sig)})
     return f"{writer}{m.group(0)} {' '.join(sorted(said))} {' '.join(sorted(set(_NAMED.findall(sig))))}"
 
 
