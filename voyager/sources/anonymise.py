@@ -97,6 +97,36 @@ def _shapes(tokens: dict) -> str:
     return ", ".join(f"`{t}` {n}" for t, n in sorted(tokens.items(), key=lambda kv: (-kv[1], kv[0])))
 
 
+_PIECES = re.compile(r"\w+|\W")
+
+
+class _Starts:
+    """The first words of a set of values, as a filter: a text's word that starts none of them starts no value, so
+    nothing beginning there is looked up. A wrong yes only costs that lookup; there is no wrong no. Two megabytes
+    whatever the number of values."""
+
+    BITS = 1 << 24
+
+    def __init__(self, values=()):
+        self._bits = bytearray(self.BITS >> 3)
+        for v in values:
+            self.add(v)
+
+    def add(self, value: str):
+        m = _PIECES.match(value)
+        if m:
+            for h in self._at(m.group(0)):
+                self._bits[h >> 3] |= 1 << (h & 7)
+
+    def _at(self, word):
+        h = hash(word)
+        return h & (self.BITS - 1), (h >> 24) & (self.BITS - 1)
+
+    def __contains__(self, word) -> bool:
+        a, b = self._at(word)
+        return bool(self._bits[a >> 3] >> (a & 7) & 1 and self._bits[b >> 3] >> (b & 7) & 1)
+
+
 class ValueSet:
     """Lowercased sample values for the key test and the leak check, in a temporary on-disk SQLite table so a
     month of logs costs disk pages, not RAM. Values under 3 characters, all digits, or over 200 characters are
@@ -118,6 +148,7 @@ class ValueSet:
         self.db.execute("CREATE TABLE v (s TEXT PRIMARY KEY) WITHOUT ROWID")
         self._buf: list = []
         self._asked: dict = {}               # a text's words repeat: what was looked up is kept, up to ASKED words
+        self.starts = _Starts()
 
     ASKED = 300_000
 
@@ -125,6 +156,7 @@ class ValueSet:
         s = str(value).strip().lower()
         if 3 <= len(s) <= 200 and not s.isdigit():
             self._buf.append((s,))
+            self.starts.add(s)
             if len(self._buf) >= 20_000:
                 self._flush()
 
@@ -385,14 +417,16 @@ _SPLIT = re.compile(r"[\s|`]+|<(?:empty|ipv4|ipv6|int(?::\d+)?|float|hex(?::\d+)
                     r"|key(?:#\d+)?|syslog header)>", re.I)
 
 
-def _candidates(body: str):
+def _candidates(body: str, starts=None):
     """Every run of whole word/punctuation pieces inside each chunk of the body between separators (`_SPLIT`),
     lowercased: a value or name can only appear in a body as one of these. A shape token is never a value, so it
-    ends a chunk; each distinct chunk is looked at once."""
+    ends a chunk; each distinct chunk is looked at once. `starts`: only the runs whose first word is in it."""
     out = set()
     for chunk in set(_SPLIT.split(body.lower())):
-        pieces = re.findall(r"\w+|\W", chunk)
+        pieces = _PIECES.findall(chunk)
         for i in range(len(pieces)):
+            if starts is not None and pieces[i] not in starts:
+                continue
             run = ""
             for j in range(i, len(pieces)):
                 run += pieces[j]
@@ -410,6 +444,22 @@ def _generic(s: str) -> bool:
     return bool(segs) and all(seg in keywords() or seg.isdigit() for seg in segs)
 
 
+class _Names(set):
+    """The names a text is checked for, with their first words."""
+
+    def __init__(self, names=()):
+        super().__init__(names)
+        self.starts = {m.group(0) for m in map(_PIECES.match, self) if m}
+
+
+class _Either:
+    def __init__(self, a, b):
+        self.a, self.b = a, b
+
+    def __contains__(self, x):
+        return x in self.b or x in self.a
+
+
 def _checked_names(names) -> set:
     """Real names to look for. A name made only of generic field words (an index called "web") says nothing
     about the source and would match the vocabulary every body uses, so it is not looked for."""
@@ -418,7 +468,7 @@ def _checked_names(names) -> set:
         n = str(n).strip().lower()
         if len(n) >= 3 and not _generic(n):
             out.add(n)
-    return out
+    return _Names(out)
 
 
 _LETTERS = re.compile(r"[^\W\d_]+")
@@ -440,7 +490,11 @@ def _vocabulary(c: str) -> bool:
 def _found(body: str, vals, nms: set, prose=frozenset()) -> list[str]:
     """`vals`: lowercased values (a set or a ValueSet); `nms`: from `_checked_names`; `prose`: lowercased words the
     body's writer writes itself, not looked for."""
-    cands = {c for c in _candidates(body) if not c.isdigit() and not _vocabulary(c) and c not in prose}
+    if isinstance(vals, ValueSet) and isinstance(nms, _Names):
+        starts = _Either(vals.starts, nms.starts)
+    else:
+        starts = None
+    cands = {c for c in _candidates(body, starts) if not c.isdigit() and not _vocabulary(c) and c not in prose}
     hits = vals.hits(cands) if isinstance(vals, ValueSet) else (c for c in cands if c in vals)
     found = []
     if any(c not in TEMPLATE_WORDS and not _generic(c) for c in hits):
