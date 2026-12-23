@@ -67,7 +67,7 @@ from voyager.analyzers.incident.temporal.auth_obs import (  # noqa: F401
     _preferred_spelling, auth_observations,
 )
 from voyager.analyzers.incident.temporal.links import (  # noqa: F401
-    causal_links,
+    causal_links, written_out,
 )
 from voyager.analyzers.incident.temporal.extract import (  # noqa: F401
     extract_production_evidence,
@@ -95,7 +95,7 @@ __all__ = [
     "_norm_session_id", "_pair_clock_skew", "_check_revocation_at", "_eval_hop_time", "_link_scope",
     "build_hop_context", "hop_gate_ok", "hop_status", "build_gated_adj", "reachable_from", "build_temporal_model",
     "_extract_rev_from_raw", "_add_to_bucket", "_AuthProjection", "_scan_mapper_db_ro", "_AuthWitnessResolver",
-    "_make_auth_witness_resolver", "_preferred_spelling", "auth_observations", "causal_links",
+    "_make_auth_witness_resolver", "_preferred_spelling", "auth_observations", "causal_links", "written_out",
     "extract_production_evidence", "EV_TABLES", "EV_SCHEMA", "persist_evidence", "evidence_schema",
     "write_evidence", "read_evidence_ro",
 ]

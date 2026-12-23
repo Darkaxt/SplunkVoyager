@@ -3,6 +3,7 @@ the gated hop context, post-reset weighing and witnessed time-respecting chains 
 from __future__ import annotations
 
 from collections import defaultdict
+from itertools import chain as itertools_chain
 
 from voyager.analyzers.incident import temporal
 from voyager.analyzers.incident.behaviour.bins import _is_periodic_bins
@@ -325,7 +326,10 @@ def confirmed_downstream(ev_model: dict | None, hypotheses: dict, obs_by_id: dic
     a hop-0 anchor entry, a pre-exposure normal logon or a revoked hop), and the effects each one enables."""
     confirmed_downstream_from: set[str] = set()
     downstream_of: dict[str, list[str]] = {}         # exposure obs -> the confirmed effects it enables
-    for lk in ((ev_model or {}).get("links") or ()):
+    links = (ev_model or {}).get("links") or ()
+    exposed = [oid for oid in getattr(links, "hub_of", ())
+               if str((obs_by_id.get(oid) or {}).get("kind") or "").lower() == "cred_exposed"]
+    for lk in itertools_chain(temporal.written_out(links), *(links.of_hub(oid) for oid in exposed)):
         if str(lk.get("edge_kind") or "").lower() != "enables":
             continue
         f_o = str(lk.get("from_obs") or "")
@@ -396,8 +400,8 @@ def witnessed_adjacency(ev_model: dict | None, obs_by_id: dict, hop_ctx: dict, h
     non_anchor_adj = temporal.build_gated_adj(
         (ev_model or {}).get("links") or (), obs_by_id, hop_ctx, exclude_anchor=True,
     )
-    links_by_pair: dict[tuple[str, str, str], dict] = {}
-    for lk in ((ev_model or {}).get("links") or ()):
+    links_by_pair: dict[tuple[str, str, str], dict] = {}     # a hub's link is told whole by the hop that used it
+    for lk in temporal.written_out((ev_model or {}).get("links")):
         u_id = str(lk.get("from_obs") or "")
         v_id = str(lk.get("to_obs") or "")
         ek = str(lk.get("edge_kind") or "").lower()
@@ -409,7 +413,7 @@ def witnessed_adjacency(ev_model: dict | None, obs_by_id: dict, hop_ctx: dict, h
     accepted_hop_arrivals: dict[tuple[str, str], float] = {}
     adj_pairs = {
         (u_id, str(lk.get("to_obs") or ""), str(lk.get("edge_kind") or "").lower())
-        for u_id, lks in non_anchor_adj.items()
+        for u_id, lks in non_anchor_adj.rows.items()
         for lk in lks
     }
     # Verify Stage C accepted anchor paths (`confirmed` / `plausible`), visiting each shared _HopCell
@@ -440,7 +444,7 @@ def witnessed_adjacency(ev_model: dict | None, obs_by_id: dict, hop_ctx: dict, h
             return _STOP
         accepted_hop_arrivals[(u_id, v_id)] = t_nx
         if (u_id, v_id, ek) not in adj_pairs:
-            non_anchor_adj.setdefault(u_id, []).append(lk_full)
+            non_anchor_adj.add(u_id, lk_full)
             adj_pairs.add((u_id, v_id, ek))
         return t_nx
 

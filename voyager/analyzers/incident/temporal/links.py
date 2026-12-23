@@ -16,6 +16,69 @@ _SMALL_PAIR_LIMIT = 64
 _HOST_PIVOT_V_KINDS = frozenset({"cred_exposed", "cred_access", "execution", "exploit", "logon", "compromise_logon"})
 
 
+class Hub:
+    """A busy host or account whose links are not written out: each source observation reaches, in every group of
+    targets, the first one after it (and the few others `_targets` names). Written out they are sources x groups; here
+    they are the two lists, and a search asks for the ones of the observation it is at."""
+
+    __slots__ = ("scope_kind", "shared", "us", "groups")
+
+    def __init__(self, scope_kind, shared, us, groups):
+        self.scope_kind, self.shared = scope_kind, shared
+        self.us = us                                 # obs_id -> (the source observation, its edge kind, the reason)
+        self.groups = groups                         # (its timed targets in order, their times, untimed, cutoffs)
+
+    def links(self, u_id):
+        u, ek, reason = self.us[u_id]
+        seen = {u_id}
+        for vt, v_ts, vu, cutoffs in self.groups:
+            for v in _targets(u, vt, v_ts, vu, cutoffs):
+                v_id = v["obs_id"]
+                if v_id not in seen:
+                    seen.add(v_id)
+                    yield {"from_obs": u_id, "to_obs": v_id, "edge_kind": ek, "scope_kind": self.scope_kind,
+                           "shared_entity": self.shared, "reason": str(v.get("summary") or reason),
+                           "t0": v.get("t0"), "t1": v.get("t1"), "anchor_entry": False}
+
+
+def link_id(lk: dict) -> str:
+    """A link's stable id (one read from a hub gets it only when it is kept)."""
+    return str(lk.get("link_id") or _stable_obs_id(
+        "EL", lk.get("from_obs"), lk.get("to_obs"), lk.get("edge_kind"), lk.get("scope_kind"), lk.get("shared_entity")))
+
+
+class Links:
+    """The links of an extraction: the ones written out (`rows`) and the hubs', read as one sequence."""
+
+    def __init__(self, rows, hubs=()):
+        self.rows = rows
+        self.hub_of = {u_id: h for h in hubs for u_id in h.us}
+        self._told = {(lk["from_obs"], lk["to_obs"], lk["edge_kind"]) for lk in rows if lk["from_obs"] in self.hub_of}
+
+    def of_hub(self, u_id):
+        """An observation's links that are not written out."""
+        h = self.hub_of.get(u_id)
+        for lk in h.links(u_id) if h is not None else ():
+            if (u_id, lk["to_obs"], lk["edge_kind"]) not in self._told:
+                yield lk
+
+    def __iter__(self):
+        yield from self.rows
+        for u_id in self.hub_of:
+            yield from self.of_hub(u_id)
+
+    def __len__(self):
+        return sum(1 for _ in self)
+
+    def __bool__(self):
+        return bool(self.rows) or any(True for _ in self)
+
+
+def written_out(links) -> list[dict]:
+    """The links held one by one (all of a plain list)."""
+    return links.rows if isinstance(links, Links) else list(links or ())
+
+
 def _chain_sorted(group: list[dict], emit_fn, *, scope_kind: str, shared_ent: str, reason: str,
                   us_ids: set[str] | None = None):
     """Chain a time-sorted observation list in O(K) links while preserving earliest-arrival and
@@ -62,48 +125,40 @@ def _chain_sorted(group: list[dict], emit_fn, *, scope_kind: str, shared_ent: st
                 str(group[0].get("summary") or reason), t0=group[0].get("t0"), t1=group[0].get("t1"))
 
 
-def _link_to_sorted_group(u: dict, v_timed: list[tuple[float, dict]], v_ts: list[float],
-                          v_untimed: list[dict], emit_fn, *, ek: str, scope_kind: str,
-                          shared_ent: str, reason: str, extra_cutoffs: tuple[float, ...] = ()):
-    """Link one source observation `u` to a time-sorted target group in O(log K):
+def _targets(u: dict, v_timed: list[tuple[float, dict]], v_ts: list[float], v_untimed: list[dict],
+             extra_cutoffs: tuple[float, ...] = ()):
+    """The observations of a time-sorted group one source observation `u` links to, found in O(log K):
     earliest v >= t_u (+ skew-cleared successor), earliest v < t_u (for impossible_before),
     earliest v >= revoked_at (for used_after_reset), earliest v >= each extra cutoff (e.g. account
     revocations on host pivots), and first untimed v."""
-    u_id = u["obs_id"]
     tu = _first_obs_t(u)
-
-    def _emit_v(v):
-        if v["obs_id"] != u_id:
-            emit_fn(u_id, v["obs_id"], ek, scope_kind, shared_ent,
-                    str(v.get("summary") or reason), t0=v.get("t0"), t1=v.get("t1"))
-
     if v_timed:
         if tu is None:
-            _emit_v(v_timed[0][1])
+            yield v_timed[0][1]
         else:
             pos = bisect.bisect_left(v_ts, tu)
             if pos < len(v_timed):
                 v0 = v_timed[pos][1]
-                _emit_v(v0)
+                yield v0
                 _us, _vs, sk_0 = _pair_clock_skew(u, v0)
                 if sk_0 > 0 and v_timed[pos][0] <= tu + sk_0:
                     pos2 = bisect.bisect_right(v_ts, tu + sk_0)
                     if pos2 < len(v_timed):
-                        _emit_v(v_timed[pos2][1])
+                        yield v_timed[pos2][1]
             if pos > 0:
-                _emit_v(v_timed[0][1])
+                yield v_timed[0][1]
             rev_at = u.get("revoked_at")
             if rev_at is not None:
                 rpos = bisect.bisect_left(v_ts, float(rev_at))
                 if rpos < len(v_timed):
-                    _emit_v(v_timed[rpos][1])
+                    yield v_timed[rpos][1]
             for cut_t in extra_cutoffs:
                 if cut_t > tu:
                     cpos = bisect.bisect_left(v_ts, cut_t)
                     if cpos < len(v_timed):
-                        _emit_v(v_timed[cpos][1])
+                        yield v_timed[cpos][1]
     if v_untimed:
-        _emit_v(v_untimed[0])
+        yield v_untimed[0]
 
 
 def _emit_small_pairs(mid_typ: str, mid_val: str, us: list[dict], cand_vs: list[dict],
@@ -163,8 +218,9 @@ def _emit_small_pairs(mid_typ: str, mid_val: str, us: list[dict], cand_vs: list[
 
 def _emit_large_hub(mid_typ: str, mid_val: str, us: list[dict], causal_vs: list[dict],
                     obs_entity_meta: dict[str, dict], accts_cache: dict[str, set[str]],
-                    rev_ts_by_acct: dict[str, list[float]], emit_fn):
-    """O(K log K) causal links for high-degree hubs (no quadratic context-link spam)."""
+                    rev_ts_by_acct: dict[str, list[float]], emit_fn, hubs: list[Hub]):
+    """The causal links of a busy entity: its same-account and same-session chains written out (O(K log K)), what its
+    sources reach across accounts and hosts as one `Hub`."""
     us_ids = {u["obs_id"] for u in us}
     if mid_typ == "host":
         by_acct: dict[str, dict[str, dict]] = {}
@@ -206,11 +262,8 @@ def _emit_large_hub(mid_typ: str, mid_val: str, us: list[dict], causal_vs: list[
                 vu = [v for v in v_lst if _first_obs_t(v) is None]
                 cutoffs = tuple(sorted({rt for a in va if isinstance(a, str) for rt in rev_ts_by_acct.get(a, ())}))
                 prepped.append((vt, [x[0] for x in vt], vu, cutoffs))
-            for u in rep_comp_u.values():
-                for vt, v_ts, vu, cutoffs in prepped:
-                    _link_to_sorted_group(u, vt, v_ts, vu, emit_fn, ek="enables",
-                                          scope_kind="host", shared_ent=f"host:{mid_val}", reason="host pivot",
-                                          extra_cutoffs=cutoffs)
+            hubs.append(Hub("host", f"host:{mid_val}",
+                            {u["obs_id"]: (u, "enables", "host pivot") for u in rep_comp_u.values()}, prepped))
     elif mid_typ == "account":
         v_groups: dict[tuple, list[dict]] = {}
         for v in causal_vs:
@@ -222,7 +275,8 @@ def _emit_large_hub(mid_typ: str, mid_val: str, us: list[dict], causal_vs: list[
             vt = sorted(((t, v) for v in v_lst for t in (_first_obs_t(v),) if t is not None),
                         key=lambda x: (x[0], x[1]["obs_id"]))
             vu = [v for v in v_lst if _first_obs_t(v) is None]
-            prepped.append((vt, [x[0] for x in vt], vu))
+            prepped.append((vt, [x[0] for x in vt], vu, ()))
+        reached = {}
         for u in us:
             u_kind = str(u.get("kind") or "").lower()
             u_out = str(u.get("outcome") or "").lower()
@@ -234,9 +288,8 @@ def _emit_large_hub(mid_typ: str, mid_val: str, us: list[dict], causal_vs: list[
                 ek, rsn = "enables", "account activity"
             else:
                 continue
-            for vt, v_ts, vu in prepped:
-                _link_to_sorted_group(u, vt, v_ts, vu, emit_fn, ek=ek,
-                                      scope_kind="credential", shared_ent=f"account:{mid_val}", reason=rsn)
+            reached[u["obs_id"]] = u, ek, rsn
+        hubs.append(Hub("credential", f"account:{mid_val}", reached, prepped))
     else:
         by_sess: dict[str, dict[str, dict]] = {}
         for o in us + causal_vs:
@@ -328,10 +381,11 @@ def causal_links(
     alias_map: dict[tuple[str, str], str],
     anc_nid: str,
     anc_obs_id: str,
-) -> list[dict]:
-    """Every link of the extraction, once per (from, to, edge kind).
-    Uses O(K log K) per-entity chaining and bisection on large hubs so link count stays O(N) instead of O(N^2)."""
+) -> Links:
+    """Every link of the extraction, once per (from, to, edge kind). What a busy entity's sources reach is kept as the
+    entity itself (`Hub`), so what is held grows with the observations, not with their pairs."""
     links: list[dict] = []
+    hubs: list[Hub] = []
 
     def _node_key(nid: str) -> tuple[str, str]:
         nd = nodes[nid]
@@ -426,8 +480,8 @@ def causal_links(
             causal_vs = [v for v in cand_vs if v.get("kind") not in ("context", "revocation", "reactivation")]
             if causal_vs:
                 _emit_large_hub(mid_typ, mid_val, us, causal_vs, obs_entity_meta, accts_cache,
-                                rev_ts_by_acct, _emit_link)
+                                rev_ts_by_acct, _emit_link, hubs)
 
     # 8c. Linear O(K log K) same-canonical-account causal progression across effect observations
     _emit_same_account_progression(by_from_entity, _emit_link)
-    return links
+    return Links(links, hubs)

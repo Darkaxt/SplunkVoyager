@@ -16,6 +16,7 @@
 Nothing is capped: every finding and every matched event is returned (N).
 """
 import bisect
+from array import array
 import json
 import re
 import sqlite3
@@ -483,37 +484,51 @@ def _tables(con):
 
 
 class _RawHitReader:
-    """On-demand reader for anom_hit.raw by rowid from mapper.db with a small bounded batch cache.
-    Closes its SQLite connection immediately after each batch read so Windows temp cleanup never locks."""
+    """The text of the matched events, read from mapper.db as it is asked for. A miss reads the events that follow it in
+    `order` (time, which is how every reader walks them), not in the file's order, and what was read stays while it fits
+    CACHE_CHARS. Each batch closes its connection, so nothing keeps the file open."""
 
-    __slots__ = ("_db_path", "_batch_size", "_cache")
+    __slots__ = ("_db_path", "_batch_size", "_cache", "_size", "_order", "_at")
+    CACHE_CHARS = 16_000_000
 
     def __init__(self, db_path: Path, batch_size: int = 128):
         self._db_path = Path(db_path)
         self._batch_size = max(1, int(batch_size))
         self._cache: dict[int, str] = {}
+        self._size = 0
+        self.follow(())
+
+    def follow(self, order):
+        """The rows the next readers will walk, in their order."""
+        self._order = array("q", order)
+        self._at = {}
+
+    def _batch(self, rowid):
+        if len(self._at) != len(self._order):
+            self._at = {r: i for i, r in enumerate(self._order)}
+        i = self._at.get(rowid)
+        if i is None:
+            return [rowid]
+        return [r for r in self._order[i:i + self._batch_size] if r not in self._cache]
 
     def get(self, rowid: int) -> str:
-        val = self._cache.get(rowid)
+        val = self._cache.pop(rowid, None)
         if val is not None:
+            self._cache[rowid] = val             # the last read is the last dropped
             return val
+        want = self._batch(rowid)
         con = sqlite3.connect(f"file:{self._db_path.as_posix()}?mode=ro", uri=True)
         try:
-            rows = con.execute(
-                "SELECT id, raw FROM anom_hit WHERE id >= ? ORDER BY id LIMIT ?",
-                (rowid, self._batch_size),
-            ).fetchall()
-            if not rows or rows[0][0] != rowid:
-                one = con.execute("SELECT raw FROM anom_hit WHERE id = ?", (rowid,)).fetchone()
-                val = one[0] if one and one[0] is not None else ""
-                if len(self._cache) >= self._batch_size:
-                    self._cache.clear()
-                self._cache[rowid] = val
-                return val
-            self._cache = {r[0]: (r[1] if r[1] is not None else "") for r in rows}
-            return self._cache.get(rowid, "")
+            rows = dict(con.execute(f"SELECT id, raw FROM anom_hit WHERE id IN ({','.join('?' * len(want))})", want))
         finally:
             con.close()
+        val = rows.pop(rowid, None) or ""
+        for r, raw in [*((r, rows[r] or "") for r in want if r in rows), (rowid, val)]:
+            self._cache[r] = raw
+            self._size += len(raw)
+        while self._size > self.CACHE_CHARS and len(self._cache) > 1:
+            self._size -= len(self._cache.pop(next(iter(self._cache))))
+        return val
 
 
 class _LazyHit(dict):
@@ -797,6 +812,8 @@ def analyse(ed):
     finally:
         if con is not None:
             con.close()
+    if raw_reader is not None:
+        raw_reader.follow(h._rowid for h in hits)
 
     split = []                                      # (key, episode hits, the whole rule's [first, last] hit)
     for k, g in groups.items():
@@ -893,39 +910,92 @@ def _cross_check(ed, findings, hits):
             s = src[run] = (j.get("index", ""), j.get("sourcetype", ""))
         return s
 
+    seen = _by_address(findings, hits, ids)
+    others = {(o["rule"], o["idx"], o["st"]): o["title"] for o in reversed(findings)}
+    bins = {}                                        # address -> source -> its bins in time order, and running counts
+    for a, found in rows.items():
+        by = bins[a] = {}
+        for b, run, n in sorted(found):
+            times, total = by.setdefault(source(run), ([], [0]))
+            times.append(b + 30)
+            total.append(total[-1] + n)
+    rows.clear()
     for f in ids:
-        times = sorted(hits[i]["t"] for i in f["hits"] if hits[i]["t"] is not None)
-        if not times:
+        spans = _spans(sorted(hits[i]["t"] for i in f["hits"] if hits[i]["t"] is not None))
+        if not spans:
             continue
-
-        def near(t):
-            j = bisect.bisect_left(times, t - CROSS)
-            return j < len(times) and times[j] <= t + CROSS
-
         own = (f["idx"], f["st"])
         rel = {}
         for a in f["addresses"]:
-            for b, run, n in rows.get(a, ()):
-                s = source(run)
-                if s == own or not near(b + 30):
+            for s, (times, total) in bins.get(a, {}).items():
+                if s == own:
                     continue
-                r = rel.get(s)
-                if r is None:
-                    r = rel[s] = {"source": _label(*s), "count": 0, "first": b, "last": b}
-                r["count"] += n
-                r["first"], r["last"] = min(r["first"], b), max(r["last"], b)
+                for lo, hi in _within(times, spans):
+                    r = rel.setdefault(s, {"source": _label(*s), "count": 0, "first": times[lo] - 30, "last": 0})
+                    r["count"] += total[hi] - total[lo]
+                    r["first"], r["last"] = min(r["first"], times[lo] - 30), max(r["last"], times[hi - 1] - 30)
         f["related"] = sorted(rel.values(), key=lambda r: (-r["count"], r["source"]))
         det = {}
-        for o in findings:
-            if o["cat"] in ("ids", "new", "spike", "volume", "back", "busy", "offhours", "http", "size", "secret"):
-                continue
+        pair = tuple(sorted(set(f["addresses"])))
+        # an event naming both addresses is one event
+        for who, sign in [((a,), 1) for a in pair] + ([(pair, -1)] if len(pair) == 2 else []):
+            for k, times in seen.get(who, {}).items():
+                n = sum(hi - lo for lo, hi in _within(times, spans))
+                if n:
+                    det[k] = det.get(k, 0) + sign * n
+        f["detections"] = sorted(({"rule": k[0], "title": others[k], "id": None, "source": _label(*k[1:]), "count": n}
+                                  for k, n in det.items()), key=lambda d: (-d["count"], d["rule"]))
+
+
+def _spans(times):
+    """The stretches of time within CROSS seconds of one of these (sorted) times."""
+    out = []
+    for t in times:
+        if out and t - CROSS <= out[-1][1]:
+            out[-1][1] = t + CROSS
+        else:
+            out.append([t - CROSS, t + CROSS])
+    return out
+
+
+def _within(times, spans):
+    """[start, end) of the (sorted) times inside each span that holds any."""
+    for t0, t1 in spans:
+        lo, hi = bisect.bisect_left(times, t0), bisect.bisect_right(times, t1)
+        if hi > lo:
+            yield lo, hi
+
+
+_IPV4 = re.compile(r"(?<![\d.])\d{1,3}(?:\.\d{1,3}){3}(?!\.?\d)")
+
+
+def _by_address(findings, hits, ids):
+    """{(address,) or an alert group's two addresses: {(rule, index, sourcetype): times}} of the other detections'
+    events that name them, from one read of each event."""
+    where = defaultdict(list)                        # hit -> the rules that caught it
+    for o in findings:
+        if o["cat"] not in ("ids", "new", "spike", "volume", "back", "busy", "offhours", "http", "size", "secret"):
             for i in o.get("hits") or ():
-                h = hits[i]
-                if h["t"] is None or not near(h["t"]) or not any(a in h["raw"] for a in f["addresses"]):
-                    continue
-                d = det.get((o["rule"], o["idx"], o["st"]))
-                if d is None:
-                    d = det[(o["rule"], o["idx"], o["st"])] = {"rule": o["rule"], "title": o["title"], "id": None,
-                                                               "source": _label(o["idx"], o["st"]), "count": 0}
-                d["count"] += 1
-        f["detections"] = sorted(det.values(), key=lambda d: (-d["count"], d["rule"]))
+                if hits[i]["t"] is not None:
+                    where[i].append((o["rule"], o["idx"], o["st"]))
+    pairs = {tuple(sorted(set(f["addresses"]))) for f in ids}
+    addrs = {a for p in pairs for a in p}
+    plain = {a for a in addrs if _IPV4.fullmatch(a)}
+    rest = sorted(addrs - plain)
+    of = defaultdict(set)                            # address -> the pairs it is in
+    for p in pairs:
+        if len(p) == 2:
+            of[p[0]].add(p)
+    out = defaultdict(lambda: defaultdict(list))
+    for i in sorted(where):
+        raw = hits[i]["raw"]
+        named = set(_IPV4.findall(raw)) & plain if plain else set()
+        named.update(a for a in rest if a in raw)
+        for a in named:
+            for who in [(a,), *(p for p in of.get(a, ()) if p[1] in named)]:
+                for k in where[i]:
+                    out[who][k].append(hits[i]["t"])
+    for by in out.values():
+        for times in by.values():
+            times.sort()
+    return out

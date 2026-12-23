@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import heapq
 
+from voyager.analyzers.incident.temporal.links import Links, written_out
 from voyager.analyzers.incident.temporal.observations import (
     _canon_ent_str, _canon_val, _first_obs_t, _is_successful_logon_obs, _obs_accounts, _obs_host_context,
     _obs_hosts, _obs_occurrences,
@@ -251,40 +252,63 @@ def hop_status(
     )
 
 
+class Adjacency:
+    """An observation's outgoing links that pass the static gate: the written-out ones, then its hub's as they are
+    asked for."""
+
+    def __init__(self, rows: dict[str, list[dict]], links, ctx: dict, obs_by_id: dict, blocked):
+        self.rows, self._links, self._ctx, self._obs, self._blocked = rows, links, ctx, obs_by_id, blocked
+
+    def add(self, u_id: str, lk: dict):
+        self.rows.setdefault(u_id, []).append(lk)
+
+    def get(self, u_id, default=()):
+        yield from self.rows.get(u_id, default)
+        u = self._obs.get(u_id)
+        if u is None or self._blocked(u_id, u):
+            return
+        for lk in self._links.of_hub(u_id):
+            v = self._obs.get(lk["to_obs"])
+            if v is not None and hop_gate_ok(u, v, lk, self._ctx, check_hub_time=False)[0]:
+                yield lk
+
+
 def build_gated_adj(
-    links: list[dict] | tuple[dict, ...],
+    links,
     obs_by_id: dict[str, dict],
     ctx: dict,
     *,
     exclude_anchor: bool = False,
-) -> dict[str, list[dict]]:
+) -> Adjacency:
     """Build static-gated directed inference adjacency using the single shared `hop_gate_ok`."""
-    gated_adj: dict[str, list[dict]] = {oid: [] for oid in obs_by_id}
-    for lk in (links or ()):
+    gated_adj: dict[str, list[dict]] = {}
+
+    def is_anchor(u_id, u):
+        return exclude_anchor and (u_id.startswith("ANCHOR:") or str(u.get("kind") or "").lower() == "anchor")
+
+    for lk in written_out(links):
         if exclude_anchor and lk.get("anchor_entry"):
             continue
         u_id = str(lk.get("from_obs") or "")
         v_id = str(lk.get("to_obs") or "")
         if not u_id or not v_id or u_id == v_id:
             continue
-        if exclude_anchor and u_id.startswith("ANCHOR:"):
-            continue
         u = obs_by_id.get(u_id)
         v = obs_by_id.get(v_id)
         if u is None or v is None:
             continue
-        if exclude_anchor and str(u.get("kind") or "").lower() == "anchor":
+        if is_anchor(u_id, u):
             continue
         ok_g, _ = hop_gate_ok(u, v, lk, ctx, check_hub_time=False)
         if not ok_g:
             continue
-        gated_adj[u_id].append(lk)
-    return gated_adj
+        gated_adj.setdefault(u_id, []).append(lk)
+    return Adjacency(gated_adj, links if isinstance(links, Links) else Links([]), ctx, obs_by_id, is_anchor)
 
 
 def reachable_from(
     starts: list[tuple[str, float]],
-    gated_adj: dict[str, list[dict]],
+    gated_adj,
     ctx: dict,
     *,
     same_origin_peers: dict[str, list[str]] | None = None,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import heapq
 
 from voyager import memguard
+from voyager.analyzers.incident.temporal.links import Links, link_id
 from voyager.analyzers.incident.temporal.observations import (
     _is_successful_logon_obs, _obs_hosts, _obs_occurrences,
 )
@@ -111,7 +112,8 @@ def build_temporal_model(
     accts_by_obs = hop_ctx["accts_by_obs"]
     rev_ctx = hop_ctx["rev_ctx"]
 
-    all_links = [lk for lk in (links or ()) if lk.get("from_obs") and lk.get("to_obs")]
+    all_links = links if isinstance(links, Links) else [
+        lk for lk in (links or ()) if lk.get("from_obs") and lk.get("to_obs")]
 
     # Build gated directed inference adjacency using shared `build_gated_adj` / `hop_gate_ok`
     gated_adj = build_gated_adj(all_links, obs_by_id, hop_ctx, exclude_anchor=False)
@@ -204,7 +206,7 @@ def build_temporal_model(
                 if st == "used_after_reset":
                     ek = str(lk.get("edge_kind") or "").lower()
                     hop_rec = {
-                        "link_id": str(lk.get("link_id") or ""),
+                        "link_id": link_id(lk),
                         "from_obs": u_id,
                         "to_obs": v_id,
                         "edge_kind": ek,
@@ -241,7 +243,7 @@ def build_temporal_model(
                 if prev_v is not None and (prev_v[0], prev_v[1], prev_v[2]) <= (nxt_t, nxt_rank, nxt_hops):
                     continue
                 hop_rec = {
-                    "link_id": str(lk.get("link_id") or ""),
+                    "link_id": link_id(lk),
                     "from_obs": u_id,
                     "to_obs": v_id,
                     "edge_kind": ek,

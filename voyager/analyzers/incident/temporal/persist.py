@@ -5,6 +5,7 @@ import json
 import sqlite3
 from pathlib import Path
 
+from voyager.analyzers.incident.temporal.links import written_out
 from voyager.analyzers.incident.temporal.model import _HopCell, _LazyHops
 from voyager.analyzers.incident.temporal.observations import _obs_occurrences_with_proof, _stable_obs_id
 from voyager.analyzers.incident.temporal.vocab import OUTCOME_INFO, STATUS_TEXT
@@ -103,7 +104,7 @@ def write_evidence(con, result: dict) -> dict:
     """Replace the ev_* rows with `result`'s, in the caller's transaction (its commit or rollback decides)."""
     obs_list = result.get("observations") or []
     alias_list = result.get("aliases") or []
-    link_list = result.get("links") or []
+    link_list = written_out(result.get("links"))     # what a hub reaches is in the paths that used it (their hops)
     hyps = list(((result.get("inference") or {}).get("hypotheses") or {}).values())
     occ_count = 0
     existing = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
