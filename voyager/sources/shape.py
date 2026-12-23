@@ -107,6 +107,9 @@ _SYSLOG = re.compile(r"(<\d{1,3}>)?(?:\d+ )?([A-Z][a-z]{2} [ \d]\d \d{2}:\d{2}:\
                      r"\s+(\S+)\s+([^:\s]+?)(\[\d+\])?:\s?(.*)", re.S)
 
 
+_BARE = re.compile(r"\S*")
+
+
 def _kv_spans(s: str) -> list[tuple[int, int, str, str]]:
     """Linear-time key=value scanner supporting double-quoted, single-quoted
     (including embedded quotes such as flattened Windows CommandLine='...'),
@@ -146,9 +149,7 @@ def _kv_spans(s: str) -> list[tuple[int, int, str, str]]:
                 spans.append((m.start(), chosen + 1, k, s[v_start + 1:chosen]))
                 pos = chosen + 1
                 continue
-        v_end = v_start
-        while v_end < n and not s[v_end].isspace():
-            v_end += 1
+        v_end = _BARE.match(s, v_start).end()
         spans.append((m.start(), v_end, k, s[v_start:v_end]))
         pos = v_end
     return spans
