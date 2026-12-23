@@ -270,7 +270,7 @@ class App(Family):
         '[\\"\']CreationTime[\\"\']\\s*:.*[\\"\']Operation[\\"\']\\s*:|[\\"\']Operation[\\"\']\\s*:.*[\\"\']CreationTime[\\"\']\\s*:',
         '\\bACTION\\s*:\\s*\\[\\d+\\]|\\bACTION_NAME=|\\bOPERATION_TYPE=\\"',
         '\\[\\[(?:ACTIVE|STANDBY|STUCK|HOGGING)\\]\\s+[^\\]]*queue:',
-        '\\]\\s+action\\s+\\"[^\\"]+\\".*\\bIP=',
+        rf'^{_TIME}[ \t]+(?:\[[^\]\r\n]{{0,120}}\][ \t]+){{1,3}}action[ \t]+"',
         '[\\"\']type[\\"\']\\s*:\\s*[\\"\'](?:request|response)[\\"\']',
         '\\t(?:Medium|High|Unexpected|Monitorable|Verbose|VerboseEx|Critical)\\s*\\t',
         '\\btablename=\\"[^\\"]+\\".*\\bfieldname=\\"|\\bfieldname=\\"[^\\"]+\\".*\\btablename=\\"',
@@ -278,7 +278,7 @@ class App(Family):
         '(?i)\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z][\\w.-]*\\".*\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:]',
         '(?i)\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:].*\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z]',
     )
-    version = 25                # Explicit ECS/OTel/logfmt aliases, Pino/OTel numeric levels, container message envelopes, ECS app audit JSON
+    version = 26                # Bracketed action audits can contain multiline, quoted payloads
     explicit_json_paths = True
     fields = ("time", "level", "thread", "component", "message", "user", "client_ip", "url", "session", "error",
               "action", "object", "outcome", "event", "external_session", "audit_phase", "request_id", "auth_method",
@@ -361,14 +361,15 @@ class App(Family):
             if first.count(";") >= 2 and (semi := _semi_audit(first)):
                 yield from semi
                 return
-            if 'action "' in first and (act := _action_audit(first)):
-                yield from act
-
     def _norm_level(self, raw_val: str, key: str, src: dict, has_envelope: bool, raw_keys: frozenset = frozenset()) -> str:
         return norm_level(raw_val, key, src, has_envelope, raw_keys)
 
     def parse(self, raw, fmt, pairs, *, decode=True):
         payload, pfmt, ppairs, envelope_head = unwrap(raw, fmt, pairs)
+        if (pfmt in ("kv", "text", "syslog", "csv") and "action" in payload
+                and (audit := _action_audit(payload.lstrip()))):
+            record = {key: value for _, key, value in audit}
+            return record, dict.fromkeys(record, "text: audit record"), ()
         if pfmt == "json" and (audit := _json_record_change(payload)):
             return audit, dict.fromkeys(audit, "text: audit record"), ()
         if pfmt == "json" and (cloud := _cloud_saas_audit(payload)):
@@ -380,7 +381,7 @@ class App(Family):
             payload, pfmt, _, _ = unwrap(raw, fmt, pairs)
             # The record's own reading, never a key inside its request or response data or a "/" user column.
             own = (_json_audit(payload) if pfmt == "json"
-                   else (_audit_trail(payload) or _op_audit(payload) or _action_audit(payload.lstrip().partition("\n")[0].rstrip("\r"))) if pfmt == "kv"
+                   else (_audit_trail(payload) or _op_audit(payload)) if pfmt == "kv"
                    else ())
             for _, k, v in own:
                 f[k], src[k] = v, "text: audit record"

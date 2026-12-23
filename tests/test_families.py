@@ -572,6 +572,25 @@ class ParserBacklogShapesTest(unittest.TestCase):
         self.assertEqual((fam1.name, g1["user"], g1["session"]), ("app", "dbadmin", "987654"))
         self.assertEqual((fam2.name, g2["action"], g2["user"]), ("app", "COMMIT", "SYSDBA"))
 
+    def test_tab_audit_with_embedded_quotes_and_stack(self):
+        raw = ('2026-04-03 08:12:34,123\t[]\t[ERROR] action "Access denied: '
+               '{"message":"No access\ncontact support"}", user domain "corp", user name "ada", '
+               'user uid "a17", IP=2001:db8::1 [ZZ], proxy=192.0.2.3\n'
+               + '\tat example.Access.check(Access.java:20)\n' * 340)
+        fam, got = families.read({'_raw': raw})
+        self.assertEqual(fam.name if fam else None, 'app')
+        self.assertTrue(got['action'].startswith('Access denied:'))
+        self.assertEqual((got['user'], got['client_ip'], got['level']), ('a17', '2001:db8::1', 'ERROR'))
+
+    def test_tab_audit_ip_without_user_and_long_action(self):
+        action = 'Read resource "quarterly inventory" ' + 'with optional metadata ' * 14 + 'completed'
+        raw = f'2026-04-03 08:12:34,123\t[]\t[AUDIT] action "{action}", IP=192.0.2.3 [ZZ], proxy=198.51.100.8'
+        fam, got = families.read({'_raw': raw})
+        self.assertEqual(fam.name if fam else None, 'app')
+        self.assertEqual((got['action'], got['client_ip']), (action, '192.0.2.3'))
+        self.assertNotIn('user', got)
+        self.assertNotIn('level', got)
+
     def test_tab_separated_action_audit_log_app(self):
         ok_raw = ('2026-12-14 16:49:02,123\t[]\t[AUDIT] action "LOGIN", user domain "internal", '
                   'user type "staff", user uid "alice", IP=198.51.100.40 [direct], proxy=192.0.2.5, origin=external')

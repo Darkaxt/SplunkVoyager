@@ -116,6 +116,42 @@ def test_forwarded_header_severity_outranks_message_fields(encode):
     assert (got['level'], got['message'], got['user']) == (severity, message, 'corp-observer')
 
 
+@pytest.mark.parametrize(('category', 'level', 'message', 'expected'), [
+    ('queries', 'info', 'client @0x1234 192.0.2.10#53000 (host.example): view corp: query: host.example IN A + (198.51.100.5)',
+     {'action': 'query', 'src_ip': '192.0.2.10', 'domain': 'host.example', 'dns_type': 'A'}),
+    ('query-errors', 'info', 'client @0x1234 192.0.2.10#53000 (host.example): view corp: query failed (SERVFAIL) for host.example/IN/AAAA',
+     {'action': 'query', 'src_ip': '192.0.2.10', 'domain': 'host.example', 'dns_type': 'AAAA', 'dns_rcode': 'SERVFAIL'}),
+    ('security', 'error', "client @0x1234 192.0.2.10#53000: view corp: zone transfer 'host.example/AXFR/IN' denied",
+     {'action': 'transfer', 'src_ip': '192.0.2.10', 'domain': 'host.example', 'outcome': 'denied'}),
+    ('notify', 'info', "client @0x1234 192.0.2.10#53000: view corp: received notify for zone 'host.example'",
+     {'action': 'notify', 'domain': 'host.example'}),
+    ('dnssec', 'error', 'zone host.example/IN (signed): could not set file modification time: permission denied',
+     {'action': 'zone', 'domain': 'host.example', 'outcome': 'denied'}),
+    ('xfer-in', 'info', "transfer of 'host.example/IN' from 203.0.113.5#53: Transfer status: success",
+     {'action': 'transfer', 'domain': 'host.example', 'outcome': 'success'}),
+    ('lame-servers', 'info', 'FORMERR response to 203.0.113.5#53 resolving host.example IN A (0xff)',
+     {'action': 'response', 'domain': 'host.example', 'dns_type': 'A', 'dns_rcode': 'FORMERR'}),
+    ('lame-servers', 'info', 'REFUSED response to 203.0.113.5#53 resolving host.example (0xff)',
+     {'action': 'response', 'domain': 'host.example', 'dns_rcode': 'REFUSED'}),
+    ('lame-servers', 'info', 'client 192.0.2.10#53000 (host.example): view corp: '
+                            'FORMERR response to 203.0.113.5#53 resolving host.example IN (0xff)',
+     {'action': 'response', 'src_ip': '192.0.2.10', 'domain': 'host.example', 'dns_rcode': 'FORMERR'}),
+    ('xfer-out', 'info', "client 192.0.2.10#53000 (host.example): view corp: transfer of 'host.example/IN': AXFR started",
+     {'action': 'transfer', 'src_ip': '192.0.2.10', 'domain': 'host.example'}),
+    ('notify', 'info', 'zone host.example/IN: notify from 203.0.113.5#53: zone is up to date',
+     {'action': 'zone', 'domain': 'host.example'}),
+    ('resolver', 'info', 'network unreachable resolving host.example/A/IN: 203.0.113.5#53',
+     {'action': 'resolve', 'domain': 'host.example', 'dns_type': 'A', 'outcome': 'unreachable'}),
+])
+def test_prefixed_bind_channel(category, level, message, expected):
+    raw = f'corp-relay  03-Apr-2026 08:12:34.123 {category}: {level}: {message}'
+    _selection([raw], 'network')
+    family, got = read({'_raw': raw})
+    assert family.name == 'network'
+    assert got['level'] == level.upper()
+    assert {key: got.get(key) for key in expected} == expected
+
+
 def test_forwarded_header_near_misses_stay_unclassified():
     for raw in (_WIN.replace('Windows Workstation', 'Unix workstation'),
                 _WIN.replace('<Severity>3</Severity>', ''),

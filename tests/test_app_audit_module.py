@@ -457,7 +457,7 @@ class AppAuditModuleTests(_AppAuditCase):
         from voyager import families
         app_path = Path(__file__).resolve().parents[1] / "voyager" / "families" / "app.py"
         self.assertLessEqual(app_path.stat().st_size, 56959, "voyager/families/app.py exceeds size ratchet")
-        self.assertEqual(families.get("app").version, 25)
+        self.assertEqual(families.get("app").version, 26)
 
     def test_r2_issue_196_numeric_short_resource_and_custom_action_pseudonymised(self):
         from unittest import mock

@@ -46,9 +46,11 @@ _USER_UID = re.compile(r'\b(?:user[ \t]+)?uid[ \t]+"([^"\r\n]+)"', re.I)
 _FAILED = re.compile(r"fail|denied|invalid|reject|locked|error", re.I)
 _OP_PAIR = re.compile(r'\b(OPERATION_TYPE|OPERATION_USER|OPERATION_TIMESTAMP|TABLE_ALIAS|TABLE_NAME|RECORD_KEY)="([^"]*)"')
 _ACTION_AUDIT_RE = re.compile(
-    rf"^(?P<time>{_TIME})[ \t]+(?:\[[^\]\r\n]{{0,120}}\][ \t]+){{1,3}}action[ \t]+\"(?P<action>[^\"\r\n]{{1,200}})\""
+    rf'^(?P<time>{_TIME})[ \t]+(?:\[[^\]\r\n]{{0,120}}\][ \t]+){{0,2}}'
+    r'\[(?P<tag>[^\]\r\n]{0,120})\][ \t]+(?P<label>action)[ \t]+"'
 )
-_IP_KV = re.compile(r"(?<!\w)IP[ \t]*=[ \t]*([0-9a-fA-F:.]{3,45})\b")
+_ACTION_END = re.compile(r'",[ \t]*(?=(?:[\w-]+[ \t]+)?uid[ \t]+"|user[ \t]+(?:name|domain)[ \t]+"|IP[ \t]*=)', re.I)
+_IP_KV = re.compile(r"(?<!\w)IP[ \t]*=[ \t]*([0-9a-fA-F:.]{3,45})(?![0-9a-fA-F:.])")
 _CAUSE_ERR = re.compile(r'\bcause[ \t]*=[ \t]*"([^"\r\n]+)"', re.I)
 _SEMI_AUDIT_RE = re.compile(
     rf"^(?P<time>{_TIME})[ \t]+"
@@ -223,12 +225,15 @@ def _semi_audit(line):
 
 
 @lru_cache(maxsize=8)
-def _action_audit(line):
-    """Timestamped bracket-tagged action audit row: `<time> [ctx] [TAG] action "<action>", ..., user uid "<u", IP=<ip>`."""
-    m = _ACTION_AUDIT_RE.match(line)
+def _action_audit(raw):
+    """Timestamped bracket-tagged action audit row, possibly with quotes or newlines in the action."""
+    m = _ACTION_AUDIT_RE.match(raw)
     if not m:
         return ()
-    rest = line[m.end():]
+    end = _ACTION_END.search(raw, m.end())
+    if end is None:
+        return ()
+    rest = raw[end.end():].partition("\n")[0].rstrip("\r")
     ip = ""
     if ipm := _IP_KV.search(rest):
         try:
@@ -242,15 +247,20 @@ def _action_audit(line):
             user = u
     if not (ip or user):
         return ()
-    action = m["action"].strip()
+    action = " ".join(raw[m.end():end.start()].split())
+    if not action:
+        return ()
+    level = m["tag"].upper()
     err = ""
     if cm := _CAUSE_ERR.search(rest):
         err = cm[1].strip()
     elif _FAILED.search(action):
         err = action
+    message = raw[m.start("label"):].partition("\n")[0].rstrip("\r") if level in _LEVELS else rest.lstrip(", \t")
     return tuple(("audit record", k, v) for k, v in (
         ("time", m["time"]), ("action", action), ("user", user), ("client_ip", ip),
-        ("error", err), ("message", rest.lstrip(", \t"))) if v)
+        ("level", level if level in _LEVELS else ""),
+        ("error", err), ("message", message)) if v)
 
 
 @lru_cache(maxsize=8)

@@ -47,6 +47,70 @@ def _endpoint(value):
     return ip, port
 
 
+# BIND named channel format (https://bind9.readthedocs.io/en/latest/reference.html).
+_BIND_TIME = r"\d{2}-[A-Za-z]{3}-\d{4}[ \t]+\d{2}:\d{2}:\d{2}\.\d{3}"
+_BIND_PREFIX = r"^(?:\S{1,255}[ \t]{2,})?"
+_BIND_LEVEL = r"info|notice|warning|error|critical|debug(?: [0-9]+)?"
+_BIND_CHANNEL = r"[a-z][a-z0-9_-]*(?:[ \t]+[a-z][a-z0-9_-]*)?"
+_BIND = re.compile(rf"{_BIND_PREFIX}(?P<time>{_BIND_TIME})[ \t]+"
+                   rf"(?P<channel>{_BIND_CHANNEL}):[ \t]+(?P<level>{_BIND_LEVEL}):[ \t]+", re.I)
+_BIND_CLIENT = re.compile(r"^client (?:@0x[0-9a-f]+ )?([0-9a-f:.]+)#(\d{1,5})(?=[ ):])"
+                          r"(?: \(([^()\r\n]+)\))?: (?:view [^:\r\n]+: )?", re.I)
+_BIND_ZONE = re.compile(r"^(?:zone ([^/\s:]+)/[A-Z]+|transfer of '([^/'\s]+)/[^']+')")
+_BIND_QUOTED_NAME = re.compile(r"'([^/'\s]+)(?:/[^']*)?'")
+_BIND_QUERY = re.compile(r"^query: (\S+) (?:IN|CH|HS) ([A-Z][A-Z0-9]*)\b|"
+                         r"\b(?:for|resolving) ([^/\s:]+)/(?:"
+                         r"(?:IN|CH|HS)/([A-Z][A-Z0-9]*)|([A-Z][A-Z0-9]*)/(?:IN|CH|HS))\b|"
+                         r"\bresolving ([^/\s:]+)(?: (?:IN|CH|HS)(?: ([A-Z][A-Z0-9]*))?)?(?=\s|$)")
+_BIND_RESPONSE = re.compile(r"^(?:[A-Z][A-Z0-9]*|[A-Za-z]+ error) response to\b")
+_BIND_RCODE = re.compile(r"\b(?:NOERROR|FORMERR|SERVFAIL|NXDOMAIN|NOTIMP|REFUSED|YXDOMAIN|"
+                         r"YXRRSET|NXRRSET|NOTAUTH|NOTZONE|BADVERS|BADCOOKIE)\b")
+_BIND_OUTCOME = re.compile(r"\b(denied|success|failed|unreachable|timed out|connection reset|connection refused)\b", re.I)
+
+
+def _bind_record(raw):
+    raw = raw.lstrip()
+    m = _BIND.match(raw)
+    if not m:
+        return None
+    message = raw[m.end():].partition("\n")[0].rstrip("\r")
+    f = {"protocol": "dns", "time": m["time"], "level": m["level"].split()[0].upper()}
+    body = message
+    if client := _BIND_CLIENT.match(message):
+        if token(client[1]) not in _IP or int(client[2]) > 65535:
+            return None
+        f.update(src_ip=client[1], src_port=client[2])
+        body = message[client.end():]
+        if client[3]:
+            f["domain"] = client[3]
+    if zone := _BIND_ZONE.match(body):
+        f.update(action="transfer" if zone[2] else "zone", domain=zone[1] or zone[2])
+    elif body.startswith("query") and (client or body.startswith(("query failed", "query error"))):
+        f["action"] = "query"
+    elif _BIND_RESPONSE.match(body) or (client and " response to " in body):
+        f["action"] = "response"
+    elif " resolving " in body:
+        f["action"] = "resolve"
+    elif client and ("notify" in body or "transfer" in body):
+        f["action"] = "notify" if "notify" in body else "transfer"
+        if name := _BIND_QUOTED_NAME.search(body):
+            f["domain"] = name[1]
+    elif client:
+        f["action"] = "request"
+    else:
+        return None
+    if f["action"] in ("query", "response", "resolve"):
+        if query := _BIND_QUERY.search(body):
+            f["domain"] = query[1] or query[3] or query[6]
+            if kind := query[2] or query[4] or query[5] or query[7]:
+                f["dns_type"] = kind
+        if code := _BIND_RCODE.search(body):
+            f["dns_rcode"] = code[0]
+    if outcome := _BIND_OUTCOME.search(body):
+        f["outcome"] = outcome[0].lower()
+    return f
+
+
 class Network(Family):
     name = "network"
     signature = (
@@ -59,12 +123,14 @@ class Network(Family):
         '(?i)\\bclient=\\S+,?\\s+local=',
         '(?i)\\bIP\\s+\\S+\\s+is\\s+in\\b',
         '(?i)\\bmartian source \\S+ from \\S+',
+        rf'(?i){_BIND_PREFIX}{_BIND_TIME}[ \t]+{_BIND_CHANNEL}:[ \t]+(?:{_BIND_LEVEL}):[ \t]+',
     )
-    version = 5
+    version = 6
     fields = ("src_ip", "dest_ip", "src_port", "dest_port", "protocol", "action", "bytes", "rule", "user",
               "dns_type", "domain", "request_count", "threat_object_type", "risk_score", "time", "dns_rcode",
               "direction", "service", "src_bytes", "dest_bytes", "src_payload_bytes", "dest_payload_bytes",
-              "src_packets", "dest_packets", "duration_ns", "duration_seconds", "conn_state", "conn_history")
+              "src_packets", "dest_packets", "duration_ns", "duration_seconds", "conn_state", "conn_history",
+              "level", "outcome")
     identity_fields = ("src_ip", "dest_ip", "user")
     text_labels = frozenset({"connection endpoints", "address policy", "DNS query", "session flow"})
     aliases = {
@@ -152,6 +218,9 @@ class Network(Family):
         return tuple(explicit), unmapped
 
     def parse(self, raw, fmt, pairs):
+        if (fmt in ("text", "syslog", "kv") and (": " in raw or ":\t" in raw)
+                and (bind := _bind_record(raw))):
+            return bind, dict.fromkeys(bind, "text: BIND channel"), ()
         f, src, unmapped = super().parse(raw, fmt, pairs)
         if "zeek_query" in f:
             query, key = f.pop("zeek_query"), src.pop("zeek_query")
@@ -210,6 +279,8 @@ class Network(Family):
             yield "address policy", "rule", "address policy"
 
     def recognised(self, f):
+        if f.get("protocol") == "dns" and f.get("level") and f.get("action"):
+            return True
         if token(f.get("src_ip", "")) not in _IP:
             return False
         if token(f.get("dest_ip", "")) in _IP:
