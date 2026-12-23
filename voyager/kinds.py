@@ -1,7 +1,11 @@
 """Z2 (owner, 2026-12-11): kinds of events. A kind is an event's message with its values replaced (addresses, times,
 numbers, query values, other mail addresses, long hex) and the key entity kept in its place as <key>, so the events
 of the key entities group into what they say and the kind shows where the key entity sits in them. Credentials are
-redacted before (pivot_graph.redact): a kind never holds one. Generic: no wording of a particular source."""
+redacted before (pivot_graph.redact): a kind never holds one. Generic: no wording of a particular source.
+
+`same` says whether two kinds are the same event: a record with an event id is what its id says, whatever else it
+carries, and which fields name the key entity; any other is its message."""
+import functools
 import re
 
 from voyager import pivot_graph as pg
@@ -17,6 +21,40 @@ _HEX = re.compile(r"\b(?=[0-9a-fA-F-]*\d)[0-9a-fA-F]{8,}(?:-[0-9a-fA-F]{4,})*\b"
 _NUM = re.compile(r"\d+")
 # a Windows event id says what the event is (4624 a logon, 4625 a failed one): it stays in the kind (spec R2)
 _EID = re.compile(r"(?i)(\b(?:eventcode|eventid|event_id|event\.code)[\"']?\s*[=:>]\s*[\"']?)(\d{1,5})\b")
+
+
+# a long unbroken value, as it is written or with its numbers already replaced (a kind kept by an earlier version)
+_RUN = re.compile(r"(?:[A-Za-z0-9+/_-]|<n>){20,}={0,2}")
+_CLASS = re.compile(r"[a-z]+|[A-Z]+|(?:\d|<n>)+")
+
+
+def _opaque(s):
+    """A hash, ticket or other random value as <id>: it is new at every event, so left in its place it makes each
+    event a kind of its own. Such a value keeps changing between small letters, capitals and digits; words do not."""
+    def sub(m):
+        x = m.group(0)
+        return "<id>" if len(_CLASS.findall(x)) * 5 >= 2 * len(x.replace("<n>", "0").rstrip("=")) else x
+    return _RUN.sub(sub, s)
+
+
+def opaque(sig):
+    """A stored kind as it is shown: an earlier version kept its random values."""
+    return _opaque(sig)
+
+
+_NAMED = re.compile(r"""([\w.:-]+)["']?\s*[=:>]\s*["'\[]*[^"'<>\s,;]*""" + KEY)
+
+
+@functools.lru_cache(maxsize=20_000)
+def same(sig):
+    """What makes two kinds the same event: its id, who writes it and the fields that name the key entity; without an
+    id, its message."""
+    sig = _opaque(sig)
+    m = _EID.search(sig)
+    if m is None:
+        return sig
+    writer = sig[:m.start()] if m.start() <= 300 else ""
+    return f"{writer}{m.group(0)} {' '.join(sorted(set(_NAMED.findall(sig))))}"
 
 
 def compile_keys(keys):
@@ -38,7 +76,7 @@ def template(raw, keys, pat=None):
     s = _EMAIL.sub(lambda m: m.group(0) if KEY in m.group(0) else "<email>", s)
     s = _IP.sub("<ip>", s)
     s = _QUERY.sub(lambda m: m.group(0) if m.group(2) == KEY else m.group(1) + "<v>", s)
-    s = _HEX.sub("<hex>", s)
+    s = _opaque(_HEX.sub("<hex>", s))
     out, last = [], 0
     for m in _EID.finditer(s):
         out += [_NUM.sub("<n>", s[last:m.end(1)]), m.group(2)]

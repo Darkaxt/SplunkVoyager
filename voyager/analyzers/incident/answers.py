@@ -375,10 +375,11 @@ def scope(res, model):
     beh_notes = ((res.get("behaviour") or {}).get("coverage_notes") or []) if isinstance(res.get("behaviour"), dict)         else []
     if beh_notes:
         out.append(("Coverage: behaviour", "; ".join(beh_notes) + "."))
-    crit = {}                                      # one line per criterion, naming every title it was reported under
+    from voyager.analyzers.incident import relevance
+    crit = {}                                      # one line per criterion, naming what it was reported under
     for s in model["steps"] + model["context"]:
-        crit.setdefault(s["f"]["criterion"], set()).add(s["f"]["title"])
-    for ts, c in sorted((sorted(ts), c) for c, ts in crit.items()):
+        crit.setdefault(s["f"]["criterion"], []).append(s)
+    for ts, c in sorted((sorted(relevance.titles(ss)), c) for c, ss in crit.items()):
         out.append((f"Criterion: {', '.join(ts)}", c.rstrip(".") + "."))
     out.append(("Criterion: Episodes", "every change of a key entity's behaviour and every detection is an episode, "
                                        "numbered E1..En in time order; a detection inside a change's window in the "

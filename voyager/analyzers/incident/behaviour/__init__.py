@@ -67,7 +67,7 @@ from voyager.analyzers.incident.behaviour.origins import (  # noqa: F401
     _build_origins, _ep_sort_key, _independent_source_id, _infer_plane, _split_source, _stable_id,
 )
 from voyager.analyzers.incident.behaviour.bins import (  # noqa: F401
-    _is_periodic_bins, _median_mad, _scan_bins_ro, _sparse_median_mad,
+    _is_periodic_bins, _scan_bins_ro, _sparse_median_mad,
 )
 from voyager.analyzers.incident.behaviour.wording import _human_interval, _plain_behaviour_sentence  # noqa: F401
 from voyager.analyzers.incident.behaviour.coverage import _coverage_summary  # noqa: F401
@@ -81,7 +81,7 @@ __all__ = [
     "SEQUENCE_MIN_PRIOR_TRANSITIONS", "scope_criteria",
     "STAGE_D_SCHEMA", "STAGE_D_TABLES", "behaviour_schema", "persist_behaviour", "read_behaviour_ro", "write_behaviour",
     "_build_origins", "_ep_sort_key", "_independent_source_id", "_infer_plane", "_split_source", "_stable_id",
-    "_is_periodic_bins", "_median_mad", "_scan_bins_ro", "_sparse_median_mad",
+    "_is_periodic_bins", "_scan_bins_ro", "_sparse_median_mad",
     "_human_interval", "_plain_behaviour_sentence", "_coverage_summary", "_confidence_for", "_rank_key",
     "build_behaviour_and_hypotheses",
 ]

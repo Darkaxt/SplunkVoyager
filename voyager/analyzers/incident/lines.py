@@ -148,11 +148,11 @@ def _line(e, inside=True, tail="", ctx_note=""):
     """An episode in one line (the scenario, the lists) as a list item carrying its episode: id, time, source, what,
     the detections in it, its credentials, the key entity's role, the entities that link it, how it is linked and
     what confirms it; every episode and credential id a link (level 1 is clickable like the table and the cards)."""
-    from voyager.analyzers.incident import episodes, story
+    from voyager.analyzers.incident import episodes, relevance, story
     out = [_ref(e["n"]), f" · {when(e['t'])} · {e['source']}: {mask(e['what'])}"]
     steps = [s for s in episodes.steps_of(e) if s is not e["obj"]]
     if inside and steps:
-        out.append("; detections in it: " + ", ".join(dict.fromkeys(s["f"]["title"] for s in steps)))
+        out.append("; detections in it: " + ", ".join(relevance.titles(steps)))
     if e["creds"]:
         out += ["; credentials "] + _cred_refs_inline(e["creds"])
     rl = story.roles_text(e)

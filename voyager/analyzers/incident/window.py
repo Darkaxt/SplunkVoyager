@@ -8,6 +8,8 @@ import json
 import sqlite3
 from pathlib import Path
 
+from voyager import kinds as kinds_of
+
 DRIVER_MIN = 10
 DRIVER_RATIO = 3
 HOUR = 3600
@@ -203,44 +205,58 @@ def kinds(ed, windows, on_progress=None):
                     for h in range(h0, h1 + 1):
                         hr_map.setdefault(h, []).append(wi)
 
+            # {what the event is: [events, first, last, the sig most of them have, how many, {sigs}]}: a kind stored
+            # with a value that is new at every event is one row per event, so each is folded as it is read
             agg = [{} for _ in win_specs]
-            for sig, b, n in con.execute(
-                f"SELECT sig, b, n FROM kind_bin WHERE run IN ({q}) AND b BETWEEN ? AND ?",
+            here = {}                                  # window -> events of the sig being read
+
+            def told(sig, key):
+                for wi, n in here.items():
+                    slot = agg[wi][key]
+                    slot[5].add(hash(sig))
+                    if n > slot[4] or (n == slot[4] and sig < slot[3]):
+                        slot[3], slot[4] = sig, n
+                here.clear()
+
+            def count(wi, key, b, n):
+                here[wi] = here.get(wi, 0) + n
+                slot = agg[wi].get(key)
+                if slot is None:
+                    agg[wi][key] = [n, b, b, "", 0, set()]
+                else:
+                    slot[0] += n
+                    slot[1], slot[2] = min(slot[1], b), max(slot[2], b)
+
+            at = key = None
+            for run, tag, sig, b, n in con.execute(
+                f"SELECT run, tag, sig, b, n FROM kind_bin WHERE run IN ({q}) AND b BETWEEN ? AND ? "
+                "ORDER BY run, tag, sig",
                 (*runs, min_t0, max_t1),
             ):
+                if (run, tag, sig) != at:
+                    if at is not None:
+                        told(at[2], key)
+                    at, key = (run, tag, sig), kinds_of.same(sig)
                 cands = hr_map.get(int(b // HOUR))
                 if cands:
                     for wi in cands:
                         _, t0, t1 = win_specs[wi]
                         if t0 <= b <= t1:
-                            slot = agg[wi].get(sig)
-                            if slot is None:
-                                agg[wi][sig] = [n, b, b]
-                            else:
-                                slot[0] += n
-                                if b < slot[1]:
-                                    slot[1] = b
-                                if b > slot[2]:
-                                    slot[2] = b
+                            count(wi, key, b, n)
                 if wide_wins:
                     for wi in wide_wins:
                         _, t0, t1 = win_specs[wi]
                         if t0 <= b <= t1:
-                            slot = agg[wi].get(sig)
-                            if slot is None:
-                                agg[wi][sig] = [n, b, b]
-                            else:
-                                slot[0] += n
-                                if b < slot[1]:
-                                    slot[1] = b
-                                if b > slot[2]:
-                                    slot[2] = b
+                            count(wi, key, b, n)
+            if at is not None:
+                told(at[2], key)
 
-            win_rows = []
+            win_rows, forms = [], {}
             needed_sigs = set()
-            for d_agg in agg:
+            for wi, d_agg in enumerate(agg):
+                forms.update({(wi, v[3]): len(v[5]) for v in d_agg.values()})
                 rows = sorted(
-                    ((s, v[0], v[1], v[2]) for s, v in d_agg.items()),
+                    ((v[3], v[0], v[1], v[2]) for v in d_agg.values()),
                     key=lambda r: (r[2], r[0]),
                 )
                 win_rows.append(rows)
@@ -265,7 +281,8 @@ def kinds(ed, windows, on_progress=None):
             for wi, (key, _, _) in enumerate(win_specs):
                 out[key] = [
                     {
-                        "sig": s,
+                        "sig": kinds_of.opaque(s),
+                        "forms": forms[wi, s],
                         "n": n,
                         "first": a,
                         "last": z,

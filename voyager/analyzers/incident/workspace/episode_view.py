@@ -82,7 +82,7 @@ def _compact_field_val(k, v):
 def _ep_summary(e, res, amount_text):
     """A crisp plain-English sentence contextualizing what occurred in episode e (never dumping multi-KB debug blobs)."""
     from voyager.analyzers import incident as inc
-    from voyager.analyzers.incident import episodes, story
+    from voyager.analyzers.incident import episodes, relevance, story
     f = e["obj"]["f"]
     steps = episodes.steps_of(e)
     hosts = sorted({h for s in steps for h in s["hosts"]})
@@ -148,7 +148,7 @@ def _ep_summary(e, res, amount_text):
             drvs = ", ".join(f"{d['value']} ({d['inn']} in window)" for d in c["drivers"][:3])
             bits.append(f"driven by {drvs}")
         if e["inside"]:
-            bits.append("includes " + ", ".join(dict.fromkeys(s["f"]["title"] for s in e["inside"])))
+            bits.append("includes " + ", ".join(relevance.titles(e["inside"])))
         return "; ".join(bits) + "."
 
     parts = [f"{amount_text} in {e['source']}"]
@@ -179,6 +179,7 @@ def _structured_kinds(e):
             "first": k.get("first"),
             "last": k.get("last"),
             "sig": str(k.get("sig") or ""),
+            "forms": int(k.get("forms") or 1),
             "fam": str(k.get("fam") or ""),
             "action": str(k.get("action") or ""),
             "role": str(k.get("role") or ""),

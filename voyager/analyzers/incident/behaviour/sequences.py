@@ -6,6 +6,8 @@ import itertools
 from collections import defaultdict
 from operator import itemgetter
 
+from voyager import kinds
+
 from .origins import _split_source
 from .thresholds import SEQUENCE_MIN_PRIOR_TRANSITIONS
 
@@ -84,7 +86,7 @@ def _fold(rows, entity, run, cuts, questions, out):
         while ci < len(cuts) and cuts[ci] <= minute:
             answer(cuts[ci])
             ci += 1
-        current = {sig for _, sig in group}
+        current = {kinds.same(sig) for _, sig in group}
         if previous:
             count += 1
             if questions:

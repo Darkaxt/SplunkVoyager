@@ -316,6 +316,22 @@ def _kind(f):
     return str(f["rule"]).replace(".", ": ", 1).replace("_", " ") if f.get("module") else str(f.get("title") or f["rule"])
 
 
+def titles(steps):
+    """The detections of these steps by title, in their order. A rule whose titles name what each one found (an address,
+    a count) is told once, in its own words, with how many: the cards and the workbook name every one."""
+    by = {}
+    for s in steps:
+        f = s["f"]
+        by.setdefault(f["rule"] if f.get("module") else f["title"], []).append(f)
+    out = []
+    for fs in by.values():
+        if len({f["title"] for f in fs}) == 1:
+            out.append(fs[0]["title"])
+        else:
+            out.append(f"{_kind(fs[0])} ({len(fs):,} detections)")
+    return list(dict.fromkeys(out))
+
+
 def left_out_line(res):
     """The one paragraph on the detections that are not about the selected values, or ""."""
     left = res.get("left_out") or {}

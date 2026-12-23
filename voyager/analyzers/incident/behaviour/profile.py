@@ -7,6 +7,7 @@ import functools
 import json
 from collections import defaultdict
 
+from voyager import kinds
 from voyager.analyzers.incident.behaviour.bins import _is_periodic_bins, _sparse_median_mad
 from voyager.analyzers.incident.behaviour.origins import _stable_id
 from voyager.analyzers.incident.behaviour.thresholds import (
@@ -84,7 +85,7 @@ def collect_queries(observations: list[dict], steps: list[dict], episodes_list: 
             for ki in ep_o["kinds"]:
                 if isinstance(ki, dict) and ki.get("sig"):
                     k_sigs_raw.append(str(ki["sig"]))
-        k_sigs = tuple(dict.fromkeys(str(x) for x in k_sigs_raw if x))
+        k_sigs = tuple(dict.fromkeys(kinds.same(str(x)) for x in k_sigs_raw if x))
         ep_hosts = [str(h).strip() for h in (ep_o.get("hosts") or ()) if str(h or "").strip()]
         ep_keys = [str(k).strip() for k in (ep_o.get("key_entities") or ()) if str(k or "").strip()]
         ep_src = str(ep_o.get("source") or "").strip()

@@ -97,7 +97,7 @@ def _context_detail(f):
 
 
 KINDS_NOTE = ("Each change lists the kinds of the key entities' events in it: each message with its values replaced "
-              "(<ip>, <n>, <time>, <v>, <email>, <hex>) and <key> where a key entity sits, with its count, when it "
+              "(<ip>, <n>, <time>, <v>, <email>, <hex>, <id>) and <key> where a key entity sits, with its count, when it "
               "was seen in the window, the family that read it (what the event is and does), and its first event as "
               "the example.")
 
@@ -121,6 +121,8 @@ def _kind_items(e, examples):
         if fam or k.get("role"):
             inl.append(f" (read as {fam or 'its family'}" + (f", the key entity as {k['role']}" if k.get("role") else "")
                        + ")")
+        if (k.get("forms") or 1) > 1:
+            inl.append(f"; the most common of its {k['forms']:,} forms")
         if examples and k.get("fields"):
             inl += ["; fields: "] + [
                 x for i, (f, v) in enumerate(sorted(k["fields"].items()))

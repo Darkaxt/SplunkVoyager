@@ -1,0 +1,228 @@
+"""What the report holds in memory, and how often it reads the store, grow with the events, not with their pairs."""
+from __future__ import annotations
+
+import json
+import random
+import statistics
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests"))
+
+from voyager.analyzers.incident.temporal import links as t_links, model as t_model, principals  # noqa: E402
+
+HOST = "srv-01.corp.example.com"
+
+
+def busy_server(n):
+    """`n` clients break in on one server and `n` accounts then work there, all from one start."""
+    nodes = {"anc": {"typ": "ip", "label": "203.0.113.7"}, "h": {"typ": "host", "label": HOST}}
+    obs = [{"obs_id": "ANC", "kind": "anchor", "subject_typ": "ip", "subject_val": "203.0.113.7", "target_typ": "ip",
+            "target_val": "203.0.113.7", "t0": 1000.0, "t1": 1000.0, "outcome": "effect", "source": "web"}]
+    meta = {"ANC": {"from_nid": "anc", "to_nid": "anc"}}
+
+    def add(oid, kind, typ, val, nid, t):
+        nodes.setdefault(nid, {"typ": typ, "label": val, **({"principal": val} if typ == "account" else {})})
+        obs.append({"obs_id": oid, "kind": kind, "subject_typ": typ, "subject_val": val, "target_typ": "host",
+                    "target_val": HOST, "t0": t, "t1": t, "outcome": "effect", "source": "win"})
+        meta[oid] = {"from_nid": nid, "to_nid": "h"}
+    for i in range(n):
+        add(f"X{i}", "exploit", "ip", "203.0.113.7" if not i else f"2001:db8::{i:x}", "anc" if not i else f"c{i}", 1100.0 + 7 * i)
+        add(f"L{i}", "logon", "account", f"user{i}", f"a{i}", 1103.0 + 11 * i)
+    return obs, meta, nodes
+
+
+def written(links):
+    """The same links, each one written out."""
+    return [dict(lk, link_id=t_links.link_id(lk)) for lk in links]
+
+
+class HubTest(unittest.TestCase):
+    def test_a_busy_servers_links_are_held_once_and_decide_the_same(self):
+        held = {}
+        for n in (40, 80):
+            obs, meta, nodes = busy_server(n)
+            links = t_links.causal_links(obs, meta, nodes, principals.PrincipalResolver(), {}, "anc", "ANC")
+            held[n] = len(links.rows)
+            comp = {HOST: 1100.0}
+            lazy = t_model.build_temporal_model("ANC", obs, links=links, compromised_hosts=comp)
+            plain = t_model.build_temporal_model("ANC", obs, links=written(links), compromised_hosts=comp)
+
+            def told(m):
+                return {k: (h["status"], h["hop_count"], [(x["from_obs"], x["to_obs"], x["t0"]) for x in h["hops"]][-1:])
+                        for k, h in m["inference"]["hypotheses"].items()}
+            self.assertEqual(told(lazy), told(plain))
+            self.assertIn("plausible", {h["status"] for h in lazy["inference"]["hypotheses"].values()}
+                          | {"plausible" if h["status"] == "confirmed" else "" for h in lazy["inference"]["hypotheses"].values()})
+            self.assertGreater(len(links), n * n // 4)       # what they stand for is still the pairs
+        self.assertLess(held[80], 3 * held[40])
+
+    def test_an_origins_observations_share_one_group(self):
+        from voyager.analyzers.incident.behaviour import effects
+        peers = effects._build_same_origin_peers({"o": {"obs_ids": [f"O{i}" for i in range(5000)]}, "p": {"obs_ids": ["x"]}})
+        self.assertEqual((len(peers), len({id(g) for g in peers.values()})), (5000, 1))
+
+
+class SpreadTest(unittest.TestCase):
+    def test_the_running_median_and_deviation_are_the_plain_ones(self):
+        from voyager.analyzers.incident.behaviour.bins import _Spread
+        r = random.Random(3)
+        for _ in range(60):
+            s, top = _Spread(), r.choice((2, 5, 1000))
+            for _ in range(r.randrange(1, 40)):
+                s.add(f"n{r.randrange(20)}", r.randrange(1, top + 1))
+                med = statistics.median(s.of.values())
+                self.assertEqual(s.median_mad(), (med, statistics.median(abs(v - med) for v in s.of.values())))
+
+
+class EventRowsTest(unittest.TestCase):
+    def test_rows_come_back_once_each_in_time_order_edited_and_masked(self):
+        from voyager.analyzers.incident.workspace.event_rows import EventStore, as_json
+        store = EventStore()
+        rows = [[5, "h", "late", "", {}], [None, "h", "untimed", "", {}], [1, "h", "pw=Orchard77", "ran", {"command": "x Orchard77"}],
+                [5, "h", "late", "", {}]]
+        ev, other = store.add(iter(rows)), store.add([[2, "", "other", "", {}]])
+        self.assertEqual([len(ev), [r[2] for r in ev], [r[2] for r in other]],
+                         [3, ["pw=Orchard77", "late", "untimed"], ["other"]])
+        for r in ev.editable():
+            if r[4]:
+                r[4]["command"] = "x ***"
+        self.assertEqual(ev[0][4], {"command": "x ***"})
+        out = json.dumps({"events": ev.masked(lambda s: s.replace("Orchard77", "[K1]"))}, default=as_json)
+        self.assertNotIn("Orchard77", out)
+        self.assertIn("pw=[K1]", out)
+        self.assertIn("Orchard77", ev[0][2])          # masked for who asks, the row itself is kept
+
+
+class LeakCheckTest(unittest.TestCase):
+    def test_looking_only_where_a_value_can_start_finds_the_same(self):
+        from voyager.sources import anonymise as a
+        r = random.Random(5)
+        words = ["srv", "app", "jdoe", "ab", "x1", "corp", "10", "192", "example", "ñoño", "pass", "a_b", "0"]
+        marks = [".", "-", "\\", "/", ":", " ", "=", "@", ",", "|", "`", "<int:3>", "<word>", '"', "{"]
+
+        def text(n):
+            return "".join(r.choice(words) + r.choice(marks) for _ in range(n))
+        found = 0
+        for _ in range(400):
+            v = a.ValueSet()
+            self.addCleanup(v.close)
+            v.update([text(r.randrange(1, 4)).strip() for _ in range(6)] + [r.choice(words)])
+            names, body = a._checked_names({text(2).strip() for _ in range(3)}), text(r.randrange(1, 25))
+            got = a._found(body, v, names)
+            self.assertEqual(got, a._found(body, v, set(names)), body)
+            found += bool(got)
+        self.assertGreater(found, 50)
+
+    def test_a_long_line_does_not_look_up_every_run_of_its_words(self):
+        from unittest import mock
+        from voyager.sources import anonymise as a
+        v = a.ValueSet()
+        self.addCleanup(v.close)
+        v.update(f"jdoe{i:04d}" for i in range(500))
+        line = "/".join(f"p{i}" for i in range(4000)) + "/jdoe0042"
+        asked = []
+        real = a.ValueSet.hits
+        with mock.patch.object(a.ValueSet, "hits", autospec=True,
+                               side_effect=lambda v, items: real(v, [asked.append(x) or x for x in items])):
+            self.assertEqual(a._found(line, v, a._checked_names(())), ["value"])
+        self.assertLess(len(asked), 4000)
+
+
+class ReadOnceTest(unittest.TestCase):
+    def test_matched_events_are_read_in_batches_in_the_order_they_are_used(self):
+        """Interleaved in the file, walked by time: a connection for each event is what made a big case take hours."""
+        import sqlite3
+        import tempfile
+        from unittest import mock
+        from voyager.analyzers.anomalies import detect
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "mapper.db"
+            con = sqlite3.connect(db)
+            con.execute("CREATE TABLE anom_hit (id INTEGER PRIMARY KEY, raw TEXT)")
+            con.executemany("INSERT INTO anom_hit VALUES (?,?)", ((i, f"event {i}") for i in range(3000)))
+            con.commit()
+            con.close()
+            order = list(range(3000))
+            random.Random(1).shuffle(order)
+            rd = detect._RawHitReader(db)
+            rd.follow(order)
+            with mock.patch.object(detect.sqlite3, "connect", wraps=sqlite3.connect) as opened:
+                self.assertEqual([rd.get(i) for i in order], [f"event {i}" for i in order])
+            self.assertLessEqual(opened.call_count, 3000 // 128 + 1)
+
+    def test_the_cross_check_counts_an_event_naming_both_addresses_once(self):
+        from voyager.analyzers.anomalies import detect
+        hits = [{"t": t, "raw": raw, "host": ""} for t, raw in (
+            (100, "alert"), (110, "198.51.100.1 to 203.0.113.5 id=1' or 1=1"), (120, "198.51.100.1 again"),
+            (130, "198.51.100.10 is another address"), (9000, "198.51.100.1 far later"))]
+        ids = {"cat": "ids", "rule": "ids.alert", "idx": "i", "st": "s", "addresses": ["198.51.100.1", "203.0.113.5"],
+               "hits": [0], "title": "IDS alert"}
+        web = {"cat": "web", "rule": "web.sqli", "idx": "w", "st": "x", "title": "SQL injection", "hits": [1, 2, 3, 4]}
+        detect._cross_check(Path("/nowhere"), [ids, web], hits)
+        self.assertEqual([(d["rule"], d["title"], d["count"]) for d in ids["detections"]], [("web.sqli", "SQL injection", 2)])
+
+
+class KindsOfEventsTest(unittest.TestCase):
+    """A record that carries a new random value each time is one kind of event, not one kind per event: a report of
+    445,000 such events listed each of them in full, 356 MB of text."""
+
+    def record(self, i, user="alice", eid=4769):
+        import base64
+        import hashlib
+        blob = base64.b64encode(hashlib.sha256(f"{i}".encode()).digest()).decode()
+        return (f"Name=Example-Auditing Guid={{54849625-5478-4994-a5ba-3e3b0328c30d}} EventID={eid} Level=0 "
+                f"Computer=dc-01.example.com TargetUserName='{user}@EXAMPLE.COM' ServiceName='svc-app{i % 3}$' "
+                f"IpAddress=::ffff:192.0.2.{i % 200} ReplyHash='{blob}'")
+
+    def test_the_template_masks_an_opaque_value_and_keeps_words(self):
+        from voyager import kinds
+        self.assertEqual(len({kinds.template(self.record(i * 3), ["alice"]) for i in range(40)}), 1)
+        for text in ("GET /App/Version/Items/Detail/OrderHistory", "AES256-CTS-HMAC-SHA1-96 on T1-APP-SERVER02",
+                     "java.lang.IllegalStateException: connectionPoolExhausted", "svc-backup-weekly-full-2026"):
+            self.assertNotIn("<id>", kinds.template(text, []), text)
+
+    def test_a_rule_whose_titles_name_what_it_found_is_told_once(self):
+        from voyager.analyzers.incident import relevance
+        def step(rule, title, module=None):
+            return {"f": {"rule": rule, "title": title, **({"module": module} if module else {})}}
+        many = [step("firewall.blocked_burst", f"Blocked traffic from 192.0.2.{i} (1{i}x)", "firewall") for i in range(40)]
+        self.assertEqual(relevance.titles([*many, step("web.sqli", "SQL injection"), step("web.sqli", "SQL injection")]),
+                         ["firewall: blocked burst (40 detections)", "SQL injection"])
+        self.assertEqual(relevance.titles(many[:1]), ["Blocked traffic from 192.0.2.0 (10x)"])
+
+    def test_stored_kinds_of_one_event_are_told_once(self):
+        """Kinds stored before the mask are read as what they are: nothing has to be pulled again."""
+        import tempfile
+        from relevance_case import T0, _ingest_raw, _ingest_stage1, _run_pipeline
+        from unittest import mock
+        from voyager import kinds
+        with tempfile.TemporaryDirectory() as tmp:
+            ed = Path(tmp) / "case" / "entities"
+            ed.mkdir(parents=True)
+            (ed.parent / "investigation.json").write_text(json.dumps({"slug": "case", "name": "Case"}), encoding="utf-8")
+            case = {"seeds": [{"slug": "00_x", "value": "alice"}]}
+            (ed / "case.json").write_text(json.dumps(case), encoding="utf-8")
+            day = 86400
+            rows = [{"_time": str(T0 + 3 * day + 20 * i), "index": "sec", "sourcetype": "corp:win", "host": "dc-01.example.com",
+                     "_raw": self.record(i, eid=4769 if i % 10 else 4768)} for i in range(300)]
+            base = [{"_time": str(T0 + 3600 * i), "index": "web", "sourcetype": "corp:web", "host": "web-01",
+                     "_raw": f"user=alice action=view page={i}"} for i in range(96)]
+            with mock.patch.object(kinds, "_opaque", lambda s: s):          # as an earlier version kept them
+                _ingest_raw(ed, "seeds/00_x/raw/sec__win", "sec", "corp:win", rows, case, T0, T0 + 5 * day)
+                _ingest_raw(ed, "seeds/00_x/raw/web__web", "web", "corp:web", base, case, T0, T0 + 5 * day)
+            _ingest_stage1(ed, "00_x", rows + base, T0, T0 + 5 * day)
+            res, _, _, ep, snap, md = _run_pipeline(ed)
+        change = next(e for e in ep["all"] if e["kind"] == "change" and "corp:win" in e["source"])
+        self.assertEqual(sorted(k["n"] for k in change["kinds"]), [30, 270])
+        self.assertEqual(sorted(k["forms"] for k in change["kinds"]), [30, 270])
+        self.assertLess(len(md), 60_000)
+        self.assertIn("270 events", md)
+        self.assertNotIn("a sequence not seen before", md)
+
+
+if __name__ == "__main__":
+    unittest.main()

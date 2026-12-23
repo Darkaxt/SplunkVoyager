@@ -32,7 +32,7 @@ def snapshot(res, model, title=None, ed=None, log=None, ev_out=None, *, auth_pro
     """The workspace's complete structured data of one analysis (not yet masked; save() masks every string)."""
     from voyager import cred_seeds
     from voyager.analyzers import incident as inc
-    from voyager.analyzers.incident import creds as cr, episodes, story
+    from voyager.analyzers.incident import creds as cr, episodes, relevance, story
     ep = inc.episodes_of(res, model)
     group = {id(e): i for i, g in enumerate(ep["groups"]) for e in g}
     out_eps, links, ents = [], [], {}
@@ -156,7 +156,7 @@ def snapshot(res, model, title=None, ed=None, log=None, ev_out=None, *, auth_pro
             "keyed": bool(e.get("keyed")),
             "hosts": hosts, "why": why, "roles": story.roles_text(e),
             "creds": [r["n"] for r in e["creds"]],
-            "detections": list(dict.fromkeys(s["f"]["title"] for s in steps)),
+            "detections": relevance.titles(steps),
             "det_items": _structured_detections(e),
             "drivers": [
                 {"typ": v["typ"], "value": v["value"], "inn": int(v["inn"]), "out": int(v["out"]),
